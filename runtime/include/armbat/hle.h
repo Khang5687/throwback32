@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count.
 #pragma once
 
 #include <cstddef>
@@ -282,6 +282,10 @@ void RegisterExtraFunctions(HleRegistry& registry);
 // Throwback32: the host half of the memory fast-call shim (tb32_memcpy, ...),
 // see runtime/src/hle/fast_calls.cpp.
 void RegisterFastCalls(HleRegistry& registry);
+
+// Throwback32: how many EGL window surfaces the guest created. The Java side
+// reads it to tell whether an engine took the window it was handed.
+std::uint32_t GuestWindowSurfaceCount();
 
 // logd drops a process's own lines once it logs faster than its share allows,
 // and the lines it drops are the ones that explain a startup problem. A

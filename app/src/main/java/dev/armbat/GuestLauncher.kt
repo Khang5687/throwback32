@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces).
 package dev.armbat
 
 import android.app.Activity
@@ -765,6 +765,18 @@ class GuestLauncher(private val host: Activity) {
     private var hosted: Hosted? = null
 
     /**
+     * Activities of the archive the container already ended. The platform
+     * ignores finish() on an activity that is finishing or destroyed; here such
+     * a call would reach the host's own finishFromChild and end the container
+     * with it. Gameloft's installer calls finish() a second time from its own
+     * onDestroy, and that took the game down with it.
+     */
+    private val retired: MutableSet<Activity> =
+        java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(java.util.WeakHashMap()),
+        )
+
+    /**
      * Whether this process has already been claimed by a guest world.
      *
      * The native side keeps exactly one container per process: a second
@@ -1441,6 +1453,7 @@ class GuestLauncher(private val host: Activity) {
             androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         this.hosted = hosted
         ArmbatLog.i(TAG, "guest activity shown: ${hosted.info.name}")
+        GuestSurfaces.watch(hosted.window.decorView)
     }
 
     /**
@@ -1478,6 +1491,8 @@ class GuestLauncher(private val host: Activity) {
             return
         }
         hosted.destroyed = true
+        // Before onDestroy: the archive may call finish() again from there.
+        retired.add(hosted.activity)
         if (this.hosted === hosted) {
             this.hosted = null
         }
@@ -1510,7 +1525,14 @@ class GuestLauncher(private val host: Activity) {
      * can let the platform handle its own children.
      */
     fun finishGuestActivity(activity: Activity): Boolean {
-        val hosted = session?.stack?.firstOrNull { it.activity === activity } ?: return false
+        val hosted = session?.stack?.firstOrNull { it.activity === activity }
+        if (hosted == null) {
+            if (activity in retired) {
+                ArmbatLog.i(TAG, "finish() after destroy ignored: ${activity.javaClass.name}")
+                return true
+            }
+            return false
+        }
         if (hosted.finished) {
             return true
         }

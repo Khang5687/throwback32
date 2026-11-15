@@ -1,3 +1,4 @@
+// Modified for Throwback32: GuestNatives.windowSurfaces.
 #include <jni.h>
 
 #include <android/log.h>
@@ -18,6 +19,7 @@
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
 #include "armbat/guest_stdio.h"
+#include "armbat/hle.h"
 #include "armbat/jni_bridge.h"
 
 namespace {
@@ -278,6 +280,12 @@ Java_dev_armbat_GuestNatives_inputQueue(JNIEnv*, jobject /*self*/) {
         return;
     }
     LogLines(g_container->SetNativeInputQueue());
+}
+
+// Throwback32: the EGL window surfaces the guest made so far (GuestSurfaces).
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_windowSurfaces(JNIEnv*, jobject /*self*/) {
+    return static_cast<jint>(armbat::GuestWindowSurfaceCount());
 }
 
 namespace {

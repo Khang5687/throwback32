@@ -1,5 +1,7 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings; registers AAudio.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted.
 #include <android/log.h>
+#include <android/sensor.h>
+#include <pthread.h>
 
 #include "armbat/log.h"
 #include <dlfcn.h>
@@ -8,15 +10,22 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "armbat/a32_machine.h"
@@ -723,7 +732,601 @@ std::size_t FindBitmapLock(JNIEnv* env, jobject bitmap) {
     return g_bitmap_locks.size();
 }
 
+// Throwback32: the EGL window surfaces the guest created (GuestSurfaces).
+std::atomic<std::uint32_t> g_window_surfaces{0};
+
+// ---- sensors ----------------------------------------------------------------
+//
+// Throwback32. The NDK sensor API, forwarded to the platform's. A guest queue
+// cannot be a platform queue as it is: the platform wakes a platform looper,
+// and the guest's looper is the container's (see above). So every guest queue
+// is backed by a platform queue on one host thread. That thread copies the
+// events into the guest queue's buffer and wakes the guest's looper through a
+// pipe registered on it, the way the platform's queue wakes a looper through
+// its socket.
+
+struct HostSensorApi {
+    using GetInstance = ASensorManager* (*)();
+    using GetInstanceForPackage = ASensorManager* (*)(const char*);
+    using GetSensorList = int (*)(ASensorManager*, ASensorList*);
+    using GetDefaultSensor = const ASensor* (*)(ASensorManager*, int);
+    using GetDefaultSensorEx = const ASensor* (*)(ASensorManager*, int, bool);
+    using CreateEventQueue = ASensorEventQueue* (*)(ASensorManager*, ALooper*, int,
+                                                    ALooper_callbackFunc, void*);
+    using DestroyEventQueue = int (*)(ASensorManager*, ASensorEventQueue*);
+    using QueueSensor = int (*)(ASensorEventQueue*, const ASensor*);
+    using SetEventRate = int (*)(ASensorEventQueue*, const ASensor*, std::int32_t);
+    using RegisterSensor = int (*)(ASensorEventQueue*, const ASensor*, std::int32_t,
+                                   std::int64_t);
+    using GetEvents = ssize_t (*)(ASensorEventQueue*, ASensorEvent*, size_t);
+    using SensorText = const char* (*)(const ASensor*);
+    using SensorInt = int (*)(const ASensor*);
+    using SensorFloat = float (*)(const ASensor*);
+    using SensorBool = bool (*)(const ASensor*);
+    using LooperPrepare = ALooper* (*)(int);
+    using LooperPollOnce = int (*)(int, int*, int*, void**);
+    using LooperAddFd = int (*)(ALooper*, int, int, int, ALooper_callbackFunc, void*);
+
+    GetInstance get_instance = nullptr;
+    GetInstanceForPackage get_instance_for_package = nullptr;
+    GetSensorList get_sensor_list = nullptr;
+    GetDefaultSensor get_default_sensor = nullptr;
+    GetDefaultSensorEx get_default_sensor_ex = nullptr;
+    CreateEventQueue create_event_queue = nullptr;
+    DestroyEventQueue destroy_event_queue = nullptr;
+    QueueSensor enable_sensor = nullptr;
+    QueueSensor disable_sensor = nullptr;
+    SetEventRate set_event_rate = nullptr;
+    RegisterSensor register_sensor = nullptr;
+    GetEvents get_events = nullptr;
+    SensorText get_name = nullptr;
+    SensorText get_vendor = nullptr;
+    SensorText get_string_type = nullptr;
+    SensorInt get_type = nullptr;
+    SensorInt get_min_delay = nullptr;
+    SensorInt get_fifo_max = nullptr;
+    SensorInt get_fifo_reserved = nullptr;
+    SensorInt get_reporting_mode = nullptr;
+    SensorInt get_handle = nullptr;
+    SensorFloat get_resolution = nullptr;
+    SensorBool is_wake_up = nullptr;
+    LooperPrepare looper_prepare = nullptr;
+    LooperPollOnce looper_poll_once = nullptr;
+    LooperAddFd looper_add_fd = nullptr;
+};
+
+const HostSensorApi& SensorApi() {
+    static const HostSensorApi api = [] {
+        HostSensorApi table;
+        void* library = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (library == nullptr) {
+            return table;
+        }
+        const auto load = [library](auto& slot, const char* name) {
+            slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(::dlsym(library, name));
+        };
+        load(table.get_instance, "ASensorManager_getInstance");
+        load(table.get_instance_for_package, "ASensorManager_getInstanceForPackage");
+        load(table.get_sensor_list, "ASensorManager_getSensorList");
+        load(table.get_default_sensor, "ASensorManager_getDefaultSensor");
+        load(table.get_default_sensor_ex, "ASensorManager_getDefaultSensorEx");
+        load(table.create_event_queue, "ASensorManager_createEventQueue");
+        load(table.destroy_event_queue, "ASensorManager_destroyEventQueue");
+        load(table.enable_sensor, "ASensorEventQueue_enableSensor");
+        load(table.disable_sensor, "ASensorEventQueue_disableSensor");
+        load(table.set_event_rate, "ASensorEventQueue_setEventRate");
+        load(table.register_sensor, "ASensorEventQueue_registerSensor");
+        load(table.get_events, "ASensorEventQueue_getEvents");
+        load(table.get_name, "ASensor_getName");
+        load(table.get_vendor, "ASensor_getVendor");
+        load(table.get_string_type, "ASensor_getStringType");
+        load(table.get_type, "ASensor_getType");
+        load(table.get_min_delay, "ASensor_getMinDelay");
+        load(table.get_fifo_max, "ASensor_getFifoMaxEventCount");
+        load(table.get_fifo_reserved, "ASensor_getFifoReservedEventCount");
+        load(table.get_reporting_mode, "ASensor_getReportingMode");
+        load(table.get_handle, "ASensor_getHandle");
+        load(table.get_resolution, "ASensor_getResolution");
+        load(table.is_wake_up, "ASensor_isWakeUpSensor");
+        load(table.looper_prepare, "ALooper_prepare");
+        load(table.looper_poll_once, "ALooper_pollOnce");
+        load(table.looper_add_fd, "ALooper_addFd");
+        return table;
+    }();
+    return api;
+}
+
+// The guest and the platform lay an event out the same way: 104 bytes, the
+// timestamp 8-aligned on both ABIs. Events are copied across as they are.
+static_assert(sizeof(ASensorEvent) == 104, "ASensorEvent is 104 bytes on both ABIs");
+
+// More events than an engine reads in a frame mean nobody reads them: the
+// oldest go, as the platform's socket buffer drops them.
+constexpr std::size_t kSensorQueueLimit = 256;
+
+struct SensorQueue {
+    ASensorManager* manager = nullptr;
+    ASensorEventQueue* host = nullptr;
+    Looper* guest_looper = nullptr;
+    int read_fd = -1;
+    int write_fd = -1;
+    std::mutex mutex;
+    std::deque<ASensorEvent> events;
+    bool dead = false;
+};
+
+struct SensorThread {
+    std::mutex mutex;
+    std::condition_variable ready_signal;
+    bool started = false;
+    bool ready = false;
+    ALooper* looper = nullptr;
+    int control_read = -1;
+    int control_write = -1;
+    // Platform queues the guest destroyed. They end on the sensor thread, the
+    // one thread that drains them, so a drain never runs on a freed queue.
+    std::vector<SensorQueue*> doomed;
+};
+
+SensorThread& Sensors() {
+    // Deliberately leaked, like the loopers: the thread polls it until the
+    // process ends.
+    static SensorThread* sensors = new SensorThread();
+    return *sensors;
+}
+
+bool NonBlockingPipe(int& read_end, int& write_end) {
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) {
+        return false;
+    }
+    for (const int fd : fds) {
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) {
+            ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+    read_end = fds[0];
+    write_end = fds[1];
+    return true;
+}
+
+void DrainPipe(int fd) {
+    char buffer[64];
+    while (::read(fd, buffer, sizeof(buffer)) > 0) {
+    }
+}
+
+// Runs on the sensor thread whenever a platform queue has events. Its socket
+// stays readable until it is read, so a destroyed queue is still drained.
+int DrainSensorQueue(int /*fd*/, int /*events*/, void* data) {
+    auto* queue = static_cast<SensorQueue*>(data);
+    const HostSensorApi& api = SensorApi();
+    ASensorEvent batch[16];
+    for (;;) {
+        const ssize_t count = api.get_events(queue->host, batch, 16);
+        if (count <= 0) {
+            break;
+        }
+        const std::lock_guard lock(queue->mutex);
+        if (queue->dead) {
+            continue;
+        }
+        const bool was_empty = queue->events.empty();
+        for (ssize_t index = 0; index < count; ++index) {
+            if (queue->events.size() == kSensorQueueLimit) {
+                queue->events.pop_front();
+            }
+            queue->events.push_back(batch[index]);
+        }
+        // One byte stands for "the buffer has events"; the guest's read takes
+        // it back once the buffer is empty again.
+        if (was_empty) {
+            const char byte = 1;
+            const ssize_t written = ::write(queue->write_fd, &byte, 1);
+            (void)written;
+        }
+    }
+    return 1;
+}
+
+int RunSensorControl(int fd, int /*events*/, void* /*data*/) {
+    DrainPipe(fd);
+    SensorThread& sensors = Sensors();
+    std::vector<SensorQueue*> doomed;
+    {
+        const std::lock_guard lock(sensors.mutex);
+        doomed.swap(sensors.doomed);
+    }
+    const HostSensorApi& api = SensorApi();
+    for (SensorQueue* queue : doomed) {
+        if (api.destroy_event_queue != nullptr && queue->host != nullptr) {
+            api.destroy_event_queue(queue->manager, queue->host);
+        }
+        // The guest's looper may still hold a copy of the read end in a wait
+        // that started before the queue was destroyed, so the pipe and the
+        // record stay: one per queue an engine ever destroyed.
+    }
+    return 1;
+}
+
+// The platform looper every guest queue's platform queue lives on, started on
+// first use. Null when the platform's looper could not be prepared.
+ALooper* SensorLooper() {
+    SensorThread& sensors = Sensors();
+    std::unique_lock lock(sensors.mutex);
+    if (!sensors.started) {
+        sensors.started = true;
+        NonBlockingPipe(sensors.control_read, sensors.control_write);
+        std::thread([] {
+            ::pthread_setname_np(::pthread_self(), "tb32-sensors");
+            const HostSensorApi& api = SensorApi();
+            SensorThread& self = Sensors();
+            ALooper* looper = api.looper_prepare != nullptr
+                                  ? api.looper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS)
+                                  : nullptr;
+            if (looper != nullptr && api.looper_add_fd != nullptr && self.control_read >= 0) {
+                api.looper_add_fd(looper, self.control_read, ALOOPER_POLL_CALLBACK,
+                                  ALOOPER_EVENT_INPUT, RunSensorControl, nullptr);
+            }
+            {
+                const std::lock_guard ready_lock(self.mutex);
+                self.looper = looper;
+                self.ready = true;
+            }
+            self.ready_signal.notify_all();
+            if (looper == nullptr || api.looper_poll_once == nullptr) {
+                return;
+            }
+            for (;;) {
+                api.looper_poll_once(-1, nullptr, nullptr, nullptr);
+            }
+        }).detach();
+    }
+    sensors.ready_signal.wait(lock, [&sensors] { return sensors.ready; });
+    return sensors.looper;
+}
+
+SensorQueue* SensorQueueForHandle(std::uint32_t handle) {
+    return static_cast<SensorQueue*>(LookupHostHandle(handle));
+}
+
+const ASensor* SensorForHandle(std::uint32_t handle) {
+    return static_cast<const ASensor*>(LookupHostHandle(handle));
+}
+
+std::uint32_t SensorHandle(const ASensor* sensor) {
+    return RegisterHostHandle(const_cast<void*>(static_cast<const void*>(sensor)));
+}
+
+// A sensor's name and vendor are strings the platform owns for the life of the
+// process. The guest gets one copy of each, kept for as long.
+std::uint32_t GuestSensorText(HleRegistry& registry, HleCall& call, const ASensor* sensor,
+                              int which, const char* text) {
+    if (text == nullptr) {
+        return 0;
+    }
+    static std::mutex mutex;
+    static std::map<std::pair<const ASensor*, int>, std::uint32_t> copies;
+    const std::lock_guard lock(mutex);
+    const auto key = std::make_pair(sensor, which);
+    const auto existing = copies.find(key);
+    if (existing != copies.end()) {
+        return existing->second;
+    }
+    const std::size_t length = std::strlen(text) + 1;
+    const std::uint32_t address = registry.AllocateData(static_cast<std::uint32_t>(length));
+    if (address == 0 || !call.CopyOut(address, text, length)) {
+        return 0;
+    }
+    copies.emplace(key, address);
+    return address;
+}
+
+std::string SensorLabel(const ASensor* sensor) {
+    const HostSensorApi& api = SensorApi();
+    if (sensor == nullptr) {
+        return "none";
+    }
+    const char* name = api.get_name != nullptr ? api.get_name(sensor) : nullptr;
+    const int type = api.get_type != nullptr ? api.get_type(sensor) : -1;
+    return std::string(name != nullptr ? name : "?") + " (type " + std::to_string(type) + ")";
+}
+
+std::uint32_t SensorManagerHandle() {
+    const HostSensorApi& api = SensorApi();
+    ASensorManager* manager = nullptr;
+    if (api.get_instance_for_package != nullptr) {
+        manager = api.get_instance_for_package(nullptr);
+    }
+    if (manager == nullptr && api.get_instance != nullptr) {
+        manager = api.get_instance();
+    }
+    const std::uint32_t handle = RegisterHostHandle(manager);
+    if (LogAllowed("sensor-manager", 1)) {
+        ARMBAT_LOG_INFO("Armbat", "sensor: manager %u (platform %s)", handle,
+                        manager != nullptr ? "found" : "missing");
+    }
+    return handle;
+}
+
+void RegisterSensorFunctions(HleRegistry& registry) {
+    registry.Add("ASensorManager_getInstance",
+                 [](HleCall& call) { call.Return(SensorManagerHandle()); });
+    registry.Add("ASensorManager_getInstanceForPackage",
+                 [](HleCall& call) { call.Return(SensorManagerHandle()); });
+    registry.Add("ASensorManager_getSensorList", [&registry](HleCall& call) {
+        const HostSensorApi& api = SensorApi();
+        auto* manager = static_cast<ASensorManager*>(LookupHostHandle(call.Arg(0)));
+        if (manager == nullptr || api.get_sensor_list == nullptr) {
+            call.Return(0);
+            return;
+        }
+        // The list is the platform's and lives as long as the manager; the
+        // guest's copy is made once and kept as long.
+        static std::mutex mutex;
+        static std::map<ASensorManager*, std::pair<std::uint32_t, std::uint32_t>> lists;
+        const std::lock_guard lock(mutex);
+        auto found = lists.find(manager);
+        if (found == lists.end()) {
+            ASensorList list = nullptr;
+            const int count = api.get_sensor_list(manager, &list);
+            std::vector<std::uint32_t> handles;
+            for (int index = 0; index < count && list != nullptr; ++index) {
+                handles.push_back(SensorHandle(list[index]));
+            }
+            const std::uint32_t bytes =
+                static_cast<std::uint32_t>(std::max<std::size_t>(handles.size(), 1) * 4);
+            const std::uint32_t address = registry.AllocateData(bytes);
+            if (address == 0 || (!handles.empty() &&
+                                 !call.CopyOut(address, handles.data(), handles.size() * 4))) {
+                call.Return(0);
+                return;
+            }
+            found = lists.emplace(manager, std::make_pair(
+                                               static_cast<std::uint32_t>(handles.size()), address))
+                        .first;
+            ARMBAT_LOG_INFO("Armbat", "sensor: list of %u sensors", found->second.first);
+        }
+        if (call.Arg(1) != 0) {
+            call.CopyOut(call.Arg(1), &found->second.second, sizeof(std::uint32_t));
+        }
+        call.Return(found->second.first);
+    });
+    registry.Add("ASensorManager_getDefaultSensor", [](HleCall& call) {
+        const HostSensorApi& api = SensorApi();
+        auto* manager = static_cast<ASensorManager*>(LookupHostHandle(call.Arg(0)));
+        const ASensor* sensor = manager != nullptr && api.get_default_sensor != nullptr
+                                    ? api.get_default_sensor(manager, static_cast<int>(call.Arg(1)))
+                                    : nullptr;
+        const std::uint32_t handle = SensorHandle(sensor);
+        ARMBAT_LOG_INFO("Armbat", "sensor: default for type %d -> %u %s",
+                        static_cast<int>(call.Arg(1)), handle, SensorLabel(sensor).c_str());
+        call.Return(handle);
+    });
+    registry.Add("ASensorManager_getDefaultSensorEx", [](HleCall& call) {
+        const HostSensorApi& api = SensorApi();
+        auto* manager = static_cast<ASensorManager*>(LookupHostHandle(call.Arg(0)));
+        const ASensor* sensor =
+            manager != nullptr && api.get_default_sensor_ex != nullptr
+                ? api.get_default_sensor_ex(manager, static_cast<int>(call.Arg(1)),
+                                            (call.Arg(2) & 0xFFu) != 0)
+                : nullptr;
+        call.Return(SensorHandle(sensor));
+    });
+    registry.Add("ASensorManager_createEventQueue", [](HleCall& call) {
+        const HostSensorApi& api = SensorApi();
+        auto* manager = static_cast<ASensorManager*>(LookupHostHandle(call.Arg(0)));
+        ALooper* host_looper = manager != nullptr && api.create_event_queue != nullptr &&
+                                       api.get_events != nullptr
+                                   ? SensorLooper()
+                                   : nullptr;
+        if (host_looper == nullptr) {
+            ARMBAT_LOG_WARN("Armbat", "sensor: no event queue (manager %u, platform looper %s)",
+                            call.Arg(0), manager != nullptr ? "missing" : "unused");
+            call.Return(0);
+            return;
+        }
+        auto queue = std::make_unique<SensorQueue>();
+        if (!NonBlockingPipe(queue->read_fd, queue->write_fd)) {
+            call.Return(0);
+            return;
+        }
+        queue->manager = manager;
+        queue->host = api.create_event_queue(manager, host_looper, ALOOPER_POLL_CALLBACK,
+                                             DrainSensorQueue, queue.get());
+        if (queue->host == nullptr) {
+            ::close(queue->read_fd);
+            ::close(queue->write_fd);
+            call.Return(0);
+            return;
+        }
+        // The guest's side: the pipe becomes a source of the looper it named,
+        // with its ident or its callback, exactly as the platform registers its
+        // queue's socket.
+        queue->guest_looper = LooperForHandle(call.Arg(1));
+        const std::uint32_t ident = call.Arg(2);
+        const std::uint32_t callback = call.Arg(3);
+        const std::uint32_t data = call.Arg(4);
+        if (queue->guest_looper != nullptr) {
+            LooperAddSource(*queue->guest_looper,
+                            LooperSource{static_cast<std::uint32_t>(queue->read_fd), ident,
+                                         static_cast<std::uint32_t>(ALOOPER_EVENT_INPUT),
+                                         callback, data});
+        }
+        const std::uint32_t handle = RegisterHostHandle(queue.release());
+        ARMBAT_LOG_INFO("Armbat",
+                        "sensor: queue %u on looper %u ident=%d callback=0x%08x",
+                        handle, call.Arg(1), static_cast<int>(ident), callback);
+        call.Return(handle);
+    });
+    registry.Add("ASensorManager_destroyEventQueue", [](HleCall& call) {
+        SensorQueue* queue = SensorQueueForHandle(call.Arg(1));
+        if (queue == nullptr) {
+            call.Return(static_cast<std::uint32_t>(-EINVAL));
+            return;
+        }
+        {
+            const std::lock_guard lock(queue->mutex);
+            if (queue->dead) {
+                call.Return(0);
+                return;
+            }
+            queue->dead = true;
+            queue->events.clear();
+        }
+        if (queue->guest_looper != nullptr) {
+            LooperRemoveSource(*queue->guest_looper, static_cast<std::uint32_t>(queue->read_fd));
+        }
+        SensorThread& sensors = Sensors();
+        {
+            const std::lock_guard lock(sensors.mutex);
+            sensors.doomed.push_back(queue);
+        }
+        if (sensors.control_write >= 0) {
+            const char byte = 1;
+            const ssize_t written = ::write(sensors.control_write, &byte, 1);
+            (void)written;
+        }
+        ARMBAT_LOG_INFO("Armbat", "sensor: queue %u destroyed", call.Arg(1));
+        call.Return(0);
+    });
+    const auto toggle = [](HleCall& call, HostSensorApi::QueueSensor function, const char* what) {
+        SensorQueue* queue = SensorQueueForHandle(call.Arg(0));
+        const ASensor* sensor = SensorForHandle(call.Arg(1));
+        const int result = queue != nullptr && sensor != nullptr && function != nullptr
+                               ? function(queue->host, sensor)
+                               : -EINVAL;
+        ARMBAT_LOG_INFO("Armbat", "sensor: %s %s on queue %u -> %d", what,
+                        SensorLabel(sensor).c_str(), call.Arg(0), result);
+        call.Return(static_cast<std::uint32_t>(result));
+    };
+    registry.Add("ASensorEventQueue_enableSensor", [toggle](HleCall& call) {
+        toggle(call, SensorApi().enable_sensor, "enable");
+    });
+    registry.Add("ASensorEventQueue_disableSensor", [toggle](HleCall& call) {
+        toggle(call, SensorApi().disable_sensor, "disable");
+    });
+    registry.Add("ASensorEventQueue_setEventRate", [](HleCall& call) {
+        const HostSensorApi& api = SensorApi();
+        SensorQueue* queue = SensorQueueForHandle(call.Arg(0));
+        const ASensor* sensor = SensorForHandle(call.Arg(1));
+        const auto usec = static_cast<std::int32_t>(call.Arg(2));
+        const int result = queue != nullptr && sensor != nullptr && api.set_event_rate != nullptr
+                               ? api.set_event_rate(queue->host, sensor, usec)
+                               : -EINVAL;
+        if (LogAllowed("sensor-rate", 8)) {
+            ARMBAT_LOG_INFO("Armbat", "sensor: rate %d us for %s -> %d", usec,
+                            SensorLabel(sensor).c_str(), result);
+        }
+        call.Return(static_cast<std::uint32_t>(result));
+    });
+    registry.Add("ASensorEventQueue_registerSensor", [](HleCall& call) {
+        const HostSensorApi& api = SensorApi();
+        SensorQueue* queue = SensorQueueForHandle(call.Arg(0));
+        const ASensor* sensor = SensorForHandle(call.Arg(1));
+        const auto period = static_cast<std::int32_t>(call.Arg(2));
+        // The 64-bit latency does not fit the one register left, so AAPCS
+        // puts it on the stack, in the first two words.
+        const auto latency = static_cast<std::int64_t>(
+            static_cast<std::uint64_t>(call.Arg(4)) |
+            (static_cast<std::uint64_t>(call.Arg(5)) << 32));
+        const int result = queue != nullptr && sensor != nullptr && api.register_sensor != nullptr
+                               ? api.register_sensor(queue->host, sensor, period, latency)
+                               : -EINVAL;
+        ARMBAT_LOG_INFO("Armbat", "sensor: register %s period=%d us -> %d",
+                        SensorLabel(sensor).c_str(), period, result);
+        call.Return(static_cast<std::uint32_t>(result));
+    });
+    registry.Add("ASensorEventQueue_hasEvents", [](HleCall& call) {
+        SensorQueue* queue = SensorQueueForHandle(call.Arg(0));
+        if (queue == nullptr) {
+            call.Return(static_cast<std::uint32_t>(-1));
+            return;
+        }
+        const std::lock_guard lock(queue->mutex);
+        call.Return(queue->events.empty() ? 0u : 1u);
+    });
+    registry.Add("ASensorEventQueue_getEvents", [](HleCall& call) {
+        SensorQueue* queue = SensorQueueForHandle(call.Arg(0));
+        if (queue == nullptr) {
+            call.Return(static_cast<std::uint32_t>(-EINVAL));
+            return;
+        }
+        const std::uint32_t address = call.Arg(1);
+        const std::uint32_t wanted = call.Arg(2);
+        std::uint32_t copied = 0;
+        const std::lock_guard lock(queue->mutex);
+        while (copied < wanted && !queue->events.empty()) {
+            if (!call.CopyOut(address + copied * sizeof(ASensorEvent), &queue->events.front(),
+                              sizeof(ASensorEvent))) {
+                break;
+            }
+            queue->events.pop_front();
+            ++copied;
+        }
+        if (queue->events.empty()) {
+            DrainPipe(queue->read_fd);
+        }
+        // An empty queue answers -EAGAIN, as the platform's non-blocking socket
+        // does: an engine loops while the answer is positive.
+        call.Return(copied > 0 ? copied : static_cast<std::uint32_t>(-EAGAIN));
+    });
+    registry.Add("ASensor_getName", [&registry](HleCall& call) {
+        const ASensor* sensor = SensorForHandle(call.Arg(0));
+        const auto get = SensorApi().get_name;
+        call.Return(sensor != nullptr && get != nullptr
+                        ? GuestSensorText(registry, call, sensor, 0, get(sensor))
+                        : 0u);
+    });
+    registry.Add("ASensor_getVendor", [&registry](HleCall& call) {
+        const ASensor* sensor = SensorForHandle(call.Arg(0));
+        const auto get = SensorApi().get_vendor;
+        call.Return(sensor != nullptr && get != nullptr
+                        ? GuestSensorText(registry, call, sensor, 1, get(sensor))
+                        : 0u);
+    });
+    registry.Add("ASensor_getStringType", [&registry](HleCall& call) {
+        const ASensor* sensor = SensorForHandle(call.Arg(0));
+        const auto get = SensorApi().get_string_type;
+        call.Return(sensor != nullptr && get != nullptr
+                        ? GuestSensorText(registry, call, sensor, 2, get(sensor))
+                        : 0u);
+    });
+    const auto integer = [](HleCall& call, HostSensorApi::SensorInt get, int fallback) {
+        const ASensor* sensor = SensorForHandle(call.Arg(0));
+        const int value = sensor != nullptr && get != nullptr ? get(sensor) : fallback;
+        call.Return(static_cast<std::uint32_t>(value));
+    };
+    registry.Add("ASensor_getType",
+                 [integer](HleCall& call) { integer(call, SensorApi().get_type, -1); });
+    registry.Add("ASensor_getMinDelay",
+                 [integer](HleCall& call) { integer(call, SensorApi().get_min_delay, 0); });
+    registry.Add("ASensor_getFifoMaxEventCount",
+                 [integer](HleCall& call) { integer(call, SensorApi().get_fifo_max, 0); });
+    registry.Add("ASensor_getFifoReservedEventCount",
+                 [integer](HleCall& call) { integer(call, SensorApi().get_fifo_reserved, 0); });
+    registry.Add("ASensor_getReportingMode",
+                 [integer](HleCall& call) { integer(call, SensorApi().get_reporting_mode, -1); });
+    registry.Add("ASensor_getHandle",
+                 [integer](HleCall& call) { integer(call, SensorApi().get_handle, -1); });
+    registry.Add("ASensor_getResolution", [](HleCall& call) {
+        const ASensor* sensor = SensorForHandle(call.Arg(0));
+        const auto get = SensorApi().get_resolution;
+        ReturnFloat(call, sensor != nullptr && get != nullptr ? get(sensor) : 0.0F);
+    });
+    registry.Add("ASensor_isWakeUpSensor", [](HleCall& call) {
+        const ASensor* sensor = SensorForHandle(call.Arg(0));
+        const auto get = SensorApi().is_wake_up;
+        call.Return(sensor != nullptr && get != nullptr && get(sensor) ? 1u : 0u);
+    });
+}
+
 }  // namespace
+
+std::uint32_t GuestWindowSurfaceCount() {
+    return g_window_surfaces.load(std::memory_order_relaxed);
+}
 
 void SetGuestApk(GuestApk* apk) { g_apk = apk; }
 
@@ -1134,6 +1737,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // which is a different kind of work from the flat calls above.
     RegisterOpenslesFunctions(registry);
     RegisterAaudioFunctions(registry);
+    RegisterSensorFunctions(registry);
 
     // ---- looper -----------------------------------------------------------
     registry.Add("ALooper_prepare", [](HleCall& call) {
@@ -1593,6 +2197,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                                        LookupHostHandle(call.Arg(2)), attribs.data())
                             : nullptr;
         const std::uint32_t handle = RegisterHostHandle(surface);
+        if (surface != nullptr) {
+            g_window_surfaces.fetch_add(1, std::memory_order_relaxed);
+        }
         Log("eglCreateWindowSurface(display=" + std::to_string(call.Arg(0)) + " config=" +
             std::to_string(call.Arg(1)) + " window=" + std::to_string(call.Arg(2)) + ") -> " +
             std::to_string(handle));

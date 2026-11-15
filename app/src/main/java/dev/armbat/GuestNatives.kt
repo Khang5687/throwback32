@@ -1,3 +1,4 @@
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made.
 package dev.armbat
 
 import android.app.Activity
@@ -79,6 +80,12 @@ internal object GuestNatives {
      * Delivered once, whatever view the archive installs.
      */
     external fun inputQueue()
+
+    /**
+     * How many EGL window surfaces the guest has created so far. [GuestSurfaces]
+     * reads it to tell whether an engine took the window it was handed.
+     */
+    external fun windowSurfaces(): Int
 
     /**
      * One touch in the archive's own window pixels. A native activity reads
