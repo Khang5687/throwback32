@@ -1,4 +1,4 @@
-// Modified for Throwback32: processAssets() builds the assets the container's Application answers with; a guest's Resources also hold the WebView package's resources, as a device's do.
+// Modified for Throwback32: processAssets() builds the assets the container's Application answers with; a guest's Resources also hold the WebView package's resources, loaded as a shared library as a device does.
 package dev.armbat
 
 import android.content.Context
@@ -20,6 +20,7 @@ import java.io.FileOutputStream
  * hidden APIs; they work here because the container is debuggable.
  */
 object ApkResources {
+    private const val TAG = "Armbat"
     private const val ICON_PIXELS = 256
 
     // What an installed application's resource table is an overlay of. Without
@@ -37,6 +38,11 @@ object ApkResources {
      * guest's context -- the text selection menu of a long press reads an
      * integer from package 0x02 -- and without it that read throws and takes
      * the whole container down.
+     *
+     * A library has to be loaded as one. The WebView APK's table says package
+     * 0x7f like any application; the platform loads it with the dynamic flag,
+     * which gives it the next free id (0x02) at run time. A plain addAssetPath
+     * keeps 0x7f, where the archive already is, and every WebView id misses.
      */
     fun of(
         context: Context,
@@ -59,7 +65,17 @@ object ApkResources {
             return@runCatching null
         }
         for (library in libraryPaths) {
-            addAssetPath.invoke(assets, library)
+            runCatching {
+                val addLibrary = AssetManager::class.java
+                    .getDeclaredMethod("addAssetPathAsSharedLibrary", String::class.java)
+                addLibrary.isAccessible = true
+                val libraryCookie = addLibrary.invoke(assets, library) as Int
+                ArmbatLog.i(
+                    TAG,
+                    "resources: shared library $library cookie=$libraryCookie, packages " +
+                        assignedPackages(assets),
+                )
+            }.onFailure { ArmbatLog.w(TAG, "resources: shared library $library not added", it) }
         }
         // The archive is told how big its screen is, and it answers from these
         // metrics: an engine there reads the display size to map a touch into
@@ -122,6 +138,16 @@ object ApkResources {
         }
         resources
     }.getOrNull()
+
+    /** "id=package" of every package the asset manager holds, for the log. */
+    private fun assignedPackages(assets: AssetManager): String = runCatching {
+        val ids = AssetManager::class.java.getDeclaredMethod("getAssignedPackageIdentifiers")
+            .apply { isAccessible = true }
+            .invoke(assets) as android.util.SparseArray<*>
+        (0 until ids.size()).joinToString(" ") {
+            "0x%02x=%s".format(ids.keyAt(it), ids.valueAt(it))
+        }
+    }.getOrElse { "unknown (${it.javaClass.simpleName})" }
 
     /** The virtual screen a guest draws into, in its own pixels and density. */
     data class Screen(val width: Int, val height: Int, val densityDpi: Int)
