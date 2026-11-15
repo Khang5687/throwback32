@@ -1,4 +1,5 @@
-﻿#include "armbat/guest_kernel.h"
+﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise.
+#include "armbat/guest_kernel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -146,6 +147,10 @@ enum SyscallNumber : std::uint32_t {
     kSysClockGettime = 263,
     kSysClockGetres = 264,
     kSysTgkill = 268,
+    // Throwback32: bionic's crash handler re-raises a fatal signal with these
+    // once it has written its report; ENOSYS left the crashed thread running.
+    kSysRtSigqueueinfo = 178,
+    kSysRtTgsigqueueinfo = 363,
     kSysSocket = 281,
     kSysConnect = 283,
     kSysOpenat = 322,
@@ -2132,14 +2137,17 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysTgkill:
     case kSysTkill:
-    case kSysKill: {
+    case kSysKill:
+    case kSysRtSigqueueinfo:
+    case kSysRtTgsigqueueinfo: {
         // Thread-directed delivery. The guest's tids are host tids -- clone()
         // returns ::gettid() -- so a signal names a host thread directly. kill()
         // addresses a process, and a container has exactly one, so it lands on
-        // the caller.
+        // the caller. The queueinfo forms carry a siginfo the guest built; the
+        // delivery builds its own, which is what a re-raise needs.
         std::uint32_t target = static_cast<std::uint32_t>(::gettid());
         int signal = 0;
-        if (number == kSysTgkill) {
+        if (number == kSysTgkill || number == kSysRtTgsigqueueinfo) {
             target = args[1];
             signal = static_cast<int>(args[2]);
         } else if (number == kSysTkill) {

@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch.
 package dev.armbat
 
 import android.app.Activity
@@ -875,6 +875,9 @@ class GuestLauncher(private val host: Activity) {
             host.requestedOrientation = activity.screenOrientation
         }
 
+        // A bare NativeActivity archive (android:hasCode="false") has no dex of
+        // its own; the container's NativeActivity is then all the Java it needs.
+        val withoutCode = name == NATIVE_ACTIVITY
         val dexFiles = GuestDex.prepare(
             host,
             apkPath,
@@ -882,11 +885,16 @@ class GuestLauncher(private val host: Activity) {
             GuestStorage.dataDir(archivePackage),
             GuestStorage.obbDir(archivePackage),
             ::stage,
+            withoutCode,
         )
         if (dexFiles.isEmpty()) {
             throw IllegalStateException(host.getString(R.string.error_no_dex))
         }
-        ArmbatLog.i(TAG, "launch: dex ready, ${dexFiles.size} files")
+        ArmbatLog.i(
+            TAG,
+            "launch: dex ready, ${dexFiles.size} files" +
+                if (dexFiles.size == 1 && withoutCode) " (no archive dex: NativeActivity only)" else "",
+        )
         // The archive's own target SDK, read before anything native happens: the
         // guest's linker needs it to keep the behaviour this build was tested
         // against.
@@ -995,6 +1003,7 @@ class GuestLauncher(private val host: Activity) {
             "guest screen ${virtualWidth}x$virtualHeight at ${prepared.densityDpi}dpi " +
                 "for targetSdk $targetSdk",
         )
+        installProcessAssets(prepared.apkPath)
         val screen = createVirtualDisplay(virtualWidth, virtualHeight, prepared.densityDpi)
         val context = GuestContext(
             host,
@@ -1929,6 +1938,33 @@ class GuestLauncher(private val host: Activity) {
     private fun virtualDensity(shortSide: Int): Int {
         val wanted = shortSide * 320 / 720
         return DENSITY_BUCKETS.minByOrNull { kotlin.math.abs(it - wanted) } ?: 320
+    }
+
+    /**
+     * Points the process's Application assets at the guest (see
+     * [ApkResources.processAssets]), with the WebView package's APKs under it
+     * so a WebView the guest creates still finds its own files.
+     */
+    private fun installProcessAssets(apkPath: String) {
+        val webView = runCatching { android.webkit.WebView.getCurrentWebViewPackage() }.getOrNull()
+        val info = webView?.applicationInfo
+        val webViewPaths = buildList {
+            info?.sourceDir?.let { add(it) }
+            info?.splitSourceDirs?.let { addAll(it) }
+            // A Trichrome WebView keeps its .pak files in the library package.
+            info?.sharedLibraryFiles?.filter { it.endsWith(".apk") }?.let { addAll(it) }
+        }
+        val assets = ApkResources.processAssets(apkPath, webViewPaths)
+        ArmbatApp.guestAssets = assets
+        ArmbatLog.i(
+            TAG,
+            if (assets != null) {
+                "process assets: guest archive + ${webViewPaths.size} WebView paths " +
+                    "(${webView?.packageName ?: "no WebView"})"
+            } else {
+                "process assets: guest archive could not be added; container assets stay"
+            },
+        )
     }
 
     /**

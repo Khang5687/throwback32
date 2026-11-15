@@ -1,3 +1,4 @@
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original.
 package dev.armbat
 
 import android.content.Context
@@ -30,6 +31,7 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference
+import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
 import com.android.tools.smali.dexlib2.rewriter.DexRewriter
 import com.android.tools.smali.dexlib2.rewriter.InstructionRewriter
 import com.android.tools.smali.dexlib2.rewriter.Rewriter
@@ -54,12 +56,16 @@ import java.util.zip.ZipFile
  *
  * A string is referenced by index, and the dex requires the string table to be
  * sorted, so a longer replacement cannot be written in place. dexlib2 rebuilds
- * the whole file: it collects the new strings, sorts them and remaps every
- * reference that points into the table.
+ * a dex: it collects the new strings, sorts them and remaps every reference
+ * that points into the table.
  *
- * Rebuilding a 4 MB dex costs seconds, so the result is cached by the archive's
- * dex checksums and the rewrite inputs. The cache path stays the same across
- * launches, which also lets ART keep its profile and oat data next to the file.
+ * Rebuilding a whole dex costs about 2.5 s per MB on a phone, and VLC carries
+ * 40 MB of them, so only the classes the rewrite actually changes are rebuilt:
+ * they go to a small `patch-<dex>` file that sits ahead of the archive's
+ * untouched dex on the class path, and the loader takes a class from the first
+ * file that defines it. The result is cached by the archive's dex checksums and
+ * the rewrite inputs. The cache path stays the same across launches, which also
+ * lets ART keep its profile and oat data next to the file.
  *
  * The same pass also redirects a few framework calls whose answer belongs to
  * the guest rather than to the container, and replaces direct DexClassLoader
@@ -76,9 +82,10 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 5
+    private const val CACHE_VERSION = 6
 
     private const val CACHE_MARKER = ".ok"
+    private const val PATCH_PREFIX = "patch-"
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
     private const val GUEST_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestDexClassLoader;"
     private const val PLATFORM_DEX = "guestplatform.dex"
@@ -120,10 +127,14 @@ object GuestDex {
         data: File,
         obb: File,
         onStage: ((LaunchStage) -> Unit)? = null,
+        withoutCode: Boolean = false,
     ): List<File> {
         val apk = File(apkPath)
         val entries = dexEntries(apk)
-        if (entries.isEmpty()) {
+        // An archive with android:hasCode="false" is a bare NativeActivity: it
+        // carries no dex at all, and the container's own guestplatform.dex,
+        // which defines android.app.NativeActivity, is the whole class path.
+        if (entries.isEmpty() && !withoutCode) {
             return emptyList()
         }
         onStage?.invoke(LaunchStage.DEX)
@@ -138,8 +149,8 @@ object GuestDex {
             val names = entries.map { it.name } + PLATFORM_DEX
             val started = SystemClock.elapsedRealtime()
             if (isComplete(directory, names)) {
-                names.forEach { name ->
-                    val file = File(directory, name)
+                val files = classPath(directory, entries)
+                files.forEach { file ->
                     if (file.canWrite()) {
                         file.setReadOnly()
                     }
@@ -148,7 +159,7 @@ object GuestDex {
                     "Armbat",
                     "dex cache: hit ${entries.size} files in ${SystemClock.elapsedRealtime() - started} ms",
                 )
-                return@synchronized names.map { File(directory, it) }.sortedBy { it.name }
+                return@synchronized files
             }
             val files = build(
                 host, apk, packageName, data, obb, cpuInfo, root, directory, entries, onStage,
@@ -162,19 +173,22 @@ object GuestDex {
     }
 
     /**
-     * Rewrites every string constant that names one of the guest's paths.
-     * `data` and `obb` are the guest's folders on the shared storage.
+     * Rewrites every string constant that names one of the guest's paths, and
+     * the framework calls in [redirect]. `data` and `obb` are the guest's
+     * folders on the shared storage. `file` itself is left as it is; the
+     * classes that change are written to `patch-<name>` next to it, which is
+     * returned, or null when no class changes.
      */
-    fun rewrite(
+    private fun rewrite(
         file: File,
         packageName: String,
         data: File,
         obb: File,
         cpuInfo: String,
         onStage: ((LaunchStage) -> Unit)? = null,
-    ) {
+    ): File? {
         if (packageName.isEmpty()) {
-            return
+            return null
         }
         val rules = rules(packageName, data.absolutePath, obb.absolutePath, cpuInfo)
         onStage?.invoke(LaunchStage.DEX_READ)
@@ -184,13 +198,18 @@ object GuestDex {
             )
         ) {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
-            return
+            return null
         }
         val dex: DexFile = try {
             DexFileFactory.loadDexFile(file, Opcodes.getDefault())
         } catch (error: Exception) {
             ArmbatLog.w("Armbat", "dex ${file.name} not readable: $error")
-            return
+            return null
+        }
+        val changed = dex.classes.filter { type -> classChanges(type, rules) }
+        if (changed.isEmpty()) {
+            ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
+            return null
         }
         val rewriter = DexRewriter(object : RewriterModule() {
             override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
@@ -289,20 +308,61 @@ object GuestDex {
             }
         })
         onStage?.invoke(LaunchStage.DEX_REWRITE)
-        val rewritten = rewriter.dexFileRewriter.rewrite(dex)
-        // The loader reads the dex file lazily, so it cannot be replaced while
-        // that handle is open: write a sibling and move it over.
-        val temporary = File(file.parentFile, "rewritten-${file.name}")
-        temporary.delete()
+        val rewritten = rewriter.dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, changed))
+        val patch = File(file.parentFile, PATCH_PREFIX + file.name)
+        patch.delete()
         // The rewriter is lazy: the actual walk and the file write both happen
-        // inside writeDexFile, so that call is the long "optimizing" phase.
-        DexFileFactory.writeDexFile(temporary.absolutePath, rewritten)
+        // inside writeDexFile.
+        DexFileFactory.writeDexFile(patch.absolutePath, rewritten)
         onStage?.invoke(LaunchStage.DEX_WRITE)
-        if (!temporary.renameTo(file)) {
-            file.delete()
-            temporary.renameTo(file)
+        ArmbatLog.i(
+            "Armbat",
+            "dex paths: ${file.name} patched, ${changed.size} of ${dex.classes.size} classes " +
+                "in ${patch.name} (${patch.length() / 1024} KB)",
+        )
+        return patch
+    }
+
+    /**
+     * Whether the rewrite changes any instruction of `type`: the same tests
+     * the instruction rewriter applies. A DexClassLoader constructor is only
+     * rewritten after its allocation, so the allocation alone marks the class.
+     */
+    private fun classChanges(
+        type: com.android.tools.smali.dexlib2.iface.ClassDef,
+        rules: List<Pair<String, String>>,
+    ): Boolean {
+        for (method in type.methods) {
+            val code = method.implementation ?: continue
+            for (instruction in code.instructions) {
+                if (instruction is Instruction21c && instruction.opcode == Opcode.NEW_INSTANCE &&
+                    (instruction.reference as? TypeReference)?.type == DEX_CLASS_LOADER_CLASS
+                ) {
+                    return true
+                }
+                if (redirect(instruction) != null) {
+                    return true
+                }
+                val path = pathOf(instruction) ?: continue
+                if (rewritePath(path, rules) != path) {
+                    return true
+                }
+            }
         }
-        ArmbatLog.i("Armbat", "dex paths: ${file.name} rewritten")
+        return false
+    }
+
+    /**
+     * The class path of a cache directory: every patch first, so its classes
+     * shadow the originals, then the archive's dex in name order, then the
+     * container's platform dex.
+     */
+    private fun classPath(directory: File, entries: List<DexEntry>): List<File> {
+        val patches = directory.listFiles { file ->
+            file.name.startsWith(PATCH_PREFIX) && file.name.endsWith(".dex")
+        }.orEmpty().sortedBy { it.name }
+        return patches +
+            (entries.map { File(directory, it.name) } + File(directory, PLATFORM_DEX)).sortedBy { it.name }
     }
 
     private fun dexEntries(apk: File): List<DexEntry> = ZipFile(apk).use { zip ->
@@ -373,7 +433,7 @@ object GuestDex {
                     zip.getInputStream(source).use { input ->
                         target.outputStream().use { output -> input.copyTo(output) }
                     }
-                    rewrite(target, packageName, data, obb, cpuInfo, onStage)
+                    rewrite(target, packageName, data, obb, cpuInfo, onStage)?.setReadOnly()
                     target.setReadOnly()
                 }
             }
@@ -397,8 +457,7 @@ object GuestDex {
                     sibling.deleteRecursively()
                 }
             }
-            return (entries.map { File(directory, it.name) } + File(directory, PLATFORM_DEX))
-                .sortedBy { it.name }
+            return classPath(directory, entries)
         } catch (error: Throwable) {
             temporary.deleteRecursively()
             throw error

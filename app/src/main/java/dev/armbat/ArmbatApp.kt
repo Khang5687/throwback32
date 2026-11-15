@@ -1,7 +1,8 @@
-// Modified for Throwback32: GuestStorage.init runs first, so the log can use the debug-only tree.
+// Modified for Throwback32: GuestStorage.init runs first, so the log can use the debug-only tree; getAssets() answers with the guest's assets once a guest runs.
 package dev.armbat
 
 import android.app.Application
+import android.content.res.AssetManager
 
 /**
  * Starts the log before anything else in the process.
@@ -25,6 +26,17 @@ class ArmbatApp : Application() {
 		GuestDexRuntime.initialize(this)
         installCrashHandler()
         GuestPendingIntents.host = this
+    }
+
+    /**
+     * Once a guest runs, the process's assets are the guest's (see
+     * [ApkResources.processAssets]); before that, the container's own.
+     */
+    override fun getAssets(): AssetManager = guestAssets ?: super.getAssets()
+
+    companion object {
+        @Volatile
+        var guestAssets: AssetManager? = null
     }
 
     private fun installCrashHandler() {

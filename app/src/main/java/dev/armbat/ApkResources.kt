@@ -1,3 +1,4 @@
+// Modified for Throwback32: processAssets() builds the assets the container's Application answers with.
 package dev.armbat
 
 import android.content.Context
@@ -107,6 +108,32 @@ object ApkResources {
 
     /** The virtual screen a guest draws into, in its own pixels and density. */
     data class Screen(val width: Int, val height: Int, val densityDpi: Int)
+
+    /**
+     * The asset manager the container's own Application answers with once a
+     * guest runs. Platform code inside the process reads assets through the
+     * process's Application, not the guest's context: WebView opens
+     * `file:///android_asset/...` with getApplicationContext().getAssets(), and
+     * it reads its own .pak files the same way. So this holds the WebView
+     * package's APKs for the latter and the archive, added last so its assets
+     * win, for the former. Asset reads only; resources stay where they were.
+     */
+    fun processAssets(apkPath: String, extraPaths: List<String>): AssetManager? = runCatching {
+        val constructor = AssetManager::class.java.getDeclaredConstructor()
+        constructor.isAccessible = true
+        val assets = constructor.newInstance() as AssetManager
+        val addAssetPath = AssetManager::class.java
+            .getDeclaredMethod("addAssetPath", String::class.java)
+        addAssetPath.isAccessible = true
+        addAssetPath.invoke(assets, FRAMEWORK_RESOURCES)
+        for (path in extraPaths) {
+            addAssetPath.invoke(assets, path)
+        }
+        if (addAssetPath.invoke(assets, apkPath) as Int == 0) {
+            return@runCatching null
+        }
+        assets
+    }.getOrNull()
 
     /**
      * Draws an archive's launcher icon into a cached PNG and returns the file.

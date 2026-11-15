@@ -1,4 +1,5 @@
-﻿#include "armbat/jni_bridge.h"
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind.
+#include "armbat/jni_bridge.h"
 
 #include <android/log.h>
 
@@ -201,6 +202,41 @@ std::string BinaryName(const std::string& descriptor) {
     return name;
 }
 
+// The JNI `_0xxxx` escape: four hex digits after `_0` name one UTF-16 code
+// unit, written here as UTF-8. Nested classes need it: `$` is `_00024`.
+// `at` is the index of the `0`; false when the four digits are not there.
+bool DecodeUnicodeEscape(const std::string& text, std::size_t at, std::string* out) {
+    if (at + 4 >= text.size() || text[at] != '0') {
+        return false;
+    }
+    unsigned value = 0;
+    for (std::size_t i = at + 1; i <= at + 4; ++i) {
+        const char c = text[i];
+        unsigned digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<unsigned>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = static_cast<unsigned>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            digit = static_cast<unsigned>(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        value = value * 16 + digit;
+    }
+    if (value < 0x80) {
+        *out += static_cast<char>(value);
+    } else if (value < 0x800) {
+        *out += static_cast<char>(0xC0 | (value >> 6));
+        *out += static_cast<char>(0x80 | (value & 0x3F));
+    } else {
+        *out += static_cast<char>(0xE0 | (value >> 12));
+        *out += static_cast<char>(0x80 | ((value >> 6) & 0x3F));
+        *out += static_cast<char>(0x80 | (value & 0x3F));
+    }
+    return true;
+}
+
 std::string DecodeMangled(const std::string& text) {
     std::string out;
     for (std::size_t i = 0; i < text.size(); ++i) {
@@ -225,6 +261,10 @@ std::string DecodeMangled(const std::string& text) {
                 i += 1;
                 continue;
             }
+            if (next == '0' && DecodeUnicodeEscape(text, i + 1, &out)) {
+                i += 5;
+                continue;
+            }
         }
         out += '/';
     }
@@ -232,8 +272,8 @@ std::string DecodeMangled(const std::string& text) {
 }
 
 // Splits a Java_* symbol into its package segments, the method name and, when the
-// method is overloaded, the mangled signature. `_1`, `_2` and `_3` are escapes,
-// a plain `_` separates names and `__` introduces the signature.
+// method is overloaded, the mangled signature. `_0xxxx`, `_1`, `_2` and `_3` are
+// escapes, a plain `_` separates names and `__` introduces the signature.
 bool SplitJavaSymbol(const std::string& symbol, std::vector<std::string>* segments,
                      std::string* signature) {
     if (symbol.rfind("Java_", 0) != 0) {
@@ -263,6 +303,10 @@ bool SplitJavaSymbol(const std::string& symbol, std::vector<std::string>* segmen
             if (next == '3') {
                 current += '[';
                 i += 2;
+                continue;
+            }
+            if (next == '0' && DecodeUnicodeEscape(symbol, i + 1, &current)) {
+                i += 6;
                 continue;
             }
             if (next == '_') {
