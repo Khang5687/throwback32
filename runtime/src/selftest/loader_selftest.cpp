@@ -1,3 +1,4 @@
+// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over.
 #include "armbat/selftest.h"
 
 #include <algorithm>
@@ -187,8 +188,10 @@ SuiteReport RunLoaderSelftest() {
     report.Pass("hle.prepare", detail::Format("%zu host functions, %u MiB guest heap",
                                               hle.Count(), kHeapSize >> 20));
 
+    // The test libraries sit at kLibBase..kLibBase+0x01000000 and are not
+    // GuestMemory's own ranges, so its mmap window starts above them.
     GuestKernel kernel(machine, arena,
-                       KernelConfig{0x05000000, 0x07000000, 0x07000000, 0x08000000});
+                       KernelConfig{kLibBase + 0x01000000, 0x07000000, 0x07000000, 0x08000000});
     std::string kernel_error;
     if (!kernel.Prepare(&kernel_error)) {
         report.Fail("kernel.prepare", kernel_error);

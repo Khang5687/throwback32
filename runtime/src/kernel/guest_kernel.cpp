@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log.
+﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
@@ -100,6 +101,7 @@ enum SyscallNumber : std::uint32_t {
     kSysDup2 = 63,
     kSysGetppid = 64,
     kSysSigaction = 67,
+    kSysSigpending = 73,
     kSysSetrlimit = 75,
     // ARM kept the 32-bit `ugetrlimit` and bionic calls it directly, so a
     // guest that asks for a limit through `getrlimit` never reaches prlimit64.
@@ -115,6 +117,7 @@ enum SyscallNumber : std::uint32_t {
     kSysMprotect = 125,
     kSysSigprocmask = 126,
     kSysClone = 120,
+    kSysSigreturn = 119,
     kSysReadv = 145,
     kSysWritev = 146,
     kSysPersonality = 136,
@@ -125,6 +128,7 @@ enum SyscallNumber : std::uint32_t {
     kSysRtSigreturn = 173,
     kSysRtSigaction = 174,
     kSysRtSigprocmask = 175,
+    kSysRtSigpending = 176,
     kSysRtSigsuspend = 179,
     kSysPread64 = 180,
     kSysPwrite64 = 181,
@@ -271,6 +275,91 @@ GuestStat64 ToGuestStat64(const struct stat& host) {
     guest.ctime_nsec = static_cast<std::uint32_t>(host.st_ctim.tv_nsec);
     guest.st_ino = static_cast<std::uint64_t>(host.st_ino);
     return guest;
+}
+
+// The ARM kernel's original `struct stat` (arch/arm/include/uapi/asm/stat.h):
+// 64 bytes, 16-bit ids, 32-bit inode and size. Only the raw stat (106),
+// lstat (107) and fstat (108) calls use it; bionic itself calls the 64-bit
+// ones. Writing the 104-byte layout here overruns a caller's 64-byte buffer.
+struct GuestStatOld {
+    std::uint32_t st_dev;
+    std::uint32_t st_ino;
+    std::uint16_t st_mode;
+    std::uint16_t st_nlink;
+    std::uint16_t st_uid;
+    std::uint16_t st_gid;
+    std::uint32_t st_rdev;
+    std::uint32_t st_size;
+    std::uint32_t st_blksize;
+    std::uint32_t st_blocks;
+    std::uint32_t atime;
+    std::uint32_t atime_nsec;
+    std::uint32_t mtime;
+    std::uint32_t mtime_nsec;
+    std::uint32_t ctime;
+    std::uint32_t ctime_nsec;
+    std::uint32_t unused4;
+    std::uint32_t unused5;
+};
+static_assert(sizeof(GuestStatOld) == 64, "ARM kernel struct stat must be 64 bytes");
+static_assert(offsetof(GuestStatOld, st_size) == 20, "ARM kernel stat st_size offset");
+
+// The kernel's new_encode_dev(), which cp_new_stat() stores.
+std::uint32_t EncodeGuestDev(dev_t device) {
+    const std::uint32_t high = static_cast<std::uint32_t>(major(device));
+    const std::uint32_t low = static_cast<std::uint32_t>(minor(device));
+    return (low & 0xffu) | (high << 8) | ((low & ~0xffu) << 12);
+}
+
+// cp_new_stat(): what does not fit the old layout fails with EOVERFLOW, and
+// ids above 16 bits read as the overflow id, 65534.
+std::int32_t ToGuestStatOld(const struct stat& host, GuestStatOld* guest) {
+    if (host.st_size > 0x7fffffff || host.st_ino > 0xffffffffu || host.st_nlink > 0xffffu) {
+        return -EOVERFLOW;
+    }
+    const auto low_id = [](std::uint32_t id) -> std::uint16_t {
+        return id > 0xffffu ? 65534 : static_cast<std::uint16_t>(id);
+    };
+    *guest = GuestStatOld{};
+    guest->st_dev = EncodeGuestDev(host.st_dev);
+    guest->st_ino = static_cast<std::uint32_t>(host.st_ino);
+    guest->st_mode = static_cast<std::uint16_t>(host.st_mode);
+    guest->st_nlink = static_cast<std::uint16_t>(host.st_nlink);
+    guest->st_uid = low_id(static_cast<std::uint32_t>(host.st_uid));
+    guest->st_gid = low_id(static_cast<std::uint32_t>(host.st_gid));
+    guest->st_rdev = EncodeGuestDev(host.st_rdev);
+    guest->st_size = static_cast<std::uint32_t>(host.st_size);
+    guest->st_blksize = static_cast<std::uint32_t>(host.st_blksize);
+    guest->st_blocks = static_cast<std::uint32_t>(host.st_blocks);
+    guest->atime = static_cast<std::uint32_t>(host.st_atim.tv_sec);
+    guest->atime_nsec = static_cast<std::uint32_t>(host.st_atim.tv_nsec);
+    guest->mtime = static_cast<std::uint32_t>(host.st_mtim.tv_sec);
+    guest->mtime_nsec = static_cast<std::uint32_t>(host.st_mtim.tv_nsec);
+    guest->ctime = static_cast<std::uint32_t>(host.st_ctim.tv_sec);
+    guest->ctime_nsec = static_cast<std::uint32_t>(host.st_ctim.tv_nsec);
+    return 0;
+}
+
+// Stores `host` in the layout syscall `number` writes.
+std::int32_t StoreGuestStat(GuestArena& arena, std::uint32_t number, std::uint32_t buffer,
+                            const struct stat& host) {
+    if (number == kSysStat || number == kSysLstat || number == kSysFstat) {
+        if (!arena.IsMapped(buffer, sizeof(GuestStatOld))) {
+            return -EFAULT;
+        }
+        GuestStatOld guest{};
+        const std::int32_t result = ToGuestStatOld(host, &guest);
+        if (result == 0) {
+            std::memcpy(arena.Ptr(buffer), &guest, sizeof(guest));
+        }
+        return result;
+    }
+    if (!arena.IsMapped(buffer, sizeof(GuestStat64))) {
+        return -EFAULT;
+    }
+    const GuestStat64 guest = ToGuestStat64(host);
+    std::memcpy(arena.Ptr(buffer), &guest, sizeof(guest));
+    return 0;
 }
 
 std::uint64_t Split64(std::uint32_t low, std::uint32_t high) {
@@ -753,6 +842,7 @@ bool GuestKernel::IsGuestFd(int fd) const {
 }
 
 std::string GuestKernel::RecentPaths() const {
+    const std::lock_guard lock(paths_mutex_);
     std::string text;
     for (const std::string& trace : path_traces_) {
         text += "\n  path: ";
@@ -762,10 +852,16 @@ std::string GuestKernel::RecentPaths() const {
 }
 
 void GuestKernel::TracePath(const std::string& guest_path, const std::string& host_path,
-                            int result) {    if (path_traces_.size() >= 32) {
-        path_traces_.erase(path_traces_.begin());
+                            int result) {
+    {
+        // Every guest thread opens files, and a fault report reads the list
+        // from whichever thread faulted.
+        const std::lock_guard lock(paths_mutex_);
+        if (path_traces_.size() >= 32) {
+            path_traces_.erase(path_traces_.begin());
+        }
+        path_traces_.push_back(guest_path + " -> " + host_path + " = " + std::to_string(result));
     }
-    path_traces_.push_back(guest_path + " -> " + host_path + " = " + std::to_string(result));
     // TEMP: follows the Bricknet save path that ends in a null resource.
     if (guest_path.find("bricknet") != std::string::npos ||
         guest_path.find("saveDir") != std::string::npos) {
@@ -1116,23 +1212,18 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return result < 0 ? -errno : static_cast<std::int32_t>(result);
     }
 
-    // Since Lollipop bionic's `struct stat` is the 64-bit-inode structure, and
-    // `fstat` is an alias of `fstat64`, so every one of these writes the same
-    // 104-byte layout.
+    // Since Lollipop bionic's `struct stat` is the 64-bit-inode structure and
+    // its fstat/stat/lstat call the 64-bit syscalls. The original calls (106,
+    // 107, 108) still exist for raw callers and write the kernel's 64-byte
+    // layout; StoreGuestStat picks the one the call number asks for.
     case kSysFstat:
     case kSysFstat64: {
         const int fd = static_cast<int>(args[0]);
-        const std::uint32_t buffer = args[1];
-        if (!arena_.IsMapped(buffer, sizeof(GuestStat64))) {
-            return -EFAULT;
-        }
         struct stat host {};
         if (::fstat(fd, &host) != 0) {
             return -errno;
         }
-        const GuestStat64 guest = ToGuestStat64(host);
-        std::memcpy(arena_.Ptr(buffer), &guest, sizeof(guest));
-        return 0;
+        return StoreGuestStat(arena_, number, args[1], host);
     }
 
     case kSysStat:
@@ -1144,9 +1235,6 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         const std::uint32_t buffer = args[1];
-        if (!arena_.IsMapped(buffer, sizeof(GuestStat64))) {
-            return -EFAULT;
-        }
         const std::string host_path = MapPath(path);
         struct stat host {};
         const bool follow = number == kSysStat || number == kSysStat64;
@@ -1156,9 +1244,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             TracePath(path, host_path, -errno);
             return -errno;
         }
-        const GuestStat64 guest = ToGuestStat64(host);
-        std::memcpy(arena_.Ptr(buffer), &guest, sizeof(guest));
-        return 0;
+        return StoreGuestStat(arena_, number, buffer, host);
     }
 
     case kSysFstatat64: {
@@ -1724,88 +1810,136 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysSigaction:
     case kSysRtSigaction: {
-        // Signal handlers are recorded here; delivery happens at a safe point on
-        // the target thread (see guest_signal.cpp). The action is read for the
-        // handler and the SA_SIGINFO bit only, which is all the delivery path
-        // needs; masks and alternate stacks are not emulated.
-        //
-        // The old action is answered with the one field a caller reads back --
-        // the handler -- and nothing else. bionic's struct is a union of
-        // function pointers followed by a mask, flags and restorer whose sizes
-        // differ between the bionic versions these guests were built against,
-        // and signal() puts its stack canary immediately after its local copy:
-        // a write sized for one bionic quietly zeroes the canary of another and
-        // the guest dies of "stack corruption detected" before it draws a frame.
-        const std::uint32_t signal = args[0];
+        // Dispositions are recorded here; delivery happens at a safe point on
+        // the target thread (see guest_signal.cpp). Both structs follow the ARM
+        // kernel exactly, which is also what the guest's bionic passes through:
+        //   sigaction (old_sigaction): handler, mask (32), flags, restorer
+        //   rt_sigaction (sigaction): handler, flags, restorer, mask (64)
+        // The old action is written at the same size and no more: signal() keeps
+        // its stack canary right after its local copy, and a longer write is a
+        // "stack corruption detected" abort before the first frame.
+        const int signal = static_cast<int>(args[0]);
+        const bool rt = number == kSysRtSigaction;
+        if (signal < 1 || signal > 64 || (rt && args[3] != 8)) {
+            return -EINVAL;
+        }
+        const std::uint32_t size = rt ? 20u : 16u;
         const std::uint32_t new_action = args[1];
-        if (new_action != 0 && arena_.IsMapped(new_action, 4 * sizeof(std::uint32_t))) {
-            // bionic's own `sigaction` struct keeps the handler first, then the
-            // mask; the raw rt_sigaction struct follows the kernel and puts the
-            // flags second. Both are four words, only the order differs.
-            const bool rt = number == kSysRtSigaction;
+        const std::uint32_t old_action = args[2];
+        if ((new_action != 0 && !arena_.IsMapped(new_action, size)) ||
+            (old_action != 0 && !arena_.IsMapped(old_action, size))) {
+            return -EFAULT;
+        }
+        const GuestSigaction previous = GetGuestSignalAction(signal);
+        if (new_action != 0) {
             const std::uint32_t* words =
                 reinterpret_cast<const std::uint32_t*>(arena_.Ptr(new_action));
-            SetGuestSignalAction(static_cast<int>(signal), words[0], rt ? words[1] : words[2],
-                                 rt ? words[2] : words[3]);
+            GuestSigaction action;
+            action.handler = words[0];
+            if (rt) {
+                action.flags = words[1];
+                action.restorer = words[2];
+                action.mask = words[3] | (static_cast<std::uint64_t>(words[4]) << 32);
+            } else {
+                action.mask = words[1];
+                action.flags = words[2];
+                action.restorer = words[3];
+            }
+            const int result = SetGuestSignalAction(signal, action);
+            if (result != 0) {
+                return result;
+            }
         }
-        const std::uint32_t old_action = args[2];
-        if (old_action != 0 && arena_.IsMapped(old_action, sizeof(std::uint32_t))) {
-            std::memset(arena_.Ptr(old_action), 0, sizeof(std::uint32_t));
+        if (old_action != 0) {
+            std::uint32_t* words = reinterpret_cast<std::uint32_t*>(arena_.Ptr(old_action));
+            words[0] = previous.handler;
+            if (rt) {
+                words[1] = previous.flags;
+                words[2] = previous.restorer;
+                words[3] = static_cast<std::uint32_t>(previous.mask);
+                words[4] = static_cast<std::uint32_t>(previous.mask >> 32);
+            } else {
+                words[1] = static_cast<std::uint32_t>(previous.mask);
+                words[2] = previous.flags;
+                words[3] = previous.restorer;
+            }
         }
         return 0;
     }
 
-    case kSysSigprocmask: {
-        // The pre-RT variant has no sigset size argument.
-        const std::uint32_t old_set = args[2];
-        if (old_set != 0 && arena_.IsMapped(old_set, 4)) {
-            std::memset(arena_.Ptr(old_set), 0, 4);
-        }
-        return 0;
-    }
-
+    case kSysSigprocmask:
     case kSysRtSigprocmask: {
-        const std::uint32_t old_set = args[2];
-        const std::uint32_t size = args[3];
-        if (old_set != 0 && size != 0 && arena_.IsMapped(old_set, size)) {
-            std::memset(arena_.Ptr(old_set), 0, size);
+        // The pre-RT variant carries 32-bit sets and no size; SIG_SETMASK there
+        // leaves the real-time half of the mask alone, as the kernel does.
+        const bool rt = number == kSysRtSigprocmask;
+        if (rt && args[3] != 8) {
+            return -EINVAL;
         }
+        const std::uint32_t size = rt ? 8u : 4u;
+        const std::uint32_t set_address = args[1];
+        const std::uint32_t old_address = args[2];
+        if ((set_address != 0 && !arena_.IsMapped(set_address, size)) ||
+            (old_address != 0 && !arena_.IsMapped(old_address, size))) {
+            return -EFAULT;
+        }
+        A32Machine& caller = CallingMachine(machine_);
+        std::uint64_t set = 0;
+        if (set_address != 0) {
+            std::memcpy(&set, arena_.Ptr(set_address), size);
+            if (!rt && args[0] == SIG_SETMASK) {
+                set |= caller.BlockedSignals() & 0xffffffff00000000ull;
+            }
+        }
+        std::uint64_t old_set = 0;
+        const int result =
+            GuestSigprocmask(caller, args[0], set_address != 0 ? &set : nullptr, &old_set);
+        if (result != 0) {
+            return result;
+        }
+        if (old_address != 0) {
+            std::memcpy(arena_.Ptr(old_address), &old_set, size);
+        }
+        return 0;
+    }
+
+    case kSysSigpending:
+    case kSysRtSigpending: {
+        const bool rt = number == kSysRtSigpending;
+        if (rt && args[1] != 8) {
+            return -EINVAL;
+        }
+        const std::uint32_t size = rt ? 8u : 4u;
+        if (!arena_.IsMapped(args[0], size)) {
+            return -EFAULT;
+        }
+        A32Machine& caller = CallingMachine(machine_);
+        const std::uint64_t pending = caller.PendingSignals() & caller.BlockedSignals();
+        std::memcpy(arena_.Ptr(args[0]), &pending, size);
         return 0;
     }
 
     case kSysRtSigsuspend: {
-        // A thread suspends here until a signal arrives, and libmono's Boehm
-        // collector is the caller that matters: it stops a thread this way and
-        // resumes it with a signal, then waits for the acknowledgement. Answering
-        // ENOSYS made the thread come back as if it had already been resumed, so
-        // the collection it belonged to could never be finished and the whole
-        // guest stopped on the first allocation burst after a level started.
-        //
-        // The mask is not emulated: the container tracks its own pending set, and
-        // delivery happens at the safe point the returned EINTR leads to, which is
-        // where the guest handler expects to run.
-        A32Machine& suspended = CallingMachine(machine_);
-        // Read the ticket before looking at the pending set: a signal queued in
-        // between bumps the ticket, so the wait returns instead of sleeping
-        // through it.
-        const std::uint32_t ticket = suspended.SignalTicket();
-        if (suspended.HasPendingSignal()) {
-            return -EINTR;
+        // A thread suspends here until a signal its temporary mask lets through
+        // arrives; libmono's Boehm collector parks every stopped thread this
+        // way and resumes it with a signal. The handler runs on the way out,
+        // with the temporary mask; its frame saves the caller's.
+        if (args[1] != 8) {
+            return -EINVAL;
         }
-        suspended.WaitForSignal(ticket);
-        return -EINTR;
+        if (!arena_.IsMapped(args[0], 8)) {
+            return -EFAULT;
+        }
+        std::uint64_t mask = 0;
+        std::memcpy(&mask, arena_.Ptr(args[0]), sizeof(mask));
+        return GuestSigsuspend(CallingMachine(machine_), mask);
     }
 
+    case kSysSigreturn:
     case kSysRtSigreturn:
-        return 0;
+        return GuestSigreturn(CallingMachine(machine_), number == kSysRtSigreturn);
 
-    case kSysSigaltstack: {
-        const std::uint32_t old_stack = args[1];
-        if (old_stack != 0 && arena_.IsMapped(old_stack, 12)) {
-            std::memset(arena_.Ptr(old_stack), 0, 12);
-        }
-        return 0;
-    }
+    case kSysSigaltstack:
+        return GuestSigaltstack(CallingMachine(machine_), args[0], args[1]);
 
     case kSysSocket: {
         const int fd = ::socket(static_cast<int>(args[0]), static_cast<int>(args[1]),
@@ -2140,78 +2274,24 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     case kSysKill:
     case kSysRtSigqueueinfo:
     case kSysRtTgsigqueueinfo: {
-        // Thread-directed delivery. The guest's tids are host tids -- clone()
-        // returns ::gettid() -- so a signal names a host thread directly. kill()
-        // addresses a process, and a container has exactly one, so it lands on
-        // the caller. The queueinfo forms carry a siginfo the guest built; the
-        // delivery builds its own, which is what a re-raise needs.
-        std::uint32_t target = static_cast<std::uint32_t>(::gettid());
-        int signal = 0;
+        // The guest's tids are host tids -- clone() returns ::gettid() -- so a
+        // thread-directed signal names a host thread directly, and a dead one
+        // answers ESRCH. kill() of this process picks a thread the way the
+        // kernel does (see guest_signal.cpp); kill() of another process is the
+        // host's to answer. The queueinfo forms carry a siginfo the guest
+        // built; the delivery builds its own (SI_TKILL / SI_USER).
         if (number == kSysTgkill || number == kSysRtTgsigqueueinfo) {
-            target = args[1];
-            signal = static_cast<int>(args[2]);
-        } else if (number == kSysTkill) {
-            target = args[0];
-            signal = static_cast<int>(args[1]);
-        } else {
-            signal = static_cast<int>(args[1]);
+            return SendGuestThreadSignal(args[1], static_cast<int>(args[2]));
         }
-        if (signal == 0) {
-            // kill(pid, 0) is an existence probe.
-            return 0;
+        if (number == kSysTkill) {
+            return SendGuestThreadSignal(args[0], static_cast<int>(args[1]));
         }
-        if (signal < 0 || signal >= 65) {
-            return -EINVAL;
+        const std::int32_t pid = static_cast<std::int32_t>(args[0]);
+        const int signal = static_cast<int>(args[1]);
+        if (pid > 0 && pid != ::getpid()) {
+            return ::kill(pid, signal) == 0 ? 0 : -errno;
         }
-        if (HasGuestSignalHandler(signal)) {
-            // A conservative collector stops threads with exactly this call, so
-            // a dropped signal is not a missing feature: it is a hang.
-            return SendGuestSignal(target, signal) ? 0 : -ESRCH;
-        }
-        // No handler installed: the default action is not emulated, and the
-        // signal is dropped as it always was. A fatal one still leaves the only
-        // record of why the thread gave up.
-        if (signal == SIGABRT || signal == SIGSEGV || signal == SIGILL || signal == SIGBUS ||
-            signal == SIGFPE) {
-            A32Machine& caller = CallingMachine(machine_);
-            ARMBAT_LOG_WARN("Armbat",
-                                "signal: guest raised %d at %s (tid=%u, not delivered)", signal,
-                                armbat::DescribeGuestAddress(caller.Reg(15)).c_str(),
-                                static_cast<unsigned>(::gettid()));
-            // The frames of an aborting thread are the only record of where it
-            // gave up: nothing else is logged between the fault and the exit.
-            const std::uint32_t sp = caller.Reg(13);
-            std::string frames;
-            for (std::uint32_t address : caller.GuestReturnAddresses(sp, 0x800)) {
-                frames += " " + armbat::DescribeGuestAddress(address);
-            }
-            ARMBAT_LOG_WARN("Armbat", "signal: frames:%s", frames.c_str());
-            // The frame that failed its check is just above the abort frames, so
-            // dump enough of it to see what was written over the guard.
-            for (int row = 0; row < 24; ++row) {
-                std::uint32_t words[8];
-                bool ok = true;
-                for (int word = 0; word < 8 && ok; ++word) {
-                    ok = caller.ReadGuestWord(sp + static_cast<std::uint32_t>(row * 32 + word * 4),
-                                              &words[word]);
-                }
-                if (!ok) {
-                    break;
-                }
-                ARMBAT_LOG_WARN("Armbat",
-                                    "signal stack +%03x: %08x %08x %08x %08x %08x %08x %08x %08x",
-                                    row * 32, words[0], words[1], words[2], words[3], words[4],
-                                    words[5], words[6], words[7]);
-            }
-        } else {
-            // SIGKILL, SIGTERM and the rest: a guest that tries to end itself
-            // this way keeps running, and this line is the only sign it tried.
-            ARMBAT_LOG_INFO("Armbat",
-                            "signal: guest sent %d to tid %u (syscall %u), dropped: no guest "
-                            "handler, default action not emulated",
-                            signal, static_cast<unsigned>(target), number);
-        }
-        return 0;
+        return SendGuestProcessSignal(signal);
     }
 
     case kSysEpollCreate:
@@ -2444,6 +2524,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         constexpr std::uint32_t kSiocgifindex = 0x8933;
         constexpr std::uint32_t kSiocgiflags = 0x8913;
         constexpr std::uint32_t kGuestIfreqSize = 32;
+        // bionic's arc4random falls back to /dev/urandom and trusts it only if
+        // RNDGETENTCNT answers; when it does not, arc4random raises SIGKILL.
+        constexpr std::uint32_t kRndgetentcnt = 0x80045200;
         switch (request) {
         case kFionread:
         case kFionbio: {
@@ -2454,6 +2537,27 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             std::memcpy(&value, arena_.Ptr(argument), sizeof(value));
             if (::ioctl(fd, static_cast<unsigned long>(request), &value) != 0) {
                 return -errno;
+            }
+            std::memcpy(arena_.Ptr(argument), &value, sizeof(value));
+            return 0;
+        }
+        case kRndgetentcnt: {
+            if (!arena_.IsMapped(argument, sizeof(int))) {
+                return -EFAULT;
+            }
+            int value = 0;
+            if (::ioctl(fd, static_cast<unsigned long>(request), &value) != 0) {
+                // The app sandbox may refuse the ioctl. On the random devices
+                // (1:8, 1:9) a kernel since 5.18 answers 256 once the pool is
+                // initialised, which it is long before an app starts.
+                const int code = errno;
+                struct stat device {};
+                if (::fstat(fd, &device) != 0 || !S_ISCHR(device.st_mode) ||
+                    major(device.st_rdev) != 1 ||
+                    (minor(device.st_rdev) != 8 && minor(device.st_rdev) != 9)) {
+                    return -code;
+                }
+                value = 256;
             }
             std::memcpy(arena_.Ptr(argument), &value, sizeof(value));
             return 0;
@@ -2853,6 +2957,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         start.regs[13] = child_stack;
         start.clear_tid = (flags & kCloneChildCleartid) != 0 ? child_tid : 0;
         start.thumb = CallingMachine(machine_).Thumb();
+        start.blocked_signals = CallingMachine(machine_).BlockedSignals();
         const std::uint32_t tid = thread_spawner_(start);
         if (tid == 0) {
             return -EAGAIN;
@@ -2882,12 +2987,21 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         ARMBAT_LOG_INFO("Armbat", "exit: tid=%u code=%u frames:%s",
                             static_cast<unsigned>(::gettid()), args[0], frames.c_str());
-        t_halt_requested = true;
         if (number == kSysExitGroup) {
             // exit_group is how a guest ends its process; whatever happens
-            // next, its reason has to be on disk first.
+            // next, its reason has to be on disk first. The frame is the
+            // caller of the syscall stub (bionic's exit, abort, a game's quit).
+            const int code = static_cast<int>(args[0] & 0xffu);
+            ARMBAT_LOG_WARN("Armbat", "guest exited code %d at %s", code,
+                            armbat::DescribeGuestAddress(caller.Reg(14) & ~1u).c_str());
             armbat::LogFlush();
+            if (exit_group_) {
+                exit_group_(code);
+            }
         }
+        // SYS_exit (what pthread_exit ends in) ends only the calling thread, on
+        // a device as well; so does exit_group when no handler ends the process.
+        t_halt_requested = true;
         return 0;
     }
 

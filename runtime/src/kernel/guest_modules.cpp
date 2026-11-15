@@ -1,8 +1,12 @@
+// Modified for Throwback32: SetGuestPathTrace/LogGuestPathTrace.
 #include "armbat/guest_modules.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <string_view>
+
+#include "armbat/log.h"
 
 #include "armbat/symbolizer.h"
 
@@ -129,6 +133,39 @@ std::string DescribeGuestAddress(std::uint32_t address) {
         text += ')';
     }
     return text;
+}
+
+namespace {
+std::mutex g_trace_mutex;
+std::function<std::string()> g_trace_source;
+}  // namespace
+
+void SetGuestPathTrace(std::function<std::string()> source) {
+    const std::lock_guard lock(g_trace_mutex);
+    g_trace_source = std::move(source);
+}
+
+void LogGuestPathTrace(const char* heading) {
+    std::function<std::string()> source;
+    {
+        const std::lock_guard lock(g_trace_mutex);
+        source = g_trace_source;
+    }
+    if (!source) {
+        return;
+    }
+    // One record per path: a log record holds 896 bytes, and the whole list in
+    // one record kept only its oldest eight entries.
+    const std::string text = source();
+    std::string_view rest = text;
+    while (!rest.empty()) {
+        const std::size_t end = rest.find('\n');
+        const std::string line(rest.substr(0, end));
+        rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
+        if (const std::size_t start = line.find_first_not_of(' '); start != std::string::npos) {
+            ARMBAT_LOG_ERROR("Armbat", "%s%s", heading, line.c_str() + start);
+        }
+    }
 }
 
 }  // namespace armbat

@@ -1,3 +1,4 @@
+// Modified for Throwback32: lib_fstat_size reads st_size at offset 20, where the ARM kernel's struct stat has it.
 // Guest code that talks to the kernel directly, the way bionic does: `SVC #0`
 // with the syscall number in r7 and arguments in r0-r5. Armbat reserves
 // SVC #0xFFFFFF for "return to host", so #0 stays free for the Linux ABI.
@@ -128,7 +129,8 @@ int lib_gettid(void) {
     return syscall0(SYS_gettid);
 }
 
-// Reads st_size out of the kernel's 32-bit `struct stat` (offset 24).
+// Reads st_size out of the kernel's 32-bit `struct stat` (offset 20: st_dev,
+// st_ino, four 16-bit fields, st_rdev).
 int lib_fstat_size(const char* path) {
     const int fd = syscall3(SYS_open, (int)path, O_RDONLY, 0);
     if (fd < 0) {
@@ -140,7 +142,7 @@ int lib_fstat_size(const char* path) {
     if (result != 0) {
         return result;
     }
-    return (int)words[6];
+    return (int)words[5];
 }
 
 // exit_group must stop the guest immediately; the statement after it never runs.

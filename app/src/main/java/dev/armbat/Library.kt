@@ -1,4 +1,4 @@
-// Modified for Throwback32: scan() logs a library folder it cannot list.
+// Modified for Throwback32: scan() logs a library folder it cannot list; import() can replace a same-version archive whose bytes changed.
 package dev.armbat
 
 import android.content.Context
@@ -32,7 +32,8 @@ class Library(private val context: Context) {
 
     /** What an import did with the archive the user picked. */
     sealed interface Import {
-        data class Added(val app: ApkInfo) : Import
+        /** [replaced] is true when a same-version archive with other bytes was swapped out. */
+        data class Added(val app: ApkInfo, val replaced: Boolean = false) : Import
         data class Duplicate(val app: ApkInfo) : Import
         data object Unreadable : Import
     }
@@ -59,8 +60,12 @@ class Library(private val context: Context) {
      * list of applications, and two tiles of one game is a mistake. A different
      * version replaces the old file instead, which is how an application is
      * updated.
+     *
+     * [replaceChanged] also replaces a same-version archive whose bytes differ:
+     * a rebuilt test APK keeps its version, and keeping the old file ran the
+     * old build.
      */
-    fun import(uri: Uri): Import {
+    fun import(uri: Uri, replaceChanged: Boolean = false): Import {
         val directory = GuestStorage.root()
         if (!directory.isDirectory && !directory.mkdirs()) {
             return Import.Unreadable
@@ -86,7 +91,11 @@ class Library(private val context: Context) {
         }
 
         val existing = scan().filter { it.packageName == parsed.packageName }
-        if (existing.any { it.version == parsed.version }) {
+        val sameVersion = existing.filter { it.version == parsed.version }
+        val replaced = sameVersion.isNotEmpty()
+        if (replaced &&
+            (!replaceChanged || sameVersion.any { sameBytes(File(it.path), incoming) })
+        ) {
             incoming.delete()
             return Import.Duplicate(parsed)
         }
@@ -117,7 +126,30 @@ class Library(private val context: Context) {
         // Build the same cache now, while the user is still looking at the
         // library, and let a launch that happens sooner wait on its lock.
         prewarm(target, parsed.packageName)
-        return inspect(target.absolutePath)?.let { Import.Added(it) } ?: Import.Unreadable
+        return inspect(target.absolutePath)?.let { Import.Added(it, replaced) } ?: Import.Unreadable
+    }
+
+    private fun sameBytes(a: File, b: File): Boolean {
+        var remaining = a.length()
+        if (remaining != b.length()) {
+            return false
+        }
+        java.io.DataInputStream(a.inputStream().buffered(1 shl 16)).use { left ->
+            java.io.DataInputStream(b.inputStream().buffered(1 shl 16)).use { right ->
+                val one = ByteArray(1 shl 16)
+                val two = ByteArray(1 shl 16)
+                while (remaining > 0) {
+                    val count = minOf(remaining, one.size.toLong()).toInt()
+                    left.readFully(one, 0, count)
+                    right.readFully(two, 0, count)
+                    if (!one.contentEquals(two)) {
+                        return false
+                    }
+                    remaining -= count
+                }
+            }
+        }
+        return true
     }
 
     private fun prewarm(apk: File, packageName: String) {

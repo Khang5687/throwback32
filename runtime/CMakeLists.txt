@@ -1,5 +1,6 @@
 # Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests, the
-# fast-call shims, the Throwback32 speed tests and the AAudio shim.
+# fast-call shims, the Throwback32 speed tests, the signal test and the AAudio
+# shim.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -609,11 +610,14 @@ set(_tb32_bench_exe_flags ${ARMBAT_GUEST_ARCH_FLAGS}
     "-Wl,--build-id=none" "-lm")
 set(_tb32_bench_dir "${CMAKE_BINARY_DIR}/bench")
 set(_tb32_bench_outputs)
+# tests/signals/signals.c is not a speed test but is built the same way: the
+# library runs under throwback32-run, the executable is the native reference.
 set(_tb32_bench_list
     "bench=${TB32_ZB_DIR}/bench_dynamic.c"
     "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
     "neonf=${TB32_SPEED_DIR}/neonf.c"
-    "fastcalls=${TB32_SPEED_DIR}/fastcalls.c")
+    "fastcalls=${TB32_SPEED_DIR}/fastcalls.c"
+    "signals=${PROJECT_SOURCE_DIR}/tests/signals/signals.c")
 foreach(_tb32_entry IN LISTS _tb32_bench_list)
     string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
     list(GET _tb32_parts 0 _tb32_name)

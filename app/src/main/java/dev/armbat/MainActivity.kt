@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras; launch steps logged.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ); launch steps logged.
 package dev.armbat
 
 import android.app.Activity
@@ -611,13 +611,18 @@ class MainActivity : ComponentActivity() {
             devImport?.let { path ->
                 devImport = null
                 val result = withContext(Dispatchers.IO) {
-                    runCatching { library.import(Uri.fromFile(java.io.File(path))) }.getOrElse { error ->
+                    // A rebuilt test archive keeps its version: replace it
+                    // when the bytes differ, or the old build keeps running.
+                    runCatching {
+                        library.import(Uri.fromFile(java.io.File(path)), replaceChanged = true)
+                    }.getOrElse { error ->
                         ArmbatLog.e("Armbat", "dev import $path failed", error)
                         Library.Import.Unreadable
                     }
                 }
                 val outcome = when (result) {
-                    is Library.Import.Added -> "added ${result.app.packageName} ${result.app.version} at ${result.app.path}"
+                    is Library.Import.Added -> (if (result.replaced) "replaced same-version file" else "added") +
+                        " ${result.app.packageName} ${result.app.version} at ${result.app.path}"
                     is Library.Import.Duplicate -> "already there: ${result.app.packageName} ${result.app.version}"
                     Library.Import.Unreadable -> "unreadable"
                 }

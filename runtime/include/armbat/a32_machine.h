@@ -1,4 +1,4 @@
-// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on).
+// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames.
 #pragma once
 
 #include <array>
@@ -95,11 +95,45 @@ public:
     std::uint32_t CallNested(std::uint32_t entry, std::initializer_list<std::uint32_t> args);
     std::uint32_t CallNested(std::uint32_t entry, const std::vector<std::uint32_t>& args);
 
-    // Same, but the interrupted register file is left exactly as it was: a
-    // signal handler returns to the code it interrupted instead of producing a
-    // value the caller reads.
-    std::uint32_t CallNestedPreservingRegisters(std::uint32_t entry,
-                                                const std::vector<std::uint32_t>& args);
+    // The complete user-visible CPU state of a guest thread: what a signal
+    // frame saves and what rt_sigreturn puts back.
+    struct GuestContext {
+        std::array<std::uint32_t, 16> regs{};
+        std::uint32_t cpsr = 0;
+        std::array<std::uint32_t, 64> ext{};  // s0-s63, i.e. d0-d31
+        std::uint32_t fpscr = 0;
+    };
+    GuestContext SaveContext() const;
+    void RestoreContext(const GuestContext& context);
+
+    // How a RunGuestContext run ended.
+    enum class ContextEnd {
+        kReturned,   // EndGuestContext: the handler's rt_sigreturn
+        kAbandoned,  // the guest left the handler's stack range (siglongjmp)
+        kStopped,    // anything else: Stop(), an error, a fatal fault
+    };
+
+    // Runs a guest signal handler on a nested Jit from a complete register file.
+    // The interrupted run is suspended in the JIT's host stack and keeps its own
+    // register file. `stack_low`/`stack_high` bound the handler's stack: a
+    // handler that turns up outside them at an SVC has been left by a longjmp,
+    // and the run ends after that SVC. `context` comes back with the nested
+    // run's final state.
+    ContextEnd RunGuestContext(GuestContext& context, std::uint32_t stack_low,
+                               std::uint32_t stack_high);
+
+    // Ends the innermost RunGuestContext run after the current SVC. Returns
+    // false when the calling code is not that run's own (no handler is active,
+    // or a host call nested deeper is running).
+    bool EndGuestContext();
+
+    // Halts the running Jit after the current SVC, so a pc changed inside an
+    // SVC handler is fetched afresh. Pending signals are delivered on the way.
+    void Redispatch();
+
+    // Forgets the exclusive monitor reservation of the running code: an
+    // ldrex/strex pair that a signal interrupted has to fail, as on a device.
+    void ClearExclusiveState();
 
     // Called from the JIT's memory callbacks when the arena cannot serve an
     // access. The run then stops at the faulting instruction, and the fault is
@@ -114,16 +148,42 @@ public:
     std::uint32_t Cpsr() const;
     void SetCpsr(std::uint32_t value);
 
-    // Queues a guest signal on this machine's thread. Safe to call from another
-    // thread: the pending set is atomic and the JIT is halted through its own
-    // halt flag, which RunJit sees at the next slice boundary.
-    void RequestSignal(std::uint32_t signal);
+    // Guest signal state of this thread. Sets are bit (signal - 1), signals
+    // 1-64. A signal is queued from any thread; it is taken only while it is
+    // not blocked, and SIGKILL/SIGSTOP can never be blocked.
+    //
+    // `origin` is the sender's tid, with kSignalFromProcess set when it was a
+    // process-directed kill() rather than tkill/tgkill. The JIT of every level
+    // is halted, so a thread running guest code that a host call called back
+    // notices the signal too, at its next slice boundary.
+    static constexpr std::uint32_t kSignalFromProcess = 0x80000000u;
+    void RequestSignal(std::uint32_t signal, std::uint32_t origin = 0);
+    std::uint32_t SignalOrigin(std::uint32_t signal) const;
 
-    // Clears and returns the lowest queued signal, or 0 when none is pending.
+    // Clears and returns the lowest queued signal that is not blocked, or 0.
     std::uint32_t TakePendingSignal();
 
-    // True while at least one guest signal is queued on this machine.
+    // True while a queued signal is not blocked.
     bool HasPendingSignal() const;
+
+    // Every queued signal, blocked or not (sigpending answers the blocked part).
+    std::uint64_t PendingSignals() const;
+
+    // Steady-clock nanoseconds since a deliverable signal has been waiting, or 0.
+    std::uint64_t PendingSignalSince() const;
+
+    std::uint64_t BlockedSignals() const;
+    void SetBlockedSignals(std::uint64_t mask);
+
+    // sigaltstack of this thread (stack_t): base, size and SS_DISABLE (2) when
+    // there is none. Owning thread only.
+    struct AltStack {
+        std::uint32_t sp = 0;
+        std::uint32_t size = 0;
+        std::uint32_t flags = 2;
+    };
+    AltStack SignalAltStack() const;
+    void SetSignalAltStack(const AltStack& stack);
 
     // Monotonic counter that RequestSignal bumps. A thread that suspends on a
     // signal reads it first and then sleeps on it: a signal queued between the
@@ -131,12 +191,38 @@ public:
     std::uint32_t SignalTicket() const;
     void WaitForSignal(std::uint32_t ticket);
 
-    // The function RunJit and the SVC entry call when a signal is pending. It
-    // runs on the owning thread at a point where the register file is complete.
+    // A syscall that a deliverable signal is waiting behind. The SVC returned
+    // (its result is in r0) and the signal is delivered before the next guest
+    // instruction; the delivery decides whether the call restarts, which needs
+    // the svc instruction's address and r0 as the call saw it.
+    struct InterruptedSyscall {
+        std::uint32_t svc_pc = 0;
+        std::uint32_t entry_r0 = 0;
+        std::uint32_t number = 0;  // r7
+    };
+    bool TakeInterruptedSyscall(InterruptedSyscall* out);
+
+    // The function RunJit calls when a signal is deliverable. It runs on the
+    // owning thread with the JIT stopped and the register file complete, and it
+    // must take every deliverable signal: SVC entry rewinds to the svc and
+    // re-executes it after the handler, which would loop on one left behind.
     using SafePointHandler = std::function<void(A32Machine&)>;
     void SetSafePointHandler(SafePointHandler handler);
     void CopySafePointHandlerFrom(const A32Machine& other);
     void RunSafePoint();
+
+    // True when a signal is deliverable and a safe point handler can take it.
+    bool SignalDeliverable() const;
+
+    // Called by the SVC callback on entry and after a handled call. Entry first
+    // checks whether a running signal handler was left by a longjmp; then, when
+    // a signal is deliverable, it rewinds pc to the svc, halts the Jit and
+    // returns false: the call is not made, and runs again after the handler.
+    // Exit halts the Jit when a signal is deliverable and, for a Linux syscall
+    // (svc #0), records it (see InterruptedSyscall). Neither does anything once
+    // the running handler has returned or was left.
+    bool SvcEntrySafePoint();
+    void SvcExitSafePoint(std::uint32_t svc, std::uint32_t entry_r0);
 
     // Runs a clone()d guest thread: the register file is the parent's exactly as
     // the kernel left it, while the stack, the TLS base and the entry point are

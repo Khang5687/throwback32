@@ -1,6 +1,9 @@
 // Modified for Throwback32: adds FindExport; THROWBACK32_NEON_GUEST_FPCR and
 // THROWBACK32_FASTCALLS switches; the AAudio callback runner; the Vulkan
-// loader and vendor libraries are absent to guests.
+// loader and vendor libraries are absent to guests; a clone()d thread starts
+// with its parent's signal mask; a guest exit_group ends the host process;
+// fault reports carry the guest's recent paths; a relative cache directory is
+// made absolute before the path mapper sees it.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -251,7 +254,10 @@ bool WriteTextFile(const std::string& path, const std::string& text) {
 std::atomic<void*> g_context_owner{nullptr};
 
 struct GuestContainer::Impl {
-    ~Impl() { g_context_owner.store(nullptr, std::memory_order_release); }
+    ~Impl() {
+        g_context_owner.store(nullptr, std::memory_order_release);
+        SetGuestPathTrace(nullptr);
+    }
 
     bool Start(std::string* error) {
         if (ready) {
@@ -379,6 +385,9 @@ struct GuestContainer::Impl {
             *error = "kernel: " + kernel_error;
             return false;
         }
+        // A fault report names the files the guest opened last: a game that
+        // reads a file it failed to open faults far from the open.
+        SetGuestPathTrace([owned = kernel.get()] { return owned->RecentPaths(); });
         // bionic's pthread_create is a clone() syscall. Each guest thread gets a
         // host thread of its own, running its own machine over the same arena;
         // the kernel hands over the parent's register file and the child's own
@@ -417,12 +426,15 @@ struct GuestContainer::Impl {
             std::future<std::uint32_t> tid = tid_ready->get_future();
             std::thread([this, child, start, tid_ready] {
                 const std::uint32_t self = static_cast<std::uint32_t>(::gettid());
+                // Registered before clone() returns its tid: a signal the parent
+                // sends at once (a collector's first stop) must find the thread.
+                child->SetBlockedSignals(start.blocked_signals);
+                armbat::RegisterLiveGuestThread(*child);
                 tid_ready->set_value(self);
                 kernel->PrepareThread(start.clear_tid);
                 ARMBAT_LOG_INFO("Armbat",
                                     "clone: tid=%u entry=0x%08x sp=0x%08x tls=0x%08x thumb=%d",
                                     self, start.entry, start.sp, start.tls, start.thumb ? 1 : 0);
-                armbat::RegisterLiveGuestThread(*child);
                 child->EnterClonedThread(start.regs, start.entry, start.sp, start.tls,
                                          start.thumb);
                 armbat::UnregisterLiveGuestThread(*child);
@@ -957,6 +969,13 @@ struct GuestContainer::Impl {
         bionic = std::make_unique<BionicBoot>(*machine, arena);
         kernel->SetExecutablePath("/system/bin/armbat_boot");
         kernel->SetBootReadyHandler([this](std::uint32_t api) { bionic->OnReady(api); });
+        // A guest that quits ends its process, as on a device: the activity
+        // goes with it instead of staying on a frozen frame. The log is
+        // already flushed; host stdio may still hold the runner's own lines.
+        kernel->SetExitGroupHandler([](int code) {
+            std::fflush(nullptr);
+            ::_exit(code);
+        });
         const auto started = std::chrono::steady_clock::now();
         auto stamp = [&started](const char* what) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1482,8 +1501,23 @@ bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* versi
     return false;
 }
 
-std::string GuestContainer::LoadApk(const std::string& apk_path, const std::string& cache_dir,
+std::string GuestContainer::LoadApk(const std::string& apk_path, const std::string& cache_argument,
                                     std::uint32_t target_sdk, std::string* error) {
+    // The path mapper tells host paths from guest ones by their absolute
+    // prefix and takes the app's data directory from the cache's parent. A
+    // relative cache ("cache" from throwback32-run) has an empty parent, so
+    // every guest path, /system/bin/armbat_boot included, went to the host
+    // unmapped and the linker could not stat its own executable.
+    std::error_code absolute_error;
+    std::filesystem::path cache_path =
+        std::filesystem::absolute(cache_argument, absolute_error).lexically_normal();
+    if (absolute_error) {
+        cache_path = cache_argument;
+    }
+    if (cache_path.filename().empty() && cache_path.has_parent_path()) {
+        cache_path = cache_path.parent_path();
+    }
+    const std::string cache_dir = cache_path.string();
     std::string report = "apk: " + apk_path + "\n";
 
     auto apk_holder = std::make_unique<GuestApk>();

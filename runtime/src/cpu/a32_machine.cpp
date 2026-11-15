@@ -1,4 +1,4 @@
-// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue.
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 
 #include <android/log.h>
@@ -39,6 +40,13 @@ using Dynarmic::HaltReason;
 constexpr VAddr kSentinelLr = 0xFFFFFFF0u;
 constexpr std::uint32_t kUserModeCpsr = 0x00000010u;
 constexpr std::uint32_t kThumbBit = 0x00000020u;
+
+std::uint64_t SteadyNanos() {
+    timespec now{};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000ull +
+           static_cast<std::uint64_t>(now.tv_nsec);
+}
 
 // Which machine is running guest code on this thread. A Java method the guest
 // called can reach native code again, and that callback belongs to the machine
@@ -338,19 +346,21 @@ public:
     }
 
     void CallSVC(std::uint32_t svc) override {
-        // A blocking syscall on the other side of a signal is the only place a
-        // parked thread comes back to life, so pending signals are delivered
-        // before the call runs: the guest's own signal frame expects the
-        // registers of the code that was interrupted, and here they are whole.
-        if (machine != nullptr) {
-            machine->RunSafePoint();
-        }
         if (svc == kHaltSvc) {
             if (jit_ != nullptr) {
                 jit_->HaltExecution(Dynarmic::HaltReason::UserDefined1);
             }
             return;
         }
+        // A signal that is deliverable before the call runs is delivered as if
+        // it had arrived just before the svc: the call has not started, so it
+        // is simply executed again after the handler. Delivering it here, inside
+        // the callback, would let the call run with whatever register file the
+        // handler's sigreturn put back.
+        if (machine != nullptr && !machine->SvcEntrySafePoint()) {
+            return;
+        }
+        const std::uint32_t entry_r0 = machine != nullptr ? machine->Reg(0) : 0;
         if (svc_handlers != nullptr) {
             for (auto& handler : *svc_handlers) {
                 if (handler && handler(svc, *machine)) {
@@ -362,7 +372,7 @@ public:
                     // sigsuspend before its restart flag was set and slept
                     // forever, waiting for a signal that had already arrived.
                     if (machine != nullptr) {
-                        machine->RunSafePoint();
+                        machine->SvcExitSafePoint(svc, entry_r0);
                     }
                     return;
                 }
@@ -529,6 +539,9 @@ private:
             DumpGuestTrace(pc, regs[14], regs[13], regs[11]);
             DumpRecentBlocks();
             DumpRecentCalls();
+            // A read through a stream the game failed to open faults far
+            // from the open; the failed lookup (" = -2") names the file.
+            armbat::LogGuestPathTrace("fault ");
             // TEMP: Subway Surfers 1.0.4 faults inside a stream reader and
             // the reader's own fields say where its position stopped, which
             // is the one fact the registers do not carry. Remove with the
@@ -796,7 +809,7 @@ struct A32Machine::Impl {
                 // end of its block, so the context the handler is given is the
                 // one the guest would have seen.
                 if (owner != nullptr && fault.pending && delivered < 4096 &&
-                    DeliverGuestFault(*owner, fault.address)) {
+                    DeliverGuestFault(*owner, fault.address, fault.write)) {
                     fault.pending = false;
                     ++delivered;
                     continue;
@@ -845,11 +858,30 @@ struct A32Machine::Impl {
     A32Machine* owner = nullptr;
     // The base JIT, for halting this machine from another thread.
     Dynarmic::A32::Jit* base_jit = nullptr;
-    // Signals queued by other threads, one bit per signal number.
+    // Signals queued by other threads, one bit per signal number, and the
+    // ones this thread blocks. Only the owning thread writes the blocked set;
+    // senders read it to decide whether a wakeup would only cause an EINTR.
     std::atomic<std::uint64_t> pending_signals{0};
+    std::atomic<std::uint64_t> blocked_signals{0};
+    std::array<std::atomic<std::uint32_t>, 64> signal_origins{};
+    std::atomic<std::uint64_t> pending_since{0};
     // Bumped by RequestSignal and waited on by rt_sigsuspend, so a thread that
     // suspends on a signal is resumed by the sender rather than by a timeout.
     std::atomic<std::uint32_t> signal_ticket{0};
+    // The syscall a deliverable signal is waiting behind; owning thread only.
+    A32Machine::InterruptedSyscall interrupted;
+    bool interrupted_valid = false;
+    // Signal handlers running on this thread, innermost last. `depth` is the
+    // index in `stack` of the handler's Jit.
+    struct ContextRun {
+        std::size_t depth = 0;
+        std::uint32_t stack_low = 0;
+        std::uint32_t stack_high = 0;
+        bool returned = false;
+        bool abandoned = false;
+    };
+    std::vector<ContextRun> contexts;
+    A32Machine::AltStack alt_stack;
     A32Machine::SafePointHandler safe_point_handler;
     // Thread currently running this machine, so a machine that is busy can be
     // attributed instead of guessed at.
@@ -1047,44 +1079,91 @@ bool A32Machine::Thumb() const {
     return (impl_->Current().Cpsr() & kThumbBit) != 0;
 }
 
-std::uint32_t A32Machine::CallNestedPreservingRegisters(
-    std::uint32_t entry, const std::vector<std::uint32_t>& args) {
-    if (impl_->return_trap == 0) {
-        impl_->callback_set.front()->NoteError("return trap is not configured");
-        return 0;
-    }
+A32Machine::GuestContext A32Machine::SaveContext() const {
+    Dynarmic::A32::Jit& jit = impl_->Current();
+    GuestContext context;
+    context.regs = jit.Regs();
+    context.cpsr = jit.Cpsr();
+    context.ext = jit.ExtRegs();
+    context.fpscr = jit.Fpscr();
+    return context;
+}
+
+void A32Machine::RestoreContext(const GuestContext& context) {
+    Dynarmic::A32::Jit& jit = impl_->Current();
+    jit.Regs() = context.regs;
+    jit.SetCpsr(context.cpsr);
+    jit.ExtRegs() = context.ext;
+    jit.SetFpscr(context.fpscr);
+}
+
+A32Machine::ContextEnd A32Machine::RunGuestContext(GuestContext& context,
+                                                   std::uint32_t stack_low,
+                                                   std::uint32_t stack_high) {
     const std::size_t depth = impl_->stack.size();
     if (impl_->jits.size() <= depth) {
         impl_->AddJit(Impl::kNestedCodeCache);
     }
-    Dynarmic::A32::Jit& outer = impl_->Current();
     Dynarmic::A32::Jit& nested = *impl_->jits[depth];
-    // The handler runs on the interrupted thread's own stack, so its frames sit
-    // where the guest's stack scan expects them.
-    const std::array<std::uint32_t, 16> saved_regs = outer.Regs();
-    const std::uint32_t saved_cpsr = outer.Cpsr();
+    nested.Regs() = context.regs;
+    nested.SetCpsr(context.cpsr);
+    nested.ExtRegs() = context.ext;
+    nested.SetFpscr(context.fpscr);
+    nested.ClearExclusiveState();
+    // A halt left on this level by an earlier RequestSignal is harmless (RunJit
+    // treats it as a safe point), but one from an earlier Stop() is not.
+    nested.ClearHalt(HaltReason::UserDefined1);
 
-    const std::uint32_t nested_sp = (saved_regs[13] - 64u) & ~7u;
+    impl_->contexts.push_back(Impl::ContextRun{depth, stack_low, stack_high});
     impl_->stack.push_back(&nested);
-    const std::uint32_t result =
-        impl_->Invoke(nested, impl_->return_trap, entry, args, nested_sp);
+    impl_->fault.pending = false;
+    impl_->RunJit(nested);
     impl_->stack.pop_back();
+    const Impl::ContextRun run = impl_->contexts.back();
+    impl_->contexts.pop_back();
 
     nested.ClearHalt(HaltReason::UserDefined1);
     nested.ClearHalt(HaltReason::UserDefined2);
     nested.ClearHalt(HaltReason::CacheInvalidation);
-    // Unlike CallNested, nothing is carried back: a signal handler returns to
-    // the instruction stream it interrupted, and that stream keeps its r0/r1.
-    outer.Regs() = saved_regs;
-    outer.SetCpsr(saved_cpsr);
-    return result;
+    context.regs = nested.Regs();
+    context.cpsr = nested.Cpsr();
+    context.ext = nested.ExtRegs();
+    context.fpscr = nested.Fpscr();
+    if (run.abandoned) {
+        return ContextEnd::kAbandoned;
+    }
+    return run.returned ? ContextEnd::kReturned : ContextEnd::kStopped;
 }
 
-void A32Machine::RequestSignal(std::uint32_t signal) {
+bool A32Machine::EndGuestContext() {
+    if (impl_->contexts.empty() || impl_->contexts.back().depth + 1 != impl_->stack.size()) {
+        return false;
+    }
+    impl_->contexts.back().returned = true;
+    impl_->Current().HaltExecution(HaltReason::UserDefined1);
+    return true;
+}
+
+void A32Machine::Redispatch() {
+    impl_->Current().HaltExecution(HaltReason::UserDefined2);
+}
+
+void A32Machine::ClearExclusiveState() {
+    impl_->Current().ClearExclusiveState();
+}
+
+void A32Machine::RequestSignal(std::uint32_t signal, std::uint32_t origin) {
     if (signal == 0 || signal > 64) {
         return;
     }
-    impl_->pending_signals.fetch_or(1ull << (signal - 1), std::memory_order_release);
+    impl_->signal_origins[signal - 1].store(origin, std::memory_order_relaxed);
+    const std::uint64_t bit = 1ull << (signal - 1);
+    impl_->pending_signals.fetch_or(bit, std::memory_order_release);
+    if ((impl_->blocked_signals.load(std::memory_order_acquire) & bit) == 0) {
+        std::uint64_t expected = 0;
+        impl_->pending_since.compare_exchange_strong(expected, SteadyNanos(),
+                                                     std::memory_order_relaxed);
+    }
     // A collector suspends a thread, and the thread may be sitting in
     // rt_sigsuspend waiting to be resumed. Bumping the ticket before the host
     // signal is sent is what makes that wait return: the hook below wakes the
@@ -1092,14 +1171,51 @@ void A32Machine::RequestSignal(std::uint32_t signal) {
     impl_->signal_ticket.fetch_add(1, std::memory_order_release);
     ::syscall(SYS_futex, &impl_->signal_ticket, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
     // The halt flag is atomic inside dynarmic; it is read where a block hands
-    // control back to the dispatcher, which is a safe point.
-    if (impl_->base_jit != nullptr) {
-        impl_->base_jit->HaltExecution(HaltReason::UserDefined2);
+    // control back to the dispatcher, which is a safe point. Every level is
+    // halted: a thread running guest code that a host call called back (a
+    // nested Jit) would otherwise not notice the signal until it returned, and
+    // a collector waits for every thread's acknowledgement. A level that is not
+    // running keeps the flag until its next run, which then starts with a safe
+    // point and nothing else.
+    const std::lock_guard lock(g_machines_mutex);
+    for (auto& jit : impl_->jits) {
+        jit->HaltExecution(HaltReason::UserDefined2);
     }
 }
 
+std::uint32_t A32Machine::SignalOrigin(std::uint32_t signal) const {
+    if (signal == 0 || signal > 64) {
+        return 0;
+    }
+    return impl_->signal_origins[signal - 1].load(std::memory_order_relaxed);
+}
+
 bool A32Machine::HasPendingSignal() const {
-    return impl_->pending_signals.load(std::memory_order_acquire) != 0;
+    return (impl_->pending_signals.load(std::memory_order_acquire) &
+            ~impl_->blocked_signals.load(std::memory_order_acquire)) != 0;
+}
+
+std::uint64_t A32Machine::PendingSignals() const {
+    return impl_->pending_signals.load(std::memory_order_acquire);
+}
+
+std::uint64_t A32Machine::PendingSignalSince() const {
+    return impl_->pending_since.load(std::memory_order_relaxed);
+}
+
+std::uint64_t A32Machine::BlockedSignals() const {
+    return impl_->blocked_signals.load(std::memory_order_acquire);
+}
+
+void A32Machine::SetBlockedSignals(std::uint64_t mask) {
+    // SIGKILL (9) and SIGSTOP (19) cannot be blocked.
+    mask &= ~((1ull << (9 - 1)) | (1ull << (19 - 1)));
+    impl_->blocked_signals.store(mask, std::memory_order_release);
+    if ((impl_->pending_signals.load(std::memory_order_acquire) & ~mask) != 0) {
+        std::uint64_t expected = 0;
+        impl_->pending_since.compare_exchange_strong(expected, SteadyNanos(),
+                                                     std::memory_order_relaxed);
+    }
 }
 
 std::uint32_t A32Machine::SignalTicket() const {
@@ -1119,16 +1235,30 @@ void A32Machine::WaitForSignal(std::uint32_t ticket) {
 }
 
 std::uint32_t A32Machine::TakePendingSignal() {
-    std::uint64_t mask = impl_->pending_signals.load(std::memory_order_acquire);
-    while (mask != 0) {
-        const std::uint32_t signal = static_cast<std::uint32_t>(__builtin_ctzll(mask)) + 1;
-        if (impl_->pending_signals.compare_exchange_weak(mask, mask & ~(1ull << (signal - 1)),
+    const std::uint64_t blocked = impl_->blocked_signals.load(std::memory_order_acquire);
+    std::uint64_t pending = impl_->pending_signals.load(std::memory_order_acquire);
+    while ((pending & ~blocked) != 0) {
+        const std::uint32_t signal =
+            static_cast<std::uint32_t>(__builtin_ctzll(pending & ~blocked)) + 1;
+        const std::uint64_t rest = pending & ~(1ull << (signal - 1));
+        if (impl_->pending_signals.compare_exchange_weak(pending, rest,
                                                          std::memory_order_acq_rel,
                                                          std::memory_order_acquire)) {
+            impl_->pending_since.store((rest & ~blocked) != 0 ? SteadyNanos() : 0,
+                                       std::memory_order_relaxed);
             return signal;
         }
     }
     return 0;
+}
+
+bool A32Machine::TakeInterruptedSyscall(InterruptedSyscall* out) {
+    if (!impl_->interrupted_valid) {
+        return false;
+    }
+    impl_->interrupted_valid = false;
+    *out = impl_->interrupted;
+    return true;
 }
 
 void A32Machine::SetSafePointHandler(SafePointHandler handler) {
@@ -1139,14 +1269,78 @@ void A32Machine::CopySafePointHandlerFrom(const A32Machine& other) {
     impl_->safe_point_handler = other.impl_->safe_point_handler;
 }
 
+bool A32Machine::SignalDeliverable() const {
+    return impl_->safe_point_handler && HasPendingSignal();
+}
+
 void A32Machine::RunSafePoint() {
-    if (impl_->pending_signals.load(std::memory_order_acquire) == 0) {
+    if (SignalDeliverable()) {
+        impl_->safe_point_handler(*this);
+    }
+    // A record nobody consumed belongs to a syscall that is long finished.
+    impl_->interrupted_valid = false;
+}
+
+A32Machine::AltStack A32Machine::SignalAltStack() const {
+    return impl_->alt_stack;
+}
+
+void A32Machine::SetSignalAltStack(const AltStack& stack) {
+    impl_->alt_stack = stack;
+}
+
+bool A32Machine::SvcEntrySafePoint() {
+    impl_->interrupted_valid = false;
+    Dynarmic::A32::Jit& jit = impl_->Current();
+    if (!impl_->contexts.empty()) {
+        Impl::ContextRun& run = impl_->contexts.back();
+        if (run.depth + 1 == impl_->stack.size()) {
+            if (run.abandoned || run.returned) {
+                return true;  // the run ends after this SVC
+            }
+            const std::uint32_t sp = jit.Regs()[13];
+            if (sp < run.stack_low || sp >= run.stack_high) {
+                // The handler's code is no longer on its stack: a longjmp took
+                // the thread back into the code the signal interrupted. That
+                // code now runs on the handler's Jit; the run ends after this
+                // SVC, and the delivery adopts the register file as the
+                // interrupted run's own.
+                run.abandoned = true;
+                jit.HaltExecution(HaltReason::UserDefined1);
+                return true;
+            }
+        }
+    }
+    if (!SignalDeliverable()) {
+        return true;
+    }
+    // dynarmic advanced pc past the svc before calling back (2 bytes in Thumb,
+    // 4 in ARM), so stepping back re-executes it.
+    const bool thumb = (jit.Cpsr() & kThumbBit) != 0;
+    jit.Regs()[15] -= thumb ? 2u : 4u;
+    jit.HaltExecution(HaltReason::UserDefined2);
+    return false;
+}
+
+void A32Machine::SvcExitSafePoint(std::uint32_t svc, std::uint32_t entry_r0) {
+    if (!impl_->contexts.empty()) {
+        const Impl::ContextRun& run = impl_->contexts.back();
+        if (run.depth + 1 == impl_->stack.size() && (run.abandoned || run.returned)) {
+            return;  // the delivery that owns the run takes what is pending
+        }
+    }
+    if (!SignalDeliverable()) {
         return;
     }
-    if (!impl_->safe_point_handler) {
-        return;
+    Dynarmic::A32::Jit& jit = impl_->Current();
+    if (svc == 0) {
+        const bool thumb = (jit.Cpsr() & kThumbBit) != 0;
+        impl_->interrupted.svc_pc = jit.Regs()[15] - (thumb ? 2u : 4u);
+        impl_->interrupted.entry_r0 = entry_r0;
+        impl_->interrupted.number = jit.Regs()[7];
+        impl_->interrupted_valid = true;
     }
-    impl_->safe_point_handler(*this);
+    jit.HaltExecution(HaltReason::UserDefined2);
 }
 
 std::uint32_t A32Machine::EnterClonedThread(const std::array<std::uint32_t, 16>& regs,

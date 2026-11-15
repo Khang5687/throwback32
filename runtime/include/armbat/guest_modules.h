@@ -1,6 +1,8 @@
+// Modified for Throwback32: SetGuestPathTrace/LogGuestPathTrace let a fault report name the files the guest opened last.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -29,5 +31,13 @@ std::string DescribeGuestAddress(std::uint32_t address);
 
 // The image covering the address, or null when the address is not inside one.
 bool IsGuestModuleAddress(std::uint32_t address);
+
+// The guest's last path lookups with their results ("... = -2" for a missing
+// file), from whatever the container registered. LogGuestPathTrace writes
+// them as one error record per path, each starting with `heading`; nothing
+// when no source is registered. A guest that faults on a file it failed to
+// open is named by this list.
+void SetGuestPathTrace(std::function<std::string()> source);
+void LogGuestPathTrace(const char* heading);
 
 }  // namespace armbat

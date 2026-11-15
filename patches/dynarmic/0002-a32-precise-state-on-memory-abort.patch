@@ -1,0 +1,98 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index bbdf925f..0504ff8c 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -167,7 +167,9 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+     if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+-        Optimization::A32GetSetElimination(ir_block, {.convert_nzc_to_nz = true});
++        // Throwback32: x64 skips this pass when memory accesses can halt; here
++        // the pass keeps the sets before each access instead.
++        Optimization::A32GetSetElimination(ir_block, {.convert_nzc_to_nz = true, .memory_access_is_barrier = conf.check_halt_on_memory_access});
+         Optimization::DeadCodeElimination(ir_block);
+     }
+     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
+diff --git a/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp b/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
+index 4b743bff..e64d4755 100644
+--- a/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
++++ b/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
+@@ -21,7 +21,11 @@ namespace Dynarmic::Optimization {
+ 
+ namespace {
+ 
+-void FlagsPass(IR::Block& block) {
++// Throwback32: with memory_access_is_barrier, a set that comes before a memory
++// access is never dropped for a later set of the same register or flag. The
++// access can end the block there (check_halt_on_memory_access), and the state
++// it leaves must hold every write made before the faulting instruction.
++void FlagsPass(IR::Block& block, bool memory_access_is_barrier) {
+     using Iterator = std::reverse_iterator<IR::Block::iterator>;
+ 
+     struct FlagInfo {
+@@ -174,13 +178,21 @@ void FlagsPass(IR::Block& block) {
+                 c_flag = {};
+                 ge = {};
+             }
++            // Walking backwards: the sets before this access must stay.
++            if (memory_access_is_barrier && inst->IsMemoryReadOrWrite()) {
++                nzcvq.set_not_required = false;
++                nzcv.set_not_required = false;
++                nz.set_not_required = false;
++                c_flag.set_not_required = false;
++                ge.set_not_required = false;
++            }
+             break;
+         }
+         }
+     }
+ }
+ 
+-void RegisterPass(IR::Block& block) {
++void RegisterPass(IR::Block& block, bool memory_access_is_barrier) {
+     using Iterator = IR::Block::iterator;
+ 
+     struct RegInfo {
+@@ -361,6 +373,15 @@ void RegisterPass(IR::Block& block) {
+                 reg_info = {};
+                 ext_reg_info = {};
+             }
++            // Values still forward across the access; only the stores stay.
++            if (memory_access_is_barrier && inst->IsMemoryReadOrWrite()) {
++                for (auto& info : reg_info) {
++                    info.last_set_instruction.reset();
++                }
++                for (auto& info : ext_reg_info) {
++                    info.last_set_instruction.reset();
++                }
++            }
+             break;
+         }
+         }
+@@ -369,9 +390,9 @@ void RegisterPass(IR::Block& block) {
+ 
+ }  // namespace
+ 
+-void A32GetSetElimination(IR::Block& block, A32GetSetEliminationOptions) {
+-    FlagsPass(block);
+-    RegisterPass(block);
++void A32GetSetElimination(IR::Block& block, A32GetSetEliminationOptions opt) {
++    FlagsPass(block, opt.memory_access_is_barrier);
++    RegisterPass(block, opt.memory_access_is_barrier);
+ }
+ 
+ }  // namespace Dynarmic::Optimization
+diff --git a/src/dynarmic/ir/opt/passes.h b/src/dynarmic/ir/opt/passes.h
+index 703145b5..7278533a 100644
+--- a/src/dynarmic/ir/opt/passes.h
++++ b/src/dynarmic/ir/opt/passes.h
+@@ -30,6 +30,9 @@ struct PolyfillOptions {
+ struct A32GetSetEliminationOptions {
+     bool convert_nzc_to_nz = false;
+     bool convert_nz_to_nzc = false;
++    // Throwback32: keep every set made before a memory access, so a block that
++    // halts on that access (check_halt_on_memory_access) leaves exact state.
++    bool memory_access_is_barrier = false;
+ };
+ 
+ void PolyfillPass(IR::Block& block, const PolyfillOptions& opt);

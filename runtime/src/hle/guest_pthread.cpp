@@ -1,3 +1,4 @@
+// Modified for Throwback32: VisitLiveGuestThreads replaces FindLiveGuestThread.
 #include "armbat/guest_pthread.h"
 
 #include <linux/futex.h>
@@ -1065,18 +1066,14 @@ void RegisterLiveGuestThread(A32Machine& machine) {
     UnblockGuestSignalWakeup();
 }
 
-A32Machine* FindLiveGuestThread(std::uint32_t tid) {
+bool VisitLiveGuestThreads(const std::function<bool(A32Machine&, std::uint32_t tid)>& visit) {
     const std::lock_guard lock(g_live_mutex);
     for (const LiveGuestThread& entry : g_live) {
-        // The machine records the thread that is actually running it, which is
-        // more reliable than the tid captured at registration: the main thread's
-        // machine is created on whichever loader thread opened the archive.
-        if (entry.machine->BusyThread() == tid ||
-            static_cast<std::uint32_t>(entry.tid) == tid) {
-            return entry.machine;
+        if (visit(*entry.machine, static_cast<std::uint32_t>(entry.tid))) {
+            return true;
         }
     }
-    return nullptr;
+    return false;
 }
 
 void UnregisterLiveGuestThread(A32Machine& machine) {

@@ -1,6 +1,8 @@
+// Modified for Throwback32: VisitLiveGuestThreads replaces FindLiveGuestThread, so a signal reaches a thread's machine under the table's lock.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -75,8 +77,12 @@ std::string GuestStackFramesForTid(std::uint32_t tid, std::uint32_t sp, std::uin
 void RegisterLiveGuestThread(A32Machine& machine);
 void UnregisterLiveGuestThread(A32Machine& machine);
 
-// The machine of the live thread with this host tid, or null. Signals target a
-// thread, and a thread is only reachable through this table.
-A32Machine* FindLiveGuestThread(std::uint32_t tid);
+// Calls `visit` with each live thread's machine and the host tid that
+// registered it, under the table's lock, until it returns true; the machine
+// cannot go away meanwhile. Returns whether a visit returned true. Signals
+// target a thread, and a thread is only reachable through this table. The main
+// thread's machine is registered by whichever loader thread opened the
+// archive, so a lookup by tid also compares the machine's BusyThread().
+bool VisitLiveGuestThreads(const std::function<bool(A32Machine&, std::uint32_t tid)>& visit);
 
 }  // namespace armbat

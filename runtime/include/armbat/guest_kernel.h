@@ -1,3 +1,4 @@
+// Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread.
 #pragma once
 
 #include <array>
@@ -59,6 +60,7 @@ public:
         std::uint32_t tls = 0;
         std::uint32_t clear_tid = 0;
         bool thumb = false;
+        std::uint64_t blocked_signals = 0;  // the child inherits the mask
     };
 
     // Starts the host thread for a clone(). Returns the child's tid, or 0 when
@@ -81,6 +83,13 @@ public:
     // (r7 = 0x0f0100, r0 = address of the API table).
     void SetBootReadyHandler(std::function<void(std::uint32_t)> handler) {
         boot_ready_ = std::move(handler);
+    }
+
+    // exit_group ends the guest's process. The handler does that to the host
+    // process (it does not return); without one, only the calling run stops,
+    // which is what the selftest checks.
+    void SetExitGroupHandler(std::function<void(int)> handler) {
+        exit_group_ = std::move(handler);
     }
 
     // Last syscall number that returned -ENOSYS: naming the missing call is the
@@ -139,9 +148,11 @@ private:
     PathMapper path_mapper_;
     std::string executable_path_;
     std::function<void(std::uint32_t)> boot_ready_;
+    std::function<void(int)> exit_group_;
     std::unordered_set<int> log_sockets_;
     mutable std::mutex fds_mutex_;
     std::unordered_set<int> guest_fds_;
+    mutable std::mutex paths_mutex_;
     std::vector<std::string> path_traces_;
     ThreadSpawner thread_spawner_;
     // Startup visibility: the first time each syscall number is used, and the
