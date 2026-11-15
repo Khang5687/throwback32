@@ -30,10 +30,12 @@ import androidx.core.net.toUri
  *
  * Debug builds have a second home for the tree that needs no permission: an
  * `armbat` folder inside the container's own external files directory
- * (/sdcard/Android/data/<container>/files/armbat). adb can write there and
- * the container reads it as its own, so a test run on a phone where the grant
- * cannot be scripted still works. The folder's existence is the opt-in, and
- * the shared tree wins whenever all files access is granted.
+ * (/sdcard/Android/data/<container>/files/armbat), so a test run on a phone
+ * where the grant cannot be scripted still works. The folder's existence is
+ * the opt-in, and the shared tree wins whenever all files access is granted.
+ * The container creates the folder itself ([usePrivateTree], from the dev
+ * hook's `import` extra): on a OnePlus 13 a folder made there by adb shell
+ * counted as present but showed an empty library and took no log file.
  */
 object GuestStorage {
 
@@ -53,6 +55,15 @@ object GuestStorage {
             return
         }
         privateTree = runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let { File(it, FOLDER) }
+    }
+
+    /**
+     * Debug only: creates the private tree, so it is the root from now on
+     * unless all files access is granted. False when there is no such tree.
+     */
+    fun usePrivateTree(): Boolean {
+        val tree = privateTree ?: return false
+        return tree.isDirectory || tree.mkdirs()
     }
 
     /** The debug-only tree when it is in use: no grant, and the folder exists. */

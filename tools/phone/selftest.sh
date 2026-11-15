@@ -10,20 +10,22 @@
 # (default 240).
 #
 # What it changes on the phone (all undone by --undo):
-#   - installs the debug app dev.armbat.debug (no root, no -g, no appops: this
-#     ROM refuses `appops set` from adb shell)
-#   - creates the debug app's private library folder
-#     /sdcard/Android/data/dev.armbat.debug/files/armbat with the self-test APK
-#     in it. A debug build uses that folder when it exists and all-files access
-#     is not granted (GuestStorage), so no permission is needed. Uninstalling
-#     the app deletes it.
-# --undo also removes /data/local/tmp/open-tango32 (bench.sh's folder).
+#   - uninstalls, then installs the debug app dev.armbat.debug, so every run
+#     starts from an empty app (no root, no -g, no appops: this ROM refuses
+#     `appops set` from adb shell)
+#   - pushes the self-test APK to /data/local/tmp/open-tango32/selftest/ and
+#     copies it into the app's own files dir with `run-as` (the debug app is
+#     debuggable), where the app can always read it
 # It never touches /sdcard/armbat, never clears logcat, never uses su, never
 # sets a prop.
 #
-# The import is armbat's own "copy an APK into the library folder" path; the
-# launch is the debug app's dev hook `-e launch <package>`, whose other extras
-# reach the guest (`--ez autorun_exit true` makes the self-test finish itself).
+# The launch is the debug app's dev hook: `-e import <path>` makes the app
+# create its private library folder (/sdcard/Android/data/<app>/files/armbat)
+# and import the archive with its own "add an APK" code, then `-e launch
+# <package>` starts it; the other extras reach the guest (`--ez autorun_exit
+# true` makes the self-test finish itself). The app logs both steps, and in a
+# debug build it writes its log and its own logcat to
+# /sdcard/Android/data/<app>/files/logs, which this script pulls.
 #
 # Expected under Throwback32: `abi` FAILs with "running as 64-bit" because the
 # host process is 64-bit; it is shown as EXPECTED when the native side still
@@ -34,7 +36,9 @@ SERIAL=${SERIAL:-<serial>}
 TIMEOUT=${TIMEOUT:-240}
 PKG=dev.armbat.debug
 GUEST=club.tango32.selftest
-LIB=/sdcard/Android/data/$PKG/files/armbat
+EXT=/sdcard/Android/data/$PKG/files
+LOGS=$EXT/logs
+STAGE=/data/local/tmp/open-tango32/selftest
 CHECKS="abi jni threads gles audio_java audio_opensl audio_aaudio net_caps net_http webview storage input sensors input_tap"
 
 A() { adb -s "$SERIAL" "$@"; }
@@ -56,36 +60,38 @@ OUT=${3:-./selftest-$(date +%Y%m%d-%H%M%S)}
 [ -f "$GUEST_APK" ] || die "no $GUEST_APK"
 mkdir -p "$OUT" || die "cannot create $OUT"
 
-echo "== install $PKG"
-A install -r -t "$APP_APK" || die "install failed"
-# With all-files access the app uses /sdcard/armbat instead (GuestStorage).
-if A shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE | grep -q ': allow'; then
-    die "$PKG has all-files access, so it reads /sdcard/armbat, not $LIB; run --undo first"
+echo "== reinstall $PKG"
+A uninstall "$PKG" >/dev/null 2>&1 || true
+A install -t "$APP_APK" || die "install failed"
+
+echo "== stage $GUEST"
+A shell mkdir -p "$STAGE" || die "mkdir $STAGE failed"
+A push "$GUEST_APK" "$STAGE/$GUEST.apk" || die "push failed"
+A shell chmod 644 "$STAGE/$GUEST.apk"
+# run-as works in the app's data dir (/data/user/0/<app>) as the app's user.
+IMPORT=/data/user/0/$PKG/files/dev-import/$GUEST.apk
+if ! A shell "run-as $PKG sh -c 'mkdir -p files/dev-import && cp $STAGE/$GUEST.apk files/dev-import/$GUEST.apk'"; then
+    echo "selftest: run-as copy failed; the app reads $STAGE directly" >&2
+    IMPORT=$STAGE/$GUEST.apk
 fi
 
-echo "== import $GUEST into $LIB"
-if ! A shell mkdir -p "$LIB"; then
-    # adb shell may not create a missing Android/data/<package>; the app makes
-    # its own files dir on its first start (GuestStorage.init).
-    echo "selftest: mkdir failed; starting $PKG once so it creates its folder" >&2
-    A shell am start -W -n "$PKG/dev.armbat.MainActivity" >/dev/null
-    sleep 3
-    A shell am force-stop "$PKG"
-    A shell mkdir -p "$LIB" || die "mkdir $LIB failed"
-fi
-A push "$GUEST_APK" "$LIB/$GUEST-1.0.apk" || die "push failed"
-
-echo "== launch"
+echo "== launch (import $IMPORT)"
 T0=$(A shell "date '+%m-%d %H:%M:%S.000'" | tr -d '\r')
 A shell am force-stop "$PKG"
 A shell am start -W -n "$PKG/dev.armbat.MainActivity" \
-    -e launch "$GUEST" --ez autorun_exit true || die "am start failed"
+    -e import "$IMPORT" -e launch "$GUEST" --ez autorun_exit true || die "am start failed"
+
+# T32TEST lines from logcat, or from the app's own copy of it.
+t32_lines() {
+    { A shell "logcat -d -T '$T0' -s T32TEST:I"; A shell "cat $LOGS/logcat-*.txt 2>/dev/null"; } \
+        | tr -d '\r' | grep "T32TEST"
+}
 
 echo "== wait for T32TEST DONE (up to ${TIMEOUT}s)"
 started=$(date +%s)
 pid_seen=0
 while :; do
-    if A shell "logcat -d -T '$T0' -s T32TEST:I" | grep -q "T32TEST DONE"; then
+    if t32_lines | grep -q "T32TEST DONE"; then
         break
     fi
     pid=$(A shell pidof "$PKG" | tr -d '\r')
@@ -103,9 +109,15 @@ echo "elapsed $(( $(date +%s) - started ))s"
 echo "== collect into $OUT"
 A shell "logcat -d -v threadtime -T '$T0'" > "$OUT/logcat.txt"
 A shell "logcat -d -b crash -v threadtime -T '$T0'" > "$OUT/logcat-crash.txt"
-grep "T32TEST" "$OUT/logcat.txt" | sed 's/.*T32TEST /T32TEST /' > "$OUT/t32test.txt"
-A pull "$LIB/logs" "$OUT/armbat-logs" >/dev/null 2>&1 || true
+A pull "$LOGS" "$OUT/app-logs" >/dev/null 2>&1 || echo "selftest: no $LOGS" >&2
+A shell "ls -lRa $EXT" > "$OUT/ls-external.txt" 2>&1
+A shell "run-as $PKG ls -lRa files" > "$OUT/ls-internal.txt" 2>&1
 A exec-out screencap -p > "$OUT/screen.png" 2>/dev/null || true
+cat "$OUT/logcat.txt" "$OUT"/app-logs/logcat-*.txt 2>/dev/null | tr -d '\r' | grep "T32TEST" \
+    | sed 's/.*T32TEST /T32TEST /' | awk '!seen[$0]++' > "$OUT/t32test.txt"
+echo "app log lines about the dev hook:"
+cat "$OUT"/app-logs/*.log "$OUT/logcat.txt" 2>/dev/null | tr -d '\r' \
+    | grep -E "dev import|dev launch|library: " | awk '!seen[$0]++' | tail -n 8
 
 echo
 awk -v checks="$CHECKS" '
@@ -131,6 +143,6 @@ awk -v checks="$CHECKS" '
     }
 ' "$OUT/t32test.txt" | tee "$OUT/table.txt"
 rc=${PIPESTATUS[0]}
-echo "raw: $OUT (logcat.txt, logcat-crash.txt, t32test.txt, armbat-logs/, screen.png)"
+echo "raw: $OUT (logcat.txt, logcat-crash.txt, t32test.txt, app-logs/, ls-external.txt, ls-internal.txt, screen.png)"
 echo "undo: $0 --undo"
 exit "$rc"

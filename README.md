@@ -141,8 +141,12 @@ until the grant is given.
 
 Debug builds also accept a folder that needs no grant: if
 `/sdcard/Android/data/dev.armbat.debug/files/armbat` exists and all files access
-is not granted, the whole tree above lives there instead. adb can create and fill
-it, and uninstalling the app removes it. `tools/phone/selftest.sh` uses it.
+is not granted, the whole tree above lives there instead. The app has to create
+it itself: starting it with `am start -n dev.armbat.debug/dev.armbat.MainActivity
+-e import <apk path> -e launch <package>` makes the folder, imports the archive
+and starts it. Debug builds also log to
+`/sdcard/Android/data/dev.armbat.debug/files/logs` (the app's log plus its own
+logcat). Uninstalling the app removes both. `tools/phone/selftest.sh` uses this.
 
 ## Build requirements
 

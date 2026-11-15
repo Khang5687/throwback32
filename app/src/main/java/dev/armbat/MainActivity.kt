@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest; debug `import` extra.
 package dev.armbat
 
 import android.app.Activity
@@ -89,6 +89,13 @@ class MainActivity : ComponentActivity() {
     /** Extras of a dev-hook start, handed to the guest's own start intent once. */
     private var devLaunchExtras: Bundle? = null
 
+    /**
+     * Debug only: an archive path from the dev hook's `import` extra, copied
+     * into the library before the `launch` extra is looked up. A file the
+     * container can read, e.g. one placed in its files dir with `run-as`.
+     */
+    private var devImport: String? = null
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
     }
@@ -122,6 +129,13 @@ class MainActivity : ComponentActivity() {
             },
         )
         library = Library(this)
+        if (BuildConfig.DEBUG && savedInstanceState == null) {
+            devImport = intent?.getStringExtra("import")
+            // The library has to be a folder this process made; see GuestStorage.
+            if (devImport != null && !GuestStorage.usePrivateTree()) {
+                ArmbatLog.w("Armbat", "dev import: no private library folder")
+            }
+        }
         storageReady = GuestStorage.isAvailable()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK),
@@ -538,14 +552,33 @@ class MainActivity : ComponentActivity() {
                 GuestStorage.request(this@MainActivity)
                 return@LaunchedEffect
             }
+            devImport?.let { path ->
+                devImport = null
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { library.import(Uri.fromFile(java.io.File(path))) }.getOrElse { error ->
+                        ArmbatLog.e("Armbat", "dev import $path failed", error)
+                        Library.Import.Unreadable
+                    }
+                }
+                val outcome = when (result) {
+                    is Library.Import.Added -> "added ${result.app.packageName} ${result.app.version} at ${result.app.path}"
+                    is Library.Import.Duplicate -> "already there: ${result.app.packageName} ${result.app.version}"
+                    Library.Import.Unreadable -> "unreadable"
+                }
+                ArmbatLog.i("Armbat", "dev import $path: $outcome (library ${GuestStorage.root()})")
+            }
             refresh()
             // Dev hook: `am start -e launch <package>` starts an application
             // without a tap, which is how the launcher is checked over adb.
             // Every other extra of that intent reaches the archive's activity,
             // e.g. `--ez autorun_exit true`.
             val target = intent?.getStringExtra("launch") ?: return@LaunchedEffect
-            val app = apps.firstOrNull { it.packageName == target } ?: return@LaunchedEffect
-            devLaunchExtras = intent?.extras?.let { Bundle(it).apply { remove("launch") } }
+            val app = apps.firstOrNull { it.packageName == target } ?: run {
+                ArmbatLog.w("Armbat", "dev launch: $target is not in the library (${apps.size} apk)")
+                return@LaunchedEffect
+            }
+            ArmbatLog.i("Armbat", "dev launch: $target")
+            devLaunchExtras = intent?.extras?.let { Bundle(it).apply { remove("launch"); remove("import") } }
             run(app)
         }
 

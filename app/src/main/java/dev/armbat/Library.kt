@@ -1,3 +1,4 @@
+// Modified for Throwback32: scan() logs a library folder it cannot list.
 package dev.armbat
 
 import android.content.Context
@@ -135,7 +136,10 @@ class Library(private val context: Context) {
     private fun scan(): List<ApkInfo> {
         val directory = GuestStorage.root()
         val files = directory.listFiles { file -> file.isFile && file.extension.equals("apk", true) }
-            ?: return emptyList()
+            ?: run {
+                ArmbatLog.w("Armbat", "library: cannot list $directory (exists=${directory.exists()})")
+                return emptyList()
+            }
         return files
             .mapNotNull { inspect(it.absolutePath) }
             .onEach { GuestStorage.ensure(it.packageName) }

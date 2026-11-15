@@ -1,3 +1,4 @@
+// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there.
 package dev.armbat
 
 import android.content.Context
@@ -55,9 +56,13 @@ object ArmbatLog {
         }
         installed = true
         this.context = context.applicationContext
+        val directory = directory(context)
+        if (BuildConfig.DEBUG) {
+            captureLogcat(directory)
+        }
         native = runCatching {
             System.loadLibrary("armbat_jni")
-            nativeStart(directory(context).absolutePath)
+            nativeStart(directory.absolutePath)
         }.getOrDefault(false)
         if (!native) {
             Log.w("Armbat", "log: file logging unavailable, logcat only")
@@ -105,9 +110,14 @@ object ArmbatLog {
      * all-files permission is not trusted as a flag -- it is checked by writing
      * a probe file, because the flag and the mount can disagree right after the
      * grant -- and the private directory is the fallback.
+     *
+     * Debug builds write to the container's own external files dir first
+     * (/sdcard/Android/data/<container>/files/logs): the platform creates it for
+     * the container, adb can pull it, and it needs no grant.
      */
     private fun directory(context: Context): File {
         val candidates = listOfNotNull(
+            if (BuildConfig.DEBUG) runCatching { context.getExternalFilesDir("logs") }.getOrNull() else null,
             runCatching { File(GuestStorage.root(), "logs") }.getOrNull(),
             File(context.filesDir, "logs"),
         )
@@ -121,6 +131,23 @@ object ArmbatLog {
             }
         }
         return candidates.last()
+    }
+
+    /**
+     * Debug only: copies this process's logcat into `logcat-<pid>.txt` next to
+     * the log. A guest's Java half calls android.util.Log directly, so its lines
+     * reach logcat but not the native writer; a phone whose logcat is busy or
+     * filtered still leaves them in the file. The reader is a child process and
+     * ends with this one.
+     */
+    private fun captureLogcat(directory: File) {
+        val pid = android.os.Process.myPid()
+        runCatching {
+            ProcessBuilder(
+                "logcat", "-v", "threadtime", "--pid", pid.toString(),
+                "-f", File(directory, "logcat-$pid.txt").absolutePath,
+            ).redirectErrorStream(true).redirectOutput(File(directory, "logcat-$pid.err")).start()
+        }.onFailure { Log.w("Armbat", "log: logcat capture failed: $it") }
     }
 
     /** Where the records are going, or an empty string while the file is off. */
