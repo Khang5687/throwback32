@@ -1,3 +1,4 @@
+// Modified for Throwback32: adds FindExport.
 #pragma once
 
 #include <cstdint>
@@ -69,6 +70,12 @@ public:
         std::uint32_t address;
     };
     const std::vector<GuestExport>& BionicExports() const;
+
+    // The address of an exported symbol of the libraries LoadApk opened on the
+    // bionic path, as the guest's own dlsym answers it for each library in load
+    // order; zero when none exports it. Headless runners use it to call an
+    // entry point such as `main`.
+    std::uint32_t FindExport(const std::string& name) const;
 
     // Builds the guest's ANativeActivity and calls the archive's
     // ANativeActivity_onCreate. The activity's paths point into `data_path`.

@@ -1,3 +1,21 @@
+# Throwback32
+
+Throwback32 runs 32-bit ARM Android apps and games on 64-bit-only phones,
+without root.
+
+Based on [armbat](https://github.com/dima-xd/armbat) by dima-xd.
+
+- Licence: GPL-3.0-or-later (`LICENSE`); the original armbat code stays
+  Apache-2.0, every Throwback32 change is GPL-3.0-or-later. Details: `LICENSING.md`.
+- Credits: [Dynarmic](https://github.com/azahar-emu/dynarmic) (A32/T32 to
+  arm64 JIT, 0BSD) and [THUMB](https://github.com/whodfisbane/thumb) by
+  whodfisbane (another in-app 32-bit runner on Dynarmic).
+- Thanks to ZettaBridge for showing this can be done.
+
+The armbat README follows unchanged.
+
+---
+
 [English](README.md) · [中文](README.zh.md)
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/dSpQ7XamWT)
@@ -206,7 +224,9 @@ and no binary in this repository comes from anywhere else.
 
 ## License
 
-Armbat is licensed under the Apache License, Version 2.0; see `LICENSE`.
+Throwback32 is GPL-3.0-or-later (`LICENSE`). The original armbat code stays
+Apache-2.0 (`LICENSES/Apache-2.0.txt`, `NOTICE`); every change made for
+Throwback32 is GPL-3.0-or-later.
 
 Bundled components keep their own terms: Dynarmic is 0BSD, Boost comes from
 `Vita3K/ext-boost` (BSL-1.0), and `runtime/sysroot` is AOSP bionic (Apache-2.0),

@@ -1,3 +1,4 @@
+# Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -550,3 +551,46 @@ add_custom_target(guest_libs DEPENDS
     "${_guest_test_apk_header}"
     "${_guest_test_apk_armeabi_header}")
 add_dependencies(armbat_selftest guest_libs)
+
+# --- ZettaBridge 38620dc: speed tests (Throwback32) ---------------------------
+# The snapshot's `bench` and `fpmicro` programs (tests/third_party/
+# zettabridge-38620dc, GPL-3.0, see PROVENANCE.md there), built three ways from
+# one unmodified source: an ARMv7 library whose `main` throwback32-run calls
+# through the JIT, an ARMv7 executable for the platform's own translator, and a
+# native arm64 executable (tests/CMakeLists.txt). Every build disables
+# auto-vectorization so the ratio measures translation, not the vectorizer.
+set(TB32_ZB_DIR "${PROJECT_SOURCE_DIR}/tests/third_party/zettabridge-38620dc")
+set(_tb32_bench_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-fno-vectorize" "-fno-slp-vectorize")
+set(_tb32_bench_exe_flags ${ARMBAT_GUEST_ARCH_FLAGS}
+    "-O2" "-fPIE" "-pie" "-fno-vectorize" "-fno-slp-vectorize" "-Wl,--build-id=none")
+set(_tb32_bench_dir "${CMAKE_BINARY_DIR}/bench")
+set(_tb32_bench_outputs)
+foreach(_tb32_name bench fpmicro)
+    set(_tb32_source "${TB32_ZB_DIR}/${_tb32_name}_dynamic.c")
+    set(_tb32_so "${_guest_lib_dir}/libtb32_${_tb32_name}.so")
+    set(_tb32_apk "${_tb32_bench_dir}/tb32-${_tb32_name}.apk")
+    set(_tb32_exe "${_tb32_bench_dir}/tb32-arm32-${_tb32_name}")
+    armbat_guest_module("${_tb32_so}" "libtb32_${_tb32_name}.so" "${_tb32_source}"
+        "${CMAKE_C_COMPILER}" "${_tb32_bench_flags}")
+    add_custom_command(
+        OUTPUT "${_tb32_apk}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+                --library "${_tb32_so}" --name "libtb32_${_tb32_name}.so"
+                --output "${_tb32_apk}"
+        DEPENDS "${_tb32_so}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+        COMMENT "Packaging tb32-${_tb32_name}.apk"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${_tb32_exe}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+        COMMAND "${CMAKE_C_COMPILER}" ${_tb32_bench_exe_flags} "${_tb32_source}" -o "${_tb32_exe}"
+        COMMAND "${_strip}" --strip-debug "${_tb32_exe}"
+        DEPENDS "${_tb32_source}"
+        COMMENT "Building tb32-arm32-${_tb32_name}"
+        VERBATIM
+    )
+    list(APPEND _tb32_bench_outputs "${_tb32_apk}" "${_tb32_exe}")
+endforeach()
+add_custom_target(tb32_bench_guests ALL DEPENDS ${_tb32_bench_outputs})

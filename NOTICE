@@ -2,7 +2,7 @@ Armbat
 Copyright 2026 dima-xd
 
 Armbat itself is licensed under the Apache License, Version 2.0; the full text
-is in LICENSE.
+is in LICENSES/Apache-2.0.txt.
 
 Compiled into the application (the APK and libarmbat_jni.so):
 
@@ -28,7 +28,7 @@ Vendored in the source tree, not compiled into the APK:
 
   Boost                         BSL-1.0       third_party/boost (Vita3K/ext-boost)
 
-Every component marked Apache-2.0 is covered by the LICENSE file.
+Every component marked Apache-2.0 is covered by LICENSES/Apache-2.0.txt.
 
 ================================================================================
 0BSD (Dynarmic)

@@ -1,3 +1,4 @@
+// Modified for Throwback32: adds FindExport.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1134,6 +1135,18 @@ bool GuestContainer::RunOnGuestThread(std::uint32_t entry, const std::vector<std
 }
 const std::vector<GuestContainer::GuestExport>& GuestContainer::BionicExports() const {
     return impl_->bionic_exports;
+}
+
+std::uint32_t GuestContainer::FindExport(const std::string& name) const {
+    if (impl_->bionic == nullptr) {
+        return 0;
+    }
+    for (const std::uint32_t handle : impl_->bionic_handles) {
+        if (const std::uint32_t address = impl_->bionic->Dlsym(handle, name); address != 0) {
+            return address;
+        }
+    }
+    return 0;
 }
 
 std::string GuestContainer::NotifyNative(int index, std::uint32_t argument, bool has_argument) {

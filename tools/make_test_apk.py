@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified for Throwback32: adds --name.
 """Builds the APK fixture the runtime tests read.
 
 The point is not to look like a real application, but to exercise the parts of a
@@ -17,6 +18,8 @@ def main() -> None:
     parser.add_argument("--library", required=True, help="arm32 .so to package")
     parser.add_argument("--extra-library", help="second arm32 .so, dependent on the first")
     parser.add_argument("--output", required=True, help="APK to write")
+    parser.add_argument("--name", default="libguesttest.so",
+                        help="file name of the first library inside the APK")
     parser.add_argument(
         "--abi",
         default="armeabi-v7a",
@@ -46,7 +49,7 @@ def main() -> None:
                      compress_type=zipfile.ZIP_STORED)
         apk.writestr("assets/fd/compressed.txt", b"compressed asset fixture\n",
                      compress_type=zipfile.ZIP_DEFLATED)
-        apk.writestr(f"lib/{args.abi}/libguesttest.so", library,
+        apk.writestr(f"lib/{args.abi}/{args.name}", library,
                      compress_type=zipfile.ZIP_DEFLATED)
         if extra is not None:
             apk.writestr(f"lib/{args.abi}/libguesttest_dep.so", extra,

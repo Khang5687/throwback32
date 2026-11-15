@@ -180,7 +180,9 @@ AOSP bionic；参见 `NOTICE`。
 
 ## 许可证
 
-Armbat 按 Apache License 2.0 授权；见 `LICENSE`。
+Throwback32 采用 GPL-3.0-or-later（`LICENSE`）。armbat 的原始代码仍为
+Apache-2.0（`LICENSES/Apache-2.0.txt`、`NOTICE`），为 Throwback32 所做的每一处修改均为
+GPL-3.0-or-later。
 
 捆绑组件保留各自条款：Dynarmic 为 0BSD，Boost 来自 `Vita3K/ext-boost`
 （BSL-1.0），`runtime/sysroot` 为 AOSP bionic（Apache-2.0），逐字节复制自 Android 7.0
