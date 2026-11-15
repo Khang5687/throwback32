@@ -1,4 +1,4 @@
-// Modified for Throwback32: processAssets() builds the assets the container's Application answers with.
+// Modified for Throwback32: processAssets() builds the assets the container's Application answers with; a guest's Resources also hold the WebView package's resources, as a device's do.
 package dev.armbat
 
 import android.content.Context
@@ -29,7 +29,21 @@ object ApkResources {
     // resolves to nothing and the first View constructor throws.
     private const val FRAMEWORK_RESOURCES = "/system/framework/framework-res.apk"
 
-    fun of(context: Context, path: String, screen: Screen? = null): Resources? = runCatching {
+    /**
+     * The archive's Resources. [libraryPaths] are added after the archive as a
+     * device adds shared libraries: the WebView package is one (see
+     * [webViewPaths]), and the platform appends it to every Resources of an app
+     * that creates a WebView. Its widgets read their own resources through the
+     * guest's context -- the text selection menu of a long press reads an
+     * integer from package 0x02 -- and without it that read throws and takes
+     * the whole container down.
+     */
+    fun of(
+        context: Context,
+        path: String,
+        screen: Screen? = null,
+        libraryPaths: List<String> = emptyList(),
+    ): Resources? = runCatching {
         val constructor = AssetManager::class.java.getDeclaredConstructor()
         constructor.isAccessible = true
         val assets = constructor.newInstance() as AssetManager
@@ -43,6 +57,9 @@ object ApkResources {
         val cookie = addAssetPath.invoke(assets, path) as Int
         if (cookie == 0) {
             return@runCatching null
+        }
+        for (library in libraryPaths) {
+            addAssetPath.invoke(assets, library)
         }
         // The archive is told how big its screen is, and it answers from these
         // metrics: an engine there reads the display size to map a touch into
@@ -108,6 +125,22 @@ object ApkResources {
 
     /** The virtual screen a guest draws into, in its own pixels and density. */
     data class Screen(val width: Int, val height: Int, val densityDpi: Int)
+
+    /**
+     * The APKs of the WebView package this process loads: its own, its splits,
+     * and for a Trichrome WebView the library package that holds the .pak
+     * files and resources. Empty when there is no WebView.
+     */
+    fun webViewPaths(): List<String> {
+        val info = runCatching {
+            android.webkit.WebView.getCurrentWebViewPackage()
+        }.getOrNull()?.applicationInfo ?: return emptyList()
+        return buildList {
+            info.sourceDir?.let { add(it) }
+            info.splitSourceDirs?.let { addAll(it) }
+            info.sharedLibraryFiles?.filter { it.endsWith(".apk") }?.let { addAll(it) }
+        }
+    }
 
     /**
      * The asset manager the container's own Application answers with once a

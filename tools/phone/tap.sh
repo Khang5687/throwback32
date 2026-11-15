@@ -17,8 +17,10 @@
 #                            fractions of the whole screen (lane changes etc.)
 #
 # Options (before the mode): --wait <s> keeps looking for a `text` label up to
-# <s> seconds (default 0: one look); --dry-run finds and prints the point but
-# does not tap.
+# <s> seconds (default 0: one look); --hold <ms> keeps the finger down that long
+# (an `input swipe` that does not move; a game that polls its buttons once per
+# frame can miss an `input tap`, whose down and up come within one frame);
+# --dry-run finds and prints the point but does not tap.
 #
 # Env: SERIAL (default <serial>).
 #
@@ -27,7 +29,7 @@
 # view of that package. Exit codes: 0 tapped (or found, with --dry-run),
 # 2 the app is not in front, 3 not found, 4 usage.
 #
-# What it changes on the phone: one `input tap` (or `input swipe`); `text` mode also writes the
+# What it changes on the phone: one `input tap` (or `input swipe`, also for --hold); `text` mode also writes the
 # view dump to /data/local/tmp/open-tango32/ui.xml and deletes it again. Never
 # su, never a prop, never a setting.
 #
@@ -42,13 +44,15 @@ LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 DUMP=/data/local/tmp/open-tango32/ui.xml
 
 A() { adb -s "$SERIAL" "$@"; }
-usage() { echo "usage: $0 [--wait s] [--dry-run] text <label> | guest <fx> <fy> | screen <fx> <fy> | swipe <fx1> <fy1> <fx2> <fy2>" >&2; exit 4; }
+usage() { echo "usage: $0 [--wait s] [--hold ms] [--dry-run] text <label> | guest <fx> <fy> | screen <fx> <fy> | swipe <fx1> <fy1> <fx2> <fy2>" >&2; exit 4; }
 
 WAIT=0
 DRY=0
+HOLD=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --wait) [ $# -ge 2 ] || usage; WAIT=$2; shift 2 ;;
+        --hold) [ $# -ge 2 ] && [ "$2" -gt 0 ] 2>/dev/null || usage; HOLD=$2; shift 2 ;;
         --dry-run) DRY=1; shift ;;
         *) break ;;
     esac
@@ -160,6 +164,11 @@ in_front || exit 2
 if [ "$MODE" = swipe ]; then
     A shell input swipe "$X" "$Y" ${END% *} ${END#* } 250 || exit 1
     echo "tap: swipe $* -> $X,$Y to $END"
+    exit 0
+fi
+if [ "$HOLD" -gt 0 ]; then
+    A shell input swipe "$X" "$Y" "$X" "$Y" "$HOLD" || exit 1
+    echo "tap: $MODE $* -> $X,$Y held ${HOLD} ms"
     exit 0
 fi
 A shell input tap "$X" "$Y" || exit 1

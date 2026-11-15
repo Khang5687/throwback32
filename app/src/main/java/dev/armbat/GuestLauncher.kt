@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces).
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs.
 package dev.armbat
 
 import android.app.Activity
@@ -980,7 +980,8 @@ class GuestLauncher(private val host: Activity) {
         val densityDpi = virtualDensity(minOf(virtualWidth, virtualHeight))
         val screen = ApkResources.Screen(virtualWidth, virtualHeight, densityDpi)
         stage(LaunchStage.RESOURCES)
-        val resources = ApkResources.of(host, apkPath, screen) ?: host.resources
+        val resources =
+            ApkResources.of(host, apkPath, screen, ApkResources.webViewPaths()) ?: host.resources
         val archiveInfo = runCatching {
             host.packageManager.getPackageArchiveInfo(
                 apkPath,
@@ -2011,13 +2012,7 @@ class GuestLauncher(private val host: Activity) {
      */
     private fun installProcessAssets(apkPath: String) {
         val webView = runCatching { android.webkit.WebView.getCurrentWebViewPackage() }.getOrNull()
-        val info = webView?.applicationInfo
-        val webViewPaths = buildList {
-            info?.sourceDir?.let { add(it) }
-            info?.splitSourceDirs?.let { addAll(it) }
-            // A Trichrome WebView keeps its .pak files in the library package.
-            info?.sharedLibraryFiles?.filter { it.endsWith(".apk") }?.let { addAll(it) }
-        }
+        val webViewPaths = ApkResources.webViewPaths()
         val assets = ApkResources.processAssets(apkPath, webViewPaths)
         ArmbatApp.guestAssets = assets
         ArmbatLog.i(

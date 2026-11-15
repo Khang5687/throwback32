@@ -1,4 +1,4 @@
-// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths.
+// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -11,10 +11,13 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
 #include <ctime>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <android/log.h>
@@ -137,6 +140,56 @@ std::uint64_t SteadyNanos() {
     ::clock_gettime(CLOCK_MONOTONIC, &now);
     return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000ull +
            static_cast<std::uint64_t>(now.tv_nsec);
+}
+
+// The wakeup of a thread in a syscall can be lost: it may land after the svc's
+// entry looked for a deliverable signal and before the host syscall blocks, and
+// the empty handler leaves nothing behind for the syscall to see. A collector
+// would wait for that thread forever, so a thread whose signal is still waiting
+// after this long is woken again. Only threads in guest code or a guest svc:
+// one inside a host call would get EINTR in library code that never expects it.
+constexpr std::uint64_t kResendNanos = 50'000'000ull;
+std::mutex g_resend_mutex;
+std::condition_variable g_resend_cv;
+std::uint64_t g_resend_generation = 0;  // bumped by every wakeup sent
+bool g_resend_armed = false;
+
+void ResendLoop() {
+    std::unique_lock lock(g_resend_mutex);
+    for (;;) {
+        g_resend_cv.wait(lock, [] { return g_resend_armed; });
+        const std::uint64_t generation = g_resend_generation;
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::nanoseconds(kResendNanos));
+        bool waiting = false;
+        const std::uint64_t now = SteadyNanos();
+        VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t tid) {
+            if (!machine.HasPendingSignal()) {
+                return false;
+            }
+            waiting = true;
+            const std::uint64_t since = machine.PendingSignalSince();
+            if (since != 0 && now > since && now - since >= kResendNanos &&
+                machine.HleCallName() == nullptr) {
+                ::syscall(__NR_tgkill, ::getpid(), static_cast<int>(tid), kWakeupSignal);
+            }
+            return false;
+        });
+        lock.lock();
+        // A wakeup sent while the table was being read arms the next round.
+        if (!waiting && generation == g_resend_generation) {
+            g_resend_armed = false;
+        }
+    }
+}
+
+void ArmResend() {
+    {
+        const std::lock_guard lock(g_resend_mutex);
+        g_resend_armed = true;
+        ++g_resend_generation;
+    }
+    g_resend_cv.notify_one();
 }
 
 // The kernel's default action for a signal nobody handles.
@@ -488,6 +541,7 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
     // safe point where the handler is delivered.
     if (tid != static_cast<std::uint32_t>(::gettid())) {
         ::syscall(__NR_tgkill, ::getpid(), static_cast<int>(tid), kWakeupSignal);
+        ArmResend();
     }
     return 0;
 }
@@ -518,6 +572,8 @@ void InitGuestSignals(GuestArena& arena) {
         return;
     }
     UnblockGuestSignalWakeup();
+    static std::once_flag resend_started;
+    std::call_once(resend_started, [] { std::thread(ResendLoop).detach(); });
     g_ready.store(true, std::memory_order_release);
 }
 
@@ -611,8 +667,11 @@ void DeliverGuestSignals(A32Machine& machine) {
 }
 
 bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
-    // A fault inside the SIGSEGV handler is fatal on a device as well (the
-    // signal is blocked there, and the kernel kills the thread's process).
+    // A fault while SIGSEGV is blocked is fatal on a device (the kernel resets
+    // the action and kills the process); that is the case inside a SIGSEGV
+    // handler, unless it was installed with SA_NODEFER. Nested deliveries are
+    // capped: each one is a host frame as well as a guest one.
+    constexpr int kMaxFaultNesting = 8;
     static thread_local int depth = 0;
     // A handler that returns the context unchanged is a handler that only
     // watched (or repaired the page). Retrying is what a device does, but it
@@ -621,7 +680,8 @@ bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
     static thread_local std::uint32_t retry_pc = 0;
     static thread_local int retries = 0;
 
-    if (depth != 0 || !g_ready.load(std::memory_order_acquire) || g_arena == nullptr) {
+    if ((machine.BlockedSignals() & Bit(SIGSEGV)) != 0 || depth >= kMaxFaultNesting ||
+        !g_ready.load(std::memory_order_acquire) || g_arena == nullptr) {
         return false;
     }
     const GuestSigaction action = GetGuestSignalAction(SIGSEGV);
@@ -636,9 +696,9 @@ bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
     detail.trap_no = kTrapDataAbort;
     detail.error_code = write ? kFsrWrite : 0u;
 
-    depth = 1;
+    ++depth;
     const Outcome outcome = RunHandler(machine, SIGSEGV, action, info, detail);
-    depth = 0;
+    --depth;
 
     // One line for the first fault a thread takes: a runtime that converts
     // faults into exceptions does it often, and each one is normal there.

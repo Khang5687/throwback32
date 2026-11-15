@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -359,6 +359,8 @@ struct JniBridge::Impl {
     struct NativeMethod {
         std::uint32_t entry = 0;
         std::string signature;
+        std::string name;     // Java_* symbol, or the RegisterNatives method name
+        bool called = false;  // set once, through atomic_ref, by the first call
     };
 
     struct MethodRef {
@@ -2333,7 +2335,7 @@ struct JniBridge::Impl {
         for (std::uint32_t i = 0; i < count; ++i) {
             std::uint32_t entry[3] = {};
             call.CopyIn(call.Arg(2) + i * 12, entry, sizeof(entry));
-            natives.push_back(NativeMethod{entry[2], signatures[i]});
+            natives.push_back(NativeMethod{entry[2], signatures[i], names[i]});
             const std::uint32_t id = static_cast<std::uint32_t>(natives.size() - 1);
             table.push_back(JNINativeMethod{const_cast<char*>(names[i].c_str()),
                                             const_cast<char*>(signatures[i].c_str()),
@@ -3183,7 +3185,7 @@ struct JniBridge::Impl {
             }
 
             for (const std::string& signature : signatures) {
-                natives.push_back(NativeMethod{address, signature});
+                natives.push_back(NativeMethod{address, signature, symbol});
                 const std::uint32_t id = static_cast<std::uint32_t>(natives.size() - 1);
                 void* trampoline = MakeTrampoline(id);
                 if (trampoline == nullptr) {
@@ -3282,6 +3284,12 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
         return 0;
     }
     NativeMethod& method = natives[id];
+    // Which natives the guest is asked to run, once each: an input or
+    // lifecycle callback that never shows up here never reached the guest.
+    if (!std::atomic_ref<bool>(method.called).exchange(true, std::memory_order_relaxed)) {
+        ARMBAT_LOG_INFO("Armbat", "jni: first call of %s %s on tid %d", method.name.c_str(),
+                        method.signature.c_str(), ::gettid());
+    }
     JNIEnv* env = HostEnv();
     if (env == nullptr) {
         return 0;
