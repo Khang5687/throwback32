@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache.
 package dev.armbat
 
 import android.app.Activity
@@ -715,6 +715,13 @@ class GuestLauncher(private val host: Activity) {
         /** The archive called finish(); the result still has to be handed back. */
         var finished = false
         var destroyed = false
+
+        /**
+         * The result as it stood when the archive called finish(). The platform
+         * takes it at that moment: a setResult in onPause or onDestroy changes
+         * nothing for the caller.
+         */
+        var finishedResult: Pair<Int, Intent?>? = null
     }
 
     /** One request the archive made about its own activities. */
@@ -1384,6 +1391,9 @@ class GuestLauncher(private val host: Activity) {
             throw error
         }
         ArmbatLog.i(TAG, "lifecycle: onCreate returned")
+        // A WebView built in onCreate has its first page requested but not yet
+        // loaded: what is added to it now is there before that page's scripts.
+        GuestWebView.prepare(window.decorView)
         // The window's decor exists only once onCreate has set its content, so
         // it is transplanted into the frame after the callback, not before it.
         frame.addView(
@@ -1402,6 +1412,7 @@ class GuestLauncher(private val host: Activity) {
         lifecycle(hosted.activity, "onResume")
         hosted.resumed = true
         ArmbatLog.i(TAG, "lifecycle: onResume returned")
+        GuestWebView.prepare(hosted.window.decorView)
         // The platform reports the focus of the window to the activity right
         // after the resume, and an archive may drive its whole engine from
         // there: Unity's player only wakes up in onWindowFocusChanged. The
@@ -1504,6 +1515,11 @@ class GuestLauncher(private val host: Activity) {
             return true
         }
         hosted.finished = true
+        // Activity.finish() reads the result under the activity's lock and hands
+        // it to the system there and then; take it at the same point.
+        hosted.finishedResult = synchronized(hosted.activity) {
+            resultCode(hosted.activity) to resultData(hosted.activity)
+        }
         // Activity.isFinishing reads this field, and the platform would have set
         // it: an archive that checks it after finish() has to see the truth.
         optional(hosted.activity, "mFinished", true)
@@ -1578,15 +1594,16 @@ class GuestLauncher(private val host: Activity) {
         if (requestCode < 0) {
             return
         }
-        val code = resultCode(finished.activity)
-        val data = resultData(finished.activity)
+        val current = resultCode(finished.activity)
+        val (code, data) = finished.finishedResult ?: (current to resultData(finished.activity))
         // An archive often ends itself on a result it did not expect (SMU's
         // MainActivity kills its process on anything but RESULT_FIRST_USER from
         // its installer), so the code it was handed is what explains the exit.
         ArmbatLog.i(
             TAG,
             "guest activity result: ${finished.info.name} -> ${caller.info.name} " +
-                "request=$requestCode code=$code data=${data != null}",
+                "request=$requestCode code=$code data=${data != null}" +
+                if (current != code) " (set to $current after finish(), which the platform ignores)" else "",
         )
         runCatching {
             val method = Activity::class.java.getDeclaredMethod(
