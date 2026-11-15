@@ -1,3 +1,4 @@
+// Modified for Throwback32: each process (one guest launch) starts a fresh current.log; the previous run moves to current.1.log.
 #include "armbat/log.h"
 
 #include <android/log.h>
@@ -26,10 +27,11 @@
 namespace armbat {
 namespace {
 
-// One session file, rotated when it grows: eight megabytes is a few minutes of
-// a game loading and enough of a world session to explain a fault. The older
-// files stay next to it so the run that produced a crash is still there after
-// the next one started.
+// One session file per process, rotated again when it grows: eight megabytes
+// is a few minutes of a game loading and enough of a world session to explain a
+// fault. A process hosts one guest world, so a fresh file per process is a
+// fresh file per launch. The older files stay next to it so the run that
+// produced a crash is still there after the next one started.
 constexpr const char* kCurrentName = "current.log";
 constexpr const char* kRotatedPrefix = "current.";
 constexpr std::uint64_t kRotateBytes = 8ull * 1024 * 1024;
@@ -268,6 +270,17 @@ std::string RotatedName(int index) {
     return S().directory + "/" + kRotatedPrefix + std::to_string(index) + ".log";
 }
 
+// Moves current.N.log up by one, dropping the oldest, and current.log to
+// current.1.log. The caller has closed or not yet opened current.log.
+void ShiftFiles() {
+    std::error_code ignored;
+    std::filesystem::remove(RotatedName(kFilesToKeep), ignored);
+    for (int index = kFilesToKeep - 1; index >= 1; --index) {
+        std::filesystem::rename(RotatedName(index), RotatedName(index + 1), ignored);
+    }
+    std::filesystem::rename(S().path, RotatedName(1), ignored);
+}
+
 // Caller owns the writer thread, so nothing else rotates at the same time.
 void Rotate() {
     State& state = S();
@@ -275,12 +288,7 @@ void Rotate() {
     if (old >= 0) {
         ::close(old);
     }
-    std::error_code ignored;
-    std::filesystem::remove(RotatedName(kFilesToKeep), ignored);
-    for (int index = kFilesToKeep - 1; index >= 1; --index) {
-        std::filesystem::rename(RotatedName(index), RotatedName(index + 1), ignored);
-    }
-    std::filesystem::rename(state.path, RotatedName(1), ignored);
+    ShiftFiles();
 
     const int fresh =
         ::open(state.path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -482,18 +490,21 @@ bool LogStart(const std::string& directory) {
     std::error_code error;
     std::filesystem::create_directories(target, error);
     const std::string path = target + "/" + kCurrentName;
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    state.directory = target;
+    state.path = path;
+    // The previous launch keeps its own file: two runs in one file are how a
+    // fault from one gets read as the other's.
+    struct stat previous {};
+    if (::stat(path.c_str(), &previous) == 0 && previous.st_size > 0) {
+        ShiftFiles();
+    }
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         ARMBAT_LOG_ERROR("Armbat", "log: cannot open %s: %s", path.c_str(),
                             std::strerror(errno));
         return false;
     }
-    struct stat status {};
-    if (::fstat(fd, &status) == 0) {
-        state.written.store(static_cast<std::uint64_t>(status.st_size));
-    }
-    state.directory = target;
-    state.path = path;
+    state.written.store(0, std::memory_order_release);
     state.fd.store(fd, std::memory_order_release);
     ApplyProperties();
     WriteHeader(fd);

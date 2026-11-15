@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names.
 """Generates the guest platform shim libraries.
 
 A 32-bit game links against the Android platform libraries (libEGL, libGLESv2,
@@ -60,6 +61,15 @@ DEFAULT_LIBRARIES = [
     "liblog",
     "libOpenSLES",
 ]
+
+# On a device /system/lib/libGLESv2.so is the whole GLES driver entry point and
+# exports the ES 3.x calls as well; the NDK splits those into a libGLESv3 stub
+# so apps cannot link them by accident. A game that loads its GL calls with
+# dlopen("libGLESv2.so") + dlsym (Ogre's gles3w, for one) gets null for every
+# ES 3 name unless the shim carries both lists.
+EXTRA_SYMBOL_SOURCES = {
+    "libGLESv2": ["libGLESv3"],
+}
 
 
 def read_dynsym(path: str) -> list[tuple[str, int]]:
@@ -197,6 +207,16 @@ def build(ndk: str, out_dir: str, api: int, libraries: list[str]) -> int:
             print(f"skip {library}: no API {api} stub", file=sys.stderr)
             continue
         symbols = read_dynsym(stub)
+        names = {name for name, _ in symbols}
+        for extra in EXTRA_SYMBOL_SOURCES.get(library, []):
+            extra_stub = os.path.join(stub_root, extra + ".so")
+            if not os.path.isfile(extra_stub):
+                print(f"{library}: no API {api} {extra} stub to merge", file=sys.stderr)
+                continue
+            for name, kind in read_dynsym(extra_stub):
+                if name not in names:
+                    names.add(name)
+                    symbols.append((name, kind))
         funcs = sum(1 for _, kind in symbols if kind == STT_FUNC)
         source = os.path.join(text_dir, library + ".S")
         with open(source, "w", encoding="ascii", newline="\n") as handle:

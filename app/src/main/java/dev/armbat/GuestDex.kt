@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia.
 package dev.armbat
 
 import android.content.Context
@@ -77,12 +77,13 @@ import java.util.zip.ZipFile
  * shared storage, so an archive builds `Android/obb/...` paths that exist for
  * no package; the guest's tree lives under [GuestStorage]. Both go through
  * helpers in this package ([GuestPendingIntents], [GuestEnvironment]) with the
- * same name and prototype, so the call sites need no other change.
+ * same name and prototype, so the call sites need no other change. A guest's
+ * own `android.resource` video goes through [GuestMedia] the same way.
  */
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 6
+    private const val CACHE_VERSION = 7
 
     private const val CACHE_MARKER = ".ok"
     private const val PATCH_PREFIX = "patch-"
@@ -106,6 +107,12 @@ object GuestDex {
         "getExternalStorageDirectory",
         "getExternalStoragePublicDirectory",
     )
+
+    // A VideoView call is an instance call: the helper takes the view first,
+    // which is the receiver register already, so only the opcode changes.
+    private const val VIDEO_VIEW_CLASS = "Landroid/widget/VideoView;"
+    private const val GUEST_MEDIA = "Ldev/armbat/GuestMedia;"
+    private val VIDEO_VIEW_METHODS = setOf("setVideoPath", "setVideoURI")
 
     /** One lock per archive root, so a launch and import prewarm cannot race. */
     private val locks = ConcurrentHashMap<String, Any>()
@@ -194,7 +201,8 @@ object GuestDex {
         onStage?.invoke(LaunchStage.DEX_READ)
         if (!GuestDexScan.containsAny(
                 file,
-                rules.map { it.first } + listOf(PENDING_INTENT_CLASS, ENVIRONMENT_CLASS, DEX_CLASS_LOADER_CLASS),
+                rules.map { it.first } +
+                    listOf(PENDING_INTENT_CLASS, ENVIRONMENT_CLASS, DEX_CLASS_LOADER_CLASS, VIDEO_VIEW_CLASS),
             )
         ) {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
@@ -557,12 +565,50 @@ object GuestDex {
      *   archive builds from it name no package; [GuestEnvironment] answers
      *   with the guest's tree instead.
      *
-     * The replacement keeps the same name and prototype, so the call site
-     * needs no other change.
+     * VideoView: the platform opens `android.resource://<package>/...`
+     *   through the device's package manager, where a guest is not installed;
+     *   [GuestMedia] plays the archive's own copy.
+     *
+     * The static replacements keep the same name and prototype, so the call
+     * site needs no other change; the VideoView one takes the receiver as its
+     * first argument and becomes a static call on the same registers.
      */
     private fun redirect(instruction: Instruction): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
             as? MethodReference ?: return null
+        if (reference.definingClass == VIDEO_VIEW_CLASS) {
+            if (reference.name !in VIDEO_VIEW_METHODS) {
+                return null
+            }
+            val target = ImmutableMethodReference(
+                GUEST_MEDIA,
+                reference.name,
+                listOf(VIDEO_VIEW_CLASS) + reference.parameterTypes.map { it.toString() },
+                reference.returnType,
+            )
+            return when {
+                instruction is Instruction35c && instruction.opcode == Opcode.INVOKE_VIRTUAL ->
+                    ImmutableInstruction35c(
+                        Opcode.INVOKE_STATIC,
+                        instruction.registerCount,
+                        instruction.registerC,
+                        instruction.registerD,
+                        instruction.registerE,
+                        instruction.registerF,
+                        instruction.registerG,
+                        target,
+                    )
+                instruction is Instruction3rc && instruction.opcode == Opcode.INVOKE_VIRTUAL_RANGE ->
+                    ImmutableInstruction3rc(
+                        Opcode.INVOKE_STATIC_RANGE,
+                        instruction.registerCount,
+                        instruction.startRegister,
+                        target,
+                    )
+                // invoke-super from a VideoView subclass stays a super call.
+                else -> null
+            }
+        }
         val helper = when (reference.definingClass) {
             PENDING_INTENT_CLASS ->
                 GUEST_PENDING_INTENTS.takeIf { reference.name in PENDING_INTENT_FACTORIES }

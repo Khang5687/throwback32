@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -1759,13 +1759,33 @@ struct JniBridge::Impl {
         // Direct buffers are the guest's own memory seen through a Java object,
         // so the address handed to the guest is its arena offset, not the host
         // pointer the JVM stores.
+        // The capacity is a jlong, so it arrives in r2:r3. A native library
+        // that claims more than it mapped (old libgdx FreeType sizes a glyph
+        // bitmap as rows*width*|pitch|) gets a buffer cut at the end of the
+        // mapping: a device would trust the number, and null is an NPE.
         add(JNI_IDX(NewDirectByteBuffer), [this](HleCall& call) {
             JNIEnv* env = HostEnv();
             const std::uint32_t address = call.Arg(1);
-            const std::uint64_t capacity = static_cast<std::uint64_t>(call.Arg(2));
+            std::uint64_t capacity = static_cast<std::uint64_t>(call.Arg(2)) |
+                                     (static_cast<std::uint64_t>(call.Arg(3)) << 32);
             if (capacity != 0 && !arena.IsMapped(address, capacity)) {
-                call.Return(0);
-                return;
+                if (!arena.IsMapped(address)) {
+                    ARMBAT_LOG_WARN("Armbat",
+                                    "jni: NewDirectByteBuffer at unmapped 0x%08x (capacity %llu)",
+                                    address, static_cast<unsigned long long>(capacity));
+                    call.Return(0);
+                    return;
+                }
+                const std::uint64_t mapped = arena.MappedEnd(address) - address;
+                static std::atomic<int> reported{0};
+                if (reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    ARMBAT_LOG_WARN("Armbat",
+                                    "jni: NewDirectByteBuffer 0x%08x capacity %llu runs past "
+                                    "the mapping, cut to %llu",
+                                    address, static_cast<unsigned long long>(capacity),
+                                    static_cast<unsigned long long>(mapped));
+                }
+                capacity = mapped;
             }
             call.Return(Handle(env, env->NewDirectByteBuffer(arena.Ptr(address),
                                                              static_cast<jlong>(capacity))));

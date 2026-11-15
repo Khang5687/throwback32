@@ -1,3 +1,4 @@
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -835,6 +836,155 @@ final class GuestPackageManager extends PackageManager {
     @Override
     public void verifyPendingInstall(int arg0, int arg1) {
         base.verifyPendingInstall(arg0, arg1);
+    }
+
+    // Android 13 added an overload with a Flags object for each query. The base
+    // class answers those with UnsupportedOperationException ("not implemented
+    // in subclass"), and libraries built against API 33 call them first (VLC's
+    // getPackageInfoCompat, in a static initializer). Each one is answered by
+    // the int form above, so the guest's own package keeps the archive's answer.
+    // The int forms carry the low 32 bits; the higher flags concern archived
+    // packages, which a guest does not ask about.
+
+    @Override
+    public PackageInfo getPackageInfo(String packageName, PackageInfoFlags flags)
+            throws NameNotFoundException {
+        return getPackageInfo(packageName, (int) flags.getValue());
+    }
+
+    @Override
+    public PackageInfo getPackageInfo(android.content.pm.VersionedPackage versionedPackage,
+                                      PackageInfoFlags flags) throws NameNotFoundException {
+        return getPackageInfo(versionedPackage, (int) flags.getValue());
+    }
+
+    @Override
+    public ApplicationInfo getApplicationInfo(String packageName, ApplicationInfoFlags flags)
+            throws NameNotFoundException {
+        return getApplicationInfo(packageName, (int) flags.getValue());
+    }
+
+    @Override
+    public android.content.pm.ActivityInfo getActivityInfo(android.content.ComponentName component,
+                                                           ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getActivityInfo(component, (int) flags.getValue());
+    }
+
+    @Override
+    public android.content.pm.ActivityInfo getReceiverInfo(android.content.ComponentName component,
+                                                           ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getReceiverInfo(component, (int) flags.getValue());
+    }
+
+    @Override
+    public android.content.pm.ServiceInfo getServiceInfo(android.content.ComponentName component,
+                                                         ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getServiceInfo(component, (int) flags.getValue());
+    }
+
+    @Override
+    public android.content.pm.ProviderInfo getProviderInfo(android.content.ComponentName component,
+                                                           ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getProviderInfo(component, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<ApplicationInfo> getInstalledApplications(ApplicationInfoFlags flags) {
+        return getInstalledApplications((int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<PackageInfo> getInstalledPackages(PackageInfoFlags flags) {
+        return getInstalledPackages((int) flags.getValue());
+    }
+
+    @Override
+    public PackageInfo getPackageArchiveInfo(String archiveFilePath, PackageInfoFlags flags) {
+        return getPackageArchiveInfo(archiveFilePath, (int) flags.getValue());
+    }
+
+    @Override
+    public int[] getPackageGids(String packageName, PackageInfoFlags flags)
+            throws NameNotFoundException {
+        return getPackageGids(packageName, (int) flags.getValue());
+    }
+
+    @Override
+    public int getPackageUid(String packageName, PackageInfoFlags flags)
+            throws NameNotFoundException {
+        return getPackageUid(packageName, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<PackageInfo> getPackagesHoldingPermissions(String[] permissions,
+                                                                     PackageInfoFlags flags) {
+        return getPackagesHoldingPermissions(permissions, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<android.content.pm.SharedLibraryInfo> getSharedLibraries(
+            PackageInfoFlags flags) {
+        return getSharedLibraries((int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<android.content.pm.ResolveInfo> queryBroadcastReceivers(
+            android.content.Intent intent, ResolveInfoFlags flags) {
+        return queryBroadcastReceivers(intent, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<android.content.pm.ProviderInfo> queryContentProviders(
+            String processName, int uid, ComponentInfoFlags flags) {
+        return queryContentProviders(processName, uid, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<android.content.pm.ResolveInfo> queryIntentActivities(
+            android.content.Intent intent, ResolveInfoFlags flags) {
+        return queryIntentActivities(intent, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<android.content.pm.ResolveInfo> queryIntentActivityOptions(
+            android.content.ComponentName caller, java.util.List<android.content.Intent> specifics,
+            android.content.Intent intent, ResolveInfoFlags flags) {
+        return queryIntentActivityOptions(caller, specifics.toArray(new android.content.Intent[0]),
+                intent, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<android.content.pm.ResolveInfo> queryIntentContentProviders(
+            android.content.Intent intent, ResolveInfoFlags flags) {
+        return queryIntentContentProviders(intent, (int) flags.getValue());
+    }
+
+    @Override
+    public java.util.List<android.content.pm.ResolveInfo> queryIntentServices(
+            android.content.Intent intent, ResolveInfoFlags flags) {
+        return queryIntentServices(intent, (int) flags.getValue());
+    }
+
+    @Override
+    public android.content.pm.ResolveInfo resolveActivity(android.content.Intent intent,
+                                                          ResolveInfoFlags flags) {
+        return resolveActivity(intent, (int) flags.getValue());
+    }
+
+    @Override
+    public android.content.pm.ProviderInfo resolveContentProvider(String authority,
+                                                                  ComponentInfoFlags flags) {
+        return resolveContentProvider(authority, (int) flags.getValue());
+    }
+
+    @Override
+    public android.content.pm.ResolveInfo resolveService(android.content.Intent intent,
+                                                         ResolveInfoFlags flags) {
+        return resolveService(intent, (int) flags.getValue());
     }
 
 }
