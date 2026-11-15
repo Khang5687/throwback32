@@ -1,0 +1,10 @@
+// Throwback32 file, GPL-3; see COPYING.
+package android.content.pm;
+
+/**
+ * Compile-time stand-in for a platform type that android.jar hides. It names a
+ * parameter of a hidden PackageManager method that GuestPackageManager
+ * forwards; it is never packaged, and the runtime uses the platform class.
+ */
+public class KeySet {
+}

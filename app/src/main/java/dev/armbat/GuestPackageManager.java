@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest; the hidden abstract methods are forwarded to the container's manager.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -15,8 +15,9 @@ import android.os.Bundle;
  * first lookup. This wrapper answers those few queries from the archive's
  * manifest and delegates everything else to the platform.
  *
- * The delegating methods (PackageManager has about ninety abstract methods and
- * none of them matter here) are kept in sync with the platform class by hand.
+ * The public delegating methods are kept in sync with the platform class by
+ * hand; the hidden abstract ones, which android.jar does not show, are listed
+ * at the end of the class.
  */
 final class GuestPackageManager extends PackageManager {
     private final PackageManager base;
@@ -1039,6 +1040,427 @@ final class GuestPackageManager extends PackageManager {
     public android.content.pm.ResolveInfo resolveService(android.content.Intent intent,
                                                          ResolveInfoFlags flags) {
         return resolveService(intent, (int) flags.getValue());
+    }
+
+    // Hidden abstract methods. PackageManager declares about eighty more abstract
+    // methods than android.jar shows (the list below is the Android 16 framework's,
+    // read from its dex). A class that leaves one out still loads, and the first
+    // framework call of it -- a text selection menu loading an activity icon --
+    // is an AbstractMethodError that takes the container down. Each one is
+    // forwarded to the container's manager through reflection, since its
+    // declaration is not visible to the compiler; queries for this user are
+    // answered by the public forms above, so the guest's own package keeps the
+    // archive's answer. Hidden types are declared for the compiler in app/stubs.
+
+    /** The user this process runs as (UserHandle.PER_USER_RANGE is 100000). */
+    private static int ownUser() {
+        return android.os.Process.myUid() / 100000;
+    }
+
+    private Object callBase(String name, Class<?>[] types, Object... args) {
+        java.lang.reflect.Method method;
+        try {
+            method = PackageManager.class.getDeclaredMethod(name, types);
+            method.setAccessible(true);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new UnsupportedOperationException(
+                    "PackageManager." + name + " is not open to the container", e);
+        }
+        try {
+            return method.invoke(base, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw GuestPackageManager.<RuntimeException>rethrow(e.getCause());
+        } catch (IllegalAccessException e) {
+            throw new UnsupportedOperationException(
+                    "PackageManager." + name + " is not open to the container", e);
+        }
+    }
+
+    /** Rethrows what the platform threw, checked or not, as it was. */
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T rethrow(Throwable thrown) throws T {
+        throw (T) thrown;
+    }
+
+    public void addCrossProfileIntentFilter(android.content.IntentFilter arg0, int arg1, int arg2, int arg3) {
+        callBase("addCrossProfileIntentFilter", new Class<?>[] {android.content.IntentFilter.class, int.class, int.class, int.class}, arg0, arg1, arg2, arg3);
+    }
+
+    public void addOnPermissionsChangeListener(android.content.pm.PackageManager$OnPermissionsChangedListener arg0) {
+        callBase("addOnPermissionsChangeListener", new Class<?>[] {android.content.pm.PackageManager$OnPermissionsChangedListener.class}, arg0);
+    }
+
+    public boolean arePermissionsIndividuallyControlled() {
+        return (Boolean) callBase("arePermissionsIndividuallyControlled", new Class<?>[] {});
+    }
+
+    public void clearApplicationUserData(java.lang.String arg0, android.content.pm.IPackageDataObserver arg1) {
+        callBase("clearApplicationUserData", new Class<?>[] {java.lang.String.class, android.content.pm.IPackageDataObserver.class}, arg0, arg1);
+    }
+
+    public void clearCrossProfileIntentFilters(int arg0) {
+        callBase("clearCrossProfileIntentFilters", new Class<?>[] {int.class}, arg0);
+    }
+
+    public void deleteApplicationCacheFiles(java.lang.String arg0, android.content.pm.IPackageDataObserver arg1) {
+        callBase("deleteApplicationCacheFiles", new Class<?>[] {java.lang.String.class, android.content.pm.IPackageDataObserver.class}, arg0, arg1);
+    }
+
+    public void deleteApplicationCacheFilesAsUser(java.lang.String arg0, int arg1, android.content.pm.IPackageDataObserver arg2) {
+        callBase("deleteApplicationCacheFilesAsUser", new Class<?>[] {java.lang.String.class, int.class, android.content.pm.IPackageDataObserver.class}, arg0, arg1, arg2);
+    }
+
+    public void deletePackage(java.lang.String arg0, android.content.pm.IPackageDeleteObserver arg1, int arg2) {
+        callBase("deletePackage", new Class<?>[] {java.lang.String.class, android.content.pm.IPackageDeleteObserver.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public void deletePackageAsUser(java.lang.String arg0, android.content.pm.IPackageDeleteObserver arg1, int arg2, int arg3) {
+        callBase("deletePackageAsUser", new Class<?>[] {java.lang.String.class, android.content.pm.IPackageDeleteObserver.class, int.class, int.class}, arg0, arg1, arg2, arg3);
+    }
+
+    public void flushPackageRestrictionsAsUser(int arg0) {
+        callBase("flushPackageRestrictionsAsUser", new Class<?>[] {int.class}, arg0);
+    }
+
+    public void freeStorage(java.lang.String arg0, long arg1, android.content.IntentSender arg2) {
+        callBase("freeStorage", new Class<?>[] {java.lang.String.class, long.class, android.content.IntentSender.class}, arg0, arg1, arg2);
+    }
+
+    public void freeStorageAndNotify(java.lang.String arg0, long arg1, android.content.pm.IPackageDataObserver arg2) {
+        callBase("freeStorageAndNotify", new Class<?>[] {java.lang.String.class, long.class, android.content.pm.IPackageDataObserver.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List getAllIntentFilters(java.lang.String arg0) {
+        return (java.util.List) callBase("getAllIntentFilters", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public boolean getApplicationHiddenSettingAsUser(java.lang.String arg0, android.os.UserHandle arg1) {
+        return (Boolean) callBase("getApplicationHiddenSettingAsUser", new Class<?>[] {java.lang.String.class, android.os.UserHandle.class}, arg0, arg1);
+    }
+
+    public android.content.pm.ApplicationInfo getApplicationInfoAsUser(java.lang.String arg0, int arg1, int arg2) throws NameNotFoundException {
+        if (arg2 == ownUser()) {
+            return getApplicationInfo(arg0, arg1);
+        }
+        return (android.content.pm.ApplicationInfo) callBase("getApplicationInfoAsUser", new Class<?>[] {java.lang.String.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public android.content.Intent getCarLaunchIntentForPackage(java.lang.String arg0) {
+        return (android.content.Intent) callBase("getCarLaunchIntentForPackage", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public java.lang.String getDefaultBrowserPackageNameAsUser(int arg0) {
+        return (java.lang.String) callBase("getDefaultBrowserPackageNameAsUser", new Class<?>[] {int.class}, arg0);
+    }
+
+    public android.content.ComponentName getHomeActivities(java.util.List arg0) {
+        return (android.content.ComponentName) callBase("getHomeActivities", new Class<?>[] {java.util.List.class}, arg0);
+    }
+
+    public int getInstallReason(java.lang.String arg0, android.os.UserHandle arg1) {
+        return (Integer) callBase("getInstallReason", new Class<?>[] {java.lang.String.class, android.os.UserHandle.class}, arg0, arg1);
+    }
+
+    public java.util.List getInstalledApplicationsAsUser(int arg0, int arg1) {
+        if (arg1 == ownUser()) {
+            return getInstalledApplications(arg0);
+        }
+        return (java.util.List) callBase("getInstalledApplicationsAsUser", new Class<?>[] {int.class, int.class}, arg0, arg1);
+    }
+
+    public java.util.List getInstalledPackagesAsUser(int arg0, int arg1) {
+        if (arg1 == ownUser()) {
+            return getInstalledPackages(arg0);
+        }
+        return (java.util.List) callBase("getInstalledPackagesAsUser", new Class<?>[] {int.class, int.class}, arg0, arg1);
+    }
+
+    public java.lang.String getInstantAppAndroidId(java.lang.String arg0, android.os.UserHandle arg1) {
+        return (java.lang.String) callBase("getInstantAppAndroidId", new Class<?>[] {java.lang.String.class, android.os.UserHandle.class}, arg0, arg1);
+    }
+
+    public int getInstantAppCookieMaxSize() {
+        return (Integer) callBase("getInstantAppCookieMaxSize", new Class<?>[] {});
+    }
+
+    public android.graphics.drawable.Drawable getInstantAppIcon(java.lang.String arg0) {
+        return (android.graphics.drawable.Drawable) callBase("getInstantAppIcon", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public android.content.ComponentName getInstantAppInstallerComponent() {
+        return (android.content.ComponentName) callBase("getInstantAppInstallerComponent", new Class<?>[] {});
+    }
+
+    public android.content.ComponentName getInstantAppResolverSettingsComponent() {
+        return (android.content.ComponentName) callBase("getInstantAppResolverSettingsComponent", new Class<?>[] {});
+    }
+
+    public java.util.List getInstantApps() {
+        return (java.util.List) callBase("getInstantApps", new Class<?>[] {});
+    }
+
+    public java.util.List getIntentFilterVerifications(java.lang.String arg0) {
+        return (java.util.List) callBase("getIntentFilterVerifications", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public int getIntentVerificationStatusAsUser(java.lang.String arg0, int arg1) {
+        return (Integer) callBase("getIntentVerificationStatusAsUser", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public android.content.pm.KeySet getKeySetByAlias(java.lang.String arg0, java.lang.String arg1) {
+        return (android.content.pm.KeySet) callBase("getKeySetByAlias", new Class<?>[] {java.lang.String.class, java.lang.String.class}, arg0, arg1);
+    }
+
+    public int getMoveStatus(int arg0) {
+        return (Integer) callBase("getMoveStatus", new Class<?>[] {int.class}, arg0);
+    }
+
+    public java.lang.String[] getNamesForUids(int[] arg0) {
+        return (java.lang.String[]) callBase("getNamesForUids", new Class<?>[] {int[].class}, arg0);
+    }
+
+    public java.util.List getPackageCandidateVolumes(android.content.pm.ApplicationInfo arg0) {
+        return (java.util.List) callBase("getPackageCandidateVolumes", new Class<?>[] {android.content.pm.ApplicationInfo.class}, arg0);
+    }
+
+    public android.os.storage.VolumeInfo getPackageCurrentVolume(android.content.pm.ApplicationInfo arg0) {
+        return (android.os.storage.VolumeInfo) callBase("getPackageCurrentVolume", new Class<?>[] {android.content.pm.ApplicationInfo.class}, arg0);
+    }
+
+    public android.content.pm.PackageInfo getPackageInfoAsUser(java.lang.String arg0, int arg1, int arg2) throws NameNotFoundException {
+        if (arg2 == ownUser()) {
+            return getPackageInfo(arg0, arg1);
+        }
+        return (android.content.pm.PackageInfo) callBase("getPackageInfoAsUser", new Class<?>[] {java.lang.String.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public void getPackageSizeInfoAsUser(java.lang.String arg0, int arg1, android.content.pm.IPackageStatsObserver arg2) {
+        callBase("getPackageSizeInfoAsUser", new Class<?>[] {java.lang.String.class, int.class, android.content.pm.IPackageStatsObserver.class}, arg0, arg1, arg2);
+    }
+
+    public int getPackageUidAsUser(java.lang.String arg0, int arg1) throws NameNotFoundException {
+        if (arg1 == ownUser()) {
+            return getPackageUid(arg0, 0);
+        }
+        return (int) callBase("getPackageUidAsUser", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public int getPackageUidAsUser(java.lang.String arg0, int arg1, int arg2) throws NameNotFoundException {
+        if (arg2 == ownUser()) {
+            return getPackageUid(arg0, arg1);
+        }
+        return (int) callBase("getPackageUidAsUser", new Class<?>[] {java.lang.String.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public int getPermissionFlags(java.lang.String arg0, java.lang.String arg1, android.os.UserHandle arg2) {
+        return (Integer) callBase("getPermissionFlags", new Class<?>[] {java.lang.String.class, java.lang.String.class, android.os.UserHandle.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List getPrimaryStorageCandidateVolumes() {
+        return (java.util.List) callBase("getPrimaryStorageCandidateVolumes", new Class<?>[] {});
+    }
+
+    public android.os.storage.VolumeInfo getPrimaryStorageCurrentVolume() {
+        return (android.os.storage.VolumeInfo) callBase("getPrimaryStorageCurrentVolume", new Class<?>[] {});
+    }
+
+    public android.content.res.Resources getResourcesForApplicationAsUser(java.lang.String arg0, int arg1) throws NameNotFoundException {
+        if (arg1 == ownUser()) {
+            return getResourcesForApplication(arg0);
+        }
+        return (android.content.res.Resources) callBase("getResourcesForApplicationAsUser", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public java.lang.String getServicesSystemSharedLibraryPackageName() {
+        return (java.lang.String) callBase("getServicesSystemSharedLibraryPackageName", new Class<?>[] {});
+    }
+
+    public java.util.List getSharedLibrariesAsUser(int arg0, int arg1) {
+        if (arg1 == ownUser()) {
+            return getSharedLibraries(arg0);
+        }
+        return (java.util.List) callBase("getSharedLibrariesAsUser", new Class<?>[] {int.class, int.class}, arg0, arg1);
+    }
+
+    public java.lang.String getSharedSystemSharedLibraryPackageName() {
+        return (java.lang.String) callBase("getSharedSystemSharedLibraryPackageName", new Class<?>[] {});
+    }
+
+    public android.content.pm.KeySet getSigningKeySet(java.lang.String arg0) {
+        return (android.content.pm.KeySet) callBase("getSigningKeySet", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public int getUidForSharedUser(java.lang.String arg0) {
+        return (Integer) callBase("getUidForSharedUser", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public android.graphics.drawable.Drawable getUserBadgeForDensity(android.os.UserHandle arg0, int arg1) {
+        return (android.graphics.drawable.Drawable) callBase("getUserBadgeForDensity", new Class<?>[] {android.os.UserHandle.class, int.class}, arg0, arg1);
+    }
+
+    public android.graphics.drawable.Drawable getUserBadgeForDensityNoBackground(android.os.UserHandle arg0, int arg1) {
+        return (android.graphics.drawable.Drawable) callBase("getUserBadgeForDensityNoBackground", new Class<?>[] {android.os.UserHandle.class, int.class}, arg0, arg1);
+    }
+
+    public android.content.pm.VerifierDeviceIdentity getVerifierDeviceIdentity() {
+        return (android.content.pm.VerifierDeviceIdentity) callBase("getVerifierDeviceIdentity", new Class<?>[] {});
+    }
+
+    public void grantRuntimePermission(java.lang.String arg0, java.lang.String arg1, android.os.UserHandle arg2) {
+        callBase("grantRuntimePermission", new Class<?>[] {java.lang.String.class, java.lang.String.class, android.os.UserHandle.class}, arg0, arg1, arg2);
+    }
+
+    public int installExistingPackage(java.lang.String arg0) {
+        return (Integer) callBase("installExistingPackage", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public int installExistingPackage(java.lang.String arg0, int arg1) {
+        return (Integer) callBase("installExistingPackage", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public int installExistingPackageAsUser(java.lang.String arg0, int arg1) {
+        return (Integer) callBase("installExistingPackageAsUser", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public boolean isPackageAvailable(java.lang.String arg0) {
+        return (Boolean) callBase("isPackageAvailable", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public boolean isPackageSuspendedForUser(java.lang.String arg0, int arg1) {
+        return (Boolean) callBase("isPackageSuspendedForUser", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public boolean isSignedBy(java.lang.String arg0, android.content.pm.KeySet arg1) {
+        return (Boolean) callBase("isSignedBy", new Class<?>[] {java.lang.String.class, android.content.pm.KeySet.class}, arg0, arg1);
+    }
+
+    public boolean isSignedByExactly(java.lang.String arg0, android.content.pm.KeySet arg1) {
+        return (Boolean) callBase("isSignedByExactly", new Class<?>[] {java.lang.String.class, android.content.pm.KeySet.class}, arg0, arg1);
+    }
+
+    public boolean isUpgrade() {
+        return (Boolean) callBase("isUpgrade", new Class<?>[] {});
+    }
+
+    public boolean isWirelessConsentModeEnabled() {
+        return (Boolean) callBase("isWirelessConsentModeEnabled", new Class<?>[] {});
+    }
+
+    public android.graphics.drawable.Drawable loadItemIcon(android.content.pm.PackageItemInfo arg0, android.content.pm.ApplicationInfo arg1) {
+        return arg0.loadIcon(base);
+    }
+
+    public android.graphics.drawable.Drawable loadUnbadgedItemIcon(android.content.pm.PackageItemInfo arg0, android.content.pm.ApplicationInfo arg1) {
+        return arg0.loadUnbadgedIcon(base);
+    }
+
+    public int movePackage(java.lang.String arg0, android.os.storage.VolumeInfo arg1) {
+        return (Integer) callBase("movePackage", new Class<?>[] {java.lang.String.class, android.os.storage.VolumeInfo.class}, arg0, arg1);
+    }
+
+    public int movePrimaryStorage(android.os.storage.VolumeInfo arg0) {
+        return (Integer) callBase("movePrimaryStorage", new Class<?>[] {android.os.storage.VolumeInfo.class}, arg0);
+    }
+
+    public java.util.List queryBroadcastReceiversAsUser(android.content.Intent arg0, int arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryBroadcastReceivers(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryBroadcastReceiversAsUser", new Class<?>[] {android.content.Intent.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List queryIntentActivitiesAsUser(android.content.Intent arg0, int arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryIntentActivities(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryIntentActivitiesAsUser", new Class<?>[] {android.content.Intent.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List queryIntentContentProvidersAsUser(android.content.Intent arg0, int arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryIntentContentProviders(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryIntentContentProvidersAsUser", new Class<?>[] {android.content.Intent.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List queryIntentServicesAsUser(android.content.Intent arg0, int arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryIntentServices(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryIntentServicesAsUser", new Class<?>[] {android.content.Intent.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public void registerDexModule(java.lang.String arg0, android.content.pm.PackageManager$DexModuleRegisterCallback arg1) {
+        callBase("registerDexModule", new Class<?>[] {java.lang.String.class, android.content.pm.PackageManager$DexModuleRegisterCallback.class}, arg0, arg1);
+    }
+
+    public void registerMoveCallback(android.content.pm.PackageManager$MoveCallback arg0, android.os.Handler arg1) {
+        callBase("registerMoveCallback", new Class<?>[] {android.content.pm.PackageManager$MoveCallback.class, android.os.Handler.class}, arg0, arg1);
+    }
+
+    public void removeOnPermissionsChangeListener(android.content.pm.PackageManager$OnPermissionsChangedListener arg0) {
+        callBase("removeOnPermissionsChangeListener", new Class<?>[] {android.content.pm.PackageManager$OnPermissionsChangedListener.class}, arg0);
+    }
+
+    public void replacePreferredActivity(android.content.IntentFilter arg0, int arg1, android.content.ComponentName[] arg2, android.content.ComponentName arg3) {
+        callBase("replacePreferredActivity", new Class<?>[] {android.content.IntentFilter.class, int.class, android.content.ComponentName[].class, android.content.ComponentName.class}, arg0, arg1, arg2, arg3);
+    }
+
+    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent arg0, int arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return resolveActivity(arg0, arg1);
+        }
+        return (android.content.pm.ResolveInfo) callBase("resolveActivityAsUser", new Class<?>[] {android.content.Intent.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public android.content.pm.ProviderInfo resolveContentProviderAsUser(java.lang.String arg0, int arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return resolveContentProvider(arg0, arg1);
+        }
+        return (android.content.pm.ProviderInfo) callBase("resolveContentProviderAsUser", new Class<?>[] {java.lang.String.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public android.content.pm.ResolveInfo resolveServiceAsUser(android.content.Intent arg0, int arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return resolveService(arg0, arg1);
+        }
+        return (android.content.pm.ResolveInfo) callBase("resolveServiceAsUser", new Class<?>[] {android.content.Intent.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public void revokeRuntimePermission(java.lang.String arg0, java.lang.String arg1, android.os.UserHandle arg2) {
+        callBase("revokeRuntimePermission", new Class<?>[] {java.lang.String.class, java.lang.String.class, android.os.UserHandle.class}, arg0, arg1, arg2);
+    }
+
+    public boolean setApplicationHiddenSettingAsUser(java.lang.String arg0, boolean arg1, android.os.UserHandle arg2) {
+        return (Boolean) callBase("setApplicationHiddenSettingAsUser", new Class<?>[] {java.lang.String.class, boolean.class, android.os.UserHandle.class}, arg0, arg1, arg2);
+    }
+
+    public boolean setDefaultBrowserPackageNameAsUser(java.lang.String arg0, int arg1) {
+        return (Boolean) callBase("setDefaultBrowserPackageNameAsUser", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public boolean setInstantAppCookie(byte[] arg0) {
+        return (Boolean) callBase("setInstantAppCookie", new Class<?>[] {byte[].class}, arg0);
+    }
+
+    public void setUpdateAvailable(java.lang.String arg0, boolean arg1) {
+        callBase("setUpdateAvailable", new Class<?>[] {java.lang.String.class, boolean.class}, arg0, arg1);
+    }
+
+    public void unregisterMoveCallback(android.content.pm.PackageManager$MoveCallback arg0) {
+        callBase("unregisterMoveCallback", new Class<?>[] {android.content.pm.PackageManager$MoveCallback.class}, arg0);
+    }
+
+    public boolean updateIntentVerificationStatusAsUser(java.lang.String arg0, int arg1, int arg2) {
+        return (Boolean) callBase("updateIntentVerificationStatusAsUser", new Class<?>[] {java.lang.String.class, int.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public void updatePermissionFlags(java.lang.String arg0, java.lang.String arg1, int arg2, int arg3, android.os.UserHandle arg4) {
+        callBase("updatePermissionFlags", new Class<?>[] {java.lang.String.class, java.lang.String.class, int.class, int.class, android.os.UserHandle.class}, arg0, arg1, arg2, arg3, arg4);
+    }
+
+    public void verifyIntentFilter(int arg0, int arg1, java.util.List arg2) {
+        callBase("verifyIntentFilter", new Class<?>[] {int.class, int.class, java.util.List.class}, arg0, arg1, arg2);
     }
 
 }
