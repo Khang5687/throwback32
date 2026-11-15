@@ -1,4 +1,4 @@
-// Modified for Throwback32: serves the fast-call shims.
+// Modified for Throwback32: serves the fast-call shims and the AAudio shim.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -18,6 +18,7 @@
 #include "guest_fastmath.h"
 #include "guest_fastmem.h"
 #include "guest_net.h"
+#include "shim_libaaudio.h"
 #include "shim_libandroid.h"
 #include "shim_libegl.h"
 #include "shim_libglesv1.h"
@@ -63,6 +64,7 @@ const Image kImages[] = {
      shims::kJnigraphicsSize},
     {"liblog.so", "/system/lib/liblog.so", shims::kLogImage, shims::kLogSize},
     {"libOpenSLES.so", "/system/lib/libOpenSLES.so", shims::kOpenslesImage, shims::kOpenslesSize},
+    {"libaaudio.so", "/system/lib/libaaudio.so", shims::kAaudioImage, shims::kAaudioSize},
     // Not part of the platform image: the container's answer to a name lookup,
     // mapped before the application so its getaddrinfo() is the one that wins.
     {"libarmbat_net.so", "/system/lib/libarmbat_net.so", guest_net::kNetImage,

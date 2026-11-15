@@ -1,5 +1,5 @@
 // Modified for Throwback32: adds FindExport; THROWBACK32_NEON_GUEST_FPCR and
-// THROWBACK32_FASTCALLS switches.
+// THROWBACK32_FASTCALLS switches; the AAudio callback runner.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1067,12 +1067,19 @@ GuestContainer::GuestContainer() : impl_(std::make_unique<Impl>()) {
         std::uint32_t high = 0;
         return RunOnGuestThread(entry, args, &result, &high);
     });
+    SetGuestCallResultRunner([this](std::uint32_t entry, const std::vector<std::uint32_t>& args,
+                                    std::uint32_t* result) {
+        std::uint32_t high = 0;
+        return RunOnGuestThread(entry, args, result, &high);
+    });
 }
 
 GuestContainer::~GuestContainer() {
     // That thread runs on the arena, so it has to be gone before the arena is.
     StopGuestCallThread();
+    StopAaudioStreams();
     SetGuestCallRunner(nullptr);
+    SetGuestCallResultRunner(nullptr);
 	SetGuestKernel(nullptr);
 }
 

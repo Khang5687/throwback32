@@ -1,3 +1,4 @@
+// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import.
 #include "armbat/hle.h"
 
 #include <algorithm>
@@ -612,9 +613,13 @@ bool HleRegistry::DispatchIndex(std::uint32_t index, A32Machine& machine) {
     }
     Record(index, machine.Reg(14), false);
     machine.SetHleCall(names_[index].c_str());
-    CensusCall(index);
+    const std::uint32_t count = CensusCall(index);
     functions_[index](call);
     machine.SetHleCall(nullptr);
+    if (count != 0 && count <= kGlProbeCalls && gl_probe_ && names_[index][1] == 'l' &&
+        names_[index] != "glGetError") {
+        gl_probe_(names_[index], count);
+    }
     return true;
 }
 
@@ -622,22 +627,23 @@ bool HleRegistry::DispatchIndex(std::uint32_t index, A32Machine& machine) {
 // far rendering got. The first call of every gl*/egl* name is reported, and
 // buffer swaps are counted once per five seconds. The count is a relaxed
 // increment of a per-function atomic: this runs on every draw.
-void HleRegistry::CensusCall(std::uint32_t index) const {
+std::uint32_t HleRegistry::CensusCall(std::uint32_t index) const {
     if (counts_ == nullptr || index >= counts_size_) {
-        return;
+        return 0;
     }
     const std::string& name = names_[index];
     if (name.rfind("gl", 0) != 0 && name.rfind("egl", 0) != 0) {
-        return;
+        return 0;
     }
     const std::uint32_t count = counts_[index].fetch_add(1, std::memory_order_relaxed) + 1;
     if (count == 1) {
         ARMBAT_LOG_INFO("Armbat", "gfx: first %s", name.c_str());
-        return;
+        return count;
     }
     if (name == "eglSwapBuffers" && (count <= 3 || count % 60 == 0)) {
         ARMBAT_LOG_INFO("Armbat", "gfx: eglSwapBuffers %u", count);
     }
+    return count;
 }
 
 std::string HleRegistry::CallSummary() const {

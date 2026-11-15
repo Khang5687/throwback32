@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio.
 #pragma once
 
 #include <cstddef>
@@ -147,11 +147,20 @@ public:
     // here.
     std::string CallSummary() const;
 
+    // Runs after each of the first kGlProbeCalls calls of every gl* import
+    // except glGetError, with the import's name and call number. The GLES layer
+    // uses it to name the first error each function raises.
+    using GlCallProbe = std::function<void(const std::string&, std::uint32_t)>;
+    static constexpr std::uint32_t kGlProbeCalls = 64;
+    void SetGlCallProbe(GlCallProbe probe) { gl_probe_ = std::move(probe); }
+
 private:
     struct RecentCall;
     bool Dispatch(std::uint32_t svc, A32Machine& machine);
     bool DispatchIndex(std::uint32_t index, A32Machine& machine);
-    void CensusCall(std::uint32_t index) const;
+    // The call number of this gl*/egl* import (1 for the first call), or 0 for
+    // any other import.
+    std::uint32_t CensusCall(std::uint32_t index) const;
     void Record(std::uint32_t index, std::uint32_t pc, bool jni) const;
     std::string DescribeRecent(const RecentCall& entry) const;
 
@@ -191,6 +200,7 @@ private:
     // added later simply is not counted.
     mutable std::unique_ptr<std::atomic<std::uint32_t>[]> counts_;
     mutable std::size_t counts_size_ = 0;
+    GlCallProbe gl_probe_;
     // The platform shims dispatch by name, and a trampoline always hands over
     // the address of the same name string. Resolving it through a string hash on
     // every GL call is pure overhead, so the address is the key of a direct
@@ -250,6 +260,19 @@ void SetGuestCallRunner(GuestCallRunner runner);
 // Stops the thread that delivers those callbacks. Called before the container
 // tears down the arena that thread runs on.
 void StopGuestCallThread();
+
+// Throwback32: the same runner, with the guest function's r0. The AAudio pump
+// needs it to honour a data callback that answers STOP.
+using GuestCallResultRunner = std::function<bool(
+    std::uint32_t entry, const std::vector<std::uint32_t>& args, std::uint32_t* result)>;
+void SetGuestCallResultRunner(GuestCallResultRunner runner);
+
+// Throwback32: AAudio, forwarded to the platform's libaaudio (guest_aaudio.cpp).
+void RegisterAaudioFunctions(HleRegistry& registry);
+
+// Stops every AAudio callback pump and closes the host streams. Called before
+// the container tears down the arena the pumps run on.
+void StopAaudioStreams();
 
 // libm, the rest of libc that platform libraries call, and liblog. The bionic
 // path needs this for liblog alone: its shim traps __android_log_print by name,

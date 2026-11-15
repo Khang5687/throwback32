@@ -1,5 +1,5 @@
 # Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests, the
-# fast-call shims and the Throwback32 speed tests.
+# fast-call shims, the Throwback32 speed tests and the AAudio shim.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -15,6 +15,7 @@ add_library(armbat_core STATIC
     src/hle/fast_calls.cpp
     src/hle/guest_android.cpp
     src/hle/guest_opensles.cpp
+    src/hle/guest_aaudio.cpp
     src/hle/guest_input.cpp
     src/hle/guest_gles.cpp
     src/kernel/guest_kernel.cpp
@@ -365,6 +366,22 @@ add_custom_command(
     COMMENT "Building the guest platform shim libraries"
     VERBATIM
 )
+# AAudio arrived in API 26 and gained calls in 28, so its shim is taken from
+# the API-28 stub library; the container forwards it to the platform's
+# libaaudio (src/hle/guest_aaudio.cpp).
+set(_aaudio_shim "${_shim_work}/lib/libaaudio.so")
+file(GLOB _aaudio_stub
+    "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/28/libaaudio.so")
+add_custom_command(
+    OUTPUT "${_aaudio_shim}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            --ndk "${ANDROID_NDK}" --out "${_shim_work}" --api 28 libaaudio
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py" ${_aaudio_stub}
+    COMMENT "Building the guest AAudio shim library"
+    VERBATIM
+)
+list(APPEND _shim_outputs "${_aaudio_shim}")
 add_custom_target(guest_shims DEPENDS ${_shim_outputs})
 
 # One embedded image per shim, so the runtime carries them inside the JNI
@@ -377,6 +394,7 @@ set(_shim_embeds
     "libjnigraphics:libjnigraphics:kJnigraphics"
     "liblog:liblog:kLog"
     "libOpenSLES:libopensles:kOpensles"
+    "libaaudio:libaaudio:kAaudio"
 )
 set(_shim_header_list "")
 foreach(_entry IN LISTS _shim_embeds)

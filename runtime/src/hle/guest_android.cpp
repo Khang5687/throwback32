@@ -1,4 +1,5 @@
-﻿#include <android/log.h>
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings; registers AAudio.
+#include <android/log.h>
 
 #include "armbat/log.h"
 #include <dlfcn.h>
@@ -1132,6 +1133,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // Audio (OpenSL ES) has its own file: its objects need guest-side vtables,
     // which is a different kind of work from the flat calls above.
     RegisterOpenslesFunctions(registry);
+    RegisterAaudioFunctions(registry);
 
     // ---- looper -----------------------------------------------------------
     registry.Add("ALooper_prepare", [](HleCall& call) {
@@ -1759,8 +1761,11 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             first = seen.size() < 200 && seen.insert(name).second;
         }
         if (first) {
-            Log("eglGetProcAddress(" + name + ") -> " +
-                (address != 0 ? std::to_string(address) : std::string("null")));
+            if (address == 0) {
+                ARMBAT_LOG_WARN("Armbat", "egl: eglGetProcAddress(%s) unresolved", name.c_str());
+            } else {
+                Log("eglGetProcAddress(" + name + ") -> " + std::to_string(address));
+            }
         }
         call.Return(address);
     });

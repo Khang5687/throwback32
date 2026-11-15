@@ -1,3 +1,4 @@
+// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest.
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -66,6 +67,39 @@ template <typename Function>
 Function Gl1(const char* name) {
     return reinterpret_cast<Function>(Gl1Symbol(name));
 }
+
+// The client API version of the context current on this thread: 1 for the
+// fixed-function contexts old engines ask for, 2 or 3 otherwise, 0 when no
+// context is current or EGL cannot say.
+int CurrentClientVersion() {
+    using GetCurrent = void* (*)();
+    using QueryContext = unsigned int (*)(void*, void*, int, int*);
+    static void* library = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+    if (library == nullptr) {
+        return 0;
+    }
+    static const auto get_display =
+        reinterpret_cast<GetCurrent>(::dlsym(library, "eglGetCurrentDisplay"));
+    static const auto get_context =
+        reinterpret_cast<GetCurrent>(::dlsym(library, "eglGetCurrentContext"));
+    static const auto query =
+        reinterpret_cast<QueryContext>(::dlsym(library, "eglQueryContext"));
+    if (get_display == nullptr || get_context == nullptr || query == nullptr) {
+        return 0;
+    }
+    void* context = get_context();
+    if (context == nullptr) {
+        return 0;
+    }
+    int version = 0;
+    constexpr int kContextClientVersion = 0x3098;
+    return query(get_display(), context, kContextClientVersion, &version) != 0 ? version : 0;
+}
+
+// A GL error the probe below took from the driver on behalf of the guest. The
+// guest's next glGetError on this thread answers it, so the probe does not hide
+// an error from code that checks for one.
+thread_local unsigned int pending_error = 0;
 
 float FloatArg(HleCall& call, std::size_t index) {
     const std::uint32_t bits = call.Arg(index);
@@ -366,27 +400,46 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         std::string value(reinterpret_cast<const char*>(text));
+        unsigned int key = name;
         // The version string tells loaders what to resolve; the extension list
-		// stays filtered to the subset this container implements, including
+        // stays filtered to the subset this container implements, including
         // the OES framebuffer entry points registered below.
         if (name == 0x1f02) {  // GL_VERSION
-            // Loaders such as glad parse this string to decide which entry
-            // points to fetch. The host driver is ES 3.x even for the ES 2.0
-            // context the guest asks for, and engines built against that
-            // driver call the ES 3.0 surface unconditionally (Minecraft's
-            // screenshot path does exactly that with glReadBuffer). Reporting
-            // 2.0 here left those pointers null and the guest jumped to
-            // address zero. 3.0 rather than the driver's 3.2 keeps the loader
-            // to the core ES 3.0 list this container serves.
-            value = "OpenGL ES 3.0 (Armbat)";
+            if (CurrentClientVersion() == 1) {
+                // A fixed-function context. Engines of that age parse the
+                // version for "1.0"/"1.1"/"2.0": cocos2d-x 1.x
+                // (CCConfiguration::getGlesVersion) found none of them in the
+                // ES 3.0 string below, answered 0, and every CCRenderTexture
+                // then failed to initialise -- Tiny Wings drew a black scene.
+                // The ES-CM 1.1 form is what such a context always reported.
+                value = "OpenGL ES-CM 1.1";
+                key |= 0x10000000u;
+            } else {
+                // Loaders such as glad parse this string to decide which entry
+                // points to fetch. The host driver is ES 3.x even for the ES 2.0
+                // context the guest asks for, and engines built against that
+                // driver call the ES 3.0 surface unconditionally (Minecraft's
+                // screenshot path does exactly that with glReadBuffer). Reporting
+                // 2.0 here left those pointers null and the guest jumped to
+                // address zero. 3.0 rather than the driver's 3.2 keeps the loader
+                // to the core ES 3.0 list this container serves.
+                value = "OpenGL ES 3.0 (Armbat)";
+            }
         } else if (name == 0x8b8c) {  // GL_SHADING_LANGUAGE_VERSION
             value = "OpenGL ES GLSL ES 1.00";
         } else if (name == 0x1f03) {  // GL_EXTENSIONS
             value = FilterExtensions(value);
         }
         const std::lock_guard lock(state->mutex);
-        const std::uint32_t cell = StringCellAddress(registry, state->strings[name], value);
-        if (kTraceGles) {
+        // One cell per answer: a guest keeps the pointer, so an ES 1 and an
+        // ES 2 context in one process must not rewrite each other's string.
+        const std::uint32_t cell = StringCellAddress(registry, state->strings[key], value);
+        if (kTraceGles || name == 0x1f02) {
+            static std::atomic<int> reported{0};
+            if (!kTraceGles && reported.fetch_add(1) >= 4) {
+                call.Return(cell);
+                return;
+            }
             ARMBAT_LOG_INFO("Armbat", "glGetString(0x%x): %s", name,
                                 value.substr(0, 120).c_str());
         }
@@ -415,7 +468,38 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glGetError", [](HleCall& call) {
         static const auto function = Gl<unsigned int (*)(void)>("glGetError");
+        if (pending_error != 0) {
+            call.Return(pending_error);
+            pending_error = 0;
+            return;
+        }
         call.Return(function != nullptr ? function() : 0);
+    });
+    // The first GL error each function raises, named in the log: a call the
+    // driver refuses otherwise only shows as a missing picture. The registry
+    // runs this after the first calls of every gl* import (see
+    // HleRegistry::SetGlCallProbe), so the cost stops once an engine is past
+    // its setup.
+    registry.SetGlCallProbe([](const std::string& function_name, std::uint32_t count) {
+        static const auto get_error = Gl<unsigned int (*)(void)>("glGetError");
+        if (get_error == nullptr || pending_error != 0) {
+            return;
+        }
+        const unsigned int error = get_error();
+        if (error == 0) {
+            return;
+        }
+        pending_error = error;
+        static std::mutex seen_mutex;
+        static std::set<std::string> seen;
+        {
+            const std::lock_guard lock(seen_mutex);
+            if (seen.size() >= 256 || !seen.insert(function_name).second) {
+                return;
+            }
+        }
+        ARMBAT_LOG_WARN("Armbat", "gles: first error 0x%04x after %s (call %u)", error,
+                            function_name.c_str(), count);
     });
     registry.Add("glGetIntegerv", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
