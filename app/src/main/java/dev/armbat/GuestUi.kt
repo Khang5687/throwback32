@@ -15,8 +15,8 @@ import java.util.Collections
  *
  * A thread that called Looper.prepare() but never Looper.loop() has a Looper
  * that never delivers a message, so a window it adds is never laid out or
- * drawn: Gameloft's installer checks its licence on such a thread, and the
- * error dialog it shows from there left the game on its spinner for good.
+ * drawn: Gameloft's installer checks its licence on such a thread and shows
+ * its error dialogs from there.
  *
  * A managed dialog is built by the activity's onCreateDialog, so moving the
  * whole showDialog to the main thread builds it there, with handlers that run:
@@ -35,24 +35,35 @@ object GuestUi {
 
     @JvmStatic
     fun showDialog(activity: Activity, id: Int) {
-        if (!stuck()) {
-            activity.showDialog(id)
-            return
-        }
-        ArmbatLog.i(TAG, "ui: moved showDialog($id) from tid ${Process.myTid()} to main (${activity.javaClass.name})")
-        activity.runOnUiThread { activity.showDialog(id) }
+        showDialog(activity, id, null)
     }
 
     @JvmStatic
     fun showDialog(activity: Activity, id: Int, args: Bundle?): Boolean {
         if (!stuck()) {
-            return activity.showDialog(id, args)
+            return present(activity, id, args)
         }
-        ArmbatLog.i(TAG, "ui: moved showDialog($id, args) from tid ${Process.myTid()} to main (${activity.javaClass.name})")
-        activity.runOnUiThread { activity.showDialog(id, args) }
+        ArmbatLog.i(TAG, "ui: moved showDialog($id) from tid ${Process.myTid()} to main (${activity.javaClass.name})")
+        activity.runOnUiThread { present(activity, id, args) }
         // The answer is whether onCreateDialog made a dialog, which only the
         // main thread learns now; an activity that asks for a dialog has one.
         return true
+    }
+
+    /**
+     * Activity.showDialog shows nothing, with no error, when onCreateDialog
+     * returns null: a modded installer that dropped its onCreateDialog looks
+     * like a dialog that never draws. Say so once per activity and id.
+     */
+    private fun present(activity: Activity, id: Int, args: Bundle?): Boolean {
+        val made = activity.showDialog(id, args)
+        if (!made && reported.add("none:${activity.javaClass.name}:$id")) {
+            ArmbatLog.w(
+                TAG,
+                "ui: showDialog($id) made no dialog: ${activity.javaClass.name}.onCreateDialog returned null",
+            )
+        }
+        return made
     }
 
     @JvmStatic
