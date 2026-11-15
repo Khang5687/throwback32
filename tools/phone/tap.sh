@@ -61,10 +61,13 @@ is_fraction() {
 in_front() {
     local top focus
     top=$(A shell dumpsys activity activities | tr -d '\r' | grep -m1 -E 'topResumedActivity=|mResumedActivity=')
-    focus=$(A shell dumpsys window | tr -d '\r' | grep -m1 'mCurrentFocus=')
+    # Every display's focus line: OnePlus lists more than one, and the first can
+    # read null while our app is the top resumed activity (turn 13). Block only
+    # when a shade, status bar or lock screen holds focus on any display.
+    focus=$(A shell dumpsys window | tr -d '\r' | grep 'mCurrentFocus=' | tr '\n' ' ')
     case "$top" in *"$PKG/"*) ;; *) echo "tap: our app is not in front ($top)" >&2; return 1 ;; esac
     case "$focus" in
-        *NotificationShade*|*StatusBar*|*Keyguard*|*"=null"*)
+        *NotificationShade*|*StatusBar*|*Keyguard*)
             echo "tap: something covers our app ($focus)" >&2; return 1 ;;
     esac
     return 0
