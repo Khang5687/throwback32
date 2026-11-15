@@ -1,23 +1,43 @@
-// Throwback32: memcpy, memmove, memset, memcmp and strlen done by the host.
+// Throwback32: memcpy, memmove, memset, memcmp and strlen, fast under the JIT.
 // GPL-3, see COPYING.
 //
 // The library is marked global (-z global) and opened before the application's
 // libraries, so their imports of these names bind here instead of to bionic.
-// Short calls go straight to bionic's own function (a trap costs more than a
-// short copy); long ones trap to runtime/src/hle/fast_calls.cpp. When the host
-// answers "not handled" (unmapped memory, overlapping memcpy) bionic's function
-// runs, so faults and corner cases are the ones the guest always had.
+// Each call takes one of three paths by length:
+//
+//   - short (below TB32_INLINE_BYTES): done right here with word loads and
+//     stores. Handing it on to bionic would cost a second call through a
+//     pointer, which the phone measured at ~25% of a 16-64 byte call;
+//   - middle: bionic's own function, through the pointer the constructor found;
+//   - long (from the per-function TB32_*_TRAP length): a trap to
+//     runtime/src/hle/fast_calls.cpp, which works on the arena directly. A
+//     trap costs about as much as bionic's translated code moving a few hundred
+//     bytes, so each threshold sits where the phone measured the trap to win.
+//
+// Results are the ones bionic's ARMv7 functions give: memcmp returns the
+// difference of the first differing bytes, as theirs does. Where only bionic's
+// own code knows the answer -- memcpy with overlapping ranges, whose result is
+// its copy order -- or where the host answers "not handled" (unmapped memory),
+// bionic's function runs.
 //
 // Built in ARM state with -fno-builtin: the trap needs a 24-bit SVC immediate,
-// and the fallback loops must not be turned back into calls to these names.
+// and the loops must not be turned back into calls to these names.
 
 #include <dlfcn.h>
 #include <stddef.h>
+#include <stdint.h>
 
-// Calls shorter than this many bytes stay in the guest.
-#define TB32_MIN_BYTES 256u
+// Calls shorter than this many bytes are done here.
+#define TB32_INLINE_BYTES 64u
+// Calls this long or longer go to the host. Below them, bionic.
+#define TB32_MEMCPY_TRAP 1024u
+// bionic's ARMv7 memmove is ~4 ns a byte under the JIT (a byte loop), so this
+// one never hands a call to it below the trap: shorter calls are done here.
+#define TB32_MEMMOVE_TRAP 128u
+#define TB32_MEMSET_TRAP 2048u
+#define TB32_MEMCMP_TRAP 512u
 // strlen looks at this many bytes in the guest before it asks the host.
-#define TB32_STRLEN_PREFIX 64u
+#define TB32_STRLEN_PREFIX 512u
 
 typedef void* (*copy_fn)(void*, const void*, size_t);
 typedef void* (*set_fn)(void*, int, size_t);
@@ -29,6 +49,12 @@ static copy_fn bionic_memmove;
 static set_fn bionic_memset;
 static compare_fn bionic_memcmp;
 static length_fn bionic_strlen;
+
+// A word at any address: ARMv7 user space allows unaligned LDR/STR, and the
+// JIT maps them to plain host loads. may_alias because the bytes are anything.
+typedef unsigned __attribute__((aligned(1), may_alias)) any_word;
+// Aligned words of a string.
+typedef unsigned __attribute__((may_alias)) string_word;
 
 // SVC 0xFFFE: "run the HLE function whose name r12 points at". r0..r3 carry
 // the arguments in and the answer out.
@@ -65,51 +91,168 @@ __attribute__((constructor)) static void tb32_fastmem_init(void) {
     bionic_strlen = (length_fn)dlsym(libc, "strlen");
 }
 
-// Byte loops for the moment before the constructor ran; nothing else uses them.
-static void* plain_copy(void* destination, const void* source, size_t length) {
+static int overlaps(const void* a, const void* b, size_t length) {
+    const uintptr_t left = (uintptr_t)a;
+    const uintptr_t right = (uintptr_t)b;
+    return left - right < length || right - left < length;
+}
+
+// Front to back. Each group is read whole before it is written, so this is
+// also a correct memmove when the destination is below the source.
+static void copy_up(unsigned char* to, const unsigned char* from, size_t length) {
+    while (length >= 16) {
+        const unsigned a = *(const any_word*)from;
+        const unsigned b = *(const any_word*)(from + 4);
+        const unsigned c = *(const any_word*)(from + 8);
+        const unsigned d = *(const any_word*)(from + 12);
+        *(any_word*)to = a;
+        *(any_word*)(to + 4) = b;
+        *(any_word*)(to + 8) = c;
+        *(any_word*)(to + 12) = d;
+        to += 16;
+        from += 16;
+        length -= 16;
+    }
+    while (length >= 4) {
+        *(any_word*)to = *(const any_word*)from;
+        to += 4;
+        from += 4;
+        length -= 4;
+    }
+    while (length != 0) {
+        *to++ = *from++;
+        --length;
+    }
+}
+
+// Back to front: memmove when the destination is above the source.
+static void copy_down(unsigned char* to, const unsigned char* from, size_t length) {
+    to += length;
+    from += length;
+    while (length >= 16) {
+        to -= 16;
+        from -= 16;
+        const unsigned a = *(const any_word*)from;
+        const unsigned b = *(const any_word*)(from + 4);
+        const unsigned c = *(const any_word*)(from + 8);
+        const unsigned d = *(const any_word*)(from + 12);
+        *(any_word*)(to + 12) = d;
+        *(any_word*)(to + 8) = c;
+        *(any_word*)(to + 4) = b;
+        *(any_word*)to = a;
+        length -= 16;
+    }
+    while (length >= 4) {
+        to -= 4;
+        from -= 4;
+        *(any_word*)to = *(const any_word*)from;
+        length -= 4;
+    }
+    while (length != 0) {
+        *--to = *--from;
+        --length;
+    }
+}
+
+static void move_bytes(void* destination, const void* source, size_t length) {
     unsigned char* to = (unsigned char*)destination;
     const unsigned char* from = (const unsigned char*)source;
-    if (to < from) {
-        for (size_t i = 0; i < length; ++i) to[i] = from[i];
+    if ((uintptr_t)to - (uintptr_t)from < length) {
+        copy_down(to, from, length);
     } else {
-        for (size_t i = length; i > 0; --i) to[i - 1] = from[i - 1];
+        copy_up(to, from, length);
     }
-    return destination;
 }
 
 void* memcpy(void* destination, const void* source, size_t length) {
-    if (length >= TB32_MIN_BYTES &&
+    if (length < TB32_INLINE_BYTES && !overlaps(destination, source, length)) {
+        copy_up((unsigned char*)destination, (const unsigned char*)source, length);
+        return destination;
+    }
+    if (length >= TB32_MEMCPY_TRAP &&
         (unsigned)tb32_trap("tb32_memcpy", (unsigned)destination, (unsigned)source, length) != 0) {
         return destination;
     }
-    return bionic_memcpy != NULL ? bionic_memcpy(destination, source, length)
-                                 : plain_copy(destination, source, length);
+    if (bionic_memcpy != NULL) {
+        return bionic_memcpy(destination, source, length);
+    }
+    move_bytes(destination, source, length);
+    return destination;
 }
 
 void* memmove(void* destination, const void* source, size_t length) {
-    if (length >= TB32_MIN_BYTES &&
+    if (length < TB32_MEMMOVE_TRAP) {
+        move_bytes(destination, source, length);
+        return destination;
+    }
+    if (length >= TB32_MEMMOVE_TRAP &&
         (unsigned)tb32_trap("tb32_memmove", (unsigned)destination, (unsigned)source, length) != 0) {
         return destination;
     }
-    return bionic_memmove != NULL ? bionic_memmove(destination, source, length)
-                                  : plain_copy(destination, source, length);
+    if (bionic_memmove != NULL) {
+        return bionic_memmove(destination, source, length);
+    }
+    move_bytes(destination, source, length);
+    return destination;
+}
+
+static void fill(unsigned char* to, unsigned char value, size_t length) {
+    const unsigned word = value * 0x01010101u;
+    while (length >= 16) {
+        *(any_word*)to = word;
+        *(any_word*)(to + 4) = word;
+        *(any_word*)(to + 8) = word;
+        *(any_word*)(to + 12) = word;
+        to += 16;
+        length -= 16;
+    }
+    while (length >= 4) {
+        *(any_word*)to = word;
+        to += 4;
+        length -= 4;
+    }
+    while (length != 0) {
+        *to++ = value;
+        --length;
+    }
 }
 
 void* memset(void* destination, int value, size_t length) {
-    if (length >= TB32_MIN_BYTES &&
+    if (length < TB32_INLINE_BYTES) {
+        fill((unsigned char*)destination, (unsigned char)value, length);
+        return destination;
+    }
+    if (length >= TB32_MEMSET_TRAP &&
         (unsigned)tb32_trap("tb32_memset", (unsigned)destination, (unsigned)value, length) != 0) {
         return destination;
     }
     if (bionic_memset != NULL) {
         return bionic_memset(destination, value, length);
     }
-    unsigned char* to = (unsigned char*)destination;
-    for (size_t i = 0; i < length; ++i) to[i] = (unsigned char)value;
+    fill((unsigned char*)destination, (unsigned char)value, length);
     return destination;
 }
 
+static int compare_bytes(const unsigned char* a, const unsigned char* b, size_t length) {
+    while (length >= 4) {
+        if (*(const any_word*)a != *(const any_word*)b) {
+            break;
+        }
+        a += 4;
+        b += 4;
+        length -= 4;
+    }
+    for (size_t i = 0; i < length; ++i) {
+        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
+    }
+    return 0;
+}
+
 int memcmp(const void* left, const void* right, size_t length) {
-    if (length >= TB32_MIN_BYTES) {
+    if (length < TB32_INLINE_BYTES) {
+        return compare_bytes((const unsigned char*)left, (const unsigned char*)right, length);
+    }
+    if (length >= TB32_MEMCMP_TRAP) {
         const unsigned long long answer =
             tb32_trap("tb32_memcmp", (unsigned)left, (unsigned)right, length);
         if ((unsigned)(answer >> 32) != 0) {
@@ -119,16 +262,8 @@ int memcmp(const void* left, const void* right, size_t length) {
     if (bionic_memcmp != NULL) {
         return bionic_memcmp(left, right, length);
     }
-    const unsigned char* a = (const unsigned char*)left;
-    const unsigned char* b = (const unsigned char*)right;
-    for (size_t i = 0; i < length; ++i) {
-        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
-    }
-    return 0;
+    return compare_bytes((const unsigned char*)left, (const unsigned char*)right, length);
 }
-
-// Aligned words of a string; may_alias because the bytes are chars.
-typedef unsigned __attribute__((may_alias)) string_word;
 
 size_t strlen(const char* text) {
     // Most strings are short: find the terminator here when it is close. Bytes

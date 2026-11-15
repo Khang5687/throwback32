@@ -67,8 +67,9 @@ const Image kImages[] = {
     // mapped before the application so its getaddrinfo() is the one that wins.
     {"libarmbat_net.so", "/system/lib/libarmbat_net.so", guest_net::kNetImage,
      guest_net::kNetSize},
-    // Throwback32 fast calls: memory/string and libm entry points the host
-    // runs, mapped before the application when THROWBACK32_FASTCALLS asks.
+    // Throwback32 fast calls: memory/string entry points the host runs, and
+    // sqrt as one VSQRT; mapped before the application unless
+    // THROWBACK32_FASTCALLS turns them off.
     {"libthrowback32_mem.so", "/system/lib/libthrowback32_mem.so", guest_fastmem::kFastImage,
      guest_fastmem::kFastSize},
     {"libthrowback32_math.so", "/system/lib/libthrowback32_math.so",

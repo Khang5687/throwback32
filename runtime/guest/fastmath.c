@@ -1,14 +1,39 @@
-// Throwback32: sinf, cosf, sqrtf, powf, atan2f and their double versions done
-// by the host. GPL-3, see COPYING.
+// Throwback32: sqrtf, sqrt and sqrtl as one VSQRT instruction. GPL-3, see
+// COPYING.
 //
-// Global library opened before the application's (see fastmem.c). Every call
-// traps to runtime/src/hle/fast_calls.cpp, which runs the host's libm. That is
-// only exact where the host libm returns the same bits as the guest's ARMv7
-// libm; tests/speed/fastcalls.c counts the inputs where it does not, and the
-// container leaves this library out unless THROWBACK32_FASTCALLS asks for it.
+// The guest's libm is the Android 7 emulator image's generic ARMv7 build, whose
+// sqrt and sqrtf are fdlibm's bit-by-bit software loops (no VSQRT): over a
+// hundred guest instructions and a dozen branches per call, which made them
+// 100x (sqrtf) and 246x (sqrt) native on the phone. The JIT turns VSQRT into
+// a single FSQRT, so this global library (opened before the application's, see
+// fastmem.c) answers the same names with it. There is no trap: the work stays
+// guest code.
 //
-// softfp ABI: a float travels in r0, a double in r0:r1 (the second in r2:r3).
-// Built in ARM state with -fno-builtin, like fastmem.c.
+// Exact: both fdlibm and VSQRT return the correctly rounded root in the
+// FPSCR's rounding mode, -0 for -0, a quieted copy of a NaN input, and the
+// default NaN for a negative input or -inf. The one input where they part is a
+// subnormal under FPSCR.FZ=1, which VSQRT flushes to zero and fdlibm's integer
+// loop does not; subnormals therefore still go to libm's own function.
+//
+// softfp ABI: a float travels in r0, a double in r0:r1. Built in ARM state with
+// -fno-builtin, like fastmem.c.
+
+#include <dlfcn.h>
+
+typedef float (*float_fn)(float);
+typedef double (*double_fn)(double);
+
+static float_fn bionic_sqrtf;
+static double_fn bionic_sqrt;
+
+__attribute__((constructor)) static void tb32_fastmath_init(void) {
+    void* libm = dlopen("libm.so", RTLD_NOW);
+    if (libm == NULL) {
+        return;
+    }
+    bionic_sqrtf = (float_fn)dlsym(libm, "sqrtf");
+    bionic_sqrt = (double_fn)dlsym(libm, "sqrt");
+}
 
 typedef union {
     float value;
@@ -20,54 +45,44 @@ typedef union {
     unsigned long long bits;
 } double_bits;
 
-static unsigned long long tb32_trap(const char* name, unsigned a0, unsigned a1, unsigned a2,
-                                    unsigned a3) {
+static float vsqrt_f32(float x) {
 #if defined(__arm__)
-    register unsigned r0 __asm__("r0") = a0;
-    register unsigned r1 __asm__("r1") = a1;
-    register unsigned r2 __asm__("r2") = a2;
-    register unsigned r3 __asm__("r3") = a3;
-    register const char* r12 __asm__("r12") = name;
-    __asm__ volatile("svc #0xfffe"
-                     : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r12)
-                     :
-                     : "memory", "cc");
-    return ((unsigned long long)r1 << 32) | r0;
+    float result;
+    __asm__("vsqrt.f32 %0, %1" : "=t"(result) : "t"(x));
+    return result;
 #else
-    (void)name;
-    (void)a0;
-    (void)a1;
-    (void)a2;
-    (void)a3;
-    return 0;
+    return x;
 #endif
 }
 
-static float float_call(const char* name, float x, float y) {
-    float_bits a = {x};
-    float_bits b = {y};
-    float_bits result;
-    result.bits = (unsigned)tb32_trap(name, a.bits, b.bits, 0, 0);
-    return result.value;
+static double vsqrt_f64(double x) {
+#if defined(__arm__)
+    double result;
+    __asm__("vsqrt.f64 %P0, %P1" : "=w"(result) : "w"(x));
+    return result;
+#else
+    return x;
+#endif
 }
 
-static double double_call(const char* name, double x, double y) {
-    double_bits a = {x};
-    double_bits b = {y};
-    double_bits result;
-    result.bits = tb32_trap(name, (unsigned)a.bits, (unsigned)(a.bits >> 32), (unsigned)b.bits,
-                            (unsigned)(b.bits >> 32));
-    return result.value;
+float sqrtf(float x) {
+    const float_bits in = {x};
+    if ((in.bits & 0x7f800000u) == 0 && (in.bits & 0x007fffffu) != 0 && bionic_sqrtf != NULL) {
+        return bionic_sqrtf(x);
+    }
+    return vsqrt_f32(x);
 }
 
-float sinf(float x) { return float_call("tb32_sinf", x, 0.0f); }
-float cosf(float x) { return float_call("tb32_cosf", x, 0.0f); }
-float sqrtf(float x) { return float_call("tb32_sqrtf", x, 0.0f); }
-float powf(float x, float y) { return float_call("tb32_powf", x, y); }
-float atan2f(float y, float x) { return float_call("tb32_atan2f", y, x); }
+double sqrt(double x) {
+    const double_bits in = {x};
+    if ((in.bits & 0x7ff0000000000000ull) == 0 && (in.bits & 0x000fffffffffffffull) != 0 &&
+        bionic_sqrt != NULL) {
+        return bionic_sqrt(x);
+    }
+    return vsqrt_f64(x);
+}
 
-double sin(double x) { return double_call("tb32_sin", x, 0.0); }
-double cos(double x) { return double_call("tb32_cos", x, 0.0); }
-double sqrt(double x) { return double_call("tb32_sqrt", x, 0.0); }
-double pow(double x, double y) { return double_call("tb32_pow", x, y); }
-double atan2(double y, double x) { return double_call("tb32_atan2", y, x); }
+// long double is double on ARMv7; bionic exports sqrtl as the same function.
+long double sqrtl(long double x) {
+    return sqrt((double)x);
+}

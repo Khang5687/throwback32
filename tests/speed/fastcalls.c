@@ -99,12 +99,18 @@ static void time_memory(void) {
 
         memcpy(target_buffer, source_buffer, size);
         target_buffer[size - 1] ^= 0x5a;
-        unsigned compared = 0;
+        // Only the sign of memcmp is defined: ARMv7 bionic returns the byte
+        // difference, arm64 bionic's __memcmp_aarch64 returns -1/0/1 from its
+        // word path (cset/cneg). The sum of signs is the same on both; the
+        // exact value is checked against the platform's own function by
+        // check_memory.
+        int compared = 0;
         start = now();
         for (unsigned i = 0; i < count; ++i) {
-            compared += (unsigned)f_memcmp(source_buffer, target_buffer, size);
+            const int order = f_memcmp(source_buffer, target_buffer, size);
+            compared += (order > 0) - (order < 0);
         }
-        printf("memcmp %u %.6fs (%u)\n", (unsigned)size, now() - start, compared);
+        printf("memcmp %u %.6fs (%d)\n", (unsigned)size, now() - start, compared);
 
         memset(target_buffer, 'a', size);
         target_buffer[size - 1] = '\0';
@@ -329,6 +335,54 @@ static void run_double(const char* name, void* imported, void* libm, int arity, 
     (void)sink;
 }
 
+// Stores run_sqrt_insn's timed results so the compiler cannot drop the loops.
+static volatile uint64_t insn_sink;
+
+// The VSQRT instruction itself, the way compiled code reaches it: Android
+// builds have no math errno, so a sqrtf() the compiler can see becomes one
+// VSQRT (FSQRT natively) with no libm call. This is the JIT's own speed for
+// it; the math sqrtf/sqrt lines above time the imported functions.
+static void run_sqrt_insn(void* libm) {
+    const float1 platform_f = (float1)dlsym(libm, "sqrtf");
+    const double1 platform_d = (double1)dlsym(libm, "sqrt");
+    if (platform_f == NULL || platform_d == NULL) {
+        printf("math sqrtf_insn 0.000000s (missing)\n");
+        return;
+    }
+    for (unsigned i = 0; i < MATH_INPUTS; ++i) math_x[i] = pick_float(i, 1e6f);
+    uint32_t sink_f = 0;
+    double start = now();
+    for (unsigned i = 0; i < MATH_INPUTS; ++i) sink_f ^= float_bits(__builtin_sqrtf(math_x[i]));
+    double elapsed = now() - start;
+    unsigned diff = 0;
+    unsigned nan_bits = 0;
+    for (unsigned i = 0; i < MATH_INPUTS; ++i) {
+        const float a = __builtin_sqrtf(math_x[i]);
+        const float b = platform_f(math_x[i]);
+        if (float_bits(a) == float_bits(b)) continue;
+        if (a != a && b != b) ++nan_bits; else ++diff;
+    }
+    printf("math sqrtf_insn %.6fs (diff=%u,nanbits=%u)\n", elapsed, diff, nan_bits);
+
+    uint64_t sink_d = 0;
+    start = now();
+    for (unsigned i = 0; i < MATH_INPUTS; ++i) {
+        sink_d ^= double_bits(__builtin_sqrt((double)math_x[i] * 1.0000001));
+    }
+    elapsed = now() - start;
+    diff = 0;
+    nan_bits = 0;
+    for (unsigned i = 0; i < MATH_INPUTS; ++i) {
+        const double x = (double)math_x[i] * 1.0000001;
+        const double a = __builtin_sqrt(x);
+        const double b = platform_d(x);
+        if (double_bits(a) == double_bits(b)) continue;
+        if (a != a && b != b) ++nan_bits; else ++diff;
+    }
+    printf("math sqrt_insn %.6fs (diff=%u,nanbits=%u)\n", elapsed, diff, nan_bits);
+    insn_sink = sink_f ^ sink_d;
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -364,6 +418,7 @@ int main(int argc, char** argv) {
     run_double("sqrt", (void*)sqrt, libm, 1, 1e6, 0.0);
     run_double("pow", (void*)pow, libm, 2, 100.0, 10.0);
     run_double("atan2", (void*)atan2, libm, 2, 100.0, 100.0);
+    run_sqrt_insn(libm);
     fflush(stdout);
     return 0;
 }

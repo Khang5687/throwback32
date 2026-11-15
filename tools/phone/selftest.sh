@@ -10,11 +10,16 @@
 # (default 240).
 #
 # What it changes on the phone (all undone by --undo):
-#   - installs the debug app dev.armbat.debug (no root, no -g: only all-files
-#     access is granted, with `appops`)
-#   - creates /sdcard/armbat (the app's library folder) with a marker file and
-#     the self-test APK in it; refuses to touch a /sdcard/armbat it did not make
-# It never clears logcat, never uses su, never sets a prop.
+#   - installs the debug app dev.armbat.debug (no root, no -g, no appops: this
+#     ROM refuses `appops set` from adb shell)
+#   - creates the debug app's private library folder
+#     /sdcard/Android/data/dev.armbat.debug/files/armbat with the self-test APK
+#     in it. A debug build uses that folder when it exists and all-files access
+#     is not granted (GuestStorage), so no permission is needed. Uninstalling
+#     the app deletes it.
+# --undo also removes /data/local/tmp/open-tango32 (bench.sh's folder).
+# It never touches /sdcard/armbat, never clears logcat, never uses su, never
+# sets a prop.
 #
 # The import is armbat's own "copy an APK into the library folder" path; the
 # launch is the debug app's dev hook `-e launch <package>`, whose other extras
@@ -29,8 +34,7 @@ SERIAL=${SERIAL:-<serial>}
 TIMEOUT=${TIMEOUT:-240}
 PKG=dev.armbat.debug
 GUEST=club.tango32.selftest
-LIB=/sdcard/armbat
-MARK=$LIB/.open-tango32
+LIB=/sdcard/Android/data/$PKG/files/armbat
 CHECKS="abi jni threads gles audio_java audio_opensl audio_aaudio net_caps net_http webview storage input sensors input_tap"
 
 A() { adb -s "$SERIAL" "$@"; }
@@ -39,11 +43,6 @@ die() { echo "selftest: $*" >&2; exit 1; }
 if [ "${1:-}" = "--undo" ]; then
     A shell am force-stop "$PKG"
     A uninstall "$PKG"
-    if [ "$(A shell "[ -e $MARK ] && echo yes" | tr -d '\r')" = yes ]; then
-        A shell rm -rf "$LIB"
-    else
-        echo "selftest: $LIB has no marker, left alone" >&2
-    fi
     A shell rm -rf /data/local/tmp/open-tango32
     echo "undo done"
     exit 0
@@ -57,17 +56,23 @@ OUT=${3:-./selftest-$(date +%Y%m%d-%H%M%S)}
 [ -f "$GUEST_APK" ] || die "no $GUEST_APK"
 mkdir -p "$OUT" || die "cannot create $OUT"
 
-# Refuse a library folder someone else made.
-state=$(A shell "if [ -e $MARK ]; then echo ours; elif [ -e $LIB ]; then echo foreign; else echo none; fi" | tr -d '\r')
-[ "$state" = foreign ] && die "$LIB exists and was not made by this script; stopping"
-
 echo "== install $PKG"
 A install -r -t "$APP_APK" || die "install failed"
-A shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow || die "appops failed"
+# With all-files access the app uses /sdcard/armbat instead (GuestStorage).
+if A shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE | grep -q ': allow'; then
+    die "$PKG has all-files access, so it reads /sdcard/armbat, not $LIB; run --undo first"
+fi
 
-echo "== import $GUEST"
-A shell mkdir -p "$LIB" || die "mkdir $LIB failed"
-A shell touch "$MARK"
+echo "== import $GUEST into $LIB"
+if ! A shell mkdir -p "$LIB"; then
+    # adb shell may not create a missing Android/data/<package>; the app makes
+    # its own files dir on its first start (GuestStorage.init).
+    echo "selftest: mkdir failed; starting $PKG once so it creates its folder" >&2
+    A shell am start -W -n "$PKG/dev.armbat.MainActivity" >/dev/null
+    sleep 3
+    A shell am force-stop "$PKG"
+    A shell mkdir -p "$LIB" || die "mkdir $LIB failed"
+fi
 A push "$GUEST_APK" "$LIB/$GUEST-1.0.apk" || die "push failed"
 
 echo "== launch"

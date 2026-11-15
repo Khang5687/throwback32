@@ -256,8 +256,8 @@ void StopGuestCallThread();
 // and without the registration the guest's own diagnostics go nowhere.
 void RegisterExtraFunctions(HleRegistry& registry);
 
-// Throwback32: the host halves of the fast-call shims (tb32_memcpy, tb32_sinf,
-// ...), see runtime/src/hle/fast_calls.cpp.
+// Throwback32: the host half of the memory fast-call shim (tb32_memcpy, ...),
+// see runtime/src/hle/fast_calls.cpp.
 void RegisterFastCalls(HleRegistry& registry);
 
 // logd drops a process's own lines once it logs faster than its share allows,

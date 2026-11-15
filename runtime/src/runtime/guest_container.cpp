@@ -281,11 +281,15 @@ struct GuestContainer::Impl {
         // understood.
         InstallCrashHandler(nullptr);
         A32Machine::Config machine_config;
-        // THROWBACK32_NEON_GUEST_FPCR=1 turns on A32Machine::Config::neon_guest_fpcr
-        // (off by default; it trades exact NEON float results for speed).
-        if (const char* env = std::getenv("THROWBACK32_NEON_GUEST_FPCR");
-            env != nullptr && std::strcmp(env, "1") == 0) {
-            machine_config.neon_guest_fpcr = true;
+        // THROWBACK32_NEON_GUEST_FPCR=0 turns off A32Machine::Config::neon_guest_fpcr
+        // (on by default; it trades exact ARMv7 NEON denormal and NaN results
+        // for speed), =1 turns it on.
+        if (const char* env = std::getenv("THROWBACK32_NEON_GUEST_FPCR"); env != nullptr) {
+            if (std::strcmp(env, "0") == 0) {
+                machine_config.neon_guest_fpcr = false;
+            } else if (std::strcmp(env, "1") == 0) {
+                machine_config.neon_guest_fpcr = true;
+            }
         }
         machine = std::make_unique<A32Machine>(arena, std::move(machine_config));
         SetCrashMachine(machine.get());
@@ -1510,15 +1514,15 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         ARMBAT_LOG_INFO("Armbat", "network: guest DNS resolver loaded and exported");
     }
 
-    // Throwback32 fast calls: global shims that hand memcpy & co. (and, when
-    // asked, a few libm functions) to the host. THROWBACK32_FASTCALLS is a
-    // comma list of "mem" and "math"; unset means "mem", which is exact by
-    // construction. "math" is exact only where the host libm agrees with the
-    // guest's, see tests/speed/fastcalls.c. Loaded before any application
-    // library so the application's imports bind here.
+    // Throwback32 fast calls: global shims for memcpy & co. ("mem": long calls
+    // done by the host) and sqrt/sqrtf ("math": one VSQRT instead of the
+    // guest libm's software loop). THROWBACK32_FASTCALLS is a comma list of
+    // "mem" and "math", or "none"; unset means both, which are exact (see
+    // tests/speed/fastcalls.c). Loaded before any application library so the
+    // application's imports bind here.
     {
         const char* env = std::getenv("THROWBACK32_FASTCALLS");
-        const std::string wanted = "," + std::string(env != nullptr ? env : "mem") + ",";
+        const std::string wanted = "," + std::string(env != nullptr ? env : "mem,math") + ",";
         for (const char* group : {"mem", "math"}) {
             if (wanted.find("," + std::string(group) + ",") == std::string::npos) {
                 continue;

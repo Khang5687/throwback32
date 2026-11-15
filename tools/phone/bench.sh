@@ -14,13 +14,12 @@
 #   --tango   also exec the ARMv7 executables directly, so the platform's own
 #             32-bit translator (Tango on OnePlus) runs them
 #   --levers  also run Throwback32 with every speed lever off ("base":
-#             THROWBACK32_FASTCALLS=none) and with every lever on ("allon":
-#             THROWBACK32_FASTCALLS=mem,math THROWBACK32_NEON_GUEST_FPCR=1)
+#             THROWBACK32_FASTCALLS=none THROWBACK32_NEON_GUEST_FPCR=0)
 #   -t TESTS  space-separated subset of: bench fpmicro neonf fastcalls
 #
-# Modes: native, translated (Throwback32 defaults: mem fast calls on, libm
-# fast calls off, NEON under the standard FPSCR), then base/allon/tango when
-# asked. Each mode gets "<mode> ms" and "x" (ratio to native). result = "same"
+# Modes: native, translated (Throwback32 defaults: mem and sqrt fast calls on,
+# NEON under the guest's FPSCR), then base/tango when asked. Each mode gets
+# "<mode> ms" and "x" (ratio to native). result = "same"
 # when every mode printed native's checksum, else "DIFF:<modes>".
 
 set -u
@@ -50,9 +49,7 @@ run() {
     case $mode in
         native) "$D/bin/tb32-native-$test" ;;
         translated) "$D/bin/throwback32-run" "$D/apk/tb32-$test.apk" "$D/cache" main ;;
-        base) THROWBACK32_FASTCALLS=none \
-            "$D/bin/throwback32-run" "$D/apk/tb32-$test.apk" "$D/cache" main ;;
-        allon) THROWBACK32_FASTCALLS=mem,math THROWBACK32_NEON_GUEST_FPCR=1 \
+        base) THROWBACK32_FASTCALLS=none THROWBACK32_NEON_GUEST_FPCR=0 \
             "$D/bin/throwback32-run" "$D/apk/tb32-$test.apk" "$D/cache" main ;;
         tango) "$D/bin/tb32-arm32-$test" ;;
     esac >>"$OUT/$mode-$test.out" 2>>"$OUT/$mode-$test.err"
@@ -77,7 +74,7 @@ parse() {
 }
 
 MODES="native translated"
-[ $LEVERS = 1 ] && MODES="$MODES base allon"
+[ $LEVERS = 1 ] && MODES="$MODES base"
 [ $TANGO = 1 ] && MODES="$MODES tango"
 for mode in $MODES; do
     : >"$OUT/$mode.txt"

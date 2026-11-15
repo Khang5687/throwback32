@@ -1,3 +1,4 @@
+# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic.
 cmake_minimum_required(VERSION 3.22)
 project(armbat LANGUAGES C CXX ASM)
 
@@ -31,6 +32,33 @@ set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 set(Boost_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/boost" CACHE PATH "" FORCE)
 set(Boost_NO_SYSTEM_PATHS ON CACHE BOOL "" FORCE)
+
+# Throwback32's own Dynarmic changes are patch files (patches/dynarmic/), applied
+# to the submodule's working tree here, so a clean checkout builds the patched
+# JIT. A patch that applies in reverse is already in; one that applies neither
+# way stops the configure rather than building an unpatched JIT.
+find_package(Git REQUIRED)
+file(GLOB _tb32_dynarmic_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic/*.patch")
+list(SORT _tb32_dynarmic_patches)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_tb32_dynarmic_patches})
+foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
+    get_filename_component(_tb32_patch_name "${_tb32_patch}" NAME)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_tb32_patch}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
+        RESULT_VARIABLE _tb32_applied OUTPUT_QUIET ERROR_QUIET)
+    if(_tb32_applied EQUAL 0)
+        continue()
+    endif()
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" apply "${_tb32_patch}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
+        RESULT_VARIABLE _tb32_result ERROR_VARIABLE _tb32_error)
+    if(NOT _tb32_result EQUAL 0)
+        message(FATAL_ERROR "dynarmic patch ${_tb32_patch_name} does not apply: ${_tb32_error}")
+    endif()
+    message(STATUS "Applied dynarmic patch ${_tb32_patch_name}")
+endforeach()
 add_subdirectory(third_party/dynarmic EXCLUDE_FROM_ALL)
 
 # The selftest binary is cross-compiled for the device, so CTest cannot run it;

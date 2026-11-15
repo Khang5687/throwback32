@@ -1,4 +1,4 @@
-// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option.
+// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on).
 #pragma once
 
 #include <array>
@@ -47,8 +47,10 @@ public:
         // when the two differ. True skips the switch and runs them under the
         // guest's FPSCR: faster, but denormal inputs/outputs, NaN payloads and
         // a non-nearest guest rounding mode can then give other bits than an
-        // ARMv7 core. Off by default.
-        bool neon_guest_fpcr = false;
+        // ARMv7 core. On by default: the switch made NEON float code 69-103x
+        // native on the phone, and the speed tests' normal-range kernels
+        // (tests/speed/neonf.c muladd, clamp) give the same bits either way.
+        bool neon_guest_fpcr = true;
         // Block linking lets a compiled block jump straight to the next one. It
         // is what makes the JIT a JIT: without it every basic block returns to
         // the dispatcher, and a game's inner loops pay that on every iteration.

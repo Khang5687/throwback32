@@ -1,3 +1,4 @@
+// Modified for Throwback32: GuestStorage.init runs first, so the log can use the debug-only tree.
 package dev.armbat
 
 import android.app.Application
@@ -19,6 +20,7 @@ class ArmbatApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        GuestStorage.init(this)
         ArmbatLog.init(this)
 		GuestDexRuntime.initialize(this)
         installCrashHandler()

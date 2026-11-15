@@ -1,3 +1,4 @@
+// Modified for Throwback32: debug builds can keep the tree in the app's own external files dir.
 package dev.armbat
 
 import android.content.Context
@@ -26,17 +27,43 @@ import androidx.core.net.toUri
  * 11 an application cannot read an arbitrary folder on /sdcard without it.
  * While it is missing the tree is unusable, so the launcher asks for it before
  * anything else and the library stays empty until the answer is yes.
+ *
+ * Debug builds have a second home for the tree that needs no permission: an
+ * `armbat` folder inside the container's own external files directory
+ * (/sdcard/Android/data/<container>/files/armbat). adb can write there and
+ * the container reads it as its own, so a test run on a phone where the grant
+ * cannot be scripted still works. The folder's existence is the opt-in, and
+ * the shared tree wins whenever all files access is granted.
  */
 object GuestStorage {
 
     /** The folder under the shared storage root. */
     private const val FOLDER = "armbat"
 
-    /** Shared storage root, e.g. /storage/emulated/0. */
-    @Suppress("DEPRECATION")
-    fun root(): File = File(Environment.getExternalStorageDirectory(), FOLDER)
+    /** The debug-only tree in the container's external files dir, see [init]. */
+    @Volatile
+    private var privateTree: File? = null
 
-    fun isAvailable(): Boolean = Environment.isExternalStorageManager()
+    /**
+     * Records where the debug-only tree would be. Called once at process start,
+     * before anything asks for [root].
+     */
+    fun init(context: Context) {
+        if (!BuildConfig.DEBUG) {
+            return
+        }
+        privateTree = runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let { File(it, FOLDER) }
+    }
+
+    /** The debug-only tree when it is in use: no grant, and the folder exists. */
+    private fun privateRoot(): File? =
+        privateTree?.takeIf { !Environment.isExternalStorageManager() && it.isDirectory }
+
+    /** Shared storage root, e.g. /storage/emulated/0, or the debug-only tree. */
+    @Suppress("DEPRECATION")
+    fun root(): File = privateRoot() ?: File(Environment.getExternalStorageDirectory(), FOLDER)
+
+    fun isAvailable(): Boolean = Environment.isExternalStorageManager() || privateRoot() != null
 
     /** The guest's external tree, the stand-in for Android/data on the shared storage. */
     fun dataDir(packageName: String): File = File(root(), "android/data/$packageName")

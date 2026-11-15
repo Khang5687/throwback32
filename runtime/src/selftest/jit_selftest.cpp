@@ -1,3 +1,4 @@
+// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR.
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -84,7 +85,12 @@ SuiteReport RunJitSelftest() {
         return result;
     }
 
-    A32Machine machine(arena);
+    // The suite checks ARMv7 semantics bit for bit, including Advanced SIMD's
+    // flush to zero (neon.vadd_f32_ftz), so its machine keeps the standard
+    // FPSCR for NEON; the container's default (neon_guest_fpcr) trades that away.
+    A32Machine::Config strict_config;
+    strict_config.neon_guest_fpcr = false;
+    A32Machine machine(arena, strict_config);
     const std::uint32_t sp = kStackAddr + kStackSize - 64;
     machine.SetSp(sp);
 

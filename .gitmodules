@@ -1,6 +1,8 @@
 [submodule "third_party/dynarmic"]
 	path = third_party/dynarmic
 	url = https://github.com/dima-xd/dynarmic.git
+	# Throwback32: the build applies patches/dynarmic/ to this working tree.
+	ignore = dirty
 [submodule "third_party/boost"]
 	path = third_party/boost
 	url = https://github.com/Vita3K/ext-boost

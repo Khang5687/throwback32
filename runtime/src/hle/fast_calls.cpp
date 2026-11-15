@@ -1,10 +1,14 @@
-// Throwback32: host halves of the fast-call shims (runtime/guest/fastmem.c,
-// runtime/guest/fastmath.c). GPL-3, see COPYING.
+// Throwback32: host half of the memory fast-call shim (runtime/guest/fastmem.c).
+// GPL-3, see COPYING.
 //
-// The guest shims sit in the global symbol group, so an application's calls to
-// memcpy, sinf and friends reach them before bionic's own copies. A shim traps
-// here by name (SVC 0xFFFE, name in r12) and the host does the work on the
-// arena's memory directly.
+// The guest shim sits in the global symbol group, so an application's calls to
+// memcpy and friends reach it before bionic's own copies. Long calls trap here
+// by name (SVC 0xFFFE, name in r12) and the host does the work on the arena's
+// memory directly.
+//
+// libm calls were tried here too and dropped: a trap costs more than sinf or
+// powf take in the guest, and the host libm does not return the ARMv7 libm's
+// bits. sqrt and sqrtf need no trap (runtime/guest/fastmath.c).
 //
 // Memory functions answer "not handled" (0 in the flag register) whenever the
 // host cannot reproduce the guest function exactly: a range that is not
@@ -12,8 +16,6 @@
 // whatever its copy order gives. The shim then calls bionic's own function, so
 // faults and odd cases behave as they did before.
 
-#include <bit>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,25 +29,6 @@ bool Overlaps(std::uint32_t a, std::uint32_t b, std::uint32_t length) {
     const std::uint64_t left = a;
     const std::uint64_t right = b;
     return left < right + length && right < left + length;
-}
-
-float FloatArg(HleCall& call, std::size_t index) {
-    return std::bit_cast<float>(call.Arg(index));
-}
-
-double DoubleArg(HleCall& call, std::size_t index) {
-    const std::uint64_t bits =
-        (static_cast<std::uint64_t>(call.Arg(index + 1)) << 32) | call.Arg(index);
-    return std::bit_cast<double>(bits);
-}
-
-void ReturnFloat(HleCall& call, float value) {
-    call.Return(std::bit_cast<std::uint32_t>(value));
-}
-
-void ReturnDouble(HleCall& call, double value) {
-    const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
-    call.ReturnPair(static_cast<std::uint32_t>(bits), static_cast<std::uint32_t>(bits >> 32));
 }
 
 // memcmp as bionic's ARMv7 assembly answers it: the difference of the first
@@ -127,26 +110,6 @@ void RegisterFastCalls(HleRegistry& registry) {
             return;
         }
         call.ReturnPair(static_cast<std::uint32_t>(length), 1);
-    });
-
-    // libm, softfp: a float in r0, a double in r0:r1 (second one in r2:r3).
-    registry.Add("tb32_sinf", [](HleCall& call) { ReturnFloat(call, ::sinf(FloatArg(call, 0))); });
-    registry.Add("tb32_cosf", [](HleCall& call) { ReturnFloat(call, ::cosf(FloatArg(call, 0))); });
-    registry.Add("tb32_sqrtf", [](HleCall& call) { ReturnFloat(call, ::sqrtf(FloatArg(call, 0))); });
-    registry.Add("tb32_powf", [](HleCall& call) {
-        ReturnFloat(call, ::powf(FloatArg(call, 0), FloatArg(call, 1)));
-    });
-    registry.Add("tb32_atan2f", [](HleCall& call) {
-        ReturnFloat(call, ::atan2f(FloatArg(call, 0), FloatArg(call, 1)));
-    });
-    registry.Add("tb32_sin", [](HleCall& call) { ReturnDouble(call, ::sin(DoubleArg(call, 0))); });
-    registry.Add("tb32_cos", [](HleCall& call) { ReturnDouble(call, ::cos(DoubleArg(call, 0))); });
-    registry.Add("tb32_sqrt", [](HleCall& call) { ReturnDouble(call, ::sqrt(DoubleArg(call, 0))); });
-    registry.Add("tb32_pow", [](HleCall& call) {
-        ReturnDouble(call, ::pow(DoubleArg(call, 0), DoubleArg(call, 2)));
-    });
-    registry.Add("tb32_atan2", [](HleCall& call) {
-        ReturnDouble(call, ::atan2(DoubleArg(call, 0), DoubleArg(call, 2)));
     });
 }
 

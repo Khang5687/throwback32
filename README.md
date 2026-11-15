@@ -139,6 +139,11 @@ only has to be copied into `android/obb/<package>/`, a save into `files/` or
 Without "all files access" the folder cannot be read and the library stays empty
 until the grant is given.
 
+Debug builds also accept a folder that needs no grant: if
+`/sdcard/Android/data/dev.armbat.debug/files/armbat` exists and all files access
+is not granted, the whole tree above lives there instead. adb can create and fill
+it, and uninstalling the app removes it. `tools/phone/selftest.sh` uses it.
+
 ## Build requirements
 
 JDK 21, Android SDK with NDK 29.0.13113456 and CMake 3.31.6, Python 3.8+. NDK and
