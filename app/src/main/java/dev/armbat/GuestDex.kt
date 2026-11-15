@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole.
 package dev.armbat
 
 import android.content.Context
@@ -83,7 +83,7 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 7
+    private const val CACHE_VERSION = 8
 
     private const val CACHE_MARKER = ".ok"
     private const val PATCH_PREFIX = "patch-"
@@ -113,6 +113,19 @@ object GuestDex {
     private const val VIDEO_VIEW_CLASS = "Landroid/widget/VideoView;"
     private const val GUEST_MEDIA = "Ldev/armbat/GuestMedia;"
     private val VIDEO_VIEW_METHODS = setOf("setVideoPath", "setVideoURI")
+
+    // How a guest ends its own process. Runtime's are instance calls, so they
+    // take the VideoView route; the rest keep their static prototype.
+    private const val GUEST_PROCESS = "Ldev/armbat/GuestProcess;"
+    private const val PROCESS_CLASS = "Landroid/os/Process;"
+    private val PROCESS_METHODS = setOf("killProcess", "sendSignal")
+    private const val SYSTEM_CLASS = "Ljava/lang/System;"
+    private const val RUNTIME_CLASS = "Ljava/lang/Runtime;"
+    private val RUNTIME_METHODS = setOf("exit", "halt")
+
+    // The page console a WebView client passes to its base class.
+    private const val WEB_CHROME_CLIENT_CLASS = "Landroid/webkit/WebChromeClient;"
+    private const val GUEST_WEB_CONSOLE = "Ldev/armbat/GuestWebConsole;"
 
     /** One lock per archive root, so a launch and import prewarm cannot race. */
     private val locks = ConcurrentHashMap<String, Any>()
@@ -202,7 +215,16 @@ object GuestDex {
         if (!GuestDexScan.containsAny(
                 file,
                 rules.map { it.first } +
-                    listOf(PENDING_INTENT_CLASS, ENVIRONMENT_CLASS, DEX_CLASS_LOADER_CLASS, VIDEO_VIEW_CLASS),
+                    listOf(
+                        PENDING_INTENT_CLASS,
+                        ENVIRONMENT_CLASS,
+                        DEX_CLASS_LOADER_CLASS,
+                        VIDEO_VIEW_CLASS,
+                        PROCESS_CLASS,
+                        SYSTEM_CLASS,
+                        RUNTIME_CLASS,
+                        WEB_CHROME_CLIENT_CLASS,
+                    ),
             )
         ) {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
@@ -569,25 +591,56 @@ object GuestDex {
      *   through the device's package manager, where a guest is not installed;
      *   [GuestMedia] plays the archive's own copy.
      *
+     * Process.killProcess/sendSignal, System.exit, Runtime.exit/halt: an
+     *   archive that ends its own process leaves nothing behind but the
+     *   platform's "signal 9", and the log records still queued die with it;
+     *   [GuestProcess] writes why and from where, flushes, then does the call.
+     *
+     * WebChromeClient.onConsoleMessage, as a super call: the page's console
+     *   reaches logcat only, where a phone's per-process quota drops it during
+     *   a busy start; a client that hands the message on to its base class
+     *   (Cordova's does) gives it to [GuestWebConsole], which writes it into
+     *   the log and then does what the base class does.
+     *
      * The static replacements keep the same name and prototype, so the call
-     * site needs no other change; the VideoView one takes the receiver as its
-     * first argument and becomes a static call on the same registers.
+     * site needs no other change; the instance ones (VideoView, Runtime,
+     * WebChromeClient) take the receiver as their first argument and become a
+     * static call on the same registers.
      */
     private fun redirect(instruction: Instruction): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
             as? MethodReference ?: return null
-        if (reference.definingClass == VIDEO_VIEW_CLASS) {
-            if (reference.name !in VIDEO_VIEW_METHODS) {
-                return null
-            }
+        // Which instance calls move, and through which opcode: a VideoView or
+        // Runtime call from a subclass's invoke-super stays a super call, while
+        // for WebChromeClient the super call is the only one that moves.
+        val (instanceHelper, opcode, rangeOpcode) = when (reference.definingClass) {
+            VIDEO_VIEW_CLASS -> Triple(
+                GUEST_MEDIA.takeIf { reference.name in VIDEO_VIEW_METHODS },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            RUNTIME_CLASS -> Triple(
+                GUEST_PROCESS.takeIf { reference.name in RUNTIME_METHODS },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            WEB_CHROME_CLIENT_CLASS -> Triple(
+                GUEST_WEB_CONSOLE.takeIf { reference.name == "onConsoleMessage" },
+                Opcode.INVOKE_SUPER,
+                Opcode.INVOKE_SUPER_RANGE,
+            )
+            else -> Triple(null, null, null)
+        }
+        if (opcode != null) {
+            instanceHelper ?: return null
             val target = ImmutableMethodReference(
-                GUEST_MEDIA,
+                instanceHelper,
                 reference.name,
-                listOf(VIDEO_VIEW_CLASS) + reference.parameterTypes.map { it.toString() },
+                listOf(reference.definingClass) + reference.parameterTypes.map { it.toString() },
                 reference.returnType,
             )
             return when {
-                instruction is Instruction35c && instruction.opcode == Opcode.INVOKE_VIRTUAL ->
+                instruction is Instruction35c && instruction.opcode == opcode ->
                     ImmutableInstruction35c(
                         Opcode.INVOKE_STATIC,
                         instruction.registerCount,
@@ -598,14 +651,13 @@ object GuestDex {
                         instruction.registerG,
                         target,
                     )
-                instruction is Instruction3rc && instruction.opcode == Opcode.INVOKE_VIRTUAL_RANGE ->
+                instruction is Instruction3rc && instruction.opcode == rangeOpcode ->
                     ImmutableInstruction3rc(
                         Opcode.INVOKE_STATIC_RANGE,
                         instruction.registerCount,
                         instruction.startRegister,
                         target,
                     )
-                // invoke-super from a VideoView subclass stays a super call.
                 else -> null
             }
         }
@@ -614,6 +666,10 @@ object GuestDex {
                 GUEST_PENDING_INTENTS.takeIf { reference.name in PENDING_INTENT_FACTORIES }
             ENVIRONMENT_CLASS ->
                 GUEST_ENVIRONMENT.takeIf { reference.name in ENVIRONMENT_METHODS }
+            PROCESS_CLASS ->
+                GUEST_PROCESS.takeIf { reference.name in PROCESS_METHODS }
+            SYSTEM_CLASS ->
+                GUEST_PROCESS.takeIf { reference.name == "exit" }
             else -> null
         } ?: return null
         val target = ImmutableMethodReference(

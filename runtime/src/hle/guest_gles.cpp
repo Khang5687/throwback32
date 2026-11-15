@@ -1,4 +1,4 @@
-// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest.
+// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO.
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -318,6 +318,11 @@ struct GlesState {
     std::unordered_map<unsigned long long, StringCell> indexed_strings;
     std::uint32_t array_buffer = 0;
     std::uint32_t element_buffer = 0;
+    // GL_ELEMENT_ARRAY_BUFFER is vertex array state: binding a VAO brings back
+    // the element buffer it holds, which decides whether glDrawElements reads
+    // an offset or a guest pointer.
+    std::uint32_t vertex_array = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> vao_element_buffers;
     int unpack_alignment = 4;
     int pack_alignment = 4;
 };
@@ -804,6 +809,89 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         if (function != nullptr) function(target, buffer);
     });
+    // Vertex array objects (ES 3.0 core and GL_OES_vertex_array_object). An
+    // engine that finds ES 3 sets its attributes up once per VAO and later only
+    // binds it; unserved, every VAO aliases the default one and each draw reads
+    // the last attribute setup, so most of the scene draws as nothing.
+    for (const char* name : {"glGenVertexArrays", "glGenVertexArraysOES"}) {
+        registry.Add(name, [name](HleCall& call) {
+            static const auto function = Gl<void (*)(int, unsigned int*)>("glGenVertexArrays");
+            if (function == nullptr) {
+                return;
+            }
+            const int count = static_cast<int>(call.Arg(0));
+            if (count < 0 || count > 65536) {
+                return;
+            }
+            const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
+            const Buffer out = GuestBuffer(call, call.Arg(1), length);
+            if (!RequireArray(name, call.Arg(1), out, length, count)) {
+                return;
+            }
+            function(count, static_cast<unsigned int*>(out.bytes));
+        });
+    }
+    for (const char* name : {"glDeleteVertexArrays", "glDeleteVertexArraysOES"}) {
+        registry.Add(name, [name, state](HleCall& call) {
+            static const auto function =
+                Gl<void (*)(int, const unsigned int*)>("glDeleteVertexArrays");
+            if (function == nullptr) {
+                return;
+            }
+            const int count = static_cast<int>(call.Arg(0));
+            if (count < 0 || count > 65536) {
+                return;
+            }
+            const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
+            const Buffer names = GuestBuffer(call, call.Arg(1), length);
+            if (!RequireArray(name, call.Arg(1), names, length, count)) {
+                return;
+            }
+            if (names.bytes != nullptr) {
+                // Deleting the bound VAO binds the default one again.
+                const auto* values = reinterpret_cast<const unsigned int*>(names.bytes);
+                const std::lock_guard lock(state->mutex);
+                for (int i = 0; i < count; ++i) {
+                    if (values[i] == 0) continue;
+                    if (values[i] == state->vertex_array) {
+                        state->vertex_array = 0;
+                        state->element_buffer = state->vao_element_buffers[0];
+                    }
+                    state->vao_element_buffers.erase(values[i]);
+                }
+            }
+            function(count, static_cast<const unsigned int*>(names.bytes));
+        });
+    }
+    for (const char* name : {"glBindVertexArray", "glBindVertexArrayOES"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const auto function = Gl<void (*)(unsigned int)>("glBindVertexArray");
+            if (function == nullptr) {
+                return;
+            }
+            const unsigned int array = call.Arg(0);
+            function(array);
+            // A name that was never generated fails in the driver and changes
+            // nothing; follow the driver's binding rather than the request.
+            static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+            int bound = static_cast<int>(array);
+            if (get != nullptr) {
+                get(0x85B5, &bound);  // GL_VERTEX_ARRAY_BINDING
+            }
+            const std::lock_guard lock(state->mutex);
+            state->vao_element_buffers[state->vertex_array] = state->element_buffer;
+            state->vertex_array = static_cast<std::uint32_t>(bound);
+            const auto found = state->vao_element_buffers.find(state->vertex_array);
+            state->element_buffer =
+                found != state->vao_element_buffers.end() ? found->second : 0;
+        });
+    }
+    for (const char* name : {"glIsVertexArray", "glIsVertexArrayOES"}) {
+        registry.Add(name, [](HleCall& call) {
+            static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsVertexArray");
+            call.Return(function != nullptr ? function(call.Arg(0)) : 0);
+        });
+    }
     registry.Add("glBufferData", [](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, std::ptrdiff_t, const void*, unsigned int)>("glBufferData");

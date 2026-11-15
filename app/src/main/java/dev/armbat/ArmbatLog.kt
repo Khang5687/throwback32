@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there.
+// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there; each start records how the previous process ended.
 package dev.armbat
 
 import android.content.Context
@@ -74,6 +74,45 @@ object ArmbatLog {
         if (stored in LEVELS) {
             nativeSetLevel(stored)
         }
+        logPreviousExit(context)
+    }
+
+    /**
+     * How the last process of this package ended, as the platform recorded it.
+     *
+     * A guest that ends its own process, or one the system kills, takes its
+     * queued records with it; the platform keeps the reason, so the next start
+     * writes it at the top of its own log. A death [GuestProcess] already
+     * logged shows up here a second time, from the platform's side.
+     */
+    private fun logPreviousExit(context: Context) {
+        val manager = context.getSystemService(android.app.ActivityManager::class.java) ?: return
+        val last = runCatching {
+            manager.getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull()
+        }.getOrNull() ?: return
+        val reason = when (last.reason) {
+            android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "exit-self"
+            android.app.ApplicationExitInfo.REASON_SIGNALED -> "signaled"
+            android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "low-memory"
+            android.app.ApplicationExitInfo.REASON_CRASH -> "crash"
+            android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "crash-native"
+            android.app.ApplicationExitInfo.REASON_ANR -> "anr"
+            android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "init-failure"
+            android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "permission-change"
+            android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "excessive-resource"
+            android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "user-requested"
+            android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "user-stopped"
+            android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "dependency-died"
+            android.app.ApplicationExitInfo.REASON_OTHER -> "other"
+            else -> "unknown(${last.reason})"
+        }
+        val time = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+            .format(java.util.Date(last.timestamp))
+        i(
+            "Armbat",
+            "process: previous pid ${last.pid} ended at $time: $reason status=${last.status} " +
+                "importance=${last.importance} description=${last.description}",
+        )
     }
 
     /** The level in force, for the settings screen and for the summary line. */

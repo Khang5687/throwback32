@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged.
 package dev.armbat
 
 import android.app.Activity
@@ -931,8 +931,25 @@ class GuestLauncher(private val host: Activity) {
         // calls any of them, which starts with onCreate.
         GuestNatives.registerNatives(loader)
         ArmbatLog.i(TAG, "launch: natives registered, loading $name")
-        val type = loader.loadClass(name)
-        if (!Activity::class.java.isAssignableFrom(type)) {
+        // A packed archive (Qihoo Jiagu, Bangcle and the like) ships only a
+        // stub dex: its Application decrypts the real classes from
+        // attachBaseContext, and the platform runs that before it ever loads an
+        // activity. Such an archive gets the same order here; createHosted
+        // loads the activity after the Application exists, and fails there if
+        // the stub never delivered it.
+        val applicationName = activity.applicationInfo?.className
+        val type = runCatching { loader.loadClass(name) }.getOrElse { missing ->
+            if (missing !is ClassNotFoundException || applicationName.isNullOrEmpty()) {
+                throw missing
+            }
+            ArmbatLog.w(
+                TAG,
+                "launch: $name is not in the archive dex; its Application " +
+                    "$applicationName has to provide it (packed archive?)",
+            )
+            null
+        }
+        if (type != null && !Activity::class.java.isAssignableFrom(type)) {
             throw IllegalStateException(host.getString(R.string.error_not_activity, name))
         }
         // The screen the guest is going to draw on is fixed here, before its
@@ -1563,6 +1580,14 @@ class GuestLauncher(private val host: Activity) {
         }
         val code = resultCode(finished.activity)
         val data = resultData(finished.activity)
+        // An archive often ends itself on a result it did not expect (SMU's
+        // MainActivity kills its process on anything but RESULT_FIRST_USER from
+        // its installer), so the code it was handed is what explains the exit.
+        ArmbatLog.i(
+            TAG,
+            "guest activity result: ${finished.info.name} -> ${caller.info.name} " +
+                "request=$requestCode code=$code data=${data != null}",
+        )
         runCatching {
             val method = Activity::class.java.getDeclaredMethod(
                 "onActivityResult",

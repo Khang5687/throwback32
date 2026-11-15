@@ -1,3 +1,4 @@
+// Modified for Throwback32: raise, exit and _exit log who called them (raise also flushes, since it reaches the host process).
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -42,6 +43,7 @@
 #include "armbat/guest_arena.h"
 #include "armbat/guest_cpu.h"
 #include "armbat/hle.h"
+#include "armbat/guest_modules.h"
 
 // The long tail of libc and libm: everything an ARMv7 image imports that the
 // container can serve by simply calling the host. Layouts that differ between
@@ -1077,7 +1079,15 @@ void RegisterExtraFunctions(HleRegistry& registry) {
     });
 
     // ---- signals, assertions, logging -------------------------------------
-    registry.Add("raise", [](HleCall& call) { call.Return(static_cast<std::uint32_t>(::raise(static_cast<int>(call.Arg(0))))); });
+    registry.Add("raise", [](HleCall& call) {
+        // The signal goes to the host process, so a fatal one ends the whole
+        // container; the caller is the only record of why.
+        const int signal = static_cast<int>(call.Arg(0));
+        ARMBAT_LOG_WARN("Armbat", "raise: guest raise(%d) from %s reaches the host process",
+                        signal, armbat::DescribeGuestAddress(call.Machine().Reg(14)).c_str());
+        armbat::LogFlush();
+        call.Return(static_cast<std::uint32_t>(::raise(signal)));
+    });
     registry.Add("bsd_signal", [](HleCall& call) { call.Return(0); });
     registry.Add("sigaction", [](HleCall& call) { call.Return(0); });
     registry.Add("sigprocmask", [](HleCall& call) { call.Return(0); });
@@ -1085,8 +1095,20 @@ void RegisterExtraFunctions(HleRegistry& registry) {
     registry.Add("siglongjmp", [](HleCall& call) { call.Machine().Stop(); });
     registry.Add("__pthread_cleanup_push", [](HleCall&) {});
     registry.Add("__pthread_cleanup_pop", [](HleCall&) {});
-    registry.Add("_exit", [](HleCall& call) { call.Machine().Stop(); });
-    registry.Add("exit", [](HleCall& call) { call.Machine().Stop(); });
+    // A guest's exit() stops the calling thread only; the process belongs to
+    // the container. The line says which code asked to end it.
+    registry.Add("_exit", [](HleCall& call) {
+        ARMBAT_LOG_INFO("Armbat", "exit: guest _exit(%d) from %s stops its thread",
+                        static_cast<int>(call.Arg(0)),
+                        armbat::DescribeGuestAddress(call.Machine().Reg(14)).c_str());
+        call.Machine().Stop();
+    });
+    registry.Add("exit", [](HleCall& call) {
+        ARMBAT_LOG_INFO("Armbat", "exit: guest exit(%d) from %s stops its thread",
+                        static_cast<int>(call.Arg(0)),
+                        armbat::DescribeGuestAddress(call.Machine().Reg(14)).c_str());
+        call.Machine().Stop();
+    });
     registry.Add("__assert2", [](HleCall& call) {
         std::string file, function, message;
         call.ReadCString(call.Arg(0), file, 4096);

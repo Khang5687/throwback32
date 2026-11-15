@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise.
+﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -2203,6 +2203,13 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                                     row * 32, words[0], words[1], words[2], words[3], words[4],
                                     words[5], words[6], words[7]);
             }
+        } else {
+            // SIGKILL, SIGTERM and the rest: a guest that tries to end itself
+            // this way keeps running, and this line is the only sign it tried.
+            ARMBAT_LOG_INFO("Armbat",
+                            "signal: guest sent %d to tid %u (syscall %u), dropped: no guest "
+                            "handler, default action not emulated",
+                            signal, static_cast<unsigned>(target), number);
         }
         return 0;
     }
@@ -2876,6 +2883,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         ARMBAT_LOG_INFO("Armbat", "exit: tid=%u code=%u frames:%s",
                             static_cast<unsigned>(::gettid()), args[0], frames.c_str());
         t_halt_requested = true;
+        if (number == kSysExitGroup) {
+            // exit_group is how a guest ends its process; whatever happens
+            // next, its reason has to be on disk first.
+            armbat::LogFlush();
+        }
         return 0;
     }
 

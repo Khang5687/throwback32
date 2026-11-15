@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` extra; launch steps logged.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras; launch steps logged.
 package dev.armbat
 
 import android.app.Activity
@@ -96,6 +96,14 @@ class MainActivity : ComponentActivity() {
      */
     private var devImport: String? = null
 
+    /**
+     * Debug only: an expansion file to copy into a guest's obb folder before
+     * any launch (`am start -e import-obb <path>`), from a path the container
+     * can read. The file name says which package it belongs to
+     * (`main.<version>.<package>.obb`), as the platform's own naming does.
+     */
+    private var devImportObb: String? = null
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
     }
@@ -131,8 +139,9 @@ class MainActivity : ComponentActivity() {
         library = Library(this)
         if (BuildConfig.DEBUG && savedInstanceState == null) {
             devImport = intent?.getStringExtra("import")
+            devImportObb = intent?.getStringExtra("import-obb")
             // The library has to be a folder this process made; see GuestStorage.
-            if (devImport != null && !GuestStorage.usePrivateTree()) {
+            if ((devImport != null || devImportObb != null) && !GuestStorage.usePrivateTree()) {
                 ArmbatLog.w("Armbat", "dev import: no private library folder")
             }
         }
@@ -167,6 +176,41 @@ class MainActivity : ComponentActivity() {
             return
         }
         pendingImport = viewArchive(intent)
+    }
+
+    /**
+     * Debug only: copies one expansion file into the guest's obb folder under
+     * the container's own tree ([GuestStorage.obbDir]); the phone's real
+     * Android/obb is never written. Returns the line the log gets.
+     */
+    private fun importObb(source: java.io.File): String {
+        val match = OBB_NAME.matchEntire(source.name)
+            ?: return "refused: name is not (main|patch).<version>.<package>.obb"
+        val packageName = match.groupValues[1]
+        if (!source.canRead()) {
+            return "unreadable (exists=${source.exists()})"
+        }
+        val folder = GuestStorage.obbDir(packageName)
+        val real = java.io.File(android.os.Environment.getExternalStorageDirectory(), "Android/obb")
+        if (folder.canonicalPath.startsWith(real.canonicalPath + "/")) {
+            return "refused: ${folder.path} is the phone's own obb folder"
+        }
+        return runCatching {
+            folder.mkdirs()
+            val target = java.io.File(folder, source.name)
+            val partial = java.io.File(folder, source.name + ".part")
+            source.inputStream().use { input ->
+                partial.outputStream().use { output -> input.copyTo(output, 1 shl 20) }
+            }
+            check(partial.length() == source.length()) {
+                "copied ${partial.length()} of ${source.length()} bytes"
+            }
+            check(partial.renameTo(target)) { "rename to ${target.name} failed" }
+            "copied ${target.length()} bytes to ${target.path}"
+        }.getOrElse { error ->
+            ArmbatLog.e("Armbat", "dev import-obb ${source.path} failed", error)
+            "failed: $error"
+        }
     }
 
     /** The URI of an APK handed over by a file manager, or null for a normal start. */
@@ -579,6 +623,14 @@ class MainActivity : ComponentActivity() {
                 }
                 ArmbatLog.i("Armbat", "dev import $path: $outcome (library ${GuestStorage.root()})")
             }
+            devImportObb?.let { paths ->
+                devImportObb = null
+                // Several files (a main and a patch) are one extra, ':'-separated.
+                for (path in paths.split(':').filter { it.isNotEmpty() }) {
+                    val outcome = withContext(Dispatchers.IO) { importObb(java.io.File(path)) }
+                    ArmbatLog.i("Armbat", "dev import-obb $path: $outcome")
+                }
+            }
             refresh()
             // Dev hook: `am start -e launch <package>` starts an application
             // without a tap, which is how the launcher is checked over adb.
@@ -590,7 +642,9 @@ class MainActivity : ComponentActivity() {
                 return@LaunchedEffect
             }
             ArmbatLog.i("Armbat", "dev launch: $target")
-            devLaunchExtras = intent?.extras?.let { Bundle(it).apply { remove("launch"); remove("import") } }
+            devLaunchExtras = intent?.extras?.let {
+                Bundle(it).apply { remove("launch"); remove("import"); remove("import-obb") }
+            }
             run(app, ask = false)
         }
 
@@ -797,5 +851,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** What the notification's close button asks this activity to do. */
         const val ACTION_CLOSE = "dev.armbat.CLOSE"
+
+        /** The platform's expansion file name; group 1 is the package. */
+        private val OBB_NAME = Regex("""(?:main|patch)\.\d+\.([A-Za-z0-9_.]+)\.obb""")
     }
 }
