@@ -1,3 +1,4 @@
+// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option.
 #pragma once
 
 #include <array>
@@ -32,7 +33,22 @@ public:
         // Guest-visible architecture: ARMv7-A covers the armeabi-v7a target.
         bool enable_vfp = true;
         // Cycle counting keeps guest time, but it costs host calls per block.
+        // Release builds leave it off: RunJit resets the budget to one slice on
+        // every pass, so the count only feeds the crash trail of recent blocks
+        // and the sampler, which are debug aids.
+#ifdef NDEBUG
+        bool cycle_counting = false;
+#else
         bool cycle_counting = true;
+#endif
+        // AArch32 Advanced SIMD float ops use the "standard FPSCR" (flush to
+        // zero, default NaN, round to nearest), not the guest's FPSCR, so the
+        // arm64 backend switches the host FPCR before and after every such op
+        // when the two differ. True skips the switch and runs them under the
+        // guest's FPSCR: faster, but denormal inputs/outputs, NaN payloads and
+        // a non-nearest guest rounding mode can then give other bits than an
+        // ARMv7 core. Off by default.
+        bool neon_guest_fpcr = false;
         // Block linking lets a compiled block jump straight to the next one. It
         // is what makes the JIT a JIT: without it every basic block returns to
         // the dispatcher, and a game's inner loops pay that on every iteration.

@@ -1,10 +1,12 @@
-// Modified for Throwback32: adds FindExport.
+// Modified for Throwback32: adds FindExport; THROWBACK32_NEON_GUEST_FPCR and
+// THROWBACK32_FASTCALLS switches.
 #include "armbat/guest_container.h"
 
 #include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -278,7 +280,14 @@ struct GuestContainer::Impl {
         // on a real host crash while a fastmem miss is handled where it is
         // understood.
         InstallCrashHandler(nullptr);
-        machine = std::make_unique<A32Machine>(arena);
+        A32Machine::Config machine_config;
+        // THROWBACK32_NEON_GUEST_FPCR=1 turns on A32Machine::Config::neon_guest_fpcr
+        // (off by default; it trades exact NEON float results for speed).
+        if (const char* env = std::getenv("THROWBACK32_NEON_GUEST_FPCR");
+            env != nullptr && std::strcmp(env, "1") == 0) {
+            machine_config.neon_guest_fpcr = true;
+        }
+        machine = std::make_unique<A32Machine>(arena, std::move(machine_config));
         SetCrashMachine(machine.get());
         machine->SetSp(kMainStackAddr + kMainStackSize - 64);
         machine->SetReturnTrap(kTrapAddr);
@@ -939,6 +948,7 @@ struct GuestContainer::Impl {
         // this table. Register the API implementations before the linker starts
         // resolving the application's imports through them.
         RegisterExtraFunctions(*hle);
+        RegisterFastCalls(*hle);
         stamp("extra");
         SetGuestHeap(heap.get());
         SetGuestMemory(&kernel->Memory());
@@ -1498,6 +1508,29 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         ARMBAT_LOG_WARN("Armbat", "network: resolver loaded but getaddrinfo is not exported");
     } else {
         ARMBAT_LOG_INFO("Armbat", "network: guest DNS resolver loaded and exported");
+    }
+
+    // Throwback32 fast calls: global shims that hand memcpy & co. (and, when
+    // asked, a few libm functions) to the host. THROWBACK32_FASTCALLS is a
+    // comma list of "mem" and "math"; unset means "mem", which is exact by
+    // construction. "math" is exact only where the host libm agrees with the
+    // guest's, see tests/speed/fastcalls.c. Loaded before any application
+    // library so the application's imports bind here.
+    {
+        const char* env = std::getenv("THROWBACK32_FASTCALLS");
+        const std::string wanted = "," + std::string(env != nullptr ? env : "mem") + ",";
+        for (const char* group : {"mem", "math"}) {
+            if (wanted.find("," + std::string(group) + ",") == std::string::npos) {
+                continue;
+            }
+            const std::string path = std::string("/system/lib/libthrowback32_") + group + ".so";
+            if (impl_->bionic->Dlopen(path, 2 /*RTLD_NOW*/) == 0) {
+                ARMBAT_LOG_WARN("Armbat", "fast calls: %s not loaded: %s", group,
+                                impl_->bionic->LastError().c_str());
+            } else {
+                ARMBAT_LOG_INFO("Armbat", "fast calls: %s on", group);
+            }
+        }
     }
 
     std::vector<GuestApk::ExtractedNative> extracted;

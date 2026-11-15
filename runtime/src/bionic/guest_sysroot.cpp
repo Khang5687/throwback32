@@ -1,3 +1,4 @@
+// Modified for Throwback32: serves the fast-call shims.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -14,6 +15,8 @@
 #include "armbat/log.h"
 
 #include "guest_boot.h"
+#include "guest_fastmath.h"
+#include "guest_fastmem.h"
 #include "guest_net.h"
 #include "shim_libandroid.h"
 #include "shim_libegl.h"
@@ -64,6 +67,12 @@ const Image kImages[] = {
     // mapped before the application so its getaddrinfo() is the one that wins.
     {"libarmbat_net.so", "/system/lib/libarmbat_net.so", guest_net::kNetImage,
      guest_net::kNetSize},
+    // Throwback32 fast calls: memory/string and libm entry points the host
+    // runs, mapped before the application when THROWBACK32_FASTCALLS asks.
+    {"libthrowback32_mem.so", "/system/lib/libthrowback32_mem.so", guest_fastmem::kFastImage,
+     guest_fastmem::kFastSize},
+    {"libthrowback32_math.so", "/system/lib/libthrowback32_math.so",
+     guest_fastmath::kFastImage, guest_fastmath::kFastSize},
 };
 
 bool FileSize(const std::string& path, std::uint32_t* size) {

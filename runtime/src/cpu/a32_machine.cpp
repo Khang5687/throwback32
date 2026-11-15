@@ -1,3 +1,4 @@
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -678,6 +679,13 @@ struct A32Machine::Impl {
         }
         if (!config.block_linking) {
             user_config.optimizations &= ~Dynarmic::OptimizationFlag::BlockLinking;
+        }
+        if (config.neon_guest_fpcr) {
+            // See A32Machine::Config::neon_guest_fpcr. An unsafe flag only
+            // counts when unsafe optimizations are on, and this is the only one
+            // set, so turning them on enables nothing else.
+            user_config.unsafe_optimizations = true;
+            user_config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
         }
         // cp15 must be installed before the Jit is built: the coprocessor table is
         // read when blocks are compiled, and `mrc p15` appears in ordinary code.

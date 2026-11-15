@@ -1,3 +1,4 @@
+// Modified for Throwback32: launch() forwards extras to the guest's start intent.
 package dev.armbat
 
 import android.app.Activity
@@ -19,6 +20,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import android.view.Display
@@ -957,7 +959,7 @@ class GuestLauncher(private val host: Activity) {
      * Builds the guest's world and hosts the archive's first activity. Runs on
      * the main thread: everything it creates belongs to the view hierarchy.
      */
-    private fun start(prepared: Prepared) {
+    private fun start(prepared: Prepared, extras: Bundle?) {
         // From here on the process carries an application: it has to keep the
         // importance a running one has, or being covered by another window is
         // enough for the platform to end it.
@@ -1017,7 +1019,8 @@ class GuestLauncher(private val host: Activity) {
                 // The intent names the archive, so an application that reads
                 // the component it was started with sees the package its
                 // PackageManager knows, not the container's.
-                Intent().setClassName(prepared.packageName, prepared.name),
+                Intent().setClassName(prepared.packageName, prepared.name)
+                    .apply { extras?.let { putExtras(it) } },
                 -1,
             ),
         )
@@ -1591,9 +1594,11 @@ class GuestLauncher(private val host: Activity) {
     /**
      * Starts an archive. The native world is built on a worker thread and the
      * guest's window and lifecycle are then created on the main thread; the
-     * callback reports null on success.
+     * callback reports null on success. [extras] go into the intent the
+     * archive's activity sees as getIntent(), the way `am start --ez/--es`
+     * reaches an installed application.
      */
-    fun launch(apkPath: String, onResult: (String?) -> Unit) {
+    fun launch(apkPath: String, extras: Bundle? = null, onResult: (String?) -> Unit) {
         stage(LaunchStage.PREPARE)
         Thread({
             var prepared: Prepared? = null
@@ -1616,7 +1621,7 @@ class GuestLauncher(private val host: Activity) {
                     return@runOnUiThread
                 }
                 onResult(try {
-                    start(ready)
+                    start(ready, extras)
                     null
                 } catch (error: Throwable) {
                     ArmbatLog.e(TAG, "guest launch failed", error)

@@ -19,15 +19,25 @@ add_executable(throwback32-run run_tool.cpp)
 target_link_libraries(throwback32-run PRIVATE armbat_core armbat_warnings)
 target_compile_features(throwback32-run PRIVATE cxx_std_20)
 
-# --- ZettaBridge 38620dc: speed tests (Throwback32) ---------------------------
-# Native arm64 builds of the snapshot's `bench` and `fpmicro`, the baseline for
-# the translated runs built in runtime/CMakeLists.txt. Same -O2 and no
-# auto-vectorization, so the only difference is the ISA.
+# --- Speed tests (Throwback32) -------------------------------------------------
+# Native arm64 builds of the ZettaBridge 38620dc `bench` and `fpmicro` and of
+# tests/speed (`neonf`, `fastcalls`), the baseline for the translated runs built
+# in runtime/CMakeLists.txt. Same -O2, no auto-vectorization and no FP
+# contraction, so the only difference is the ISA.
 set(TB32_ZB_DIR "${PROJECT_SOURCE_DIR}/tests/third_party/zettabridge-38620dc")
-foreach(_tb32_name bench fpmicro)
-    add_executable(tb32-native-${_tb32_name} "${TB32_ZB_DIR}/${_tb32_name}_dynamic.c")
+set(TB32_SPEED_DIR "${PROJECT_SOURCE_DIR}/tests/speed")
+foreach(_tb32_entry
+        "bench=${TB32_ZB_DIR}/bench_dynamic.c"
+        "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
+        "neonf=${TB32_SPEED_DIR}/neonf.c"
+        "fastcalls=${TB32_SPEED_DIR}/fastcalls.c")
+    string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
+    list(GET _tb32_parts 0 _tb32_name)
+    list(GET _tb32_parts 1 _tb32_source)
+    add_executable(tb32-native-${_tb32_name} "${_tb32_source}")
     target_compile_options(tb32-native-${_tb32_name} PRIVATE
-        -O2 -fno-vectorize -fno-slp-vectorize)
+        -O2 -fno-vectorize -fno-slp-vectorize -ffp-contract=off)
+    target_link_libraries(tb32-native-${_tb32_name} PRIVATE ${CMAKE_DL_LIBS})
     set_target_properties(tb32-native-${_tb32_name} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bench")
 endforeach()

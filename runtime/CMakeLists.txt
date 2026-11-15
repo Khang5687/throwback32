@@ -1,4 +1,5 @@
-# Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests.
+# Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests, the
+# fast-call shims and the Throwback32 speed tests.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -11,6 +12,7 @@ add_library(armbat_core STATIC
     src/hle/guest_pthread.cpp
     src/hle/guest_libc.cpp
     src/hle/guest_extra.cpp
+    src/hle/fast_calls.cpp
     src/hle/guest_android.cpp
     src/hle/guest_opensles.cpp
     src/hle/guest_input.cpp
@@ -254,6 +256,25 @@ armbat_embed_binary("${_guest_net_so}" "${_guest_net_header}" guest_net kNet)
 
 add_custom_target(guest_net DEPENDS "${_guest_net_header}")
 add_dependencies(armbat_core guest_net)
+
+# --- Throwback32 fast-call shims -----------------------------------------------
+# Global libraries opened before the application's, like the resolver above:
+# libthrowback32_mem.so takes memcpy/memmove/memset/memcmp/strlen and
+# libthrowback32_math.so a few libm entry points, and both trap to the host
+# (src/hle/fast_calls.cpp). ARM state for the 24-bit SVC immediate; no builtins
+# so the fallback loops stay loops.
+set(_tb32_fast_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-marm" "-fno-builtin" "-Wl,-z,global")
+foreach(_tb32_fast mem math)
+    set(_tb32_fast_so "${_guest_lib_dir}/libthrowback32_${_tb32_fast}.so")
+    set(_tb32_fast_header "${CMAKE_BINARY_DIR}/generated/guest_fast${_tb32_fast}.h")
+    armbat_guest_module("${_tb32_fast_so}" "libthrowback32_${_tb32_fast}.so"
+        "${PROJECT_SOURCE_DIR}/runtime/guest/fast${_tb32_fast}.c"
+        "${CMAKE_C_COMPILER}" "${_tb32_fast_flags}")
+    armbat_embed_binary("${_tb32_fast_so}" "${_tb32_fast_header}"
+        guest_fast${_tb32_fast} kFast)
+    add_custom_target(guest_fast${_tb32_fast} DEPENDS "${_tb32_fast_header}")
+    add_dependencies(armbat_core guest_fast${_tb32_fast})
+endforeach()
 
 # --- Guest bionic sysroot ----------------------------------------------------
 # The guest runs the real Android userland: the linker from the ARMv7 system
@@ -552,21 +573,33 @@ add_custom_target(guest_libs DEPENDS
     "${_guest_test_apk_armeabi_header}")
 add_dependencies(armbat_selftest guest_libs)
 
-# --- ZettaBridge 38620dc: speed tests (Throwback32) ---------------------------
-# The snapshot's `bench` and `fpmicro` programs (tests/third_party/
-# zettabridge-38620dc, GPL-3.0, see PROVENANCE.md there), built three ways from
-# one unmodified source: an ARMv7 library whose `main` throwback32-run calls
+# --- Speed tests (Throwback32) -------------------------------------------------
+# The ZettaBridge 38620dc snapshot's `bench` and `fpmicro` programs (tests/
+# third_party/zettabridge-38620dc, GPL-3.0, see PROVENANCE.md there) and our own
+# tests/speed programs (`neonf`, `fastcalls`), each built three ways from one
+# unmodified source: an ARMv7 library whose `main` throwback32-run calls
 # through the JIT, an ARMv7 executable for the platform's own translator, and a
 # native arm64 executable (tests/CMakeLists.txt). Every build disables
-# auto-vectorization so the ratio measures translation, not the vectorizer.
+# auto-vectorization so the ratio measures translation, not the vectorizer, and
+# floating-point contraction so ARMv7 and arm64 round the same way.
 set(TB32_ZB_DIR "${PROJECT_SOURCE_DIR}/tests/third_party/zettabridge-38620dc")
-set(_tb32_bench_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-fno-vectorize" "-fno-slp-vectorize")
+set(TB32_SPEED_DIR "${PROJECT_SOURCE_DIR}/tests/speed")
+set(_tb32_bench_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-fno-vectorize" "-fno-slp-vectorize"
+    "-ffp-contract=off" "-lm")
 set(_tb32_bench_exe_flags ${ARMBAT_GUEST_ARCH_FLAGS}
-    "-O2" "-fPIE" "-pie" "-fno-vectorize" "-fno-slp-vectorize" "-Wl,--build-id=none")
+    "-O2" "-fPIE" "-pie" "-fno-vectorize" "-fno-slp-vectorize" "-ffp-contract=off"
+    "-Wl,--build-id=none" "-lm")
 set(_tb32_bench_dir "${CMAKE_BINARY_DIR}/bench")
 set(_tb32_bench_outputs)
-foreach(_tb32_name bench fpmicro)
-    set(_tb32_source "${TB32_ZB_DIR}/${_tb32_name}_dynamic.c")
+set(_tb32_bench_list
+    "bench=${TB32_ZB_DIR}/bench_dynamic.c"
+    "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
+    "neonf=${TB32_SPEED_DIR}/neonf.c"
+    "fastcalls=${TB32_SPEED_DIR}/fastcalls.c")
+foreach(_tb32_entry IN LISTS _tb32_bench_list)
+    string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
+    list(GET _tb32_parts 0 _tb32_name)
+    list(GET _tb32_parts 1 _tb32_source)
     set(_tb32_so "${_guest_lib_dir}/libtb32_${_tb32_name}.so")
     set(_tb32_apk "${_tb32_bench_dir}/tb32-${_tb32_name}.apk")
     set(_tb32_exe "${_tb32_bench_dir}/tb32-arm32-${_tb32_name}")

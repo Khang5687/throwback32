@@ -1,3 +1,4 @@
+// Modified for Throwback32: declares RegisterFastCalls.
 #pragma once
 
 #include <cstddef>
@@ -254,6 +255,10 @@ void StopGuestCallThread();
 // path needs this for liblog alone: its shim traps __android_log_print by name,
 // and without the registration the guest's own diagnostics go nowhere.
 void RegisterExtraFunctions(HleRegistry& registry);
+
+// Throwback32: the host halves of the fast-call shims (tb32_memcpy, tb32_sinf,
+// ...), see runtime/src/hle/fast_calls.cpp.
+void RegisterFastCalls(HleRegistry& registry);
 
 // logd drops a process's own lines once it logs faster than its share allows,
 // and the lines it drops are the ones that explain a startup problem. A

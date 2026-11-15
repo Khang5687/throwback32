@@ -1,3 +1,4 @@
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest.
 package dev.armbat
 
 import android.app.Activity
@@ -84,6 +85,9 @@ class MainActivity : ComponentActivity() {
      * again on every resume rather than once at start.
      */
     private var storageReady by mutableStateOf(false)
+
+    /** Extras of a dev-hook start, handed to the guest's own start intent once. */
+    private var devLaunchExtras: Bundle? = null
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
@@ -472,7 +476,9 @@ class MainActivity : ComponentActivity() {
             // The native world is built on a worker thread: booting the guest
             // userland and mapping the archive's libraries takes seconds, and
             // this thread is the one the platform watches.
-            guest.launch(app.path) { error ->
+            val extras = devLaunchExtras
+            devLaunchExtras = null
+            guest.launch(app.path, extras) { error ->
                 running = null
                 launchError = error ?: ""
                 keepScreenOn()
@@ -535,8 +541,11 @@ class MainActivity : ComponentActivity() {
             refresh()
             // Dev hook: `am start -e launch <package>` starts an application
             // without a tap, which is how the launcher is checked over adb.
+            // Every other extra of that intent reaches the archive's activity,
+            // e.g. `--ez autorun_exit true`.
             val target = intent?.getStringExtra("launch") ?: return@LaunchedEffect
             val app = apps.firstOrNull { it.packageName == target } ?: return@LaunchedEffect
+            devLaunchExtras = intent?.extras?.let { Bundle(it).apply { remove("launch") } }
             run(app)
         }
 
