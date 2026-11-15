@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer.
 #include <android/log.h>
 #include <android/sensor.h>
 #include <pthread.h>
@@ -2367,9 +2367,15 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             call.Return(0);
             return;
         }
-        const std::uint32_t address = registry.Resolve(name);
+        std::uint32_t address = registry.Resolve(name);
         // A null here is a function the guest then cannot call, and the only
-        // other trace of it is the silence that follows.
+        // other trace of it is the silence that follows. A gl* name gets the
+        // stub that raises GL_INVALID_OPERATION instead, so an engine that
+        // calls without checking gets an error it can see, not a jump to 0.
+        const bool unresolved = address == 0;
+        if (unresolved && name.compare(0, 2, "gl") == 0) {
+            address = registry.Resolve(kUnresolvedGlName);
+        }
         static std::mutex seen_mutex;
         static std::set<std::string> seen;
         bool first = false;
@@ -2378,8 +2384,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             first = seen.size() < 200 && seen.insert(name).second;
         }
         if (first) {
-            if (address == 0) {
-                ARMBAT_LOG_WARN("Armbat", "egl: eglGetProcAddress(%s) unresolved", name.c_str());
+            if (unresolved) {
+                ARMBAT_LOG_WARN("Armbat", "egl: eglGetProcAddress(%s) unresolved%s", name.c_str(),
+                                address != 0 ? ", handed the GL error stub" : "");
             } else {
                 Log("eglGetProcAddress(" + name + ") -> " + std::to_string(address));
             }

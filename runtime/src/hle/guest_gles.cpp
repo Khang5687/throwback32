@@ -1,4 +1,4 @@
-// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served.
+// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; unresolved GL names get a stub that raises GL_INVALID_OPERATION.
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -549,6 +549,28 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         call.Return(function != nullptr ? function() : 0);
+    });
+    // What eglGetProcAddress hands out for a gl* name this layer does not
+    // serve. A null there is a call through address 0 the moment an engine
+    // skips its own check; this records GL_INVALID_OPERATION, which the guest's
+    // next glGetError reports, and names each calling site once. The name was
+    // logged when eglGetProcAddress resolved it.
+    registry.Add(kUnresolvedGlName, [](HleCall& call) {
+        if (pending_error == 0) {
+            pending_error = 0x0502;  // GL_INVALID_OPERATION
+        }
+        const std::uint32_t caller = call.Machine().Reg(14);
+        static std::mutex seen_mutex;
+        static std::set<std::uint32_t> seen;
+        {
+            const std::lock_guard lock(seen_mutex);
+            if (seen.size() >= 64 || !seen.insert(caller).second) {
+                call.Return(0);
+                return;
+            }
+        }
+        ARMBAT_LOG_WARN("Armbat", "gles: unresolved GL function called from 0x%08x", caller);
+        call.Return(0);
     });
     // The first GL error each function raises, named in the log: a call the
     // driver refuses otherwise only shows as a missing picture. The registry

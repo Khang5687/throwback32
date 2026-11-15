@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -392,6 +392,40 @@ final class GuestPackageManager extends PackageManager {
         }
     }
 
+    /**
+     * The permission controller's package is a system API whose default body
+     * throws "Not implemented. Must override in a subclass". Every runtime
+     * permission request goes through it (Activity and Fragment
+     * requestPermissions build their intent with it), so a guest that asks
+     * for a permission -- Unity's permission fragment does at startup -- died
+     * there. Ask the platform through reflection when the hidden API is
+     * reachable; otherwise name the package that answers the request intent,
+     * or none, which leaves the intent implicit.
+     */
+    public String getPermissionControllerPackageName() {
+        try {
+            java.lang.reflect.Method method =
+                    PackageManager.class.getMethod("getPermissionControllerPackageName");
+            Object answer = method.invoke(base);
+            if (answer instanceof String) {
+                return (String) answer;
+            }
+        } catch (ReflectiveOperationException | RuntimeException unreachable) {
+            // Hidden API blocked: resolve the request intent instead.
+        }
+        try {
+            android.content.pm.ResolveInfo info = base.resolveActivity(
+                    new android.content.Intent("android.content.pm.action.REQUEST_PERMISSIONS"),
+                    PackageManager.MATCH_SYSTEM_ONLY);
+            if (info != null && info.activityInfo != null) {
+                return info.activityInfo.packageName;
+            }
+        } catch (RuntimeException ignored) {
+            // No answer: the intent stays implicit.
+        }
+        return null;
+    }
+
     @Override
     public int checkSignatures(int arg0, int arg1) {
         return base.checkSignatures(arg0, arg1);
@@ -673,7 +707,27 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.FeatureInfo[] getSystemAvailableFeatures() {
-        return base.getSystemAvailableFeatures();
+        android.content.pm.FeatureInfo[] features = base.getSystemAvailableFeatures();
+        if (features == null) {
+            return null;
+        }
+        java.util.List<android.content.pm.FeatureInfo> kept = new java.util.ArrayList<>();
+        for (android.content.pm.FeatureInfo feature : features) {
+            if (feature == null || !isVulkanFeature(feature.name)) {
+                kept.add(feature);
+            }
+        }
+        return kept.toArray(new android.content.pm.FeatureInfo[0]);
+    }
+
+    /**
+     * The device's Vulkan driver is 64-bit and the guest has no 32-bit one (the
+     * container's linker refuses platform libraries it does not carry), so a
+     * guest must not be told Vulkan exists: an engine that picks its renderer
+     * from these features would choose Vulkan and find no loader.
+     */
+    private static boolean isVulkanFeature(String name) {
+        return name != null && name.startsWith("android.hardware.vulkan.");
     }
 
     @Override
@@ -708,12 +762,12 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public boolean hasSystemFeature(java.lang.String arg0) {
-        return base.hasSystemFeature(arg0);
+        return !isVulkanFeature(arg0) && base.hasSystemFeature(arg0);
     }
 
     @Override
     public boolean hasSystemFeature(java.lang.String arg0, int arg1) {
-        return base.hasSystemFeature(arg0, arg1);
+        return !isVulkanFeature(arg0) && base.hasSystemFeature(arg0, arg1);
     }
 
     @Override

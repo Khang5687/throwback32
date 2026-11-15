@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count; guest mmap-window memory for the GLES layer.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names.
 #pragma once
 
 #include <cstddef>
@@ -248,6 +248,10 @@ void RegisterAndroidFunctions(HleRegistry& registry);
 
 // GLES 2.0 entry points, reached through eglGetProcAddress.
 void RegisterGlesFunctions(HleRegistry& registry);
+
+// The HLE function eglGetProcAddress hands out for a gl* name the GLES layer
+// does not serve: it sets GL_INVALID_OPERATION instead of being a null call.
+inline constexpr char kUnresolvedGlName[] = "armbat_gl_unresolved";
 
 // OpenSL ES. Unlike the flat entry points these hand the guest objects with
 // vtables of their own, so they are built here instead of forwarded to a host

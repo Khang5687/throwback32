@@ -1,4 +1,4 @@
-// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import.
+// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub.
 #include "armbat/hle.h"
 
 #include <algorithm>
@@ -576,16 +576,22 @@ bool HleRegistry::Dispatch(std::uint32_t svc, A32Machine& machine) {
         std::uint32_t packed = 0;
         {
             const std::lock_guard lock(name_cache_mutex_);
-            const auto it = by_name_.find(name);
+            auto it = by_name_.find(name);
             if (it == by_name_.end()) {
                 // The library exports the whole Android API, the container
                 // implements a subset. An unimplemented call returns zero instead
                 // of faulting, and names itself once so the gap is visible in the
-                // log.
+                // log. A gl* call also raises GL_INVALID_OPERATION through the
+                // GL error stub, so the guest's glGetError sees it.
                 if (LogAllowed(("hle-missing:" + name).c_str(), 1)) {
                     ARMBAT_LOG_WARN("Armbat", "hle: unimplemented %s",
                                         name.c_str());
                 }
+                if (name.compare(0, 2, "gl") == 0) {
+                    it = by_name_.find(kUnresolvedGlName);
+                }
+            }
+            if (it == by_name_.end()) {
                 packed = (static_cast<std::uint64_t>(name_address) << 32) | 0xFFFFFFFFu;
                 name_cache_[slot].store(packed, std::memory_order_release);
                 machine.SetReg(0, 0);

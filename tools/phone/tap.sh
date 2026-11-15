@@ -12,6 +12,9 @@
 #                            0..1 of its width and height (for screens a game
 #                            draws itself, where uiautomator sees nothing)
 #   tap.sh screen <fx> <fy>  a point as fractions of the whole screen
+#   tap.sh swipe <fx1> <fy1> <fx2> <fy2>
+#                            a 250 ms swipe between two points given as
+#                            fractions of the whole screen (lane changes etc.)
 #
 # Options (before the mode): --wait <s> keeps looking for a `text` label up to
 # <s> seconds (default 0: one look); --dry-run finds and prints the point but
@@ -24,7 +27,7 @@
 # view of that package. Exit codes: 0 tapped (or found, with --dry-run),
 # 2 the app is not in front, 3 not found, 4 usage.
 #
-# What it changes on the phone: one `input tap`; `text` mode also writes the
+# What it changes on the phone: one `input tap` (or `input swipe`); `text` mode also writes the
 # view dump to /data/local/tmp/open-tango32/ui.xml and deletes it again. Never
 # su, never a prop, never a setting.
 #
@@ -39,7 +42,7 @@ LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 DUMP=/data/local/tmp/open-tango32/ui.xml
 
 A() { adb -s "$SERIAL" "$@"; }
-usage() { echo "usage: $0 [--wait s] [--dry-run] text <label> | guest <fx> <fy> | screen <fx> <fy>" >&2; exit 4; }
+usage() { echo "usage: $0 [--wait s] [--dry-run] text <label> | guest <fx> <fy> | screen <fx> <fy> | swipe <fx1> <fy1> <fx2> <fy2>" >&2; exit 4; }
 
 WAIT=0
 DRY=0
@@ -137,6 +140,12 @@ case "$MODE" in
         in_front || exit 2
         POINT=$(screen_size | awk -v fx="$1" -v fy="$2" '{ printf "%d %d\n", fx * $1, fy * $2 }')
         ;;
+    swipe)
+        [ $# -ge 4 ] && is_fraction "$1" && is_fraction "$2" && is_fraction "$3" && is_fraction "$4" || usage
+        in_front || exit 2
+        POINT=$(screen_size | awk -v fx="$1" -v fy="$2" '{ printf "%d %d\n", fx * $1, fy * $2 }')
+        END=$(screen_size | awk -v fx="$3" -v fy="$4" '{ printf "%d %d\n", fx * $1, fy * $2 }')
+        ;;
     *) usage ;;
 esac
 
@@ -148,5 +157,10 @@ if [ "$DRY" = 1 ]; then
 fi
 # The check again right before the tap: the look above may have taken seconds.
 in_front || exit 2
+if [ "$MODE" = swipe ]; then
+    A shell input swipe "$X" "$Y" ${END% *} ${END#* } 250 || exit 1
+    echo "tap: swipe $* -> $X,$Y to $END"
+    exit 0
+fi
 A shell input tap "$X" "$Y" || exit 1
 echo "tap: $MODE $* -> $X,$Y"

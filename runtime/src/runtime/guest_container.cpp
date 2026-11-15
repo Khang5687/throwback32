@@ -1,5 +1,6 @@
 // Modified for Throwback32: adds FindExport; THROWBACK32_NEON_GUEST_FPCR and
-// THROWBACK32_FASTCALLS switches; the AAudio callback runner.
+// THROWBACK32_FASTCALLS switches; the AAudio callback runner; the Vulkan
+// loader and vendor libraries are absent to guests.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -865,6 +866,33 @@ struct GuestContainer::Impl {
             }
             if (const auto host = sysroot->HostPath(path)) {
                 return *host;
+            }
+            // A GPU driver the sysroot does not carry must be missing, not the
+            // device's own file: a phone that still ships 32-bit libraries
+            // would hand the guest its real Vulkan loader or a vendor driver,
+            // which bypasses the HLE boundary. Engines probe libvulkan.so by
+            // dlopen and fall back to GLES when the load fails, so Vulkan has
+            // to be cleanly absent. Plain /system userland libraries still
+            // reach the device as before.
+            if (path.size() > 3 && path.compare(path.size() - 3, 3, ".so") == 0) {
+                const std::size_t slash = path.rfind('/');
+                const std::string_view base = std::string_view(path).substr(
+                    slash == std::string::npos ? 0 : slash + 1);
+                bool driver = false;
+                for (const std::string_view partition :
+                     {"/system/", "/vendor/", "/odm/", "/product/", "/system_ext/", "/apex/"}) {
+                    if (path.compare(0, partition.size(), partition) != 0) {
+                        continue;
+                    }
+                    // Everything on the driver partitions; on the others only
+                    // the Vulkan loader.
+                    driver = partition == "/vendor/" || partition == "/odm/" ||
+                             base == "libvulkan.so";
+                    break;
+                }
+                if (driver) {
+                    return cache_dir + "/absent-platform-library";
+                }
             }
             // The guest's /armbat tree, one host directory: the class loader
             // library path and LD_LIBRARY_PATH both name it, and the linker
