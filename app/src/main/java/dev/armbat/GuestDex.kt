@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi.
 package dev.armbat
 
 import android.content.Context
@@ -83,7 +83,7 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 8
+    private const val CACHE_VERSION = 9
 
     private const val CACHE_MARKER = ".ok"
     private const val PATCH_PREFIX = "patch-"
@@ -126,6 +126,14 @@ object GuestDex {
     // The page console a WebView client passes to its base class.
     private const val WEB_CHROME_CLIENT_CLASS = "Landroid/webkit/WebChromeClient;"
     private const val GUEST_WEB_CONSOLE = "Ldev/armbat/GuestWebConsole;"
+
+    // UI a guest shows from a thread whose Looper never loops ([GuestUi]).
+    // Instance calls on whatever subclass the call site names, so the class
+    // lineage decides; the helper takes the framework type first.
+    private const val GUEST_UI = "Ldev/armbat/GuestUi;"
+    private const val ACTIVITY_CLASS = "Landroid/app/Activity;"
+    private const val DIALOG_CLASS = "Landroid/app/Dialog;"
+    private const val TOAST_CLASS = "Landroid/widget/Toast;"
 
     /** One lock per archive root, so a launch and import prewarm cannot race. */
     private val locks = ConcurrentHashMap<String, Any>()
@@ -205,6 +213,7 @@ object GuestDex {
         data: File,
         obb: File,
         cpuInfo: String,
+        lineage: Lineage,
         onStage: ((LaunchStage) -> Unit)? = null,
     ): File? {
         if (packageName.isEmpty()) {
@@ -224,6 +233,9 @@ object GuestDex {
                         SYSTEM_CLASS,
                         RUNTIME_CLASS,
                         WEB_CHROME_CLIENT_CLASS,
+                        "showDialog",
+                        "Landroid/app/",
+                        TOAST_CLASS,
                     ),
             )
         ) {
@@ -236,7 +248,7 @@ object GuestDex {
             ArmbatLog.w("Armbat", "dex ${file.name} not readable: $error")
             return null
         }
-        val changed = dex.classes.filter { type -> classChanges(type, rules) }
+        val changed = dex.classes.filter { type -> classChanges(type, rules, lineage) }
         if (changed.isEmpty()) {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
             return null
@@ -314,7 +326,7 @@ object GuestDex {
                                 pendingDexLoaderObjects.clear()
                             }
                         }
-                        redirect(instruction)?.let { return it }
+                        redirect(instruction, lineage)?.let { return it }
                         val path = pathOf(instruction) ?: return super.rewrite(instruction)
                         val replacement = rewritePath(path, rules)
                         if (replacement == path) {
@@ -361,6 +373,7 @@ object GuestDex {
     private fun classChanges(
         type: com.android.tools.smali.dexlib2.iface.ClassDef,
         rules: List<Pair<String, String>>,
+        lineage: Lineage,
     ): Boolean {
         for (method in type.methods) {
             val code = method.implementation ?: continue
@@ -370,7 +383,7 @@ object GuestDex {
                 ) {
                     return true
                 }
-                if (redirect(instruction) != null) {
+                if (redirect(instruction, lineage) != null) {
                     return true
                 }
                 val path = pathOf(instruction) ?: continue
@@ -463,9 +476,15 @@ object GuestDex {
                     zip.getInputStream(source).use { input ->
                         target.outputStream().use { output -> input.copyTo(output) }
                     }
-                    rewrite(target, packageName, data, obb, cpuInfo, onStage)?.setReadOnly()
-                    target.setReadOnly()
                 }
+            }
+            // Every dex is out before the first rewrite: a class in one may
+            // extend a class in another, and the lineage reads them all.
+            val lineage = Lineage(entries.map { File(temporary, it.name) })
+            for (entry in entries) {
+                val target = File(temporary, entry.name)
+                rewrite(target, packageName, data, obb, cpuInfo, lineage, onStage)?.setReadOnly()
+                target.setReadOnly()
             }
             val platform = File(temporary, PLATFORM_DEX)
             host.assets.open(PLATFORM_DEX).use { input ->
@@ -602,14 +621,21 @@ object GuestDex {
      *   (Cordova's does) gives it to [GuestWebConsole], which writes it into
      *   the log and then does what the base class does.
      *
+     * Activity.showDialog, Dialog.show, Toast.show: a guest thread that
+     *   prepared a Looper and never loops it cannot show a window. [GuestUi]
+     *   moves a managed dialog to the main thread and logs the rest. These are
+     *   instance calls named on any subclass, so [Lineage] decides which
+     *   framework type the call site's class is.
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
      * WebChromeClient) take the receiver as their first argument and become a
      * static call on the same registers.
      */
-    private fun redirect(instruction: Instruction): Instruction? {
+    private fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
             as? MethodReference ?: return null
+        uiRedirect(instruction, reference, lineage)?.let { return it }
         // Which instance calls move, and through which opcode: a VideoView or
         // Runtime call from a subclass's invoke-super stays a super call, while
         // for WebChromeClient the super call is the only one that moves.
@@ -696,6 +722,111 @@ object GuestDex {
                 target,
             )
             else -> null
+        }
+    }
+
+    /** The [GuestUi] call for a guest's showDialog/show, or null. */
+    private fun uiRedirect(
+        instruction: Instruction,
+        reference: MethodReference,
+        lineage: Lineage,
+    ): Instruction? {
+        if (instruction.opcode != Opcode.INVOKE_VIRTUAL && instruction.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
+            return null
+        }
+        val parameters = reference.parameterTypes.map { it.toString() }
+        val candidates = when (reference.name) {
+            "showDialog" -> when {
+                parameters == listOf("I") && reference.returnType == "V" -> listOf(ACTIVITY_CLASS)
+                parameters == listOf("I", "Landroid/os/Bundle;") && reference.returnType == "Z" ->
+                    listOf(ACTIVITY_CLASS)
+                else -> return null
+            }
+            "show" -> if (parameters.isEmpty() && reference.returnType == "V") {
+                listOf(DIALOG_CLASS, TOAST_CLASS)
+            } else {
+                return null
+            }
+            else -> return null
+        }
+        val receiver = candidates.firstOrNull { lineage.extends(reference.definingClass, it) } ?: return null
+        val target = ImmutableMethodReference(
+            GUEST_UI,
+            reference.name,
+            listOf(receiver) + parameters,
+            reference.returnType,
+        )
+        return when (instruction) {
+            is Instruction35c -> ImmutableInstruction35c(
+                Opcode.INVOKE_STATIC,
+                instruction.registerCount,
+                instruction.registerC,
+                instruction.registerD,
+                instruction.registerE,
+                instruction.registerF,
+                instruction.registerG,
+                target,
+            )
+            is Instruction3rc -> ImmutableInstruction3rc(
+                Opcode.INVOKE_STATIC_RANGE,
+                instruction.registerCount,
+                instruction.startRegister,
+                target,
+            )
+            else -> null
+        }
+    }
+
+    /**
+     * Which framework class an archive's class descends from. The archive's
+     * own classes are read from its dex files, all of them, once and only when
+     * a call site needs it; the chain ends at a class the archive does not
+     * define, which the container's class loader knows.
+     */
+    private class Lineage(private val files: List<File>) {
+        private val supers: Map<String, String?> by lazy {
+            val map = HashMap<String, String?>()
+            for (file in files) {
+                val dex = runCatching { DexFileFactory.loadDexFile(file, Opcodes.getDefault()) }
+                    .getOrNull() ?: continue
+                for (type in dex.classes) {
+                    map.putIfAbsent(type.type, type.superclass)
+                }
+            }
+            map
+        }
+        private val answers = HashMap<Pair<String, String>, Boolean>()
+
+        fun extends(type: String, framework: String): Boolean =
+            answers.getOrPut(type to framework) { walk(type, framework) }
+
+        private fun walk(type: String, framework: String): Boolean {
+            var current = type
+            repeat(MAX_DEPTH) {
+                if (current == framework) {
+                    return true
+                }
+                if (!supers.containsKey(current)) {
+                    val loaded = platformClass(current) ?: return false
+                    val target = platformClass(framework) ?: return false
+                    return target.isAssignableFrom(loaded)
+                }
+                current = supers[current] ?: return false
+            }
+            return false
+        }
+
+        private fun platformClass(descriptor: String): Class<*>? {
+            if (!descriptor.startsWith("L") || !descriptor.endsWith(";")) {
+                return null
+            }
+            val name = descriptor.substring(1, descriptor.length - 1).replace('/', '.')
+            return runCatching { Class.forName(name, false, GuestDex::class.java.classLoader) }.getOrNull()
+        }
+
+        private companion object {
+            // Deeper than any real chain; a cycle in a broken dex ends here.
+            const val MAX_DEPTH = 64
         }
     }
 

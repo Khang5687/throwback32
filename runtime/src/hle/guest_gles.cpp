@@ -1,4 +1,4 @@
-// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO.
+// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served.
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -325,7 +325,77 @@ struct GlesState {
     std::unordered_map<std::uint32_t, std::uint32_t> vao_element_buffers;
     int unpack_alignment = 4;
     int pack_alignment = 4;
+    // Throwback32: buffers the guest has mapped, by buffer name. The driver's
+    // pointer is host memory outside the arena, so the guest is handed a
+    // shadow in its mmap window and the bytes cross at map, flush and unmap.
+    // A buffer deleted while mapped keeps its shadow until the process ends.
+    struct Mapping {
+        std::uint8_t* host = nullptr;
+        std::uint32_t guest = 0;
+        std::uint32_t length = 0;
+        unsigned int access = 0;
+    };
+    std::unordered_map<unsigned int, Mapping> mappings;
 };
+
+// glMapBufferRange access bits.
+constexpr unsigned int kMapRead = 0x0001;
+constexpr unsigned int kMapWrite = 0x0002;
+constexpr unsigned int kMapInvalidateRange = 0x0004;
+constexpr unsigned int kMapInvalidateBuffer = 0x0008;
+constexpr unsigned int kMapFlushExplicit = 0x0010;
+constexpr unsigned int kMapUnsynchronized = 0x0020;
+
+// The buffer bound to a buffer target, which is the one a map or unmap on
+// that target acts on. 0 for a target this table does not know.
+unsigned int BoundBuffer(unsigned int target) {
+    unsigned int query = 0;
+    switch (target) {
+        case 0x8892: query = 0x8894; break;  // GL_ARRAY_BUFFER
+        case 0x8893: query = 0x8895; break;  // GL_ELEMENT_ARRAY_BUFFER
+        case 0x88EB: query = 0x88ED; break;  // GL_PIXEL_PACK_BUFFER
+        case 0x88EC: query = 0x88EF; break;  // GL_PIXEL_UNPACK_BUFFER
+        case 0x8F36: query = 0x8F36; break;  // GL_COPY_READ_BUFFER
+        case 0x8F37: query = 0x8F37; break;  // GL_COPY_WRITE_BUFFER
+        case 0x8C8E: query = 0x8C8F; break;  // GL_TRANSFORM_FEEDBACK_BUFFER
+        case 0x8A11: query = 0x8A28; break;  // GL_UNIFORM_BUFFER
+        default: return 0;
+    }
+    static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    int bound = 0;
+    if (get != nullptr) {
+        get(query, &bound);
+    }
+    return static_cast<unsigned int>(bound);
+}
+
+// Sync objects are host pointers; the guest holds a small number instead.
+// Unlike the shared handle table this one forgets a fence when it is deleted:
+// an engine fences every frame.
+struct SyncTable {
+    std::mutex mutex;
+    std::unordered_map<std::uint32_t, void*> objects;
+    std::uint32_t next = 1;
+};
+
+SyncTable& Syncs() {
+    static SyncTable* table = new SyncTable();
+    return *table;
+}
+
+void* FindSync(std::uint32_t handle, bool take) {
+    SyncTable& table = Syncs();
+    const std::lock_guard lock(table.mutex);
+    const auto found = table.objects.find(handle);
+    if (found == table.objects.end()) {
+        return nullptr;
+    }
+    void* sync = found->second;
+    if (take) {
+        table.objects.erase(found);
+    }
+    return sync;
+}
 
 // Copies `text` into a guest cell and returns its address. The cell is reused as
 // long as the text does not change: the guest keeps the pointer, so it has to
@@ -3186,6 +3256,393 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     registry.Add("glFinish", [](HleCall&) {
         static const auto function = Gl<void (*)(void)>("glFinish");
         if (function != nullptr) function();
+    });
+
+    // ---- the rest of ES 3.0 (Throwback32) -----------------------------------
+    //
+    // The version string promises ES 3.0, so an engine's loader resolves the
+    // whole core list and some engines call into it unconditionally at start:
+    // Spider-Man Unlimited binds the default transform feedback object while
+    // it resets its GL state, and the null pointer it got took its render
+    // thread down before the first frame.
+
+    registry.Add("glBindBufferBase", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, unsigned int)>("glBindBufferBase");
+        if (function != nullptr) function(call.Arg(0), call.Arg(1), call.Arg(2));
+    });
+    registry.Add("glBindBufferRange", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, unsigned int, std::ptrdiff_t, std::ptrdiff_t)>(
+                "glBindBufferRange");
+        if (function != nullptr) {
+            function(call.Arg(0), call.Arg(1), call.Arg(2),
+                     static_cast<std::int32_t>(call.Arg(3)), static_cast<std::int32_t>(call.Arg(4)));
+        }
+    });
+    registry.Add("glMapBufferRange", [state](HleCall& call) {
+        static const auto map =
+            Gl<void* (*)(unsigned int, std::ptrdiff_t, std::ptrdiff_t, unsigned int)>(
+                "glMapBufferRange");
+        static const auto unmap = Gl<unsigned char (*)(unsigned int)>("glUnmapBuffer");
+        if (map == nullptr || unmap == nullptr) {
+            call.Return(0);
+            return;
+        }
+        const unsigned int target = call.Arg(0);
+        const auto offset = static_cast<std::int32_t>(call.Arg(1));
+        const auto length = static_cast<std::int32_t>(call.Arg(2));
+        const unsigned int access = call.Arg(3);
+        if (offset < 0 || length <= 0) {
+            // The driver raises the error the guest will look for.
+            map(target, offset, length, access);
+            call.Return(0);
+            return;
+        }
+        // Unless the guest gave the range up, the bytes it does not write must
+        // come back unchanged at unmap, so the shadow starts as a copy; the
+        // driver only allows reading the mapping when READ is set, and READ
+        // cannot go with an unsynchronized map.
+        const bool keep = (access & (kMapInvalidateRange | kMapInvalidateBuffer)) == 0;
+        const unsigned int host_access =
+            keep && (access & kMapUnsynchronized) == 0 ? access | kMapRead : access;
+        auto* host = static_cast<std::uint8_t*>(map(target, offset, length, host_access));
+        if (host == nullptr) {
+            call.Return(0);
+            return;
+        }
+        const auto size = static_cast<std::uint32_t>(length);
+        const std::uint32_t guest = AllocateGuestAnonymous(size);
+        std::byte* shadow = guest != 0 ? call.Mapped(guest, size) : nullptr;
+        if (shadow == nullptr) {
+            unmap(target);
+            ReleaseGuestAnonymous(guest, size);
+            static std::atomic<int> reported{0};
+            if (reported.fetch_add(1) < 8) {
+                ARMBAT_LOG_WARN("Armbat", "gles: glMapBufferRange of %u bytes: no guest memory",
+                                size);
+            }
+            call.Return(0);
+            return;
+        }
+        if (keep) {
+            std::memcpy(shadow, host, size);
+        }
+        const unsigned int buffer = BoundBuffer(target);
+        const std::lock_guard lock(state->mutex);
+        state->mappings[buffer] = GlesState::Mapping{host, guest, size, access};
+        call.Return(guest);
+    });
+    registry.Add("glFlushMappedBufferRange", [state](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, std::ptrdiff_t, std::ptrdiff_t)>("glFlushMappedBufferRange");
+        if (function == nullptr) {
+            return;
+        }
+        const unsigned int target = call.Arg(0);
+        const auto offset = static_cast<std::int32_t>(call.Arg(1));
+        const auto length = static_cast<std::int32_t>(call.Arg(2));
+        GlesState::Mapping mapping;
+        bool found = false;
+        {
+            const unsigned int buffer = BoundBuffer(target);
+            const std::lock_guard lock(state->mutex);
+            const auto it = state->mappings.find(buffer);
+            if (it != state->mappings.end()) {
+                mapping = it->second;
+                found = true;
+            }
+        }
+        if (found && offset >= 0 && length > 0 &&
+            static_cast<std::uint64_t>(offset) + static_cast<std::uint64_t>(length) <=
+                mapping.length) {
+            if (const std::byte* shadow = call.Mapped(mapping.guest + offset, length)) {
+                std::memcpy(mapping.host + offset, shadow, static_cast<std::size_t>(length));
+            }
+        }
+        function(target, offset, length);
+    });
+    registry.Add("glUnmapBuffer", [state](HleCall& call) {
+        static const auto function = Gl<unsigned char (*)(unsigned int)>("glUnmapBuffer");
+        if (function == nullptr) {
+            call.Return(0);
+            return;
+        }
+        const unsigned int target = call.Arg(0);
+        GlesState::Mapping mapping;
+        bool found = false;
+        {
+            const unsigned int buffer = BoundBuffer(target);
+            const std::lock_guard lock(state->mutex);
+            const auto it = state->mappings.find(buffer);
+            if (it != state->mappings.end()) {
+                mapping = it->second;
+                state->mappings.erase(it);
+                found = true;
+            }
+        }
+        // An explicit-flush mapping sent its bytes at each flush already.
+        if (found && (mapping.access & kMapWrite) != 0 &&
+            (mapping.access & kMapFlushExplicit) == 0) {
+            if (const std::byte* shadow = call.Mapped(mapping.guest, mapping.length)) {
+                std::memcpy(mapping.host, shadow, mapping.length);
+            }
+        }
+        const unsigned char result = function(target);
+        if (found) {
+            ReleaseGuestAnonymous(mapping.guest, mapping.length);
+        }
+        call.Return(result);
+    });
+    registry.Add("glGetBufferPointerv", [state](HleCall& call) {
+        constexpr unsigned int kBufferMapPointer = 0x88BD;
+        if (call.Arg(1) != kBufferMapPointer) {
+            return;
+        }
+        std::uint32_t value = 0;
+        {
+            const unsigned int buffer = BoundBuffer(call.Arg(0));
+            const std::lock_guard lock(state->mutex);
+            const auto it = state->mappings.find(buffer);
+            if (it != state->mappings.end()) {
+                value = it->second.guest;
+            }
+        }
+        call.CopyOut(call.Arg(2), &value, sizeof(value));
+    });
+
+    // Names: queries and transform feedback objects, generated and deleted
+    // into a guest array like buffers.
+    const auto names = [&registry](const char* name, const char* host_name) {
+        const auto function = Gl<void (*)(int, unsigned int*)>(host_name);
+        registry.Add(name, [name, function](HleCall& call) {
+            if (function == nullptr) {
+                return;
+            }
+            const int count = static_cast<int>(call.Arg(0));
+            if (count < 0 || count > 65536) {
+                return;
+            }
+            const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
+            const Buffer array = GuestBuffer(call, call.Arg(1), length);
+            if (!RequireArray(name, call.Arg(1), array, length, count)) {
+                return;
+            }
+            function(count, static_cast<unsigned int*>(array.bytes));
+        });
+    };
+    names("glGenQueries", "glGenQueries");
+    names("glDeleteQueries", "glDeleteQueries");
+    names("glGenTransformFeedbacks", "glGenTransformFeedbacks");
+    names("glDeleteTransformFeedbacks", "glDeleteTransformFeedbacks");
+
+    registry.Add("glBeginQuery", [](HleCall& call) {
+        static const auto function = Gl<void (*)(unsigned int, unsigned int)>("glBeginQuery");
+        if (function != nullptr) function(call.Arg(0), call.Arg(1));
+    });
+    registry.Add("glEndQuery", [](HleCall& call) {
+        static const auto function = Gl<void (*)(unsigned int)>("glEndQuery");
+        if (function != nullptr) function(call.Arg(0));
+    });
+    registry.Add("glGetQueryObjectuiv", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, unsigned int*)>("glGetQueryObjectuiv");
+        if (function == nullptr) {
+            return;
+        }
+        const Buffer out = GuestBuffer(call, call.Arg(2), sizeof(unsigned int));
+        if (!RequireArray("glGetQueryObjectuiv", call.Arg(2), out, sizeof(unsigned int), 1)) {
+            return;
+        }
+        function(call.Arg(0), call.Arg(1), static_cast<unsigned int*>(out.bytes));
+    });
+
+    registry.Add("glBindTransformFeedback", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int)>("glBindTransformFeedback");
+        if (function != nullptr) function(call.Arg(0), call.Arg(1));
+    });
+    registry.Add("glBeginTransformFeedback", [](HleCall& call) {
+        static const auto function = Gl<void (*)(unsigned int)>("glBeginTransformFeedback");
+        if (function != nullptr) function(call.Arg(0));
+    });
+    registry.Add("glEndTransformFeedback", [](HleCall&) {
+        static const auto function = Gl<void (*)(void)>("glEndTransformFeedback");
+        if (function != nullptr) function();
+    });
+    registry.Add("glTransformFeedbackVaryings", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, int, const char* const*, unsigned int)>(
+                "glTransformFeedbackVaryings");
+        if (function == nullptr) {
+            return;
+        }
+        const int count = static_cast<int>(call.Arg(1));
+        if (count < 0 || count > 1024) {
+            return;
+        }
+        const std::size_t length = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+        const Buffer list = GuestBuffer(call, call.Arg(2), length);
+        if (!RequireArray("glTransformFeedbackVaryings", call.Arg(2), list, length, count)) {
+            return;
+        }
+        std::vector<std::string> varyings(static_cast<std::size_t>(count));
+        std::vector<const char*> pointers(static_cast<std::size_t>(count));
+        for (std::size_t index = 0; index < varyings.size(); ++index) {
+            std::uint32_t address = 0;
+            std::memcpy(&address, static_cast<const std::byte*>(list.bytes) + index * 4, 4);
+            if (!call.ReadCString(address, varyings[index], 4096)) {
+                RejectBuffer("glTransformFeedbackVaryings", address, 1);
+                return;
+            }
+            pointers[index] = varyings[index].c_str();
+        }
+        function(call.Arg(0), count, pointers.data(), call.Arg(3));
+    });
+    registry.Add("glGetTransformFeedbackVarying", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, int, int*, int*, unsigned int*, char*)>(
+                "glGetTransformFeedbackVarying");
+        if (function == nullptr) {
+            return;
+        }
+        const int capacity = static_cast<int>(call.Arg(2));
+        if (capacity < 0) {
+            return;
+        }
+        const Buffer length = GuestBuffer(call, call.Arg(3), sizeof(int));
+        const Buffer size = GuestBuffer(call, call.Arg(4), sizeof(int));
+        const Buffer type = GuestBuffer(call, call.Arg(5), sizeof(unsigned int));
+        const Buffer name =
+            GuestBuffer(call, call.Arg(6), capacity > 0 ? static_cast<std::size_t>(capacity) : 1);
+        if (!CheckBuffer("glGetTransformFeedbackVarying", call.Arg(3), length, sizeof(int)) ||
+            !RequireArray("glGetTransformFeedbackVarying", call.Arg(4), size, sizeof(int), 1) ||
+            !RequireArray("glGetTransformFeedbackVarying", call.Arg(5), type, sizeof(int), 1) ||
+            !CheckBuffer("glGetTransformFeedbackVarying", call.Arg(6), name,
+                         static_cast<std::size_t>(capacity))) {
+            return;
+        }
+        function(call.Arg(0), call.Arg(1), capacity, static_cast<int*>(length.bytes),
+                 static_cast<int*>(size.bytes), static_cast<unsigned int*>(type.bytes),
+                 static_cast<char*>(name.bytes));
+    });
+
+    registry.Add("glDrawArraysInstanced", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, int, int, int)>("glDrawArraysInstanced");
+        if (function == nullptr) {
+            return;
+        }
+        const int first = static_cast<int>(call.Arg(1));
+        const int count = static_cast<int>(call.Arg(2));
+        const int instances = static_cast<int>(call.Arg(3));
+        if (first < 0 || count < 0 || instances < 0) {
+            return;
+        }
+        function(call.Arg(0), first, count, instances);
+    });
+    registry.Add("glDrawElementsInstanced", [state](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, int, unsigned int, const void*, int)>(
+                "glDrawElementsInstanced");
+        if (function == nullptr) {
+            return;
+        }
+        const int count = static_cast<int>(call.Arg(1));
+        const int instances = static_cast<int>(call.Arg(4));
+        if (count < 0 || instances < 0) {
+            return;
+        }
+        std::uint32_t buffer = 0;
+        {
+            const std::lock_guard lock(state->mutex);
+            buffer = state->element_buffer;
+        }
+        const std::size_t index_size = IndexSize(call.Arg(2));
+        const std::size_t length =
+            index_size != 0 ? static_cast<std::size_t>(count) * index_size : 1;
+        bool ok = true;
+        void* indices =
+            OffsetOrPointer(call, call.Arg(3), buffer, length, "glDrawElementsInstanced", &ok);
+        if (!ok) {
+            return;
+        }
+        function(call.Arg(0), count, call.Arg(2), indices, instances);
+    });
+    registry.Add("glVertexAttribDivisor", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int)>("glVertexAttribDivisor");
+        if (function != nullptr) function(call.Arg(0), call.Arg(1));
+    });
+
+    // Sync objects. The 64-bit timeout is the r2:r3 pair.
+    registry.Add("glFenceSync", [](HleCall& call) {
+        static const auto function = Gl<void* (*)(unsigned int, unsigned int)>("glFenceSync");
+        void* sync = function != nullptr ? function(call.Arg(0), call.Arg(1)) : nullptr;
+        if (sync == nullptr) {
+            call.Return(0);
+            return;
+        }
+        SyncTable& table = Syncs();
+        const std::lock_guard lock(table.mutex);
+        std::uint32_t handle = table.next++;
+        if (handle == 0) {
+            handle = table.next++;
+        }
+        table.objects[handle] = sync;
+        call.Return(handle);
+    });
+    registry.Add("glDeleteSync", [](HleCall& call) {
+        static const auto function = Gl<void (*)(void*)>("glDeleteSync");
+        void* sync = FindSync(call.Arg(0), true);
+        if (function != nullptr && sync != nullptr) function(sync);
+    });
+    registry.Add("glIsSync", [](HleCall& call) {
+        static const auto function = Gl<unsigned char (*)(void*)>("glIsSync");
+        void* sync = FindSync(call.Arg(0), false);
+        call.Return(function != nullptr && sync != nullptr ? function(sync) : 0);
+    });
+    registry.Add("glClientWaitSync", [](HleCall& call) {
+        static const auto function =
+            Gl<unsigned int (*)(void*, unsigned int, std::uint64_t)>("glClientWaitSync");
+        constexpr unsigned int kWaitFailed = 0x911D;
+        void* sync = FindSync(call.Arg(0), false);
+        if (function == nullptr || sync == nullptr) {
+            call.Return(kWaitFailed);
+            return;
+        }
+        const std::uint64_t timeout =
+            static_cast<std::uint64_t>(call.Arg(2)) | (static_cast<std::uint64_t>(call.Arg(3)) << 32);
+        call.Return(function(sync, call.Arg(1), timeout));
+    });
+    registry.Add("glWaitSync", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(void*, unsigned int, std::uint64_t)>("glWaitSync");
+        void* sync = FindSync(call.Arg(0), false);
+        if (function == nullptr || sync == nullptr) {
+            return;
+        }
+        const std::uint64_t timeout =
+            static_cast<std::uint64_t>(call.Arg(2)) | (static_cast<std::uint64_t>(call.Arg(3)) << 32);
+        function(sync, call.Arg(1), timeout);
+    });
+    registry.Add("glGetSynciv", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(void*, unsigned int, int, int*, int*)>("glGetSynciv");
+        void* sync = FindSync(call.Arg(0), false);
+        const int capacity = static_cast<int>(call.Arg(2));
+        if (function == nullptr || sync == nullptr || capacity < 0) {
+            return;
+        }
+        const std::size_t bytes = static_cast<std::size_t>(capacity) * sizeof(int);
+        const Buffer length = GuestBuffer(call, call.Arg(3), sizeof(int));
+        const Buffer values = GuestBuffer(call, call.Arg(4), bytes != 0 ? bytes : 1);
+        if (!CheckBuffer("glGetSynciv", call.Arg(3), length, sizeof(int)) ||
+            !RequireArray("glGetSynciv", call.Arg(4), values, bytes, capacity)) {
+            return;
+        }
+        function(sync, call.Arg(1), capacity, static_cast<int*>(length.bytes),
+                 static_cast<int*>(values.bytes));
     });
 }
 

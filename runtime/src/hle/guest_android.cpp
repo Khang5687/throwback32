@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer.
 #include <android/log.h>
 #include <android/sensor.h>
 #include <pthread.h>
@@ -1326,6 +1326,16 @@ void RegisterSensorFunctions(HleRegistry& registry) {
 
 std::uint32_t GuestWindowSurfaceCount() {
     return g_window_surfaces.load(std::memory_order_relaxed);
+}
+
+std::uint32_t AllocateGuestAnonymous(std::uint32_t length) {
+    return g_memory != nullptr && length != 0 ? g_memory->Anonymous(length) : 0;
+}
+
+void ReleaseGuestAnonymous(std::uint32_t address, std::uint32_t length) {
+    if (g_memory != nullptr && address != 0) {
+        g_memory->ReleaseAnonymous(address, length);
+    }
 }
 
 void SetGuestApk(GuestApk* apk) { g_apk = apk; }

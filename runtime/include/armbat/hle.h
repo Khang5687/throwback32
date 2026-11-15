@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count; guest mmap-window memory for the GLES layer.
 #pragma once
 
 #include <cstddef>
@@ -234,6 +234,12 @@ void SetGuestHeap(GuestHeap* heap);
 // hands the guest a pointer to megabytes of data that stays valid until the asset
 // is closed, and the HLE data area is too small to hold a pack's worth of them.
 void SetGuestMemory(GuestMemory* memory);
+
+// Throwback32: memory in the guest's mmap window, for host data the guest keeps
+// a pointer to across calls (a mapped GL buffer's shadow). 0 when no memory
+// manager is wired or the window is full.
+std::uint32_t AllocateGuestAnonymous(std::uint32_t length);
+void ReleaseGuestAnonymous(std::uint32_t address, std::uint32_t length);
 
 // The guest kernel owns the descriptors returned by AAsset_openFileDescriptor.
 void SetGuestKernel(GuestKernel* kernel);
