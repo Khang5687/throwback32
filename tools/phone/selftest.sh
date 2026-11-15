@@ -115,9 +115,11 @@ A shell "run-as $PKG ls -lRa files" > "$OUT/ls-internal.txt" 2>&1
 A exec-out screencap -p > "$OUT/screen.png" 2>/dev/null || true
 cat "$OUT/logcat.txt" "$OUT"/app-logs/logcat-*.txt 2>/dev/null | tr -d '\r' | grep "T32TEST" \
     | sed 's/.*T32TEST /T32TEST /' | awk '!seen[$0]++' > "$OUT/t32test.txt"
-echo "app log lines about the dev hook:"
-cat "$OUT"/app-logs/*.log "$OUT/logcat.txt" 2>/dev/null | tr -d '\r' \
-    | grep -E "dev import|dev launch|library: " | awk '!seen[$0]++' | tail -n 8
+echo "app log lines about the launch steps (last 30):"
+STEPS="$OUT/logcat.txt"
+[ -s "$OUT/app-logs/current.log" ] && STEPS="$OUT/app-logs/current.log"
+tr -d '\r' < "$STEPS" 2>/dev/null \
+    | grep -E "dev import|dev launch|library: |launch|lifecycle|JNI_OnLoad|startup: |permissions|dex " | tail -n 30
 
 echo
 awk -v checks="$CHECKS" '

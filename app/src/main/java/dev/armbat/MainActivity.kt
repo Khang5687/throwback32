@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest; debug `import` extra.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` extra; launch steps logged.
 package dev.armbat
 
 import android.app.Activity
@@ -482,8 +482,10 @@ class MainActivity : ComponentActivity() {
             // here for the same start (a recomposition restarts the effect), and
             // a tap during a start is the same story.
             if (running != null) {
+                ArmbatLog.i("Armbat", "launch: ${app.packageName} ignored, $running is still starting")
                 return
             }
+            ArmbatLog.i("Armbat", "launch: start ${app.packageName} from ${app.path}")
             launchError = ""
             launchStage = LaunchStage.PREPARE
             running = app.path
@@ -515,14 +517,26 @@ class MainActivity : ComponentActivity() {
             return false
         }
 
-        fun run(app: ApkInfo) {
+        /**
+         * [ask] is false for the adb dev hook: a permission dialog waits for a
+         * tap nobody makes (turn 4 on the OnePlus 13 stopped on the
+         * notification prompt for an archive that never asked for it, a split
+         * permission the platform adds for old target SDKs). The guest then reads
+         * the platform's answer for those as denied; `pm grant` before the run
+         * gives a test one it needs.
+         */
+        fun run(app: ApkInfo, ask: Boolean = true) {
             if (!requireStorage()) {
                 return
             }
             val missing = missingPermissions(app.path)
             if (missing.isEmpty()) {
                 startGuest(app)
+            } else if (!ask) {
+                ArmbatLog.i("Armbat", "dev launch: not asking for ${missing.toList()}")
+                startGuest(app)
             } else {
+                ArmbatLog.i("Armbat", "launch: asking for ${missing.toList()}")
                 waitingForPermission = app
                 permission.launch(missing)
             }
@@ -539,9 +553,7 @@ class MainActivity : ComponentActivity() {
             // says so in its own words. Refusing to start here turned one
             // denied optional permission into an application that never runs.
             val denied = granted.filterValues { !it }.keys
-            if (denied.isNotEmpty()) {
-                ArmbatLog.i("Armbat", "permissions denied: $denied")
-            }
+            ArmbatLog.i("Armbat", "permissions answered: ${granted.size - denied.size} granted, denied $denied")
             startGuest(app)
         }
 
@@ -579,7 +591,7 @@ class MainActivity : ComponentActivity() {
             }
             ArmbatLog.i("Armbat", "dev launch: $target")
             devLaunchExtras = intent?.extras?.let { Bundle(it).apply { remove("launch"); remove("import") } }
-            run(app)
+            run(app, ask = false)
         }
 
         // The launcher is the only place the container is shown, so a start of

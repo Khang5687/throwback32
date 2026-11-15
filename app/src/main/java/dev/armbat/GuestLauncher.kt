@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged.
 package dev.armbat
 
 import android.app.Activity
@@ -127,6 +127,7 @@ class GuestLauncher(private val host: Activity) {
          * through untouched.
          */
         override fun findLibrary(name: String): String? {
+            ArmbatLog.i(TAG, "launch: guest System.loadLibrary($name)")
             GuestNatives.libraryLoaded(name)
             return super.findLibrary(name)
         }
@@ -885,6 +886,7 @@ class GuestLauncher(private val host: Activity) {
         if (dexFiles.isEmpty()) {
             throw IllegalStateException(host.getString(R.string.error_no_dex))
         }
+        ArmbatLog.i(TAG, "launch: dex ready, ${dexFiles.size} files")
         // The archive's own target SDK, read before anything native happens: the
         // guest's linker needs it to keep the behaviour this build was tested
         // against.
@@ -916,9 +918,11 @@ class GuestLauncher(private val host: Activity) {
         // From here the process belongs to this guest world; a second launch
         // cannot build another one (see worldLoaded).
         worldLoaded = true
+        ArmbatLog.i(TAG, "launch: native world loaded")
         // The archive's native methods have to be bound before its Java part
         // calls any of them, which starts with onCreate.
         GuestNatives.registerNatives(loader)
+        ArmbatLog.i(TAG, "launch: natives registered, loading $name")
         val type = loader.loadClass(name)
         if (!Activity::class.java.isAssignableFrom(type)) {
             throw IllegalStateException(host.getString(R.string.error_not_activity, name))
@@ -1347,6 +1351,7 @@ class GuestLauncher(private val host: Activity) {
         val hosted = Hosted(hostedInfo(archive), activity, window, frame, request.requestCode)
         session.stack.addLast(hosted)
         try {
+            ArmbatLog.i(TAG, "lifecycle: onCreate calling ${activity.javaClass.name}")
             lifecycle(activity, "onCreate", null)
         } catch (error: Throwable) {
             session.stack.remove(hosted)
@@ -1614,6 +1619,7 @@ class GuestLauncher(private val host: Activity) {
                 // The activity may have gone away while the guest booted; putting
                 // its view back at that point would resurrect a destroyed window.
                 if (host.isDestroyed || host.isFinishing) {
+                    ArmbatLog.w(TAG, "launch: container activity gone before start, guest dropped")
                     return@runOnUiThread
                 }
                 if (ready == null) {
