@@ -1,5 +1,5 @@
 ﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000; set to 2 it also logs every successful open/openat with its path. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees.
-// Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority.
+// Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority; debug.armbat.netio logs each Internet socket's connect, SO_ERROR, sends, receives and close.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -21,6 +21,7 @@
 #include <android/log.h>
 
 #include "armbat/log.h"
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <net/if.h>
@@ -1094,6 +1095,121 @@ void FutexWaitEnd() {
     slot.tid.store(0, std::memory_order_release);
 }
 
+// Debug switch debug.armbat.netio: the life of every Internet socket -- the
+// address it connects to, the connect result (SO_ERROR), each send and
+// receive with its size and first bytes, shutdown and close. A guest that
+// retries one HTTPS request forever (Critical Ops pings its server every 15 s
+// and never leaves the boot screen) says nothing of why; the first bytes tell
+// a TLS handshake (0x16), an alert (0x15) and application data (0x17) apart,
+// and the sizes show whether an answer came at all. Capped.
+void TraceNet(GuestArena& arena, std::uint32_t number, const std::uint32_t* args,
+              std::int32_t result) {
+    static const bool enabled = [] {
+        const std::string value = LogSwitch("debug.armbat.netio");
+        return !value.empty() && value[0] != '0';
+    }();
+    if (!enabled) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::set<int> sockets;
+    static std::atomic<unsigned> logged{0};
+    const int fd = static_cast<int>(args[0]);
+    {
+        const std::lock_guard lock(mutex);
+        if (number == kSysSocket) {
+            if (result >= 0 && (args[0] == AF_INET || args[0] == AF_INET6)) {
+                sockets.insert(result);
+            } else {
+                return;
+            }
+        } else if (sockets.count(fd) == 0) {
+            return;
+        } else if (number == kSysClose && result == 0) {
+            sockets.erase(fd);
+        }
+    }
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 6000) {
+        return;
+    }
+    // The first bytes a send or a receive moved.
+    const auto head = [&arena](std::uint32_t buffer, std::int32_t moved) {
+        std::string text;
+        const std::uint32_t count = moved > 0 ? std::min<std::uint32_t>(moved, 8) : 0;
+        if (count == 0 || !arena.IsMapped(buffer, count)) {
+            return text;
+        }
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(arena.Ptr(buffer));
+        text = " head=";
+        for (std::uint32_t index = 0; index < count; ++index) {
+            char hex[4];
+            std::snprintf(hex, sizeof(hex), "%02x", bytes[index]);
+            text += hex;
+        }
+        return text;
+    };
+    switch (number) {
+        case kSysSocket:
+            ARMBAT_LOG_INFO("Armbat", "net: socket fd=%d family=%u type=0x%x", result, args[0],
+                            args[1]);
+            break;
+        case kSysConnect: {
+            char text[INET6_ADDRSTRLEN] = "?";
+            unsigned port = 0;
+            if (arena.IsMapped(args[1], sizeof(sockaddr_in6)) || arena.IsMapped(args[1], sizeof(sockaddr_in))) {
+                const auto* address = reinterpret_cast<const sockaddr*>(arena.Ptr(args[1]));
+                if (address->sa_family == AF_INET && args[2] >= sizeof(sockaddr_in)) {
+                    const auto* in = reinterpret_cast<const sockaddr_in*>(address);
+                    ::inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text));
+                    port = ntohs(in->sin_port);
+                } else if (address->sa_family == AF_INET6 && args[2] >= sizeof(sockaddr_in6)) {
+                    const auto* in6 = reinterpret_cast<const sockaddr_in6*>(address);
+                    ::inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text));
+                    port = ntohs(in6->sin6_port);
+                }
+            }
+            ARMBAT_LOG_INFO("Armbat", "net: connect fd=%d %s port %u -> %d", fd, text, port, result);
+            break;
+        }
+        case kSysGetsockopt:
+            if (args[1] == SOL_SOCKET && args[2] == SO_ERROR && result == 0 &&
+                arena.IsMapped(args[3], sizeof(std::int32_t))) {
+                std::int32_t error = 0;
+                std::memcpy(&error, arena.Ptr(args[3]), sizeof(error));
+                ARMBAT_LOG_INFO("Armbat", "net: SO_ERROR fd=%d = %d", fd, error);
+            }
+            break;
+        case kSysSend:
+        case kSysSendto:
+        case kSysWrite:
+            ARMBAT_LOG_INFO("Armbat", "net: send fd=%d len=%u -> %d%s", fd, args[2], result,
+                            head(args[1], result).c_str());
+            break;
+        case kSysRecv:
+        case kSysRecvfrom:
+        case kSysRead:
+            ARMBAT_LOG_INFO("Armbat", "net: recv fd=%d len=%u -> %d%s", fd, args[2], result,
+                            head(args[1], result).c_str());
+            break;
+        case kSysSendmsg:
+        case kSysRecvmsg:
+        case kSysReadv:
+        case kSysWritev:
+            ARMBAT_LOG_INFO("Armbat", "net: %s fd=%d -> %d",
+                            number == kSysSendmsg || number == kSysWritev ? "sendmsg" : "recvmsg",
+                            fd, result);
+            break;
+        case kSysShutdown:
+            ARMBAT_LOG_INFO("Armbat", "net: shutdown fd=%d how=%u -> %d", fd, args[1], result);
+            break;
+        case kSysClose:
+            ARMBAT_LOG_INFO("Armbat", "net: close fd=%d -> %d", fd, result);
+            break;
+        default:
+            break;
+    }
+}
+
 }  // namespace
 
 void SetGuestAuxv(const void* bytes, std::size_t size) {
@@ -1197,6 +1313,7 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
             ARMBAT_LOG_INFO("Armbat", "syscall open: %s -> %d", path.c_str(), result);
         }
     }
+    TraceNet(arena_, number, args, result);
     if (trace_errors && result < 0 && result > -4096 && result != -11 && result != -4 &&
         result != -110 && number != 240) {
         static std::atomic<unsigned> logged{0};

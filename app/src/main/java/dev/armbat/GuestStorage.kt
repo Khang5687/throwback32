@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over).
+// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over); the debug tree is checked before the all-files grant.
 package dev.armbat
 
 import android.content.Context
@@ -73,9 +73,13 @@ object GuestStorage {
         return tree.isDirectory || tree.mkdirs()
     }
 
-    /** The debug-only tree when it is in use: no grant, and the folder exists. */
+    /**
+     * The debug-only tree when it is in use: the folder exists, and no grant.
+     * The folder is checked first: it is absent in release builds and in unit
+     * tests, and the grant query costs an app-ops call on every path asked for.
+     */
     private fun privateRoot(): File? =
-        privateTree?.takeIf { !Environment.isExternalStorageManager() && it.isDirectory }
+        privateTree?.takeIf { it.isDirectory && !Environment.isExternalStorageManager() }
 
     /** Shared storage root, e.g. /storage/emulated/0, or the debug-only tree. */
     @Suppress("DEPRECATION")

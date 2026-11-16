@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists).
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -525,7 +525,9 @@ final class GuestPackageManager extends PackageManager {
         ApplicationInfo copy = new ApplicationInfo(archive);
         ApplicationInfo installed = base.getApplicationInfo(hostPackage, flags);
         copy.uid = installed.uid;
-        copy.dataDir = installed.dataDir;
+        // The guest's private storage is its own tree (GuestPrivateStorage),
+        // the folder native code reaches through /data/data/<package> too.
+        copy.dataDir = GuestStorage.INSTANCE.dataDir(archive.packageName).getAbsolutePath();
         copy.flags = guestFlags(installed.flags, archive.flags);
         copy.sourceDir = archivePath;
         copy.publicSourceDir = archivePath;
@@ -569,12 +571,16 @@ final class GuestPackageManager extends PackageManager {
             // it to decide which of its own code paths to take.
             PackageInfo archived = null;
             try {
-                archived = base.getPackageArchiveInfo(archivePath, flags);
+                // Signers come from one cached parse below: verifying the
+                // signature digests a whole archive, a gigabyte for some games.
+                archived = base.getPackageArchiveInfo(archivePath, flags & ~SIGNER_FLAGS);
             } catch (RuntimeException ignored) {
                 // An archive the platform cannot parse keeps the container's answer.
             }
             if (archived != null) {
-                info.versionCode = archived.versionCode;
+                // Both halves: getLongVersionCode adds versionCodeMajor, which
+                // would otherwise stay the container's.
+                info.setLongVersionCode(archived.getLongVersionCode());
                 info.versionName = archived.versionName;
                 // The components a caller asked about are the archive's, not the
                 // container's. The platform answers with the container's own
@@ -592,6 +598,20 @@ final class GuestPackageManager extends PackageManager {
                 }
                 if ((flags & PackageManager.GET_PROVIDERS) != 0) {
                     info.providers = archived.providers;
+                }
+            }
+            // The signers are the archive's own certificates, as the platform
+            // reads them from an installed APK. The container's would tell a
+            // game that checks its own signature (73 of the 97 top-50 sets read
+            // Signature.toByteArray) that it was re-signed. An archive the
+            // platform cannot verify has no signer to show.
+            if ((flags & SIGNER_FLAGS) != 0) {
+                PackageInfo signed = archiveSigned();
+                if ((flags & PackageManager.GET_SIGNATURES) != 0) {
+                    info.signatures = signed.signatures != null ? signed.signatures.clone() : null;
+                }
+                if ((flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0) {
+                    info.signingInfo = signed.signingInfo;
                 }
             }
             if (requestedPermissions != null) {
@@ -956,7 +976,45 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.Intent getLaunchIntentForPackage(java.lang.String arg0) {
+        if (isArchivePackage(arg0)) {
+            return archiveLaunchIntent();
+        }
         return isAbsentPackage(arg0) ? null : base.getLaunchIntentForPackage(arg0);
+    }
+
+    private volatile String archiveLauncher;
+
+    /**
+     * What the platform answers for an installed package: MAIN/LAUNCHER, the
+     * package set, a new task, and the launcher activity named. Games restart
+     * themselves with it after a download or a language change; the platform
+     * has no launcher for an archive it never installed and answers null.
+     */
+    private android.content.Intent archiveLaunchIntent() {
+        String launcher = archiveLauncher;
+        if (launcher == null) {
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(archivePath)) {
+                java.util.zip.ZipEntry entry = zip.getEntry(ApkManifest.FILE);
+                if (entry != null) {
+                    try (java.io.InputStream in = zip.getInputStream(entry)) {
+                        launcher = ApkManifest.INSTANCE.launcherActivity(in.readAllBytes());
+                    }
+                }
+            } catch (java.io.IOException ignored) {
+                // An archive that cannot be read has no launcher to name.
+            }
+            launcher = launcher != null ? launcher : "";
+            archiveLauncher = launcher;
+        }
+        if (launcher.isEmpty()) {
+            return null;
+        }
+        String packageName = archive.packageName;
+        return new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                .setPackage(packageName)
+                .setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                .setClassName(packageName, launcher);
     }
 
     @Override
@@ -966,7 +1024,8 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.lang.String getNameForUid(int arg0) {
-        return base.getNameForUid(arg0);
+        String name = base.getNameForUid(arg0);
+        return archive != null && hostPackage.equals(name) ? archive.packageName : name;
     }
 
     @Override
@@ -984,6 +1043,9 @@ final class GuestPackageManager extends PackageManager {
     @Override
     public android.content.pm.PackageInfo getPackageInfo(android.content.pm.VersionedPackage arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
         requirePresent(arg0 != null ? arg0.getPackageName() : null);
+        if (isArchivePackage(arg0.getPackageName())) {
+            return getPackageInfo(arg0.getPackageName(), arg1);
+        }
         return base.getPackageInfo(arg0, arg1);
     }
 
@@ -1004,8 +1066,17 @@ final class GuestPackageManager extends PackageManager {
         if (found == null) {
             return null;
         }
-        java.util.List<java.lang.String> kept =
-                withoutAbsent(java.util.Arrays.asList(found), name -> name);
+        // The guest runs as the container's uid, so on that uid the package
+        // is the guest's: SDKs read getPackagesForUid(myUid()) as "who am I"
+        // and key their state or a provider check on the answer.
+        java.util.List<java.lang.String> kept = new java.util.ArrayList<>();
+        for (java.lang.String name : found) {
+            if (archive != null && name.equals(hostPackage)) {
+                kept.add(archive.packageName);
+            } else if (!isAbsentPackage(name)) {
+                kept.add(name);
+            }
+        }
         return kept.isEmpty() ? null : kept.toArray(new java.lang.String[0]);
     }
 
@@ -1482,7 +1553,32 @@ final class GuestPackageManager extends PackageManager {
         return isArchivePackage(packageName) ? hostPackage : packageName;
     }
 
+    private static final int SIGNER_FLAGS =
+            PackageManager.GET_SIGNATURES | PackageManager.GET_SIGNING_CERTIFICATES;
+
+    private volatile PackageInfo archiveSigned;
     private volatile android.content.pm.Signature[] archiveSigners;
+
+    /**
+     * The archive parsed for its signers once: the platform digests the whole
+     * file to verify them. An archive it cannot verify answers with no signer.
+     */
+    private PackageInfo archiveSigned() {
+        PackageInfo signed = archiveSigned;
+        if (signed != null) {
+            return signed;
+        }
+        try {
+            signed = base.getPackageArchiveInfo(archivePath, SIGNER_FLAGS);
+        } catch (RuntimeException ignored) {
+            signed = null;
+        }
+        if (signed == null) {
+            signed = new PackageInfo();
+        }
+        archiveSigned = signed;
+        return signed;
+    }
 
     /** The archive's signing certificates, past ones included, as the platform matches them. */
     private android.content.pm.Signature[] archiveSigners() {
@@ -1491,19 +1587,13 @@ final class GuestPackageManager extends PackageManager {
             return signers;
         }
         java.util.List<android.content.pm.Signature> all = new java.util.ArrayList<>();
-        try {
-            PackageInfo archived =
-                    base.getPackageArchiveInfo(archivePath, PackageManager.GET_SIGNING_CERTIFICATES);
-            android.content.pm.SigningInfo info = archived != null ? archived.signingInfo : null;
-            if (info != null) {
-                if (info.hasMultipleSigners()) {
-                    java.util.Collections.addAll(all, info.getApkContentsSigners());
-                } else if (info.getSigningCertificateHistory() != null) {
-                    java.util.Collections.addAll(all, info.getSigningCertificateHistory());
-                }
+        android.content.pm.SigningInfo info = archiveSigned().signingInfo;
+        if (info != null) {
+            if (info.hasMultipleSigners()) {
+                java.util.Collections.addAll(all, info.getApkContentsSigners());
+            } else if (info.getSigningCertificateHistory() != null) {
+                java.util.Collections.addAll(all, info.getSigningCertificateHistory());
             }
-        } catch (RuntimeException ignored) {
-            // An archive the platform cannot verify is signed by nothing.
         }
         signers = all.toArray(new android.content.pm.Signature[0]);
         archiveSigners = signers;

@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls and their answers.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers.
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
 #include "armbat/jni_bridge.h"
 
@@ -3117,16 +3117,18 @@ struct JniBridge::Impl {
         InvokeCall(call, returns, family == 2, family == 1, object, type, ref.method,
                    values.empty() ? nullptr : values.data(), result_descriptor);
         current_call = previous;
-        TraceCall(env, call, ref, returns, result_descriptor);
+        TraceCall(env, call, ref, values, returns, result_descriptor);
     }
 
-    // Debug switch debug.armbat.jnicalls: the Java methods guest code calls and
-    // what each answered, for a guest that waits on Java without saying for
-    // what (Critical Ops polls something every frame after its asset-pack
-    // queries). The value is a comma list of method-name substrings, or 1 for
-    // every method; each method is logged 40 times, so a per-frame poll shows
-    // its pattern without using up the rest.
-    void TraceCall(JNIEnv* env, HleCall& call, const MethodRef& ref, char returns,
+    // Debug switch debug.armbat.jnicalls: the Java methods guest code calls,
+    // their String and number arguments and what each answered, for a guest that waits on
+    // Java without saying for what (Critical Ops polls something every frame
+    // after its asset-pack queries, and Unity passes each web request's URL to
+    // getNetworkProxySettings). The value is a comma list of method-name
+    // substrings, or 1 for every method; each method is logged 40 times, so a
+    // per-frame poll shows its pattern without using up the rest.
+    void TraceCall(JNIEnv* env, HleCall& call, const MethodRef& ref,
+                   const std::vector<jvalue>& values, char returns,
                    const char* result_descriptor) {
         static const std::string filter = LogSwitch("debug.armbat.jnicalls");
         if (filter.empty() || filter == "0" || !TraceMatches(filter, ref.name) ||
@@ -3158,8 +3160,67 @@ struct JniBridge::Impl {
         } else {
             answer = std::to_string(static_cast<std::int32_t>(r0));
         }
-        ARMBAT_LOG_INFO("Armbat", "jni call: %s%s at 0x%08x -> %s", ref.name.c_str(),
-                        ref.signature.c_str(), current_env_lr, answer.c_str());
+        ARMBAT_LOG_INFO("Armbat", "jni call: %s%s%s at 0x%08x -> %s", ref.name.c_str(),
+                        ref.signature.c_str(), PlainArguments(env, ref.signature, values).c_str(),
+                        current_env_lr, answer.c_str());
+    }
+
+    // The String, boolean and integer arguments of one call as
+    // ` ("a", true, 3)`, in parameter order; objects, arrays and floats are left
+    // out, so the line stays short (setGameState's isLoading flag shows when a
+    // Unity game thinks it is loading). Empty when there are none.
+    static std::string PlainArguments(JNIEnv* env, const std::string& signature,
+                                      const std::vector<jvalue>& values) {
+        static const std::string kString = "Ljava/lang/String;";
+        std::string text;
+        std::size_t at = signature.find('(');
+        if (at == std::string::npos) {
+            return text;
+        }
+        ++at;
+        for (std::size_t index = 0; index < values.size() && at < signature.size() &&
+                                    signature[at] != ')';
+             ++index) {
+            const std::size_t start = at;
+            while (at < signature.size() && signature[at] == '[') {
+                ++at;
+            }
+            if (at < signature.size() && signature[at] == 'L') {
+                at = signature.find(';', at);
+                if (at == std::string::npos) {
+                    break;
+                }
+            }
+            ++at;
+            std::string value;
+            if (at - start == 1) {
+                switch (signature[start]) {
+                    case 'Z': value = values[index].z != JNI_FALSE ? "true" : "false"; break;
+                    case 'B': value = std::to_string(values[index].b); break;
+                    case 'C': value = std::to_string(values[index].c); break;
+                    case 'S': value = std::to_string(values[index].s); break;
+                    case 'I': value = std::to_string(values[index].i); break;
+                    case 'J': value = std::to_string(static_cast<long long>(values[index].j)); break;
+                    default: continue;
+                }
+            } else if (signature.compare(start, at - start, kString) == 0) {
+                value = values[index].l == nullptr
+                            ? "null"
+                            : "\"" + StringOf(env, static_cast<jstring>(values[index].l)) + "\"";
+                if (value.size() > 200) {
+                    value.resize(200);
+                    value += "...";
+                }
+            } else {
+                continue;
+            }
+            text += text.empty() ? " (" : ", ";
+            text += value;
+        }
+        if (!text.empty()) {
+            text += ")";
+        }
+        return text;
     }
 
     static bool TraceMatches(const std::string& filter, const std::string& name) {

@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen.
 package dev.armbat
 
 import android.app.Activity
@@ -205,22 +205,36 @@ class GuestLauncher(private val host: Activity) {
         ): Context {
             val configuration = android.content.res.Configuration(guestResources.configuration)
             configuration.updateFrom(overrideConfiguration)
-            return GuestContext(
+            return withBase(
                 super.createConfigurationContext(overrideConfiguration),
                 guestResourcesFor(configuration) ?: guestResources,
-                guestLoader,
-                guestApkPath,
-                guestArchive,
-                guestLibraryDir,
-                guestDisplay,
-                guestPackage,
-                startGuest,
-                services,
-                slots,
-                guestResourcesFor,
-                applicationSlot,
             )
         }
+
+        /**
+         * The device-protected context is the guest's too. The platform's
+         * answer keeps its files in the container's device-protected folder,
+         * one for every guest; the guest has no second storage area, so the
+         * copy answers the same tree as this context.
+         */
+        override fun createDeviceProtectedStorageContext(): Context =
+            withBase(super.createDeviceProtectedStorageContext(), guestResources)
+
+        private fun withBase(base: Context, resources: Resources): Context = GuestContext(
+            base,
+            resources,
+            guestLoader,
+            guestApkPath,
+            guestArchive,
+            guestLibraryDir,
+            guestDisplay,
+            guestPackage,
+            startGuest,
+            services,
+            slots,
+            guestResourcesFor,
+            applicationSlot,
+        )
 
         /**
          * Package queries from a guest describe the archive, not the container:
@@ -350,6 +364,7 @@ class GuestLauncher(private val host: Activity) {
             if (guestLibraryDir != null) {
                 info.nativeLibraryDir = guestLibraryDir
             }
+            info.dataDir = storage.root.absolutePath
             info
         }
 
@@ -413,10 +428,25 @@ class GuestLauncher(private val host: Activity) {
          */
         private val guestJobScheduler by lazy { GuestJobScheduler(this, guestPackage) }
 
+        /**
+         * The window manager of an Application or Service context answers the
+         * virtual screen, like the guest Activity's ([guestWindowManager]):
+         * engines size their surface and map touches from whichever context
+         * they hold, and the container's answer is the panel. Views added
+         * through it go to the virtual screen as well.
+         */
+        private val guestWindows: WindowManager? by lazy {
+            runCatching {
+                baseContext.createDisplayContext(guestDisplay).getSystemService(WindowManager::class.java)
+            }.onFailure { ArmbatLog.w(TAG, "guest context keeps the container's window manager: $it") }
+                .getOrNull()
+        }
+
         override fun getSystemService(name: String): Any? = when (name) {
             LAYOUT_INFLATER_SERVICE -> guestInflater
             android.content.Context.TELEPHONY_SERVICE -> guestTelephony ?: super.getSystemService(name)
             android.content.Context.JOB_SCHEDULER_SERVICE -> guestJobScheduler
+            WINDOW_SERVICE -> guestWindows ?: super.getSystemService(name)
             else -> super.getSystemService(name)
         }
 
@@ -523,11 +553,100 @@ class GuestLauncher(private val host: Activity) {
         private fun legacyMode(mode: Int): Int =
             mode and (MODE_WORLD_READABLE or MODE_WORLD_WRITEABLE).inv()
 
-        override fun openFileOutput(name: String, mode: Int): FileOutputStream =
-            super.openFileOutput(name, legacyMode(mode))
+        /**
+         * The rest of the private storage answers the guest's tree as well
+         * (see [GuestPrivateStorage]): preferences, databases, files opened by
+         * name, getDir folders, and the data, no-backup and code-cache roots.
+         */
+        private val storage by lazy {
+            GuestPrivateStorage(guestPackage, runCatching { baseContext.dataDir }.getOrNull())
+        }
 
-        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
-            super.getSharedPreferences(name, legacyMode(mode))
+        private val guestPreferences: Context? by lazy {
+            GuestPrivateStorage.preferencesContext(baseContext, storage.dir("shared_prefs"))
+        }
+
+        override fun getDataDir(): File = storage.root.also {
+            if (!it.isDirectory) {
+                GuestStorage.ensure(guestPackage)
+            }
+        }
+
+        override fun getNoBackupFilesDir(): File = storage.dir("no_backup")
+
+        override fun getCodeCacheDir(): File = storage.dir("code_cache")
+
+        override fun getDir(name: String, mode: Int): File = storage.appDir(name)
+
+        override fun getFileStreamPath(name: String): File = storage.file(name)
+
+        override fun openFileInput(name: String): java.io.FileInputStream =
+            java.io.FileInputStream(storage.file(name))
+
+        override fun openFileOutput(name: String, mode: Int): FileOutputStream =
+            FileOutputStream(storage.file(name), (mode and MODE_APPEND) != 0)
+
+        override fun deleteFile(name: String): Boolean = storage.file(name).delete()
+
+        override fun fileList(): Array<String> = filesDir.list() ?: emptyArray()
+
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
+            storage.preferences(name)
+            return (guestPreferences ?: baseContext).getSharedPreferences(name, legacyMode(mode))
+        }
+
+        override fun deleteSharedPreferences(name: String): Boolean {
+            storage.preferences(name)
+            return (guestPreferences ?: baseContext).deleteSharedPreferences(name)
+        }
+
+        /** Another context of this guest keeps its preferences in the same folder. */
+        override fun moveSharedPreferencesFrom(sourceContext: Context, name: String): Boolean =
+            if (sourceContext is GuestContext && sourceContext.guestPackage == guestPackage) {
+                true
+            } else {
+                super.moveSharedPreferencesFrom(sourceContext, name)
+            }
+
+        override fun getDatabasePath(name: String): File = storage.database(name)
+
+        override fun openOrCreateDatabase(
+            name: String,
+            mode: Int,
+            factory: android.database.sqlite.SQLiteDatabase.CursorFactory?,
+        ): android.database.sqlite.SQLiteDatabase = openOrCreateDatabase(name, mode, factory, null)
+
+        /** The platform's flags for the mode bits, on the guest's file. */
+        override fun openOrCreateDatabase(
+            name: String,
+            mode: Int,
+            factory: android.database.sqlite.SQLiteDatabase.CursorFactory?,
+            errorHandler: android.database.DatabaseErrorHandler?,
+        ): android.database.sqlite.SQLiteDatabase {
+            var flags = android.database.sqlite.SQLiteDatabase.CREATE_IF_NECESSARY
+            if ((mode and MODE_ENABLE_WRITE_AHEAD_LOGGING) != 0) {
+                flags = flags or android.database.sqlite.SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING
+            }
+            if ((mode and MODE_NO_LOCALIZED_COLLATORS) != 0) {
+                flags = flags or android.database.sqlite.SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            }
+            val file = getDatabasePath(name)
+            file.parentFile?.mkdirs()
+            return android.database.sqlite.SQLiteDatabase.openDatabase(file.path, factory, flags, errorHandler)
+        }
+
+        override fun deleteDatabase(name: String): Boolean = runCatching {
+            android.database.sqlite.SQLiteDatabase.deleteDatabase(getDatabasePath(name))
+        }.getOrDefault(false)
+
+        override fun databaseList(): Array<String> = storage.dir("databases").list() ?: emptyArray()
+
+        override fun moveDatabaseFrom(sourceContext: Context, name: String): Boolean =
+            if (sourceContext is GuestContext && sourceContext.guestPackage == guestPackage) {
+                true
+            } else {
+                super.moveDatabaseFrom(sourceContext, name)
+            }
 
         /**
          * The container presents a device without Google services: nothing in it

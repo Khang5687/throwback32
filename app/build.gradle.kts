@@ -1,3 +1,4 @@
+// Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests.
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -99,6 +100,12 @@ android {
             useLegacyPackaging = false
         }
     }
+
+    // The no-Play tests run the container's wrappers against Robolectric's
+    // framework, which needs the merged manifest and resources.
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 // The guest's window manager inherits from the platform's WindowManagerImpl so
@@ -132,6 +139,10 @@ dependencies {
     implementation("com.android.tools.smali:smali-dexlib2:3.0.3")
     implementation("com.google.guava:guava:32.0.1-android")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.17")
+    // The tests call the resolver's hidden IContentProvider methods; at run
+    // time Robolectric's framework has the real class.
+    testCompileOnly(files(hiddenPlatformStubs))
 }
 
 // platform/src is compiled against android.jar and dexed separately: the guest
