@@ -1,4 +1,4 @@
-// Modified for Throwback32: GuestNatives.windowSurfaces.
+// Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope.
 #include <jni.h>
 
 #include <android/log.h>
@@ -79,7 +79,7 @@ std::string StringOf(JNIEnv* env, jstring value) {
 std::string EnsureLoaded(const std::string& apk, const std::string& cache,
                          std::uint32_t target_sdk, const std::string& data_root,
                          const std::string& obb_root, const std::string& package_name,
-                         const std::string& shared_root) {
+                         const std::string& shared_root, const std::vector<std::string>& splits) {
     if (g_container && apk == g_loaded) {
         return g_last_report;
     }
@@ -95,7 +95,7 @@ std::string EnsureLoaded(const std::string& apk, const std::string& cache,
         if (!g_container->Start(&error)) {
             text = "error: " + error + "\n";
         } else {
-            text = g_container->LoadApk(apk, cache, target_sdk, &error);
+            text = g_container->LoadApk(apk, cache, target_sdk, &error, splits);
             g_loaded = error.empty() ? apk : std::string();
         }
     } catch (const std::exception& failure) {
@@ -110,13 +110,20 @@ std::string EnsureLoaded(const std::string& apk, const std::string& cache,
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring apk_path,
-                                         jstring cache_dir, jint target_sdk, jstring data_root,
-                                         jstring obb_root, jstring package_name,
-                                         jstring shared_root) {
+                                         jobjectArray split_paths, jstring cache_dir,
+                                         jint target_sdk, jstring data_root, jstring obb_root,
+                                         jstring package_name, jstring shared_root) {
     const std::string apk = StringOf(env, apk_path);
     const std::string cache = StringOf(env, cache_dir);
     if (apk.empty()) {
         return env->NewStringUTF("error: missing APK path\n");
+    }
+    std::vector<std::string> splits;
+    const jsize split_count = split_paths != nullptr ? env->GetArrayLength(split_paths) : 0;
+    for (jsize index = 0; index < split_count; ++index) {
+        auto* item = static_cast<jstring>(env->GetObjectArrayElement(split_paths, index));
+        splits.push_back(StringOf(env, item));
+        env->DeleteLocalRef(item);
     }
 
     InstallLogSink();
@@ -127,7 +134,7 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
     const std::string text = EnsureLoaded(
         apk, cache, static_cast<std::uint32_t>(target_sdk < 0 ? 0 : target_sdk),
         StringOf(env, data_root), StringOf(env, obb_root), StringOf(env, package_name),
-        StringOf(env, shared_root));
+        StringOf(env, shared_root), splits);
     // Mapping the libraries runs their initializers, which are guest code: a
     // throwable they left pending would abort CheckJNI on the call below.
     if (g_container) {
@@ -186,6 +193,9 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
     const std::lock_guard<std::recursive_mutex> lock(mutex);
     const std::string name = StringOf(env, library);
     std::uint32_t version = 0;
+    // The platform's frame is the entry's caller on a device; the scope gives
+    // the entry's lookups the access that frame has.
+    const armbat::LibraryEntryScope entry;
     if (!container->CallOnLoad(name, &version)) {
         return -1;
     }

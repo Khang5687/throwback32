@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names.
+# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3 and libmediandk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings.
 """Generates the guest platform shim libraries.
 
 A 32-bit game links against the Android platform libraries (libEGL, libGLESv2,
@@ -56,9 +56,11 @@ DEFAULT_LIBRARIES = [
     "libEGL",
     "libGLESv1_CM",
     "libGLESv2",
+    "libGLESv3",
     "libandroid",
     "libjnigraphics",
     "liblog",
+    "libmediandk",
     "libOpenSLES",
 ]
 
@@ -69,6 +71,40 @@ DEFAULT_LIBRARIES = [
 # ES 3 name unless the shim carries both lists.
 EXTRA_SYMBOL_SOURCES = {
     "libGLESv2": ["libGLESv3"],
+    # libGLESv3.so is the same driver entry point under the ES 3 name (a game
+    # whose libraries list it in DT_NEEDED, Unity's own plugins for one).
+    "libGLESv3": ["libGLESv2"],
+}
+
+# Exported objects that are `const char *` on a device: the media format keys.
+# A guest that compares a key or logs it reads a string, so these hold the
+# platform's own values (AOSP NdkMediaFormat.cpp, the same as MediaFormat's
+# Java KEY_* constants) instead of a descriptor.
+STRING_OBJECTS = {
+    "AMEDIAFORMAT_KEY_AAC_PROFILE": "aac-profile",
+    "AMEDIAFORMAT_KEY_BIT_RATE": "bitrate",
+    "AMEDIAFORMAT_KEY_CHANNEL_COUNT": "channel-count",
+    "AMEDIAFORMAT_KEY_CHANNEL_MASK": "channel-mask",
+    "AMEDIAFORMAT_KEY_COLOR_FORMAT": "color-format",
+    "AMEDIAFORMAT_KEY_DURATION": "durationUs",
+    "AMEDIAFORMAT_KEY_FLAC_COMPRESSION_LEVEL": "flac-compression-level",
+    "AMEDIAFORMAT_KEY_FRAME_RATE": "frame-rate",
+    "AMEDIAFORMAT_KEY_HEIGHT": "height",
+    "AMEDIAFORMAT_KEY_IS_ADTS": "is-adts",
+    "AMEDIAFORMAT_KEY_IS_AUTOSELECT": "is-autoselect",
+    "AMEDIAFORMAT_KEY_IS_DEFAULT": "is-default",
+    "AMEDIAFORMAT_KEY_IS_FORCED_SUBTITLE": "is-forced-subtitle",
+    "AMEDIAFORMAT_KEY_I_FRAME_INTERVAL": "i-frame-interval",
+    "AMEDIAFORMAT_KEY_LANGUAGE": "language",
+    "AMEDIAFORMAT_KEY_MAX_HEIGHT": "max-height",
+    "AMEDIAFORMAT_KEY_MAX_INPUT_SIZE": "max-input-size",
+    "AMEDIAFORMAT_KEY_MAX_WIDTH": "max-width",
+    "AMEDIAFORMAT_KEY_MIME": "mime",
+    "AMEDIAFORMAT_KEY_PUSH_BLANK_BUFFERS_ON_STOP": "push-blank-buffers-on-shutdown",
+    "AMEDIAFORMAT_KEY_REPEAT_PREVIOUS_FRAME_AFTER": "repeat-previous-frame-after",
+    "AMEDIAFORMAT_KEY_SAMPLE_RATE": "sample-rate",
+    "AMEDIAFORMAT_KEY_STRIDE": "stride",
+    "AMEDIAFORMAT_KEY_WIDTH": "width",
 }
 
 
@@ -148,6 +184,21 @@ def emit_assembly(library: str, symbols: list[tuple[str, int]]) -> str:
                 "\tbx lr",
                 "1:",
                 f'\t.asciz "{name}"',
+                "\t.align 2",
+                "",
+            ]
+        elif name in STRING_OBJECTS:
+            lines += [
+                "\t.data",
+                f"\t.global {name}",
+                f"\t.type {name}, %object",
+                f"\t.size {name}, 4",
+                f"{name}:",
+                f"\t.word {name}_armbat_text",
+                "\t.section .rodata",
+                f"{name}_armbat_text:",
+                f'\t.asciz "{STRING_OBJECTS[name]}"',
+                "\t.data",
                 "\t.align 2",
                 "",
             ]

@@ -1,9 +1,10 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on.
 package dev.armbat
 
 import android.app.Activity
 import android.app.Application
 import android.app.Instrumentation
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -27,6 +28,7 @@ import android.view.Display
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
@@ -38,6 +40,8 @@ import dalvik.system.DexClassLoader
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
+import java.util.Collections
+import java.util.Enumeration
 import java.util.zip.ZipFile
 import kotlin.math.min
 
@@ -74,9 +78,11 @@ class GuestLauncher(private val host: Activity) {
      *
      * Old games (Doodle Jump included) read their game data with
      * Class.getResourceAsStream("/assets/data/..."), which asks the defining
-     * class loader, not the package's AssetManager. A plain DexClassLoader only
-     * looks at its parent and at the extracted dex directory, so those lookups
-     * have to be answered from the APK's zip.
+     * class loader, not the package's AssetManager, and ServiceLoader finds a
+     * library's providers through getResources("META-INF/services/..."): ktor
+     * picks its HTTP engine that way. A plain DexClassLoader only looks at its
+     * parent and at the extracted dex directory, so every lookup is answered
+     * from the APK's zip first, as the loader of an installed package does.
      */
     private class GuestClassLoader(
         dexPath: String,
@@ -87,6 +93,10 @@ class GuestLauncher(private val host: Activity) {
     ) : DexClassLoader(dexPath, optimizedDirectory, libraryPath, parent) {
         private val archive: String = File(apkPath).toURI().toURL().toString()
 
+        // The platform's own loader, below the container's: on a device it is
+        // the only thing between an application's dex and the boot class path.
+        private val platform: ClassLoader = parent.parent ?: ClassLoader.getSystemClassLoader().parent
+
         /**
          * An archive whose activity derives from NativeActivity expects the
          * platform class to own the native side. The platform class only knows
@@ -95,6 +105,15 @@ class GuestLauncher(private val host: Activity) {
          * defines android.app.NativeActivity. The runtime insists that the
          * loader resolves the name to the very class it is defining, so the
          * parent has to be skipped here and the class defined by this loader.
+         *
+         * Every other name is looked up as an installed application's loader
+         * would: the platform first, then the archive's own dex, and only then
+         * the container, whose classes (dev.armbat.*, which the rewritten dex
+         * calls) the archive does not carry. The container's libraries must not
+         * come before the archive's: a guest that bundles a different androidx
+         * than ours would get half its classes from each copy, and package-
+         * private access between them fails (Firefox's FragmentActivity on our
+         * ComponentActivity: IllegalAccessError).
          */
         override fun loadClass(name: String, resolve: Boolean): Class<*> {
             // Both names have to come from this dex rather than from the
@@ -104,20 +123,35 @@ class GuestLauncher(private val host: Activity) {
             if (name == NATIVE_ACTIVITY || name == TELEPHONY_MANAGER) {
                 return findClass(name)
             }
-            return super.loadClass(name, resolve)
+            findLoadedClass(name)?.let { return it }
+            try {
+                return platform.loadClass(name)
+            } catch (_: ClassNotFoundException) {
+                // Not a platform class.
+            }
+            try {
+                return findClass(name)
+            } catch (_: ClassNotFoundException) {
+                // Not the archive's either: the container's.
+            }
+            return parent.loadClass(name)
         }
 
-        override fun findResource(name: String): URL? {
-            if (name.startsWith("assets/")) {
-                val present = runCatching {
-                    ZipFile(apkPath).use { it.getEntry(name) != null }
-                }.getOrDefault(false)
-                if (present) {
-                    return URL("jar:$archive!/$name")
-                }
-            }
-            return super.findResource(name)
+        // The archive's entry names, read once.
+        private val entries: Set<String> by lazy {
+            runCatching {
+                ZipFile(apkPath).use { zip -> zip.entries().asSequence().map { it.name }.toHashSet() }
+            }.getOrDefault(emptySet())
         }
+
+        private fun archiveResource(name: String): URL? =
+            if (name in entries) URL("jar:$archive!/$name") else null
+
+        override fun findResource(name: String): URL? =
+            archiveResource(name) ?: super.findResource(name)
+
+        override fun findResources(name: String): Enumeration<URL> =
+            Collections.enumeration(listOfNotNull(archiveResource(name)) + super.findResources(name).toList())
 
         /**
          * The platform runs a library's JNI_OnLoad when System.loadLibrary
@@ -133,6 +167,11 @@ class GuestLauncher(private val host: Activity) {
         }
     }
 
+    /** The archive's Application, shared by a guest context and every copy of it. */
+    private class ApplicationSlot {
+        @Volatile var application: Application? = null
+    }
+
     private class GuestContext(
         base: Context,
         private val guestResources: Resources,
@@ -143,8 +182,42 @@ class GuestLauncher(private val host: Activity) {
         private val guestDisplay: Display,
         private val guestPackage: String,
         private val startGuest: (Intent) -> Boolean,
+        private val services: GuestServices,
+        private val guestResourcesFor: (android.content.res.Configuration) -> Resources?,
+        val applicationSlot: ApplicationSlot = ApplicationSlot(),
     ) : ContextWrapper(base) {
         private var guestTheme: Resources.Theme? = null
+
+        /**
+         * A context for another configuration is still the archive's.
+         *
+         * Applications that pick their own language wrap their base context
+         * with createConfigurationContext in attachBaseContext (Firefox's
+         * LocaleAwareApplication does), and AppCompat does the same for a
+         * night-mode override. Passed through to the container's context, the
+         * answer carries the container's resources, and the archive's first
+         * getString throws NotFoundException for an id of its own.
+         */
+        override fun createConfigurationContext(
+            overrideConfiguration: android.content.res.Configuration,
+        ): Context {
+            val configuration = android.content.res.Configuration(guestResources.configuration)
+            configuration.updateFrom(overrideConfiguration)
+            return GuestContext(
+                super.createConfigurationContext(overrideConfiguration),
+                guestResourcesFor(configuration) ?: guestResources,
+                guestLoader,
+                guestApkPath,
+                guestArchive,
+                guestLibraryDir,
+                guestDisplay,
+                guestPackage,
+                startGuest,
+                services,
+                guestResourcesFor,
+                applicationSlot,
+            )
+        }
 
         /**
          * Package queries from a guest describe the archive, not the container:
@@ -285,9 +358,11 @@ class GuestLauncher(private val host: Activity) {
                 info.banner = archive.banner
                 info.descriptionRes = archive.descriptionRes
                 info.theme = archive.theme
+                info.flags = GuestPackageManager.guestFlags(info.flags, archive.flags)
             }
             info.sourceDir = guestApkPath
             info.publicSourceDir = guestApkPath
+            ApkSplits.applyTo(info, guestApkPath)
             if (guestLibraryDir != null) {
                 info.nativeLibraryDir = guestLibraryDir
             }
@@ -314,11 +389,15 @@ class GuestLauncher(private val host: Activity) {
         override fun getResources(): Resources = guestResources
 
         /**
-         * The application context of a guest has to resolve the archive's
-         * resources: SDKs inflate their own layouts and read their own strings
-         * through it, and the container's resources do not contain those ids.
+         * The application context is the archive's Application, as on the
+         * platform: Firefox casts it to FenixApplication from its own
+         * Application.onCreate. Until that Application exists this context
+         * stands in, because the application context of a guest has to resolve
+         * the archive's resources: SDKs inflate their own layouts and read
+         * their own strings through it, and the container's resources do not
+         * contain those ids.
          */
-        override fun getApplicationContext(): Context = this
+        override fun getApplicationContext(): Context = applicationSlot.application ?: this
 
         /**
          * A cloned inflater, so layouts referenced by the archive's ids are
@@ -485,7 +564,14 @@ class GuestLauncher(private val host: Activity) {
                 ArmbatLog.i(TAG, "bindService refused: ${service.`package` ?: service.action} is not part of this device")
                 return false
             }
+            services.bind(service, conn, flags)?.let { return it }
             return super.bindService(service, conn, flags)
+        }
+
+        override fun unbindService(conn: ServiceConnection) {
+            if (!services.unbind(conn)) {
+                super.unbindService(conn)
+            }
         }
 
         override fun startService(service: Intent): ComponentName? {
@@ -493,7 +579,18 @@ class GuestLauncher(private val host: Activity) {
                 ArmbatLog.i(TAG, "startService refused: ${service.`package` ?: service.action} is not part of this device")
                 return null
             }
+            services.start(service)?.let { return it }
             return super.startService(service)
+        }
+
+        override fun startForegroundService(service: Intent): ComponentName? {
+            services.start(service)?.let { return it }
+            return super.startForegroundService(service)
+        }
+
+        override fun stopService(service: Intent): Boolean {
+            services.stop(service)?.let { return it }
+            return super.stopService(service)
         }
 
         /**
@@ -872,6 +969,37 @@ class GuestLauncher(private val host: Activity) {
         val densityDpi: Int,
     )
 
+    // The guest runs on the 32-bit ARM CPU the JIT emulates, so the ABI fields
+    // of Build name that CPU, as a 32-bit device's do, and not the phone's
+    // arm64. Code picks per-ABI files by them: GeckoView reads its
+    // preferences from "<Build.CPU_ABI>/greprefs.js" in its omni.ja and finds
+    // no "arm64-v8a" one, so Gecko starts without preferences and crashes.
+    // The process holds only this guest. SUPPORTED_64_BIT_ABIS is left as it
+    // is: the host's own WebView loading goes by it.
+    @Suppress("DEPRECATION")
+    private fun presentGuestAbi() {
+        val abis = arrayOf(GUEST_ABI, GUEST_ABI2)
+        for ((name, value) in listOf<Pair<String, Any>>(
+            "CPU_ABI" to GUEST_ABI,
+            "CPU_ABI2" to GUEST_ABI2,
+            "SUPPORTED_ABIS" to abis,
+            "SUPPORTED_32_BIT_ABIS" to abis.clone(),
+        )) {
+            try {
+                val field = Build::class.java.getField(name)
+                field.isAccessible = true
+                field.set(null, value)
+            } catch (e: ReflectiveOperationException) {
+                ArmbatLog.w(TAG, "guest abi: Build.$name not set: $e")
+            }
+        }
+        ArmbatLog.i(
+            TAG,
+            "guest abi: Build.CPU_ABI=${Build.CPU_ABI} SUPPORTED_ABIS=" +
+                Build.SUPPORTED_ABIS.joinToString(","),
+        )
+    }
+
     private fun prepare(apkPath: String): Prepared {
         val activity = launchableActivity(apkPath)
             ?: throw IllegalStateException(host.getString(R.string.error_no_activity))
@@ -883,7 +1011,9 @@ class GuestLauncher(private val host: Activity) {
         val archivePackage = host.packageManager.getPackageArchiveInfo(apkPath, 0)
             ?.packageName.orEmpty()
         GuestStorage.ensure(archivePackage)
+        GuestProcess.guestPackage = archivePackage
         ArmbatLog.i(TAG, "guest package: $archivePackage")
+        presentGuestAbi()
         ArmbatLog.i(TAG, "guest activity: $name theme=0x${archiveTheme(activity).toString(16)}")
         // The window is rotated while the archive is being prepared, not once
         // it starts: mapping its libraries takes seconds and the platform
@@ -935,6 +1065,7 @@ class GuestLauncher(private val host: Activity) {
         // from the container's own folder, which is the root its Java half sees.
         GuestNatives.loadArchive(
             apkPath,
+            ApkSplits.paths(apkPath).toTypedArray(),
             host.codeCacheDir.absolutePath,
             targetSdk,
             GuestStorage.dataDir(archivePackage).absolutePath,
@@ -1042,6 +1173,11 @@ class GuestLauncher(private val host: Activity) {
         )
         installProcessAssets(prepared.apkPath)
         val screen = createVirtualDisplay(virtualWidth, virtualHeight, prepared.densityDpi)
+        // AppCompat and locale-aware Applications ask for a configuration
+        // context per activity and per wrapper; each Resources is a new
+        // AssetManager over the archive and the WebView APKs, so one is built
+        // per configuration and kept.
+        val configured = java.util.concurrent.ConcurrentHashMap<Configuration, Resources>()
         val context = GuestContext(
             host,
             prepared.resources,
@@ -1052,6 +1188,16 @@ class GuestLauncher(private val host: Activity) {
             screen.display.display,
             prepared.packageName,
             startGuest = { startGuestActivity(it, -1) },
+            services = services,
+            guestResourcesFor = { configuration ->
+                configured[configuration] ?: ApkResources.of(
+                    host,
+                    prepared.apkPath,
+                    ApkResources.Screen(virtualWidth, virtualHeight, prepared.densityDpi),
+                    ApkResources.webViewPaths(),
+                    configuration,
+                )?.let { configured.putIfAbsent(configuration, it) ?: it }
+            },
         )
         // The platform creates the archive's Application before its first
         // activity and answers getApplication() with it. An archive keeps
@@ -1059,7 +1205,7 @@ class GuestLauncher(private val host: Activity) {
         // instance, and every helper that needs a ContentResolver reads it), so
         // the container's Application is not a substitute: that state stays
         // null and the guest's first framework call throws.
-        val application = guestApplication(prepared, context)
+        val application = guestApplication(prepared, context, context.applicationSlot)
         val session = Session(prepared, context, application, screen, virtualWidth, virtualHeight)
         this.session = session
         stage(LaunchStage.ACTIVITY)
@@ -1371,6 +1517,18 @@ class GuestLauncher(private val host: Activity) {
         field(activity, "mWindowManager", window.windowManager)
         field(activity, "mWindow", window)
         window.callback = activity
+        // attach() makes the activity its window inflater's private factory, so
+        // every inflated tag passes Activity.onCreateView first. FragmentActivity
+        // builds <fragment> and FragmentContainerView there; without it the view
+        // constructor alone runs and throws "must be within a FragmentActivity".
+        runCatching {
+            LayoutInflater::class.java
+                .getDeclaredMethod("setPrivateFactory", LayoutInflater.Factory2::class.java)
+                .apply { isAccessible = true }
+                .invoke(window.layoutInflater, activity)
+        }.onFailure { error ->
+            ArmbatLog.w("Armbat", "launch: window inflater private factory not set: $error")
+        }
         val attributes = window.attributes
         attributes.flags = attributes.flags or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -1564,7 +1722,7 @@ class GuestLauncher(private val host: Activity) {
     fun startGuestActivity(intent: Intent, requestCode: Int): Boolean {
         val session = session ?: return false
         val component = intent.component ?: return false
-        val className = resolveGuestActivity(session, component.className) ?: return false
+        val className = resolveGuestClass(session, component.className, Activity::class.java) ?: return false
         ArmbatLog.i(TAG, "guest activity requested: $className")
         // The copy carries the resolved class and the archive's package: the
         // intent is handed to the guest through setIntent, so both halves have
@@ -1583,7 +1741,7 @@ class GuestLauncher(private val host: Activity) {
      * platform reported, so a class name in the container's namespace is
      * resolved to the archive's part after it as well.
      */
-    private fun resolveGuestActivity(session: Session, name: String): String? {
+    private fun resolveGuestClass(session: Session, name: String, base: Class<*>): String? {
         val archive = session.prepared.packageName
         val container = host.packageName
         val candidates = buildList {
@@ -1599,13 +1757,49 @@ class GuestLauncher(private val host: Activity) {
             val type = runCatching {
                 Class.forName(candidate, false, session.prepared.loader)
             }.getOrNull() ?: continue
-            if (type.classLoader === session.prepared.loader &&
-                Activity::class.java.isAssignableFrom(type)
-            ) {
+            if (type.classLoader === session.prepared.loader && base.isAssignableFrom(type)) {
                 return candidate
             }
         }
         return null
+    }
+
+    /**
+     * The archive's services, hosted in this process (see [GuestServices]). An
+     * intent belongs to them when it names a Service class of the archive's dex;
+     * anything else still goes to the platform.
+     */
+    private val services = GuestServices(::resolveGuestService, ::createGuestService)
+
+    private fun resolveGuestService(intent: Intent): ComponentName? {
+        val session = session ?: return null
+        val component = intent.component ?: return null
+        val className = resolveGuestClass(session, component.className, Service::class.java)
+            ?: return null
+        return ComponentName(session.prepared.packageName, className)
+    }
+
+    /**
+     * A service gets what Service.attach would give it, the way createHosted
+     * gives an activity what Activity.attach would: the guest context as its
+     * base, the guest Application, its class name and token, and the activity
+     * manager its stopSelf and startForeground talk to.
+     */
+    private fun createGuestService(
+        component: ComponentName,
+        token: IBinder,
+        activityManager: Any?,
+    ): Service {
+        val session = session ?: throw IllegalStateException("no guest session")
+        val service = session.prepared.loader.loadClass(component.className)
+            .getDeclaredConstructor().newInstance() as Service
+        attachBaseContext(service, session.context)
+        optional(service, "mThread", activityThread())
+        optional(service, "mClassName", component.className)
+        optional(service, "mToken", token)
+        optional(service, "mApplication", session.application)
+        optional(service, "mActivityManager", activityManager)
+        return service
     }
 
     /**
@@ -2200,19 +2394,22 @@ class GuestLauncher(private val host: Activity) {
         // Android picks one ABI directory per application: armeabi-v7a when the
         // archive has one, armeabi otherwise. An archive built before the v7a
         // ABI existed still runs here, and System.loadLibrary has to find a
-        // stand-in for it like any other.
+        // stand-in for it like any other. A split install keeps its libraries
+        // in the ABI config split, so every APK of the install is read.
         val byAbi = LinkedHashMap<String, MutableList<String>>()
-        ZipFile(apkPath).use { zip ->
-            val entries = zip.entries()
-            while (entries.hasMoreElements()) {
-                val entry = entries.nextElement().name
-                val abi = when {
-                    entry.startsWith("lib/armeabi-v7a/") -> "lib/armeabi-v7a/"
-                    entry.startsWith("lib/armeabi/") -> "lib/armeabi/"
-                    else -> continue
-                }
-                if (entry.endsWith(".so")) {
-                    byAbi.getOrPut(abi) { mutableListOf() } += entry.substringAfterLast('/')
+        for (path in ApkSplits.all(apkPath)) {
+            ZipFile(path).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement().name
+                    val abi = when {
+                        entry.startsWith("lib/armeabi-v7a/") -> "lib/armeabi-v7a/"
+                        entry.startsWith("lib/armeabi/") -> "lib/armeabi/"
+                        else -> continue
+                    }
+                    if (entry.endsWith(".so")) {
+                        byAbi.getOrPut(abi) { mutableListOf() } += entry.substringAfterLast('/')
+                    }
                 }
             }
         }
@@ -2270,7 +2467,11 @@ class GuestLauncher(private val host: Activity) {
      * TelephonyManager, and the archive's cast to the guest class of that name
      * fails before its activity has started.
      */
-    private fun guestApplication(prepared: Prepared, context: Context): Application {
+    private fun guestApplication(
+        prepared: Prepared,
+        context: Context,
+        slot: ApplicationSlot,
+    ): Application {
         val className = prepared.archiveInfo?.className
         val application = if (className.isNullOrEmpty()) {
             Application()
@@ -2288,6 +2489,10 @@ class GuestLauncher(private val host: Activity) {
                 Application()
             }
         }
+        // The platform's Application.attach sets the application context before
+        // attachBaseContext, so code in attachBaseContext and onCreate that asks
+        // its context for the application gets this instance.
+        slot.application = application
         // What Application.attach does before onCreate: the base context is
         // where getPackageName, getResources and getContentResolver answer from.
         attachBaseContext(application, context)
@@ -2354,6 +2559,8 @@ class GuestLauncher(private val host: Activity) {
         const val NATIVE_ACTIVITY = "android.app.NativeActivity"
         const val TELEPHONY_MANAGER = "android.telephony.TelephonyManager"
         const val STUB_LIBRARY = "libguestsdk.so"
+        const val GUEST_ABI = "armeabi-v7a"
+        const val GUEST_ABI2 = "armeabi"
         // Where the guest's own linker found the archive's libraries. An
         // application that dlopens from ApplicationInfo.nativeLibraryDir has to
         // land on the copies the container already loaded, not on the 64-bit

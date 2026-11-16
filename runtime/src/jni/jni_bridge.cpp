@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -19,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +29,8 @@
 #include "armbat/elf32_loader.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_container.h"
+#include "armbat/dex_methods.h"
+#include "armbat/guest_apk.h"
 #include "armbat/guest_heap.h"
 #include "armbat/guest_modules.h"
 #include "armbat/hle.h"
@@ -81,6 +84,15 @@ thread_local PendingRef g_deferred_return;
 // detaches; DetachHostThread asks the bridge to do the same, which is the only
 // thing that gives an image loader's memory back.
 thread_local std::vector<std::uint32_t> g_thread_refs;
+
+// The newest references the guest deleted inside a native call that has not
+// returned yet (see MarkDeleted). Only the last few have to outlive the delete;
+// a call that never returns -- a Java thread that runs the engine's own loop
+// inside one native method -- would otherwise keep every deleted reference
+// until ART's global table overflows (SF3: 51200 entries, mostly classes Unity
+// made global and deleted again).
+constexpr std::size_t kDeferredDeletes = 64;
+thread_local std::deque<PendingRef> g_recent_deletes;
 
 void Log(const std::string& line) {
     ARMBAT_LOG_TEXT(LogLevel::Info, "Armbat", line);
@@ -309,7 +321,13 @@ bool SplitJavaSymbol(const std::string& symbol, std::vector<std::string>* segmen
                 i += 6;
                 continue;
             }
-            if (next == '_') {
+            // `__` starts the signature, except before `_1` or `_0xxxx`: no
+            // mangled signature starts with an escaped `_` or a Unicode escape,
+            // so there it is a separator and the next name starts with that
+            // escape (JNA's Native._getPointer is Native__1getPointer).
+            const bool escape_follows =
+                i + 2 < symbol.size() && (symbol[i + 2] == '1' || symbol[i + 2] == '0');
+            if (next == '_' && !escape_follows) {
                 // Overloaded method: the rest is the mangled signature.
                 if (!current.empty()) {
                     segments->push_back(current);
@@ -330,6 +348,98 @@ bool SplitJavaSymbol(const std::string& symbol, std::vector<std::string>* segmen
     return segments->size() >= 2;
 }
 
+// Open LibraryEntryScopes on this thread.
+thread_local int g_library_entries = 0;
+
+// True when `type` comes from the boot class path, the only place the
+// platform hides members in. Android's Class.getClassLoader() answers the
+// BootClassLoader instance for a boot class, not null, so the loader is
+// compared with the one java.lang.Object has.
+bool IsBootClass(JNIEnv* env, jclass type) {
+    struct Boot {
+        jmethodID get_loader = nullptr;
+        jobject loader = nullptr;
+    };
+    static const Boot boot = [env] {
+        Boot found;
+        jclass klass = env->FindClass("java/lang/Class");
+        jclass object = env->FindClass("java/lang/Object");
+        if (klass != nullptr && object != nullptr) {
+            found.get_loader =
+                env->GetMethodID(klass, "getClassLoader", "()Ljava/lang/ClassLoader;");
+        }
+        if (found.get_loader != nullptr) {
+            jobject loader = env->CallObjectMethod(object, found.get_loader);
+            if (loader != nullptr) {
+                found.loader = env->NewGlobalRef(loader);
+                env->DeleteLocalRef(loader);
+            }
+        }
+        env->ExceptionClear();
+        if (klass != nullptr) {
+            env->DeleteLocalRef(klass);
+        }
+        if (object != nullptr) {
+            env->DeleteLocalRef(object);
+        }
+        return found;
+    }();
+    if (boot.get_loader == nullptr) {
+        return false;
+    }
+    jobject loader = env->CallObjectMethod(type, boot.get_loader);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    if (loader == nullptr) {
+        return true;
+    }
+    const bool is_boot = env->IsSameObject(loader, boot.loader) == JNI_TRUE;
+    env->DeleteLocalRef(loader);
+    return is_boot;
+}
+
+// Makes a field or method lookup the hidden-API check refused again, as the
+// platform's own frame would make it, when the thread is inside a guest
+// library's JNI_OnLoad (LibraryEntryScope). The runtime checks a JNI lookup
+// against the first Java frame on the calling thread's stack and trusts a
+// thread that has none, so the lookup runs on a native thread attached for it.
+// `type` is a global reference: the guest's handles all are. Only boot classes
+// are retried: the other thread waits for a class still being initialised, and
+// JNA's entry runs inside Native.<clinit> and looks its own classes up, but no
+// guest entry runs inside a boot class's initialiser. Null when the thread is
+// outside an entry or the lookup fails there too.
+template <typename Id, typename Lookup>
+Id TrustedLookup(JNIEnv* env, jclass type, const char* what, const std::string& name,
+                 const std::string& signature, Lookup lookup) {
+    if (g_library_entries == 0 || g_vm == nullptr) {
+        return nullptr;
+    }
+    if (!IsBootClass(env, type)) {
+        Log(std::string("jni: ") + what + " " + name + signature +
+            " not found in a library entry; not a boot class, not retried");
+        return nullptr;
+    }
+    Id id = nullptr;
+    std::thread([&] {
+        JNIEnv* trusted = nullptr;
+        JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("armbat-jni-entry"), nullptr};
+        if (g_vm->AttachCurrentThread(&trusted, &args) != JNI_OK) {
+            return;
+        }
+        id = lookup(trusted);
+        if (trusted->ExceptionCheck()) {
+            trusted->ExceptionClear();
+        }
+        g_vm->DetachCurrentThread();
+    }).join();
+    Log(std::string("jni: ") + what + " " + name + signature +
+        (id != nullptr ? " refused to the caller's frame, found as a library entry"
+                       : " not found as a library entry either"));
+    return id;
+}
+
 }  // namespace
 
 void DetachHostThread() {
@@ -347,6 +457,14 @@ void DetachHostThread() {
         bridge->ReleaseThreadReferences();
     }
     g_vm->DetachCurrentThread();
+}
+
+LibraryEntryScope::LibraryEntryScope() {
+    ++g_library_entries;
+}
+
+LibraryEntryScope::~LibraryEntryScope() {
+    --g_library_entries;
 }
 
 struct JniBridge::Impl {
@@ -400,6 +518,10 @@ struct JniBridge::Impl {
         // Shallow Java size this reference keeps alive, when it is known. Arrays
         // are the ones that matter: a decoded image is a quarter of a megabyte.
         std::uint32_t bytes = 0;
+        // A weak global reference (NewWeakGlobalRef). It is handed to the
+        // host as it is: ART reads a cleared one as null, which is what
+        // IsSameObject(weak, NULL) has to answer.
+        bool weak = false;
     };
     std::vector<Ref> refs;
     std::vector<std::uint32_t> free_refs;
@@ -509,7 +631,10 @@ struct JniBridge::Impl {
         if (!env->ExceptionCheck()) {
             return std::string();
         }
+        // CheckJNI aborts on any lookup made with the exception pending, so it
+        // comes off the thread while it is named and goes back on afterwards.
         jthrowable thrown = env->ExceptionOccurred();
+        env->ExceptionClear();
         std::string name = "?";
         jclass type = thrown != nullptr ? env->GetObjectClass(thrown) : nullptr;
         if (type != nullptr) {
@@ -535,8 +660,15 @@ struct JniBridge::Impl {
             }
             env->DeleteLocalRef(type);
         }
-        // The guest decides what to do with a framework failure, exactly as on a
-        // device: keep the exception pending, only describe it here.
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        if (thrown != nullptr) {
+            // The guest decides what to do with a framework failure, exactly as
+            // on a device: the exception stays pending, only described here.
+            env->Throw(thrown);
+            env->DeleteLocalRef(thrown);
+        }
         return name;
     }
 
@@ -600,6 +732,55 @@ struct JniBridge::Impl {
                                 context);
         }
         env->DeleteLocalRef(thrown);
+    }
+
+    // The JNI functions the specification lets native code call with an
+    // exception pending. The bridge's own handlers for them may still make
+    // other host calls (a release copies the guest's buffer back), so the
+    // throwable is taken off the thread around the handler and put back after.
+    static bool SafeWithPendingException(std::size_t index) {
+        switch (index) {
+            case JNI_IDX(PushLocalFrame):
+            case JNI_IDX(PopLocalFrame):
+            case JNI_IDX(DeleteGlobalRef):
+            case JNI_IDX(DeleteLocalRef):
+            case JNI_IDX(DeleteWeakGlobalRef):
+            case JNI_IDX(MonitorExit):
+            case JNI_IDX(ReleaseStringChars):
+            case JNI_IDX(ReleaseStringUTFChars):
+            case JNI_IDX(ReleaseStringCritical):
+            case JNI_IDX(ReleasePrimitiveArrayCritical):
+            case JNI_IDX(ReleaseBooleanArrayElements):
+            case JNI_IDX(ReleaseByteArrayElements):
+            case JNI_IDX(ReleaseCharArrayElements):
+            case JNI_IDX(ReleaseShortArrayElements):
+            case JNI_IDX(ReleaseIntArrayElements):
+            case JNI_IDX(ReleaseLongArrayElements):
+            case JNI_IDX(ReleaseFloatArrayElements):
+            case JNI_IDX(ReleaseDoubleArrayElements):
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static jthrowable HoldPendingException(JNIEnv* env) {
+        if (env == nullptr || !env->ExceptionCheck()) {
+            return nullptr;
+        }
+        jthrowable thrown = env->ExceptionOccurred();
+        env->ExceptionClear();
+        return thrown;
+    }
+
+    // The guest's own exception wins over anything the handler raised: on a
+    // device these calls do not touch the pending one at all.
+    static void RestoreHeldException(JNIEnv* env, jthrowable held) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        env->Throw(held);
+        env->DeleteLocalRef(held);
     }
 
     // Shallow size of an array the guest is being handed. Only arrays big enough
@@ -807,8 +988,12 @@ struct JniBridge::Impl {
             local_ref_bytes.store(tracked >= entry.bytes ? tracked - entry.bytes : 0,
                                   std::memory_order_relaxed);
         }
-        env->DeleteGlobalRef(entry.object);
-        ref_ids.erase(entry.object);
+        if (entry.weak) {
+            env->DeleteWeakGlobalRef(static_cast<jweak>(entry.object));
+        } else {
+            env->DeleteGlobalRef(entry.object);
+            ref_ids.erase(entry.object);
+        }
         entry = Ref{};
         if (!guest_owned) {
             const std::size_t live = local_ref_count.load(std::memory_order_relaxed);
@@ -842,7 +1027,16 @@ struct JniBridge::Impl {
         entry.deleted = true;
         ref_ids.erase(entry.object);
         if (!g_local_frames.empty()) {
-            g_local_frames.back().push_back(PendingRef{handle, entry.generation, guest_owned});
+            const PendingRef pending{handle, entry.generation, guest_owned};
+            g_local_frames.back().push_back(pending);
+            g_recent_deletes.push_back(pending);
+            if (g_recent_deletes.size() > kDeferredDeletes) {
+                // Released now; the frame's later release finds the slot empty
+                // (or of another generation) and leaves it alone.
+                const PendingRef oldest = g_recent_deletes.front();
+                g_recent_deletes.pop_front();
+                ReleaseRefLocked(oldest.handle, oldest.guest_owned, oldest.generation);
+            }
             return;
         }
         ReleaseRef(handle, guest_owned, entry.generation);
@@ -1250,6 +1444,41 @@ struct JniBridge::Impl {
             ref_ids.emplace(global, handle);
             call.Return(handle);
         });
+        add(JNI_IDX(NewWeakGlobalRef), [this](HleCall& call) {
+            JNIEnv* env = HostEnv();
+            jobject object = Resolve(call.Arg(1));
+            if (object == nullptr) {
+                call.Return(0);
+                return;
+            }
+            jweak weak = env->NewWeakGlobalRef(object);
+            if (weak == nullptr) {
+                call.Return(0);
+                return;
+            }
+            // Guest owned like a global, and kept out of ref_ids: a lookup
+            // there hands the handle out as a strong reference.
+            const std::lock_guard lock(refs_mutex);
+            const std::uint32_t handle = InsertRef(weak, true);
+            refs[handle - 1].weak = true;
+            call.Return(handle);
+        });
+        add(JNI_IDX(DeleteWeakGlobalRef), [this](HleCall& call) {
+            MarkDeleted(call.Arg(1), true);
+        });
+        add(JNI_IDX(GetObjectRefType), [this](HleCall& call) {
+            const std::uint32_t handle = call.Arg(1);
+            const std::lock_guard lock(refs_mutex);
+            if (handle == 0 || handle > refs.size() || refs[handle - 1].object == nullptr ||
+                refs[handle - 1].deleted) {
+                call.Return(JNIInvalidRefType);
+                return;
+            }
+            const Ref& entry = refs[handle - 1];
+            call.Return(entry.weak          ? JNIWeakGlobalRefType
+                        : entry.guest_owned ? JNIGlobalRefType
+                                            : JNILocalRefType);
+        });
         add(JNI_IDX(NewLocalRef), [this](HleCall& call) {
             call.Return(Handle(HostEnv(), Resolve(call.Arg(1))));
         });
@@ -1539,8 +1768,13 @@ struct JniBridge::Impl {
             jmethodID method = env->GetMethodID(type, name.c_str(), signature.c_str());
             if (method == nullptr) {
                 env->ExceptionClear();
-                call.Return(0);
-                return;
+                method = TrustedLookup<jmethodID>(env, type, "GetMethodID", name, signature, [&](JNIEnv* trusted) {
+                    return trusted->GetMethodID(type, name.c_str(), signature.c_str());
+                });
+                if (method == nullptr) {
+                    call.Return(0);
+                    return;
+                }
             }
             call.Return(AddMethod(env, method, name, signature, false));
         });
@@ -1557,8 +1791,13 @@ struct JniBridge::Impl {
             jmethodID method = env->GetStaticMethodID(type, name.c_str(), signature.c_str());
             if (method == nullptr) {
                 env->ExceptionClear();
-                call.Return(0);
-                return;
+                method = TrustedLookup<jmethodID>(env, type, "GetStaticMethodID", name, signature, [&](JNIEnv* trusted) {
+                    return trusted->GetStaticMethodID(type, name.c_str(), signature.c_str());
+                });
+                if (method == nullptr) {
+                    call.Return(0);
+                    return;
+                }
             }
             call.Return(AddMethod(env, method, name, signature, true));
         });
@@ -1576,8 +1815,13 @@ struct JniBridge::Impl {
             jfieldID field = env->GetFieldID(type, name.c_str(), signature.c_str());
             if (field == nullptr) {
                 env->ExceptionClear();
-                call.Return(0);
-                return;
+                field = TrustedLookup<jfieldID>(env, type, "GetFieldID", name, signature, [&](JNIEnv* trusted) {
+                    return trusted->GetFieldID(type, name.c_str(), signature.c_str());
+                });
+                if (field == nullptr) {
+                    call.Return(0);
+                    return;
+                }
             }
             const std::lock_guard lock(refs_mutex);
             field_refs.push_back(FieldRef{field, signature, false});
@@ -1597,8 +1841,13 @@ struct JniBridge::Impl {
             jfieldID field = env->GetStaticFieldID(type, name.c_str(), signature.c_str());
             if (field == nullptr) {
                 env->ExceptionClear();
-                call.Return(0);
-                return;
+                field = TrustedLookup<jfieldID>(env, type, "GetStaticFieldID", name, signature, [&](JNIEnv* trusted) {
+                    return trusted->GetStaticFieldID(type, name.c_str(), signature.c_str());
+                });
+                if (field == nullptr) {
+                    call.Return(0);
+                    return;
+                }
             }
             const std::lock_guard lock(refs_mutex);
             field_refs.push_back(FieldRef{field, signature, true});
@@ -1630,6 +1879,15 @@ struct JniBridge::Impl {
         });
         add(JNI_IDX(ExceptionDescribe), [](HleCall&) { HostEnv()->ExceptionDescribe(); });
         add(JNI_IDX(ExceptionClear), [](HleCall&) { HostEnv()->ExceptionClear(); });
+        // ART logs the message and aborts the process; so does the container,
+        // after the message is on disk: it is the guest's only explanation.
+        add(JNI_IDX(FatalError), [](HleCall& call) {
+            const std::string message = ArgString(call, call.Arg(1));
+            ARMBAT_LOG_ERROR("Armbat", "jni: FatalError called by the guest at 0x%08x: %s",
+                             current_env_lr, message.c_str());
+            LogFlush();
+            HostEnv()->FatalError(message.c_str());
+        });
         add(JNI_IDX(Throw), [this](HleCall& call) {
             jobject exception = Resolve(call.Arg(1));
             if (exception == nullptr) {
@@ -3008,9 +3266,17 @@ struct JniBridge::Impl {
         const std::size_t index = svc - kJniEnvBase;
         // A throwable left pending by the previous call cannot cross into this
         // one: every entry point except the four that inspect the exception
-        // aborts under CheckJNI. See DropPendingException.
-        if (index != JNI_IDX(ExceptionCheck) && index != JNI_IDX(ExceptionOccurred) &&
-            index != JNI_IDX(ExceptionDescribe) && index != JNI_IDX(ExceptionClear)) {
+        // aborts under CheckJNI. See DropPendingException. The entries the JNI
+        // specification allows with an exception pending (frames, reference
+        // deletes, releases, MonitorExit) keep it instead: the guest's handler
+        // typically pushes a frame before ExceptionOccurred, and dropping the
+        // throwable there handed Unity a null exception, which it rethrew and
+        // then trapped on.
+        jthrowable held = nullptr;
+        if (SafeWithPendingException(index)) {
+            held = HoldPendingException(HostEnv());
+        } else if (index != JNI_IDX(ExceptionCheck) && index != JNI_IDX(ExceptionOccurred) &&
+                   index != JNI_IDX(ExceptionDescribe) && index != JNI_IDX(ExceptionClear)) {
             char context[48];
             std::snprintf(context, sizeof(context), "before call #%zu", index);
             DropPendingException(HostEnv(), context);
@@ -3056,6 +3322,9 @@ struct JniBridge::Impl {
             }
             call.Return(0);
         }
+        if (held != nullptr) {
+            RestoreHeldException(HostEnv(), held);
+        }
         return true;
     }
 
@@ -3087,6 +3356,37 @@ struct JniBridge::Impl {
         UnsealTrampolines();
 
         std::unordered_map<std::string, jclass> classes;
+        // Dex files of the archive, read only when reflection fails on a class.
+        std::vector<std::vector<std::uint8_t>> dex_files;
+        bool dex_read = false;
+        std::set<std::string> unlisted_classes;
+        auto dex_signatures = [&](const std::string& descriptor,
+                                  const std::string& name) -> std::vector<std::string> {
+            const GuestApk* apk = container.Apk();
+            if (!dex_read && apk != nullptr) {
+                for (const GuestApk::Entry& entry : apk->Entries()) {
+                    const std::string& file = entry.name;
+                    const bool dex = file.rfind("classes", 0) == 0 && file.size() >= 11 &&
+                                     file.compare(file.size() - 4, 4, ".dex") == 0 &&
+                                     std::all_of(file.begin() + 7, file.end() - 4, [](char c) {
+                                         return c >= '0' && c <= '9';
+                                     });
+                    std::vector<std::uint8_t> bytes;
+                    std::string error;
+                    if (dex && apk->Read(file, &bytes, &error)) {
+                        dex_files.push_back(std::move(bytes));
+                    }
+                }
+            }
+            dex_read = true;
+            for (const std::vector<std::uint8_t>& dex : dex_files) {
+                std::vector<std::string> found = DexNativeSignatures(dex, descriptor, name);
+                if (!found.empty()) {
+                    return found;
+                }
+            }
+            return {};
+        };
         // One Java_* entry point. It can come from a library the HLE loader
         // mapped or - on the bionic path - from a library the guest's own
         // linker loaded, which is why the source is a plain (symbol, address).
@@ -3151,6 +3451,29 @@ struct JniBridge::Impl {
             std::vector<std::string> signatures;
             jobjectArray methods =
                 static_cast<jobjectArray>(env->CallObjectMethod(type, get_methods));
+            if (env->ExceptionCheck()) {
+                // getDeclaredMethods resolves every type every method of the
+                // class names, and one missing type fails the whole list. The
+                // dex still has the signatures, which is all RegisterNatives
+                // compares. Nothing may stay pending: the next call aborts.
+                const std::string thrown = PendingException(env);
+                env->ExceptionClear();
+                methods = nullptr;
+                for (std::string& found : dex_signatures(type_name, native_name)) {
+                    const std::size_t close = found.find(')');
+                    if (wanted_signature.empty() ||
+                        found.substr(1, close == std::string::npos ? 0 : close - 1) ==
+                            wanted_signature) {
+                        signatures.push_back(std::move(found));
+                    }
+                }
+                if (unlisted_classes.insert(type_name).second) {
+                    ARMBAT_LOG_WARN("Armbat",
+                                    "jni: reflection cannot list %s (%s); its natives are bound "
+                                    "from the dex",
+                                    type_name.c_str(), thrown.c_str());
+                }
+            }
             const jsize count = methods != nullptr ? env->GetArrayLength(methods) : 0;
             for (jsize i = 0; i < count; ++i) {
                 jobject item = env->GetObjectArrayElement(methods, i);
@@ -3217,6 +3540,9 @@ struct JniBridge::Impl {
             consider(entry.symbol, entry.address);
         }
 
+        // The Java caller runs under CheckJNI: an exception a lookup above left
+        // behind would abort its very next JNI call.
+        DropPendingException(env, "after native registration");
         SealTrampolines();
         report += "natives: " + std::to_string(registered) + " registered, " +
                   std::to_string(skipped) + " skipped\n";
@@ -3272,6 +3598,34 @@ struct JniBridge::Impl {
 };
 
 JniBridge::Impl* JniBridge::Impl::current = nullptr;
+
+namespace {
+
+// A platform thread -- every ART thread, the engine's own included -- holds
+// host registers, a host stack and host TLS, and none of them can carry an
+// ARM frame. Such a call gets a guest context on that same thread, so the
+// Java methods the guest calls back into still run where Android expects
+// them. A call that arrives from a guest thread (a Java method the guest
+// called, coming back in) nests on that thread's machine: it is executing
+// there and cannot be handed to anybody else. False when every context is
+// lent to a live platform thread.
+bool RunGuestHere(GuestContainer& container, std::uint32_t entry,
+                  const std::vector<std::uint32_t>& args, std::uint32_t* r0, std::uint32_t* r1) {
+    A32Machine* const current = CurrentGuestMachine();
+    if (current == nullptr) {
+        return container.RunOnGuestThread(entry, args, r0, r1);
+    }
+    if (current->Executing()) {
+        current->CallNested(entry, args);
+    } else {
+        current->CallFunction(entry, args);
+    }
+    *r0 = current->Reg(0);
+    *r1 = current->Reg(1);
+    return true;
+}
+
+}  // namespace
 
 std::uint64_t JniBridge::Impl::ArmBatNativeDispatch(std::uint64_t* frame,
                                                     std::uint64_t* stack_args, std::uint32_t id) {
@@ -3432,25 +3786,9 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
         }
     }
 
-    // A platform thread -- every ART thread, the engine's own included -- holds
-    // host registers, a host stack and host TLS, and none of them can carry an
-    // ARM frame. Such a call gets a guest context on that same thread, so the
-    // Java methods the native calls back into still run where Android expects
-    // them. A call that arrives from a guest thread (a Java method the guest
-    // called, coming back in) nests on that thread's machine: it is executing
-    // there and cannot be handed to anybody else.
     std::uint32_t r0 = 0;
     std::uint32_t r1 = 0;
-    A32Machine* const current = CurrentGuestMachine();
-    if (current != nullptr) {
-        if (current->Executing()) {
-            current->CallNested(entry, args);
-        } else {
-            current->CallFunction(entry, args);
-        }
-        r0 = current->Reg(0);
-        r1 = current->Reg(1);
-    } else if (!container.RunOnGuestThread(entry, args, &r0, &r1)) {
+    if (!RunGuestHere(container, entry, args, &r0, &r1)) {
         // Every context is lent to a live platform thread. The engine's own
         // machine is not an alternative: a second thread inside one Jit is what
         // Dynarmic asserts on, and the boot thread's stack and TLS cannot carry
@@ -3532,6 +3870,12 @@ jobject JniBridge::ResolveGuestObject(std::uint32_t handle) const { return impl_
 
 std::uint32_t JniBridge::KeepObject(JNIEnv* env, jobject object) {
     return impl_->PersistentHandle(env, object);
+}
+
+bool JniBridge::CallGuest(std::uint32_t entry, const std::vector<std::uint32_t>& args,
+                          std::uint32_t* result) {
+    std::uint32_t high = 0;
+    return RunGuestHere(impl_->container, entry, args, result, &high);
 }
 
 JniBridge* CurrentJniBridge() { return g_bridge.load(std::memory_order_acquire); }

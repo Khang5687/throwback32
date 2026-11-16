@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest; the hidden abstract methods are forwarded to the container's manager.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -27,6 +27,7 @@ final class GuestPackageManager extends PackageManager {
     private final String hostPackage;
     private final String[] requestedPermissions;
     private volatile java.util.Map<String, android.content.pm.ActivityInfo> archiveActivities;
+    private volatile java.util.Map<String, android.content.pm.ServiceInfo> archiveServices;
 
     GuestPackageManager(PackageManager base, ApplicationInfo archive, String archivePath,
                         String nativeLibraryDir, String hostPackage) {
@@ -92,6 +93,7 @@ final class GuestPackageManager extends PackageManager {
             copy.theme = archive.theme;
             copy.sourceDir = archivePath;
             copy.publicSourceDir = archivePath;
+            ApkSplits.INSTANCE.applyTo(copy, archivePath);
             if (nativeLibraryDir != null) {
                 copy.nativeLibraryDir = nativeLibraryDir;
             }
@@ -198,11 +200,109 @@ final class GuestPackageManager extends PackageManager {
     }
 
     /**
+     * A service the archive's manifest declares, as the platform would describe
+     * it for an installed package. GeckoView refuses to start unless its crash
+     * handler is a declared service of the application ("Crash handler must be
+     * registered as a service"), and it compares the service's process with its
+     * own, so processName is never left empty: a service without
+     * android:process runs in the package's process.
+     */
+    private android.content.pm.ServiceInfo archiveService(android.content.ComponentName component,
+                                                         int flags) {
+        if (archive == null || archivePath == null || component == null
+                || !guestPackage().equals(component.getPackageName())) {
+            return null;
+        }
+        java.util.Map<String, android.content.pm.ServiceInfo> services = archiveServices;
+        if (services == null) {
+            synchronized (this) {
+                services = archiveServices;
+                if (services == null) {
+                    services = new java.util.HashMap<>();
+                    try {
+                        @SuppressWarnings("deprecation")
+                        PackageInfo archived = base.getPackageArchiveInfo(
+                                archivePath,
+                                PackageManager.GET_SERVICES | PackageManager.GET_META_DATA);
+                        if (archived != null && archived.services != null) {
+                            for (android.content.pm.ServiceInfo service : archived.services) {
+                                services.put(service.name, service);
+                            }
+                        }
+                    } catch (RuntimeException ignored) {
+                        // An archive the platform cannot parse declares nothing.
+                    }
+                    archiveServices = services;
+                }
+            }
+        }
+        android.content.pm.ServiceInfo found = services.get(component.getClassName());
+        if (found == null) {
+            return null;
+        }
+        android.content.pm.ServiceInfo copy = new android.content.pm.ServiceInfo(found);
+        copy.packageName = guestPackage();
+        if (copy.processName == null) {
+            copy.processName = guestPackage();
+        }
+        if ((flags & PackageManager.GET_META_DATA) == 0) {
+            copy.metaData = null;
+        }
+        copy.applicationInfo =
+                merged(found.applicationInfo != null ? found.applicationInfo : archive, flags);
+        return copy;
+    }
+
+    /**
      * Whether a query names the archive's own package, the name its manifest
      * declares.
      */
     private boolean isArchivePackage(String packageName) {
         return archive != null && packageName != null && packageName.equals(archive.packageName);
+    }
+
+    /**
+     * Enabled states the guest set on its own components. The platform has no
+     * record of an archive's components and throws "Unknown component" for
+     * them; Play Core asks for its AssetPackExtractionService's state, WorkManager
+     * toggles its receivers. The states hold for this process, as long as the
+     * guest runs.
+     */
+    private final java.util.Map<String, Integer> archiveComponentStates =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void setArchiveComponentState(android.content.ComponentName component, int state) {
+        if (state == COMPONENT_ENABLED_STATE_DEFAULT) {
+            archiveComponentStates.remove(component.getClassName());
+        } else {
+            archiveComponentStates.put(component.getClassName(), state);
+        }
+    }
+
+    /**
+     * The ApplicationInfo flags an application's manifest decides. The guest
+     * gets the archive's, the rest (installed, stopped, system, storage) describe
+     * the container that is actually installed. The debug container is
+     * debuggable and a game is not: AppLovin MAX reads FLAG_DEBUGGABLE and puts
+     * its developer-only "Review Integration Errors" prompt over the game.
+     */
+    private static final int MANIFEST_FLAGS = ApplicationInfo.FLAG_DEBUGGABLE
+            | ApplicationInfo.FLAG_TEST_ONLY
+            | ApplicationInfo.FLAG_HAS_CODE
+            | ApplicationInfo.FLAG_ALLOW_TASK_REPARENTING
+            | ApplicationInfo.FLAG_ALLOW_CLEAR_USER_DATA
+            | ApplicationInfo.FLAG_ALLOW_BACKUP
+            | ApplicationInfo.FLAG_KILL_AFTER_RESTORE
+            | ApplicationInfo.FLAG_RESTORE_ANY_VERSION
+            | ApplicationInfo.FLAG_FULL_BACKUP_ONLY
+            | ApplicationInfo.FLAG_LARGE_HEAP
+            | ApplicationInfo.FLAG_VM_SAFE_MODE
+            | ApplicationInfo.FLAG_SUPPORTS_RTL
+            | ApplicationInfo.FLAG_USES_CLEARTEXT_TRAFFIC
+            | ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
+
+    static int guestFlags(int installed, int archive) {
+        return (installed & ~MANIFEST_FLAGS) | (archive & MANIFEST_FLAGS);
     }
 
     /**
@@ -215,8 +315,10 @@ final class GuestPackageManager extends PackageManager {
         ApplicationInfo installed = base.getApplicationInfo(hostPackage, flags);
         copy.uid = installed.uid;
         copy.dataDir = installed.dataDir;
+        copy.flags = guestFlags(installed.flags, archive.flags);
         copy.sourceDir = archivePath;
         copy.publicSourceDir = archivePath;
+        ApkSplits.INSTANCE.applyTo(copy, archivePath);
         if (nativeLibraryDir != null) {
             copy.nativeLibraryDir = nativeLibraryDir;
         }
@@ -248,6 +350,10 @@ final class GuestPackageManager extends PackageManager {
             PackageInfo info = base.getPackageInfo(hostPackage, flags);
             info.packageName = packageName;
             info.applicationInfo = archiveApplicationInfo(flags);
+            // The installed splits are the archive's: Play Core lists the
+            // install-time asset packs a split install has from these names.
+            info.splitNames = info.applicationInfo.splitNames;
+            info.splitRevisionCodes = info.splitNames != null ? new int[info.splitNames.length] : null;
             // The version is the archive's, not the container's: a guest reads
             // it to decide which of its own code paths to take.
             PackageInfo archived = null;
@@ -513,7 +619,8 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public int getApplicationEnabledSetting(java.lang.String arg0) {
-        return base.getApplicationEnabledSetting(arg0);
+        // The archive is not installed; its enabled state is the default one.
+        return isArchivePackage(arg0) ? COMPONENT_ENABLED_STATE_DEFAULT : base.getApplicationEnabledSetting(arg0);
     }
 
     @Override
@@ -548,6 +655,10 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public int getComponentEnabledSetting(android.content.ComponentName arg0) {
+        if (arg0 != null && isArchivePackage(arg0.getPackageName())) {
+            Integer state = archiveComponentStates.get(arg0.getClassName());
+            return state != null ? state : COMPONENT_ENABLED_STATE_DEFAULT;
+        }
         return base.getComponentEnabledSetting(arg0);
     }
 
@@ -638,7 +749,8 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public int getPackageUid(java.lang.String arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
-        return base.getPackageUid(arg0, arg1);
+        // The archive runs as the container's uid, as its own package would.
+        return base.getPackageUid(installed(arg0), arg1);
     }
 
     @Override
@@ -698,6 +810,10 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.ServiceInfo getServiceInfo(android.content.ComponentName arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
+        android.content.pm.ServiceInfo declared = archiveService(arg0, arg1);
+        if (declared != null) {
+            return declared;
+        }
         return base.getServiceInfo(arg0, arg1);
     }
 
@@ -823,6 +939,18 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.util.List<android.content.pm.ResolveInfo> queryIntentServices(android.content.Intent arg0, int arg1) {
+        // An explicit intent for one of the archive's services resolves to it,
+        // as it would in an installed package; the platform only knows the
+        // container's services.
+        android.content.pm.ServiceInfo declared =
+                arg0 != null ? archiveService(arg0.getComponent(), arg1) : null;
+        if (declared != null) {
+            android.content.pm.ResolveInfo resolved = new android.content.pm.ResolveInfo();
+            resolved.serviceInfo = declared;
+            java.util.List<android.content.pm.ResolveInfo> answer = new java.util.ArrayList<>();
+            answer.add(resolved);
+            return answer;
+        }
         return base.queryIntentServices(arg0, arg1);
     }
 
@@ -870,11 +998,19 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public void setApplicationEnabledSetting(java.lang.String arg0, int arg1, int arg2) {
+        if (isArchivePackage(arg0)) {
+            // The archive cannot be disabled as a package; there is none.
+            return;
+        }
         base.setApplicationEnabledSetting(arg0, arg1, arg2);
     }
 
     @Override
     public void setComponentEnabledSetting(android.content.ComponentName arg0, int arg1, int arg2) {
+        if (arg0 != null && isArchivePackage(arg0.getPackageName())) {
+            setArchiveComponentState(arg0, arg1);
+            return;
+        }
         base.setComponentEnabledSetting(arg0, arg1, arg2);
     }
 
@@ -1040,6 +1176,283 @@ final class GuestPackageManager extends PackageManager {
     public android.content.pm.ResolveInfo resolveService(android.content.Intent intent,
                                                          ResolveInfoFlags flags) {
         return resolveService(intent, (int) flags.getValue());
+    }
+
+    // Public methods whose PackageManager body is "throw new
+    // UnsupportedOperationException()": the platform's ApplicationPackageManager
+    // overrides them, a subclass that does not inherits the throw (Google ads
+    // dies on getInstallSourceInfo). The list is every such method of the
+    // Android 16 framework's PackageManager, read from its dex. A question about
+    // the archive's own package is a question about the installed app that runs
+    // it, the container, unless the archive itself holds the answer (its target
+    // SDK, its signing certificates); the Play packages stay absent.
+
+    /** The installed package that stands for [packageName]; the container for the archive. */
+    private String installed(String packageName) throws NameNotFoundException {
+        if (isAbsentPackage(packageName)) {
+            throw new NameNotFoundException(packageName + " is not installed");
+        }
+        return isArchivePackage(packageName) ? hostPackage : packageName;
+    }
+
+    private String installedOrSame(String packageName) {
+        return isArchivePackage(packageName) ? hostPackage : packageName;
+    }
+
+    private volatile android.content.pm.Signature[] archiveSigners;
+
+    /** The archive's signing certificates, past ones included, as the platform matches them. */
+    private android.content.pm.Signature[] archiveSigners() {
+        android.content.pm.Signature[] signers = archiveSigners;
+        if (signers != null) {
+            return signers;
+        }
+        java.util.List<android.content.pm.Signature> all = new java.util.ArrayList<>();
+        try {
+            PackageInfo archived =
+                    base.getPackageArchiveInfo(archivePath, PackageManager.GET_SIGNING_CERTIFICATES);
+            android.content.pm.SigningInfo info = archived != null ? archived.signingInfo : null;
+            if (info != null) {
+                if (info.hasMultipleSigners()) {
+                    java.util.Collections.addAll(all, info.getApkContentsSigners());
+                } else if (info.getSigningCertificateHistory() != null) {
+                    java.util.Collections.addAll(all, info.getSigningCertificateHistory());
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // An archive the platform cannot verify is signed by nothing.
+        }
+        signers = all.toArray(new android.content.pm.Signature[0]);
+        archiveSigners = signers;
+        return signers;
+    }
+
+    private boolean archiveSignedWith(byte[] certificate, int type) {
+        if (type != CERT_INPUT_RAW_X509 && type != CERT_INPUT_SHA256) {
+            throw new IllegalArgumentException("Unknown cert input type " + type);
+        }
+        if (certificate == null) {
+            return false;
+        }
+        for (android.content.pm.Signature signer : archiveSigners()) {
+            byte[] bytes = signer.toByteArray();
+            if (type == CERT_INPUT_SHA256) {
+                try {
+                    bytes = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+                } catch (java.security.NoSuchAlgorithmException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            if (java.util.Arrays.equals(bytes, certificate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean canPackageQuery(String sourcePackageName, String targetPackageName)
+            throws NameNotFoundException {
+        return base.canPackageQuery(installed(sourcePackageName), installed(targetPackageName));
+    }
+
+    @Override
+    public boolean[] canPackageQuery(String sourcePackageName, String[] targetPackageNames)
+            throws NameNotFoundException {
+        String[] targets = new String[targetPackageNames.length];
+        for (int i = 0; i < targets.length; i++) {
+            targets[i] = installed(targetPackageNames[i]);
+        }
+        return base.canPackageQuery(installed(sourcePackageName), targets);
+    }
+
+    @Override
+    public android.content.pm.ArchivedPackageInfo getArchivedPackage(String packageName) {
+        return isAbsentPackage(packageName) ? null : base.getArchivedPackage(installedOrSame(packageName));
+    }
+
+    @Override
+    public android.content.pm.InstallSourceInfo getInstallSourceInfo(String packageName)
+            throws NameNotFoundException {
+        return base.getInstallSourceInfo(installed(packageName));
+    }
+
+    @Override
+    public java.util.List<android.content.pm.ModuleInfo> getInstalledModules(int flags) {
+        return base.getInstalledModules(flags);
+    }
+
+    @Override
+    public android.content.IntentSender getLaunchIntentSenderForPackage(String packageName) {
+        return base.getLaunchIntentSenderForPackage(installedOrSame(packageName));
+    }
+
+    @Override
+    public java.util.Set<String> getMimeGroup(String mimeGroup) {
+        return base.getMimeGroup(mimeGroup);
+    }
+
+    @Override
+    public android.content.pm.ModuleInfo getModuleInfo(String packageName, int flags)
+            throws NameNotFoundException {
+        return base.getModuleInfo(packageName, flags);
+    }
+
+    @Override
+    public Property getProperty(String propertyName, android.content.ComponentName component)
+            throws NameNotFoundException {
+        if (component != null && (isArchivePackage(component.getPackageName())
+                || isAbsentPackage(component.getPackageName()))) {
+            // The archive's <property> entries are not read; none is declared.
+            throw new NameNotFoundException("No property " + propertyName + " for " + component);
+        }
+        return base.getProperty(propertyName, component);
+    }
+
+    @Override
+    public Property getProperty(String propertyName, String packageName)
+            throws NameNotFoundException {
+        if (isArchivePackage(packageName) || isAbsentPackage(packageName)) {
+            throw new NameNotFoundException("No property " + propertyName + " for " + packageName);
+        }
+        return base.getProperty(propertyName, packageName);
+    }
+
+    @Override
+    public Bundle getSuspendedPackageAppExtras() {
+        return base.getSuspendedPackageAppExtras();
+    }
+
+    @Override
+    public boolean getSyntheticAppDetailsActivityEnabled(String packageName) {
+        return base.getSyntheticAppDetailsActivityEnabled(installedOrSame(packageName));
+    }
+
+    @Override
+    public int getTargetSdkVersion(String packageName) throws NameNotFoundException {
+        if (isArchivePackage(packageName)) {
+            return archive.targetSdkVersion;
+        }
+        return base.getTargetSdkVersion(installed(packageName));
+    }
+
+    @Override
+    public boolean hasSigningCertificate(int uid, byte[] certificate, int type) {
+        if (archive != null && uid == android.os.Process.myUid()) {
+            return archiveSignedWith(certificate, type);
+        }
+        return base.hasSigningCertificate(uid, certificate, type);
+    }
+
+    @Override
+    public boolean hasSigningCertificate(String packageName, byte[] certificate, int type) {
+        if (isArchivePackage(packageName)) {
+            return archiveSignedWith(certificate, type);
+        }
+        return !isAbsentPackage(packageName) && base.hasSigningCertificate(packageName, certificate, type);
+    }
+
+    @Override
+    public boolean isAppArchivable(String packageName) throws NameNotFoundException {
+        return base.isAppArchivable(installed(packageName));
+    }
+
+    @Override
+    public boolean isAutoRevokeWhitelisted() {
+        return base.isAutoRevokeWhitelisted();
+    }
+
+    @Override
+    public boolean isPackageStopped(String packageName) throws NameNotFoundException {
+        return base.isPackageStopped(installed(packageName));
+    }
+
+    @Override
+    public boolean isPackageSuspended() {
+        return base.isPackageSuspended();
+    }
+
+    @Override
+    public boolean isPackageSuspended(String packageName) throws NameNotFoundException {
+        return base.isPackageSuspended(installed(packageName));
+    }
+
+    @Override
+    public <T> T parseAndroidManifest(android.os.ParcelFileDescriptor apkFileDescriptor,
+            java.util.function.Function<android.content.res.XmlResourceParser, T> parserFunction)
+            throws java.io.IOException {
+        return base.parseAndroidManifest(apkFileDescriptor, parserFunction);
+    }
+
+    @Override
+    public <T> T parseAndroidManifest(java.io.File apkFile,
+            java.util.function.Function<android.content.res.XmlResourceParser, T> parserFunction)
+            throws java.io.IOException {
+        return base.parseAndroidManifest(apkFile, parserFunction);
+    }
+
+    @Override
+    public java.util.List<Property> queryActivityProperty(String propertyName) {
+        return base.queryActivityProperty(propertyName);
+    }
+
+    @Override
+    public java.util.List<Property> queryApplicationProperty(String propertyName) {
+        return base.queryApplicationProperty(propertyName);
+    }
+
+    @Override
+    public java.util.List<Property> queryProviderProperty(String propertyName) {
+        return base.queryProviderProperty(propertyName);
+    }
+
+    @Override
+    public java.util.List<Property> queryReceiverProperty(String propertyName) {
+        return base.queryReceiverProperty(propertyName);
+    }
+
+    @Override
+    public java.util.List<Property> queryServiceProperty(String propertyName) {
+        return base.queryServiceProperty(propertyName);
+    }
+
+    @Override
+    public void relinquishUpdateOwnership(String targetPackage) {
+        if (isArchivePackage(targetPackage)) {
+            // The archive has no update owner to give up.
+            return;
+        }
+        base.relinquishUpdateOwnership(targetPackage);
+    }
+
+    @Override
+    public void requestChecksums(String packageName, boolean includeSplits, int required,
+            java.util.List<java.security.cert.Certificate> trustedInstallers,
+            OnChecksumsReadyListener onChecksumsReadyListener)
+            throws java.security.cert.CertificateEncodingException, NameNotFoundException {
+        base.requestChecksums(packageName, includeSplits, required, trustedInstallers,
+                onChecksumsReadyListener);
+    }
+
+    @Override
+    public void setComponentEnabledSettings(java.util.List<ComponentEnabledSetting> settings) {
+        java.util.List<ComponentEnabledSetting> platform = new java.util.ArrayList<>();
+        for (ComponentEnabledSetting setting : settings) {
+            android.content.ComponentName component = setting.getComponentName();
+            if (component != null && isArchivePackage(component.getPackageName())) {
+                setArchiveComponentState(component, setting.getEnabledState());
+            } else {
+                platform.add(setting);
+            }
+        }
+        if (!platform.isEmpty()) {
+            base.setComponentEnabledSettings(platform);
+        }
+    }
+
+    @Override
+    public void setMimeGroup(String mimeGroup, java.util.Set<String> mimeTypes) {
+        base.setMimeGroup(mimeGroup, mimeTypes);
     }
 
     // Hidden abstract methods. PackageManager declares about eighty more abstract
@@ -1461,6 +1874,267 @@ final class GuestPackageManager extends PackageManager {
 
     public void verifyIntentFilter(int arg0, int arg1, java.util.List arg2) {
         callBase("verifyIntentFilter", new Class<?>[] {int.class, int.class, java.util.List.class}, arg0, arg1, arg2);
+    }
+
+    // Hidden methods whose PackageManager body throws UnsupportedOperationException
+    // (the Android 16 framework's list, read from its dex). Like the abstract ones
+    // above they are forwarded to the container's manager; a query for this user
+    // takes the public form, which answers the archive's own package.
+    // getContentCaptureServicePackageName is final there and cannot be replaced.
+
+    public void addUniquePreferredActivity(android.content.IntentFilter arg0, int arg1, android.content.ComponentName[] arg2, android.content.ComponentName arg3) {
+        callBase("addUniquePreferredActivity", new Class<?>[] {android.content.IntentFilter.class, int.class, android.content.ComponentName[].class, android.content.ComponentName.class}, arg0, arg1, arg2, arg3);
+    }
+
+    public boolean canUserUninstall(java.lang.String arg0, android.os.UserHandle arg1) {
+        return (Boolean) callBase("canUserUninstall", new Class<?>[] {java.lang.String.class, android.os.UserHandle.class}, arg0, arg1);
+    }
+
+    public android.content.res.TypedArray extractPackageItemInfoAttributes(android.content.pm.PackageItemInfo arg0, java.lang.String arg1, java.lang.String arg2, int[] arg3) {
+        return (android.content.res.TypedArray) callBase("extractPackageItemInfoAttributes", new Class<?>[] {android.content.pm.PackageItemInfo.class, java.lang.String.class, java.lang.String.class, int[].class}, arg0, arg1, arg2, arg3);
+    }
+
+    public android.os.PersistableBundle getAppMetadata(java.lang.String arg0) {
+        return (android.os.PersistableBundle) callBase("getAppMetadata", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public int getAppMetadataSource(java.lang.String arg0) {
+        return (Integer) callBase("getAppMetadataSource", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public java.lang.String getAppPredictionServicePackageName() {
+        return (java.lang.String) callBase("getAppPredictionServicePackageName", new Class<?>[] {});
+    }
+
+    public android.content.pm.ApplicationInfo getApplicationInfoAsUser(java.lang.String arg0, android.content.pm.PackageManager.ApplicationInfoFlags arg1, int arg2) throws NameNotFoundException {
+        if (arg2 == ownUser()) {
+            return getApplicationInfo(arg0, arg1);
+        }
+        return (android.content.pm.ApplicationInfo) callBase("getApplicationInfoAsUser", new Class<?>[] {java.lang.String.class, android.content.pm.PackageManager.ApplicationInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public android.content.pm.dex.ArtManager getArtManager() {
+        return (android.content.pm.dex.ArtManager) callBase("getArtManager", new Class<?>[] {});
+    }
+
+    public java.lang.String getAttentionServicePackageName() {
+        return (java.lang.String) callBase("getAttentionServicePackageName", new Class<?>[] {});
+    }
+
+    public java.util.List getDeclaredSharedLibraries(java.lang.String arg0, int arg1) {
+        return (java.util.List) callBase("getDeclaredSharedLibraries", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public java.util.List getDeclaredSharedLibraries(java.lang.String arg0, android.content.pm.PackageManager.PackageInfoFlags arg1) {
+        return (java.util.List) callBase("getDeclaredSharedLibraries", new Class<?>[] {java.lang.String.class, android.content.pm.PackageManager.PackageInfoFlags.class}, arg0, arg1);
+    }
+
+    public java.lang.String getDefaultTextClassifierPackageName() {
+        return (java.lang.String) callBase("getDefaultTextClassifierPackageName", new Class<?>[] {});
+    }
+
+    public java.lang.CharSequence getHarmfulAppWarning(java.lang.String arg0) {
+        return (java.lang.CharSequence) callBase("getHarmfulAppWarning", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public java.lang.String getIncidentReportApproverPackageName() {
+        return (java.lang.String) callBase("getIncidentReportApproverPackageName", new Class<?>[] {});
+    }
+
+    public java.util.List getInstalledApplicationsAsUser(android.content.pm.PackageManager.ApplicationInfoFlags arg0, int arg1) {
+        if (arg1 == ownUser()) {
+            return getInstalledApplications(arg0);
+        }
+        return (java.util.List) callBase("getInstalledApplicationsAsUser", new Class<?>[] {android.content.pm.PackageManager.ApplicationInfoFlags.class, int.class}, arg0, arg1);
+    }
+
+    public java.util.List getInstalledPackagesAsUser(android.content.pm.PackageManager.PackageInfoFlags arg0, int arg1) {
+        if (arg1 == ownUser()) {
+            return getInstalledPackages(arg0);
+        }
+        return (java.util.List) callBase("getInstalledPackagesAsUser", new Class<?>[] {android.content.pm.PackageManager.PackageInfoFlags.class, int.class}, arg0, arg1);
+    }
+
+    public android.content.Intent getLaunchIntentForPackage(java.lang.String arg0, boolean arg1) {
+        return (android.content.Intent) callBase("getLaunchIntentForPackage", new Class<?>[] {java.lang.String.class, boolean.class}, arg0, arg1);
+    }
+
+    public android.content.pm.PackageInfo getPackageInfoAsUser(java.lang.String arg0, android.content.pm.PackageManager.PackageInfoFlags arg1, int arg2) throws NameNotFoundException {
+        if (arg2 == ownUser()) {
+            return getPackageInfo(arg0, arg1);
+        }
+        return (android.content.pm.PackageInfo) callBase("getPackageInfoAsUser", new Class<?>[] {java.lang.String.class, android.content.pm.PackageManager.PackageInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public int getPackageUidAsUser(java.lang.String arg0, android.content.pm.PackageManager.PackageInfoFlags arg1, int arg2) throws NameNotFoundException {
+        if (arg2 == ownUser()) {
+            return getPackageUid(arg0, arg1);
+        }
+        return (Integer) callBase("getPackageUidAsUser", new Class<?>[] {java.lang.String.class, android.content.pm.PackageManager.PackageInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public java.lang.String getPageSizeCompatWarningMessage(java.lang.String arg0) {
+        return (java.lang.String) callBase("getPageSizeCompatWarningMessage", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public android.content.pm.PackageManager.Property getPropertyAsUser(java.lang.String arg0, java.lang.String arg1, java.lang.String arg2, int arg3) {
+        return (android.content.pm.PackageManager.Property) callBase("getPropertyAsUser", new Class<?>[] {java.lang.String.class, java.lang.String.class, java.lang.String.class, int.class}, arg0, arg1, arg2, arg3);
+    }
+
+    public java.lang.String getRotationResolverPackageName() {
+        return (java.lang.String) callBase("getRotationResolverPackageName", new Class<?>[] {});
+    }
+
+    public java.lang.String getSetupWizardPackageName() {
+        return (java.lang.String) callBase("getSetupWizardPackageName", new Class<?>[] {});
+    }
+
+    public java.util.List getSharedLibrariesAsUser(android.content.pm.PackageManager.PackageInfoFlags arg0, int arg1) {
+        if (arg1 == ownUser()) {
+            return getSharedLibraries(arg0);
+        }
+        return (java.util.List) callBase("getSharedLibrariesAsUser", new Class<?>[] {android.content.pm.PackageManager.PackageInfoFlags.class, int.class}, arg0, arg1);
+    }
+
+    public java.lang.String getSuspendingPackage(java.lang.String arg0) {
+        return (java.lang.String) callBase("getSuspendingPackage", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public java.lang.String getSystemCaptionsServicePackageName() {
+        return (java.lang.String) callBase("getSystemCaptionsServicePackageName", new Class<?>[] {});
+    }
+
+    public java.lang.String getSystemTextClassifierPackageName() {
+        return (java.lang.String) callBase("getSystemTextClassifierPackageName", new Class<?>[] {});
+    }
+
+    public java.lang.String[] getUnsuspendablePackages(java.lang.String[] arg0) {
+        return (java.lang.String[]) callBase("getUnsuspendablePackages", new Class<?>[] {java.lang.String[].class}, arg0);
+    }
+
+    public java.lang.String getWellbeingPackageName() {
+        return (java.lang.String) callBase("getWellbeingPackageName", new Class<?>[] {});
+    }
+
+    public boolean isPackageQuarantined(java.lang.String arg0) {
+        return (Boolean) callBase("isPackageQuarantined", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public boolean isPackageStateProtected(java.lang.String arg0, int arg1) {
+        return (Boolean) callBase("isPackageStateProtected", new Class<?>[] {java.lang.String.class, int.class}, arg0, arg1);
+    }
+
+    public boolean isPageSizeCompatEnabled(java.lang.String arg0) {
+        return (Boolean) callBase("isPageSizeCompatEnabled", new Class<?>[] {java.lang.String.class}, arg0);
+    }
+
+    public void makeUidVisible(int arg0, int arg1) {
+        callBase("makeUidVisible", new Class<?>[] {int.class, int.class}, arg0, arg1);
+    }
+
+    public java.util.List queryBroadcastReceiversAsUser(android.content.Intent arg0, android.content.pm.PackageManager.ResolveInfoFlags arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryBroadcastReceivers(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryBroadcastReceiversAsUser", new Class<?>[] {android.content.Intent.class, android.content.pm.PackageManager.ResolveInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List queryIntentActivitiesAsUser(android.content.Intent arg0, android.content.pm.PackageManager.ResolveInfoFlags arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryIntentActivities(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryIntentActivitiesAsUser", new Class<?>[] {android.content.Intent.class, android.content.pm.PackageManager.ResolveInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List queryIntentContentProvidersAsUser(android.content.Intent arg0, android.content.pm.PackageManager.ResolveInfoFlags arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryIntentContentProviders(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryIntentContentProvidersAsUser", new Class<?>[] {android.content.Intent.class, android.content.pm.PackageManager.ResolveInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public java.util.List queryIntentServicesAsUser(android.content.Intent arg0, android.content.pm.PackageManager.ResolveInfoFlags arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return queryIntentServices(arg0, arg1);
+        }
+        return (java.util.List) callBase("queryIntentServicesAsUser", new Class<?>[] {android.content.Intent.class, android.content.pm.PackageManager.ResolveInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public void registerPackageMonitorCallback(android.os.IRemoteCallback arg0, int arg1) {
+        callBase("registerPackageMonitorCallback", new Class<?>[] {android.os.IRemoteCallback.class, int.class}, arg0, arg1);
+    }
+
+    public boolean removeCrossProfileIntentFilter(android.content.IntentFilter arg0, int arg1, int arg2, int arg3) {
+        return (Boolean) callBase("removeCrossProfileIntentFilter", new Class<?>[] {android.content.IntentFilter.class, int.class, int.class, int.class}, arg0, arg1, arg2, arg3);
+    }
+
+    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent arg0, android.content.pm.PackageManager.ResolveInfoFlags arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return resolveActivity(arg0, arg1);
+        }
+        return (android.content.pm.ResolveInfo) callBase("resolveActivityAsUser", new Class<?>[] {android.content.Intent.class, android.content.pm.PackageManager.ResolveInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent arg0, java.lang.String arg1, android.content.pm.PackageManager.ResolveInfoFlags arg2, int arg3) {
+        return (android.content.pm.ResolveInfo) callBase("resolveActivityAsUser", new Class<?>[] {android.content.Intent.class, java.lang.String.class, android.content.pm.PackageManager.ResolveInfoFlags.class, int.class}, arg0, arg1, arg2, arg3);
+    }
+
+    public android.content.pm.ProviderInfo resolveContentProviderAsUser(java.lang.String arg0, android.content.pm.PackageManager.ComponentInfoFlags arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return resolveContentProvider(arg0, arg1);
+        }
+        return (android.content.pm.ProviderInfo) callBase("resolveContentProviderAsUser", new Class<?>[] {java.lang.String.class, android.content.pm.PackageManager.ComponentInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public android.content.pm.ProviderInfo resolveContentProviderForUid(java.lang.String arg0, android.content.pm.PackageManager.ComponentInfoFlags arg1, int arg2) {
+        return (android.content.pm.ProviderInfo) callBase("resolveContentProviderForUid", new Class<?>[] {java.lang.String.class, android.content.pm.PackageManager.ComponentInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public android.content.pm.ResolveInfo resolveServiceAsUser(android.content.Intent arg0, android.content.pm.PackageManager.ResolveInfoFlags arg1, int arg2) {
+        if (arg2 == ownUser()) {
+            return resolveService(arg0, arg1);
+        }
+        return (android.content.pm.ResolveInfo) callBase("resolveServiceAsUser", new Class<?>[] {android.content.Intent.class, android.content.pm.PackageManager.ResolveInfoFlags.class, int.class}, arg0, arg1, arg2);
+    }
+
+    public void sendDeviceCustomizationReadyBroadcast() {
+        callBase("sendDeviceCustomizationReadyBroadcast", new Class<?>[] {});
+    }
+
+    public java.lang.String[] setDistractingPackageRestrictions(java.lang.String[] arg0, int arg1) {
+        return (java.lang.String[]) callBase("setDistractingPackageRestrictions", new Class<?>[] {java.lang.String[].class, int.class}, arg0, arg1);
+    }
+
+    public void setHarmfulAppWarning(java.lang.String arg0, java.lang.CharSequence arg1) {
+        callBase("setHarmfulAppWarning", new Class<?>[] {java.lang.String.class, java.lang.CharSequence.class}, arg0, arg1);
+    }
+
+    public java.lang.String[] setPackagesSuspended(java.lang.String[] arg0, boolean arg1, android.os.PersistableBundle arg2, android.os.PersistableBundle arg3, android.content.pm.SuspendDialogInfo arg4) {
+        return (java.lang.String[]) callBase("setPackagesSuspended", new Class<?>[] {java.lang.String[].class, boolean.class, android.os.PersistableBundle.class, android.os.PersistableBundle.class, android.content.pm.SuspendDialogInfo.class}, arg0, arg1, arg2, arg3, arg4);
+    }
+
+    public java.lang.String[] setPackagesSuspended(java.lang.String[] arg0, boolean arg1, android.os.PersistableBundle arg2, android.os.PersistableBundle arg3, android.content.pm.SuspendDialogInfo arg4, int arg5) {
+        return (java.lang.String[]) callBase("setPackagesSuspended", new Class<?>[] {java.lang.String[].class, boolean.class, android.os.PersistableBundle.class, android.os.PersistableBundle.class, android.content.pm.SuspendDialogInfo.class, int.class}, arg0, arg1, arg2, arg3, arg4, arg5);
+    }
+
+    public java.lang.String[] setPackagesSuspended(java.lang.String[] arg0, boolean arg1, android.os.PersistableBundle arg2, android.os.PersistableBundle arg3, java.lang.String arg4) {
+        return (java.lang.String[]) callBase("setPackagesSuspended", new Class<?>[] {java.lang.String[].class, boolean.class, android.os.PersistableBundle.class, android.os.PersistableBundle.class, java.lang.String.class}, arg0, arg1, arg2, arg3, arg4);
+    }
+
+    public void setPageSizeAppCompatFlagsSettingsOverride(java.lang.String arg0, boolean arg1) {
+        callBase("setPageSizeAppCompatFlagsSettingsOverride", new Class<?>[] {java.lang.String.class, boolean.class}, arg0, arg1);
+    }
+
+    public void setSyntheticAppDetailsActivityEnabled(java.lang.String arg0, boolean arg1) {
+        callBase("setSyntheticAppDetailsActivityEnabled", new Class<?>[] {java.lang.String.class, boolean.class}, arg0, arg1);
+    }
+
+    public boolean shouldShowNewAppInstalledNotification() {
+        return (Boolean) callBase("shouldShowNewAppInstalledNotification", new Class<?>[] {});
+    }
+
+    public void unregisterPackageMonitorCallback(android.os.IRemoteCallback arg0) {
+        callBase("unregisterPackageMonitorCallback", new Class<?>[] {android.os.IRemoteCallback.class}, arg0);
     }
 
 }

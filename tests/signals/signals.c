@@ -8,6 +8,12 @@
 // Output: one "PASS <name>" or "FAIL <name>: <detail>" line per check, then
 // "signals: <n> passed, <m> failed". main returns the number of failures.
 //
+// tb32_sigbus_load and tb32_sigbus_memcpy are separate entry points
+// (throwback32-run apk/tb32-signals.apk cache tb32_sigbus_load): each one
+// shrinks a file under its own MAP_SHARED mapping and touches it, which kills
+// the process with SIGBUS on a device. Under the container the report must
+// name the guest ("guest killed by signal 7"), not a container crash.
+//
 // The stop-the-world part copies what Mono's and IL2CPP's Boehm collector do:
 // every mutator thread holds the only pointer to its object in a register,
 // inside a loop that makes no syscall. The collector suspends each thread with
@@ -19,6 +25,12 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/mman.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <setjmp.h>
@@ -683,6 +695,170 @@ static void test_stop_the_world(void) {
     check(objects_ok, "stw-objects-intact", "an object changed");
 }
 
+// ---- waits with a timeout or a mask ----------------------------------------
+
+static double now_seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static int blocked_now(int sig) {
+    sigset_t current;
+    sigprocmask(SIG_SETMASK, NULL, &current);
+    return sigismember(&current, sig);
+}
+
+// _newselect normalises a timeval whose microseconds reach a second; only a
+// negative field is EINVAL. Raw syscall: bionic's select() may check first.
+static void test_select_timeout(void) {
+    struct timeval timeout = {0, 1200000};
+    const double start = now_seconds();
+    const long result = syscall(__NR__newselect, 0, NULL, NULL, NULL, &timeout);
+    const int error = errno;
+    const double waited = now_seconds() - start;
+    check(result == 0 && waited >= 1.1 && waited < 3.0, "select-usec-over-a-second",
+          "result %ld errno %d, waited %.3fs", result, result < 0 ? error : 0, waited);
+}
+
+static int masked_wait(int use_pselect, long seconds, long nanoseconds, const sigset_t* mask) {
+    struct timespec timeout = {seconds, nanoseconds};
+    return use_pselect ? pselect(0, NULL, NULL, NULL, &timeout, mask)
+                       : ppoll(NULL, 0, &timeout, mask);
+}
+
+// ppoll and pselect6 put their mask in place for the wait only: a signal the
+// caller blocks but the mask lets through ends the wait and runs its handler,
+// and the caller's mask is back afterwards either way.
+static void test_masked_wait(int use_pselect) {
+    const char* name = use_pselect ? "pselect" : "ppoll";
+    char label[64];
+    sigset_t usr1;
+    sigset_t open;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigemptyset(&open);
+    install(SIGUSR1, count_handler, 0, NULL);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    g_hits = 0;
+
+    int result = masked_wait(use_pselect, 0, 20000000L, &open);
+    snprintf(label, sizeof(label), "%s-timeout-restores-mask", name);
+    check(result == 0 && g_hits == 0 && blocked_now(SIGUSR1), label,
+          "result %d hits %d blocked %d", result, g_hits, blocked_now(SIGUSR1));
+
+    send_to(tid_self(), SIGUSR1);
+    const double start = now_seconds();
+    result = masked_wait(use_pselect, 2, 0, &open);
+    const int error = errno;
+    const double waited = now_seconds() - start;
+    snprintf(label, sizeof(label), "%s-mask-lets-pending-signal-in", name);
+    check(result == -1 && error == EINTR && g_hits == 1 && waited < 1.0 && blocked_now(SIGUSR1),
+          label, "result %d errno %d hits %d waited %.3fs blocked %d", result, error, g_hits,
+          waited, blocked_now(SIGUSR1));
+
+    // A mask that blocks the signal keeps it pending past the wait.
+    send_to(tid_self(), SIGUSR1);
+    result = masked_wait(use_pselect, 0, 20000000L, &usr1);
+    snprintf(label, sizeof(label), "%s-mask-keeps-signal-pending", name);
+    check(result == 0 && g_hits == 1, label, "result %d errno %d hits %d", result,
+          result < 0 ? errno : 0, g_hits);
+    sigprocmask(SIG_UNBLOCK, &usr1, NULL);
+    snprintf(label, sizeof(label), "%s-pending-signal-after-unblock", name);
+    check(g_hits == 2, label, "hits %d", g_hits);
+}
+
+// ---- working directory -----------------------------------------------------
+
+// fchdir has only the host's name of a directory. Under the container that
+// name must still lead back to the same directory: a relative open after it
+// has to land where the guest's own path for that directory says. The
+// container answers /data/data/<package> from the guest's data tree; the
+// native reference cannot write there and skips.
+static void test_fchdir(void) {
+    const char* dir = "/data/data/tb32.signals/files/tb32-cwd";
+    const char* probe = "/data/data/tb32.signals/files/tb32-cwd/probe";
+    char saved[512];
+    if (getcwd(saved, sizeof(saved)) == NULL) {
+        snprintf(saved, sizeof(saved), "/");
+    }
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        printf("SKIP fchdir-relative-open: mkdir %s: %s\n", dir, strerror(errno));
+        return;
+    }
+    const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    const int changed = fd >= 0 ? fchdir(fd) : -1;
+    char cwd[512] = "";
+    const int have_cwd = getcwd(cwd, sizeof(cwd)) != NULL;
+    unlink(probe);
+    const int file = open("probe", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (file >= 0) {
+        close(file);
+    }
+    struct stat by_guest_path;
+    const int found = stat(probe, &by_guest_path) == 0;
+    // The name getcwd gave must work as a directory again.
+    const int again = have_cwd && chdir(cwd) == 0;
+    struct stat by_cwd;
+    const int found_again = again && stat("probe", &by_cwd) == 0 &&
+                            by_cwd.st_ino == by_guest_path.st_ino;
+    check(fd >= 0 && changed == 0 && have_cwd && file >= 0 && found && found_again,
+          "fchdir-relative-open", "fd %d fchdir %d getcwd \"%s\" create %d found %d again %d",
+          fd, changed, cwd, file, found, found_again);
+    unlink(probe);
+    if (fd >= 0) {
+        close(fd);
+    }
+    chdir(saved);
+}
+
+// ---- SIGBUS from a shared mapping past its file ----------------------------
+
+static volatile unsigned char* shrunk_mapping(void) {
+    const char* path = "/data/data/tb32.signals/files/sigbus.bin";
+    const size_t size = 16384;
+    const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, (off_t)size) != 0) {
+        printf("sigbus: cannot create %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    void* mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapping == MAP_FAILED) {
+        printf("sigbus: mmap: %s\n", strerror(errno));
+        return NULL;
+    }
+    ((volatile unsigned char*)mapping)[0] = 1;
+    ftruncate(fd, 0);
+    close(fd);
+    printf("sigbus: touching %p after truncation; expect death by SIGBUS\n", mapping);
+    fflush(stdout);
+    return (volatile unsigned char*)mapping;
+}
+
+int tb32_sigbus_load(void) {
+    volatile unsigned char* mapping = shrunk_mapping();
+    if (mapping == NULL) {
+        return 2;
+    }
+    const int value = mapping[100];
+    printf("sigbus: FAIL load survived (%d)\n", value);
+    return 1;
+}
+
+int tb32_sigbus_memcpy(void) {
+    volatile unsigned char* mapping = shrunk_mapping();
+    if (mapping == NULL) {
+        return 2;
+    }
+    // Through a pointer so the compiler cannot inline it: the copy has to run
+    // inside libc's memcpy, which the container answers on the host side.
+    void* (*volatile copy_bytes)(void*, const void*, size_t) = memcpy;
+    char copy[64];
+    copy_bytes(copy, (const void*)(mapping + 100), sizeof(copy));
+    printf("sigbus: FAIL memcpy survived (%d)\n", copy[0]);
+    return 1;
+}
+
 int main(int argc, char** argv) {
     (void)argc, (void)argv;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -692,6 +868,10 @@ int main(int argc, char** argv) {
     test_fault();
     test_longjmp();
     test_restart();
+    test_select_timeout();
+    test_masked_wait(0);
+    test_masked_wait(1);
+    test_fchdir();
     test_stop_the_world();
     printf("signals: %d passed, %d failed\n", g_passed, g_failed);
     fflush(stdout);

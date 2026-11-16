@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch.
 #pragma once
 
 #include <cstddef>
@@ -248,6 +248,16 @@ void RegisterAndroidFunctions(HleRegistry& registry);
 
 // GLES 2.0 entry points, reached through eglGetProcAddress.
 void RegisterGlesFunctions(HleRegistry& registry);
+
+// The ES 3.0-3.2 core calls with plain arguments, forwarded to the driver by
+// their prototypes. RegisterGlesFunctions calls it after its own handlers.
+void RegisterGlesCoreForwarders(HleRegistry& registry);
+
+// Debug switch "gles2" (a file in the log directory's switches folder): the
+// guest is offered OpenGL ES 2.0 only -- contexts are created as ES 2 and the
+// version queries answer 2.0 -- so a renderer's ES 2 path can be compared with
+// its ES 3 one on the same build.
+bool GlesLimitedToEs2();
 
 // The HLE function eglGetProcAddress hands out for a gl* name the GLES layer
 // does not serve: it sets GL_INVALID_OPERATION instead of being a null call.

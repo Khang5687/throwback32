@@ -1,4 +1,7 @@
+// Modified for Throwback32: SetCrashArena tells a guest's SIGBUS from a container crash.
 #pragma once
+
+#include <cstdint>
 
 namespace armbat {
 
@@ -12,6 +15,11 @@ void InstallCrashHandler(A32Machine* machine);
 // The machine the calling thread is running. Guest threads own their machine,
 // so a signal there has to read that one, not the main thread's.
 void SetCrashMachine(A32Machine* machine);
+
+// The guest arena's host range. A SIGBUS inside it is the guest touching a
+// shared file mapping past its file's end and is reported as the guest's
+// death, not as a container crash.
+void SetCrashArena(const void* base, std::uint64_t size);
 
 // Asks the next JIT block boundary to report the guest pc. A guest that spins
 // in its own code never reaches an import, so the import trail cannot say where

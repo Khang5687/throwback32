@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there; each start records how the previous process ended.
+// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there, with the captures of the last 4 earlier processes; each start records how the previous process ended.
 package dev.armbat
 
 import android.content.Context
@@ -177,10 +177,20 @@ object ArmbatLog {
      * the log. A guest's Java half calls android.util.Log directly, so its lines
      * reach logcat but not the native writer; a phone whose logcat is busy or
      * filtered still leaves them in the file. The reader is a child process and
-     * ends with this one.
+     * ends with this one. Only the captures of the last [KEPT_CAPTURES] earlier
+     * processes are kept, as many as the log keeps rotated files; every start
+     * used to add one for good.
      */
     private fun captureLogcat(directory: File) {
         val pid = android.os.Process.myPid()
+        runCatching {
+            directory.listFiles { file -> file.name.matches(CAPTURE) }.orEmpty()
+                .groupBy { it.name.substringBeforeLast('.') }.values
+                .sortedByDescending { files -> files.maxOf { it.lastModified() } }
+                .drop(KEPT_CAPTURES)
+                .flatten()
+                .forEach { it.delete() }
+        }
         runCatching {
             ProcessBuilder(
                 "logcat", "-v", "threadtime", "--pid", pid.toString(),
@@ -188,6 +198,9 @@ object ArmbatLog {
             ).redirectErrorStream(true).redirectOutput(File(directory, "logcat-$pid.err")).start()
         }.onFailure { Log.w("Armbat", "log: logcat capture failed: $it") }
     }
+
+    private const val KEPT_CAPTURES = 4
+    private val CAPTURE = Regex("logcat-\\d+\\.(txt|err)")
 
     /** Where the records are going, or an empty string while the file is off. */
     fun path(): String = runCatching { nativePath() }.getOrDefault("")

@@ -1,4 +1,4 @@
-// Modified for Throwback32: each process (one guest launch) starts a fresh current.log; the previous run moves to current.1.log.
+// Modified for Throwback32: each process (one guest launch) starts a fresh current.log; the previous run moves to current.1.log; developer switches (LogSwitch) are files in <log directory>/switches before system properties.
 #include "armbat/log.h"
 
 #include <android/log.h>
@@ -418,17 +418,17 @@ LogLevel ParseLevel(const char* text, LogLevel fallback) {
     return fallback;
 }
 
-// `adb shell setprop debug.armbat.log debug` before a run is the whole control
-// surface; there is no switch in the UI, and the property needs no rebuild.
+// Developer switches, read once the directory is known. A file
+// <log directory>/switches/debug.armbat.log holding "debug" does what
+// `adb shell setprop debug.armbat.log debug` does: the file lives in the
+// container's own storage, so it can be set where system properties may not.
 void ApplyProperties() {
     State& state = S();
-    char value[PROP_VALUE_MAX] = {};
-    if (__system_property_get("debug.armbat.log", value) > 0) {
-        state.file_level.store(static_cast<int>(ParseLevel(value, LogLevel::Info)));
+    if (const std::string value = LogSwitch("debug.armbat.log"); !value.empty()) {
+        state.file_level.store(static_cast<int>(ParseLevel(value.c_str(), LogLevel::Info)));
     }
-    value[0] = '\0';
-    if (__system_property_get("debug.armbat.logcat", value) > 0) {
-        state.logcat_level.store(static_cast<int>(ParseLevel(value, LogLevel::Info)));
+    if (const std::string value = LogSwitch("debug.armbat.logcat"); !value.empty()) {
+        state.logcat_level.store(static_cast<int>(ParseLevel(value.c_str(), LogLevel::Info)));
     }
     if (const char* env = std::getenv("ARMBAT_LOG_LEVEL"); env != nullptr && *env != '\0') {
         state.file_level.store(static_cast<int>(ParseLevel(env, LogLevel::Info)));
@@ -472,6 +472,30 @@ void WriteHeader(int fd) {
 }
 
 }  // namespace
+
+std::string LogSwitch(const char* name) {
+    const std::string& directory = S().directory;
+    if (!directory.empty()) {
+        const std::string path = directory + "/switches/" + name;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char text[PROP_VALUE_MAX] = {};
+            const ssize_t length = ::read(fd, text, sizeof(text) - 1);
+            ::close(fd);
+            std::string value(text, length > 0 ? static_cast<std::size_t>(length) : 0);
+            const std::size_t end = value.find_first_of(" \t\r\n");
+            if (end != std::string::npos) {
+                value.resize(end);
+            }
+            return value.empty() ? "1" : value;
+        }
+    }
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) > 0) {
+        return value;
+    }
+    return {};
+}
 
 bool LogStart(const std::string& directory) {
     State& state = S();

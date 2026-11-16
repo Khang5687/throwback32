@@ -1,8 +1,12 @@
+// Modified for Throwback32: MAP_SHARED file mappings are the host file mapped into the arena, so two views of one file alias (ashmem/memfd mirrors, JIT RW+RX views); each range keeps its protection, file and offset; PROT_NONE is enforced (the pages fault); the guest's /proc/self/maps is written from this table; nothing is mapped at or above 0xfffff000, the 32-bit task size of an arm64 kernel; Sync is msync.
 #pragma once
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace armbat {
@@ -37,9 +41,20 @@ public:
     GuestMemory(const GuestMemory&) = delete;
     GuestMemory& operator=(const GuestMemory&) = delete;
 
-    // Returns the mapped address, or 0 with *error = -errno.
+    // Returns the mapped address, or 0 with *error = -errno. `prot` is the
+    // guest's PROT_* bits: PROT_NONE pages fault, the rest is recorded for
+    // /proc/self/maps (the arena stays readable and writable underneath).
     std::uint32_t Map(std::uint32_t address, std::uint32_t length, int flags, int fd,
-                      std::uint32_t page_offset, std::int32_t* error);
+                      std::uint32_t page_offset, std::int32_t* error, int prot = 3);
+
+    // mprotect: 0 or -errno (ENOMEM for a range that is partly unmapped).
+    // Works on the guest's own ranges and on the container's (heap, images,
+    // stacks): a guard page bionic puts under a stack has to fault either way.
+    std::int32_t Protect(std::uint32_t address, std::uint32_t length, int prot);
+
+    // The guest's /proc/self/maps: guest addresses, the guest's protections,
+    // the file and offset each range was mapped from.
+    std::string MapsText() const;
 
     // Anonymous guest memory for a buffer the container itself has to hand the
     // guest and keep alive: an APK asset a game reads through AAsset_getBuffer,
@@ -57,29 +72,58 @@ public:
     // range that is partly unmapped is ENOMEM.
     std::int32_t Advise(std::uint32_t address, std::uint32_t length, int advice);
 
+    // msync: 0 or -errno, following the kernel: bad flags or an unaligned
+    // address are EINVAL, a range that is partly unmapped is ENOMEM. Shared
+    // file pieces go through the host's msync; other pages have nothing to write.
+    std::int32_t Sync(std::uint32_t address, std::uint32_t length, int flags);
+
     // Returns the program break after the call, following Linux brk semantics.
     std::uint32_t Break(std::uint32_t requested);
 
 private:
+    struct FileName {
+        std::string path;
+        std::uint64_t device = 0;
+        std::uint64_t inode = 0;
+    };
     struct Segment {
         std::uint64_t end;
         bool anonymous;
+        // The host file itself is mapped over these arena pages (MAP_SHARED).
+        bool shared = false;
+        int prot = 3;
+        // File offset of the segment's first byte; a split keeps it exact.
+        std::uint64_t offset = 0;
+        std::shared_ptr<const FileName> file;
     };
     struct Range {
         std::uint64_t start;
         std::uint64_t end;
+        bool shared = false;
     };
 
     bool Overlaps(std::uint64_t start, std::uint64_t end) const;
     bool HasForeignMapping(std::uint64_t start, std::uint64_t end) const;
     bool AnyMapped(std::uint64_t start, std::uint64_t end) const;
     void Carve(std::uint64_t start, std::uint64_t end, std::vector<Range>* removed);
+    // Hands removed ranges back to the arena; a shared piece first gets the
+    // arena's own anonymous reservation back in place of the file.
+    void Release(const std::vector<Range>& removed);
+    bool MapSharedFile(std::uint64_t start, std::uint64_t size, int fd, std::uint64_t offset);
     std::uint64_t FindGap(std::uint64_t length) const;
     void PurgeToZero(std::uint64_t start, std::uint64_t length);
+    // Splits the live_ node that straddles `at`, if any.
+    void SplitAt(std::uint64_t at);
+    // Makes the arena's (host) pages of [start, end) fault exactly where no
+    // guest page in them may be touched: PROT_NONE ranges of the guest's own
+    // and container pages the guest protected.
+    void SyncAccess(std::uint64_t start, std::uint64_t end);
 
     GuestArena& arena_;
     mutable std::mutex mutex_;
     std::map<std::uint64_t, Segment> live_;
+    // Container pages (outside live_) the guest made PROT_NONE, by guest page.
+    std::set<std::uint64_t> foreign_none_;
     std::uint64_t window_start_;
     std::uint64_t window_limit_;
     std::uint32_t brk_base_;

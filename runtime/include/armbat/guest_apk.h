@@ -1,6 +1,8 @@
+// Modified for Throwback32: AddSplit takes the split APKs of a split install; native libraries come from the archive that holds the ABI directory, and asset reads, descriptors and listings cover every split.
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -46,7 +48,16 @@ public:
     // every instruction it uses is a subset of ARMv7. Ignoring lib/armeabi made
     // a whole generation of applications look like pure Java ones, and their
     // System.loadLibrary then failed with a name the archive clearly contains.
-    const std::string& AbiDirectory() const { return abi_directory_; }
+    const std::string& AbiDirectory() const { return NativeSource().abi_directory_; }
+
+    // Adds one split APK of a split install (Android App Bundle). A config
+    // split for the ABI carries lib/<abi>/ while the base carries none; asset
+    // pack splits carry assets/ only. The libraries then come from the split
+    // that has them (armeabi-v7a beats armeabi, the base wins a tie), and an
+    // asset the base lacks is looked up in each split in the order they were
+    // added. Returns false with a reason when the file is not a readable zip.
+    bool AddSplit(const std::string& path, std::string* error);
+    std::size_t SplitCount() const { return splits_.size(); }
 
     // Entries under the archive's ABI directory with a .so extension, as bare
     // names.
@@ -140,6 +151,11 @@ private:
     int fd_ = -1;
     std::uint64_t size_ = 0;
     std::vector<Entry> entries_;
+    // The splits of a split install, and the archive the native libraries are
+    // read from: the base, or the split that carries the ABI directory.
+    std::vector<std::unique_ptr<GuestApk>> splits_;
+    const GuestApk* native_ = nullptr;
+    const GuestApk& NativeSource() const { return native_ != nullptr ? *native_ : *this; }
     std::unordered_map<std::string, std::size_t> index_;
     // Immediate children of every directory in the archive, sorted. Pack loading
     // walks thousands of directories, and answering each walk with a scan of all

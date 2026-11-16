@@ -1,3 +1,4 @@
+// Modified for Throwback32: the auxiliary vector is recorded for the guest's /proc/self/auxv and carries AT_HWCAP2 (kGuestHwcap2); CopyString() puts a lasting string in guest malloc memory; the debug switch debug.armbat.guestenv adds one NAME=VALUE to the guest's environment.
 #include "armbat/bionic_boot.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_cpu.h"
+#include "armbat/guest_kernel.h"
 
 #include "guest_boot.h"
 #include "sysroot_linker.h"
@@ -225,6 +227,17 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
         }
         env_addresses.push_back(address);
     }
+    // Debug switch: one NAME=VALUE for the guest's environment, for tests that
+    // need a library's own knob (GC_DONT_GC=1 turns the collector off).
+    if (const std::string extra = LogSwitch("debug.armbat.guestenv");
+        extra.find('=') != std::string::npos && extra.front() != '=') {
+        const std::uint32_t address = push_string(extra);
+        if (address == 0) {
+            return fail("the initial stack ran out of room");
+        }
+        env_addresses.push_back(address);
+        ARMBAT_LOG_INFO("Armbat", "boot: guest environment adds %s (debug switch)", extra.c_str());
+    }
     const std::uint32_t platform = push_string("armv7l");
     if (platform == 0) {
         return fail("the initial stack ran out of room");
@@ -268,6 +281,7 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
         WriteU32(arena_, p + 4, value);
         p += 8;
     };
+    const std::uint32_t auxv = p;
     emit_pair(AtPhdr, phdr);
     emit_pair(AtPhnum, phnum);
     emit_pair(AtPagesz, kPageSize);
@@ -283,9 +297,10 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
     emit_pair(AtClktck, 100);
     emit_pair(AtSecure, 0);
     emit_pair(AtRandom, random);
-    emit_pair(AtHwcap2, 0);
+    emit_pair(AtHwcap2, armbat::kGuestHwcap2);
     emit_pair(AtExecfn, exec);
     emit_pair(AtNull, 0);
+    SetGuestAuxv(arena_.Ptr(auxv), p - auxv);
 
     *sp = block;
     return true;
@@ -394,6 +409,15 @@ std::uint32_t BionicBoot::WriteString(const std::string& text) {
     }
     std::memcpy(arena_.Ptr(scratch_), text.c_str(), text.size() + 1);
     return scratch_;
+}
+
+std::uint32_t BionicBoot::CopyString(const std::string& text) {
+    const std::uint32_t address = Malloc(static_cast<std::uint32_t>(text.size() + 1));
+    if (address == 0 || !arena_.IsMapped(address, static_cast<std::uint32_t>(text.size() + 1))) {
+        return 0;
+    }
+    std::memcpy(arena_.Ptr(address), text.c_str(), text.size() + 1);
+    return address;
 }
 
 std::uint32_t BionicBoot::Dlopen(const std::string& guest_path, int flags) {

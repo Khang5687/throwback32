@@ -1,4 +1,4 @@
-// Modified for Throwback32: processAssets() builds the assets the container's Application answers with; a guest's Resources also hold the WebView package's resources, loaded as a shared library as a device does.
+// Modified for Throwback32: processAssets() builds the assets the container's Application answers with; a guest's Resources also hold the WebView package's resources, loaded as a shared library as a device does; of() takes a configuration override for a guest's configuration context; the splits of a split install are added after the base.
 package dev.armbat
 
 import android.content.Context
@@ -43,12 +43,16 @@ object ApkResources {
      * 0x7f like any application; the platform loads it with the dynamic flag,
      * which gives it the next free id (0x02) at run time. A plain addAssetPath
      * keeps 0x7f, where the archive already is, and every WebView id misses.
+     *
+     * [override] is applied last, as createConfigurationContext applies its
+     * configuration on top of the context's own.
      */
     fun of(
         context: Context,
         path: String,
         screen: Screen? = null,
         libraryPaths: List<String> = emptyList(),
+        override: Configuration? = null,
     ): Resources? = runCatching {
         val constructor = AssetManager::class.java.getDeclaredConstructor()
         constructor.isAccessible = true
@@ -64,6 +68,10 @@ object ApkResources {
         if (cookie == 0) {
             return@runCatching null
         }
+        // A split install's resource and asset splits join the base, as the
+        // platform adds splitSourceDirs: a density split's table merges into
+        // package 0x7f, an asset pack's files show up under assets/.
+        addSplits(assets, addAssetPath, path)
         for (library in libraryPaths) {
             runCatching {
                 val addLibrary = AssetManager::class.java
@@ -122,6 +130,9 @@ object ApkResources {
             configuration.screenLayout =
                 (configuration.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK.inv()) or
                 sizeClass
+        }
+        if (override != null) {
+            configuration.updateFrom(override)
         }
         @Suppress("DEPRECATION")
         val resources = Resources(assets, metrics, configuration)
@@ -191,8 +202,17 @@ object ApkResources {
         if (addAssetPath.invoke(assets, apkPath) as Int == 0) {
             return@runCatching null
         }
+        addSplits(assets, addAssetPath, apkPath)
         assets
     }.getOrNull()
+
+    private fun addSplits(assets: AssetManager, addAssetPath: java.lang.reflect.Method, apkPath: String) {
+        for (split in ApkSplits.paths(apkPath)) {
+            if (addAssetPath.invoke(assets, split) as Int == 0) {
+                ArmbatLog.w(TAG, "resources: split $split not added")
+            }
+        }
+    }
 
     /**
      * Draws an archive's launcher icon into a cached PNG and returns the file.

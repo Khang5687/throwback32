@@ -1,3 +1,4 @@
+// Modified for Throwback32: DlopenEntry() and CopyString() let a library be dlopened later from any guest thread.
 #pragma once
 
 #include <cstdint>
@@ -52,6 +53,15 @@ public:
     // Writes a NUL-terminated string into the guest's scratch page and returns
     // its guest address, or 0 when it does not fit.
     std::uint32_t WriteString(const std::string& text);
+
+    // Copies a NUL-terminated string into guest memory the guest's malloc
+    // hands out, so it stays valid after later calls reuse the scratch page.
+    // Returns its guest address, or 0 on failure.
+    std::uint32_t CopyString(const std::string& text);
+
+    // The guest's own dlopen, for a caller that runs it on another thread's
+    // machine instead of through Call().
+    std::uint32_t DlopenEntry() const { return api_.dlopen; }
 
     std::string LastError() const;
     std::string Describe() const;

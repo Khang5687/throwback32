@@ -1,4 +1,4 @@
-// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made.
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install.
 package dev.armbat
 
 import android.app.Activity
@@ -31,9 +31,11 @@ internal object GuestNatives {
      * stand-ins for /data/data/<package> and /sdcard/Android/obb/<package>;
      * packageName is the name the archive was built with, and sharedRoot is the
      * folder the guest's own /sdcard names.
+     * splitPaths are the other APKs of a split install (see ApkSplits).
      */
     external fun loadArchive(
         apkPath: String,
+        splitPaths: Array<String>,
         cacheDir: String,
         targetSdk: Int,
         dataRoot: String,

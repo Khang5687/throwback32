@@ -1,4 +1,4 @@
-// Modified for Throwback32: adds FindExport.
+// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive.
 #pragma once
 
 #include <cstdint>
@@ -10,6 +10,7 @@ namespace armbat {
 
 class A32Machine;
 class Elf32Loader;
+class GuestApk;
 class GuestArena;
 class GuestHeap;
 class HleRegistry;
@@ -39,8 +40,11 @@ public:
     // report. `target_sdk` is the archive's targetSdkVersion, which the guest's
     // linker needs to enable the legacy behaviour the application was built
     // against. `error` explains the first library that could not be completed.
+    // `split_paths` are the other APKs of a split install (an ABI config
+    // split, asset packs); the base is `apk_path`.
     std::string LoadApk(const std::string& apk_path, const std::string& cache_dir,
-                        std::uint32_t target_sdk, std::string* error);
+                        std::uint32_t target_sdk, std::string* error,
+                        const std::vector<std::string>& split_paths = {});
 
     // The guest world, for the JNI bridge: it has to call into the mapped
     // libraries, resolve their exported JNI entry points and use the same HLE
@@ -61,6 +65,9 @@ public:
 
     Elf32Loader& Loader();
     JniBridge& Jni();
+    // The archive LoadApk opened, or nullptr before it ran. The JNI bridge
+    // reads native method signatures from its dex when reflection cannot.
+    const GuestApk* Apk() const;
 
     // A Java_* entry point of a library the guest's own linker loaded. On the
     // bionic path the HLE loader's module list stays empty, so the JNI bridge
@@ -73,9 +80,11 @@ public:
 
     // The address of an exported symbol of the libraries LoadApk opened on the
     // bionic path, as the guest's own dlsym answers it for each library in load
-    // order; zero when none exports it. Headless runners use it to call an
-    // entry point such as `main`.
-    std::uint32_t FindExport(const std::string& name) const;
+    // order; zero when none exports it. When none does, a library LoadApk
+    // deferred whose own symbol table has the name is opened and asked. Headless runners
+    // use it to call an entry point such as `main`; it runs the guest's dlopen
+    // on the boot machine, so only the thread that called LoadApk may call it.
+    std::uint32_t FindExport(const std::string& name);
 
     // Builds the guest's ANativeActivity and calls the archive's
     // ANativeActivity_onCreate. The activity's paths point into `data_path`.

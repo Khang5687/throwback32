@@ -1,4 +1,5 @@
-﻿#include "armbat/guest_arena.h"
+﻿// Modified for Throwback32: MappedRanges(); the host page helper is HostPageSize so it does not hide the PageSize() member.
+#include "armbat/guest_arena.h"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -11,7 +12,7 @@
 namespace armbat {
 namespace {
 
-std::uint64_t PageSize() {
+std::uint64_t HostPageSize() {
     static const std::uint64_t page_size = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
     return page_size;
 }
@@ -27,7 +28,7 @@ std::uint64_t PageShift(std::uint64_t page_size) {
 }  // namespace
 
 GuestArena::GuestArena(std::uint64_t size)
-    : size_(size), page_size_(PageSize()), page_shift_(PageShift(page_size_)) {
+    : size_(size), page_size_(HostPageSize()), page_shift_(PageShift(page_size_)) {
     void* p = mmap(nullptr, static_cast<std::size_t>(size), PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
@@ -175,6 +176,11 @@ void GuestArena::Normalize() {
         }
     }
     mapped_.swap(merged);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestArena::MappedRanges() const {
+    const std::shared_lock lock(ranges_mutex_);
+    return mapped_;
 }
 
 }  // namespace armbat

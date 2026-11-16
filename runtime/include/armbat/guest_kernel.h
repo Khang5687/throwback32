@@ -1,10 +1,11 @@
-// Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread.
+// Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread; the guest has its own working directory; a clone() without CLONE_VM (a crash dumper's fork) carries its fake process, which PrepareThread adopts; SetGuestAuxv records the guest's auxiliary vector for /proc/self/auxv.
 #pragma once
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -16,6 +17,13 @@ namespace armbat {
 
 class A32Machine;
 class GuestArena;
+namespace guest_ptrace {
+struct Process;
+}
+
+// The auxiliary vector the guest was started with (key/value word pairs up to
+// and including AT_NULL), which /proc/self/auxv answers with.
+void SetGuestAuxv(const void* bytes, std::size_t size);
 
 // Address ranges the kernel hands out. The defaults fit the 4 GiB runtime arena;
 // the selftest uses a smaller arena and passes its own ranges.
@@ -53,6 +61,7 @@ public:
     // What the kernel has to hand a new guest thread when the guest calls
     // clone(): the parent's register file exactly as the syscall left it, the
     // child's entry point, stack and TLS. `clear_tid` is CLONE_CHILD_CLEARTID.
+    // `process` is set for a clone() without CLONE_VM (see guest_ptrace.h).
     struct CloneStart {
         std::array<std::uint32_t, 16> regs{};
         std::uint32_t entry = 0;
@@ -61,6 +70,7 @@ public:
         std::uint32_t clear_tid = 0;
         bool thumb = false;
         std::uint64_t blocked_signals = 0;  // the child inherits the mask
+        std::shared_ptr<guest_ptrace::Process> process;
     };
 
     // Starts the host thread for a clone(). Returns the child's tid, or 0 when
@@ -70,8 +80,9 @@ public:
 
     // Called on a cloned thread's own host thread, before and after the guest
     // code runs. FinishThread performs CLONE_CHILD_CLEARTID: it clears the word
-    // and wakes its futex, which is exactly what pthread_join waits on.
-    void PrepareThread(std::uint32_t clear_tid);
+    // and wakes its futex, which is exactly what pthread_join waits on; for a
+    // fake process it also ends the process if the guest did not.
+    void PrepareThread(const CloneStart& start);
     void FinishThread();
 
     // Reports every guest thread that has been parked in futex for a while.
@@ -120,8 +131,9 @@ private:
     bool ReadString(std::uint32_t address, std::string& out) const;
     std::string MapPath(const std::string& guest_path) const;
     // Turns a name relative to the guest's working directory into the absolute
-    // guest name of the same file.
-    static std::string ResolveGuestPath(std::string guest_path);
+    // guest name of the same file; GuestPathAt does so only for AT_FDCWD.
+    std::string ResolveGuestPath(std::string guest_path) const;
+    std::string GuestPathAt(int directory, std::string guest_path) const;
     bool WriteGuest(std::uint32_t address, const void* data, std::size_t size);
 
     // Descriptors that stand in for /dev/socket/logdw. bionic's async-safe
@@ -141,6 +153,9 @@ private:
     void TrackGuestFd(int fd);
     void ForgetGuestFd(int fd);
     bool IsGuestFd(int fd) const;
+    // Closes a descriptor the guest owns for real: forgets it and closes the
+    // host descriptor. A fake process's deferred closes end here too.
+    void CloseGuestFd(int fd);
 
     A32Machine& machine_;
     GuestArena& arena_;
@@ -154,6 +169,10 @@ private:
     std::unordered_set<int> guest_fds_;
     mutable std::mutex paths_mutex_;
     std::vector<std::string> path_traces_;
+    // The guest's working directory, a guest path: chdir/fchdir set it, getcwd
+    // reads it, and every relative name with AT_FDCWD is resolved against it.
+    mutable std::mutex cwd_mutex_;
+    std::string cwd_ = "/";
     ThreadSpawner thread_spawner_;
     // Startup visibility: the first time each syscall number is used, and the
     // first few clone() attempts. A launch that stalls is almost always a

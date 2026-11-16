@@ -1,4 +1,4 @@
-// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; unresolved GL names get a stub that raises GL_INVALID_OPERATION.
+// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest, and an incomplete draw framebuffer is described; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; ES 3.0-3.2 indexed, indirect and base-vertex draws, integer attribute pointers, glReadnPixels, glReadBuffer and sync-object labels are served, the plain rest through guest_gles3.cpp; GL_MAJOR/MINOR, the GLSL version and GL_NUM_EXTENSIONS/glGetStringi agree with the ES 3.0 version string and the filtered extension list; entry points missing from libGLESv2.so come from eglGetProcAddress; unresolved GL names get a stub that raises GL_INVALID_OPERATION; the "gles2" debug switch makes the version answers ES 2.0.
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -29,12 +30,13 @@
 //     are host pointers and have to become guest addresses;
 //   * the version string carries the driver's ES 3.x surface because loaders
 //     such as glad parse it to decide which entry points to fetch; the ES 3.0
-//     core calls this container serves (texture storage, framebuffer ops,
-//     glReadBuffer) are forwarded to the host driver, and anything an engine
-//     resolves but never calls costs nothing;
-//   * the extension list is still filtered and GL_MAJOR/MINOR stay at 2.0, so
-//     feature detection that goes through those paths keeps an engine on the
-//     subset this container can serve.
+//     core this container serves is forwarded to the host driver, and anything
+//     an engine resolves but never calls costs nothing;
+//   * every way of asking says ES 3.0 -- the version string, GL_MAJOR/MINOR,
+//     the GLSL version -- and both ways of listing extensions (GL_EXTENSIONS,
+//     GL_NUM_EXTENSIONS with glGetStringi) give the same filtered list. An
+//     engine that reads two of them and gets two answers picks a mix of paths
+//     (Unity 2021 below).
 //
 // Every pointer that comes from the guest is range-checked against the arena
 // with the size the driver is about to touch, so a bad guest pointer faults in
@@ -45,9 +47,22 @@ namespace {
 
 constexpr bool kTraceGles = false;
 
+// ES 3.1 and 3.2 entry points are not exported by every libGLESv2.so; the
+// driver hands them out through eglGetProcAddress, which every ES 3.x core
+// name is legal for (EGL 1.5 / EGL_KHR_get_all_proc_addresses).
 void* GlSymbol(const char* name) {
     static void* library = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
-    return library != nullptr ? ::dlsym(library, name) : nullptr;
+    void* symbol = library != nullptr ? ::dlsym(library, name) : nullptr;
+    if (symbol != nullptr) {
+        return symbol;
+    }
+    using GetProcAddress = void* (*)(const char*);
+    static const auto get_proc_address = [] {
+        void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        return egl != nullptr ? reinterpret_cast<GetProcAddress>(::dlsym(egl, "eglGetProcAddress"))
+                              : nullptr;
+    }();
+    return get_proc_address != nullptr ? get_proc_address(name) : nullptr;
 }
 
 template <typename Function>
@@ -455,7 +470,109 @@ std::string FilterExtensions(const std::string& driver) {
     return out;
 }
 
+// The filtered list one name at a time, for the ES 3.0 enumeration
+// (GL_NUM_EXTENSIONS, then glGetStringi). Unity 2021 lists extensions that way;
+// a count of 0 there hid GL_OES_packed_depth_stencil from it, and Stack Ball
+// then drew every frame into an incomplete framebuffer (see above). The
+// driver's list needs a current context, so the first call that has one
+// fills it in.
+const std::vector<std::string>& ExtensionNames() {
+    static std::mutex mutex;
+    static std::vector<std::string> names;
+    static bool ready = false;
+    const std::lock_guard lock(mutex);
+    if (ready) {
+        return names;
+    }
+    static const auto get_string = Gl<const unsigned char* (*)(unsigned int)>("glGetString");
+    const unsigned char* text = get_string != nullptr ? get_string(0x1f03) : nullptr;
+    if (text == nullptr) {
+        return names;
+    }
+    const std::string list = FilterExtensions(reinterpret_cast<const char*>(text));
+    std::size_t start = 0;
+    while (start < list.size()) {
+        std::size_t end = list.find(' ', start);
+        if (end == std::string::npos) {
+            end = list.size();
+        }
+        if (end > start) {
+            names.push_back(list.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+    ready = true;
+    return names;
+}
+
+// What the draw framebuffer was when the driver refused a call with
+// GL_INVALID_FRAMEBUFFER_OPERATION: its name, its status, and what sits at
+// each attachment point. Framebuffer 0 is the window, which is only undefined
+// when the context is current without a surface.
+void LogIncompleteFramebuffer(const std::string& function_name) {
+    static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    static const auto check = Gl<unsigned int (*)(unsigned int)>("glCheckFramebufferStatus");
+    static const auto attachment = Gl<void (*)(unsigned int, unsigned int, unsigned int, int*)>(
+        "glGetFramebufferAttachmentParameteriv");
+    static const auto get_error = Gl<unsigned int (*)(void)>("glGetError");
+    if (get_integer == nullptr || check == nullptr || attachment == nullptr ||
+        get_error == nullptr) {
+        return;
+    }
+    constexpr unsigned int kDrawFramebuffer = 0x8ca9;
+    int binding = 0;
+    get_integer(0x8ca6, &binding);  // GL_DRAW_FRAMEBUFFER_BINDING
+    const unsigned int status = check(kDrawFramebuffer);
+    std::string points;
+    if (binding != 0) {
+        static const struct {
+            unsigned int point;
+            const char* name;
+        } kPoints[] = {{0x8ce0, "color0"}, {0x8d00, "depth"}, {0x8d20, "stencil"}};
+        for (const auto& point : kPoints) {
+            int type = 0;
+            attachment(kDrawFramebuffer, point.point, 0x8cd0, &type);  // OBJECT_TYPE
+            char text[160];
+            if (type == 0) {
+                std::snprintf(text, sizeof(text), " %s=none", point.name);
+            } else {
+                int object = 0;
+                int red = 0;
+                int depth = 0;
+                int stencil = 0;
+                attachment(kDrawFramebuffer, point.point, 0x8cd1, &object);   // OBJECT_NAME
+                attachment(kDrawFramebuffer, point.point, 0x8212, &red);      // RED_SIZE
+                attachment(kDrawFramebuffer, point.point, 0x8216, &depth);    // DEPTH_SIZE
+                attachment(kDrawFramebuffer, point.point, 0x8217, &stencil);  // STENCIL_SIZE
+                std::snprintf(text, sizeof(text), " %s=%s %d (r%d d%d s%d)", point.name,
+                              type == 0x8d41 ? "renderbuffer" : "texture", object, red, depth,
+                              stencil);
+            }
+            points += text;
+        }
+    }
+    // The queries above raise nothing on a framebuffer that exists; whatever
+    // they did raise is not the guest's to read.
+    for (int i = 0; i < 8 && get_error() != 0; ++i) {
+    }
+    ARMBAT_LOG_WARN("Armbat", "gles: draw framebuffer %d incomplete (status 0x%04x) after %s:%s",
+                    binding, status, function_name.c_str(),
+                    binding == 0 ? " the window; is a surface current?" : points.c_str());
+}
+
 }  // namespace
+
+bool GlesLimitedToEs2() {
+    static const bool limited = [] {
+        const std::string value = LogSwitch("debug.armbat.gles2");
+        const bool on = !value.empty() && value[0] != '0';
+        if (on) {
+            ARMBAT_LOG_INFO("Armbat", "gles: limited to OpenGL ES 2.0 (debug switch)");
+        }
+        return on;
+    }();
+    return limited;
+}
 
 void RegisterGlesFunctions(HleRegistry& registry) {
     auto state = std::make_shared<GlesState>();
@@ -498,10 +615,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 // 2.0 here left those pointers null and the guest jumped to
                 // address zero. 3.0 rather than the driver's 3.2 keeps the loader
                 // to the core ES 3.0 list this container serves.
-                value = "OpenGL ES 3.0 (Armbat)";
+                value = GlesLimitedToEs2() ? "OpenGL ES 2.0 (Armbat)" : "OpenGL ES 3.0 (Armbat)";
             }
         } else if (name == 0x8b8c) {  // GL_SHADING_LANGUAGE_VERSION
-            value = "OpenGL ES GLSL ES 1.00";
+            // The language of the ES 3.0 the version string promises.
+            value = GlesLimitedToEs2() ? "OpenGL ES GLSL ES 1.00" : "OpenGL ES GLSL ES 3.00";
         } else if (name == 0x1f03) {  // GL_EXTENSIONS
             value = FilterExtensions(value);
         }
@@ -529,12 +647,25 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         const unsigned int name = call.Arg(0);
         const unsigned int index = call.Arg(1);
-        const unsigned char* text = function(name, index);
-        if (text == nullptr) {
-            call.Return(0);
-            return;
+        std::string value;
+        if (name == 0x1f03) {  // GL_EXTENSIONS: the filtered list GL_EXTENSIONS gives
+            const std::vector<std::string>& names = ExtensionNames();
+            if (index >= names.size()) {
+                if (pending_error == 0) {
+                    pending_error = 0x0501;  // GL_INVALID_VALUE
+                }
+                call.Return(0);
+                return;
+            }
+            value = names[index];
+        } else {
+            const unsigned char* text = function(name, index);
+            if (text == nullptr) {
+                call.Return(0);
+                return;
+            }
+            value = reinterpret_cast<const char*>(text);
         }
-        const std::string value(reinterpret_cast<const char*>(text));
         const unsigned long long key = (static_cast<unsigned long long>(name) << 32) | index;
         const std::lock_guard lock(state->mutex);
         const std::uint32_t cell =
@@ -576,17 +707,21 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // driver refuses otherwise only shows as a missing picture. The registry
     // runs this after the first calls of every gl* import (see
     // HleRegistry::SetGlCallProbe), so the cost stops once an engine is past
-    // its setup.
+    // its setup. The guest's glGetError reads the first error still pending;
+    // later ones are only logged, which the driver's single flag per error
+    // would mostly have folded into the first anyway.
     registry.SetGlCallProbe([](const std::string& function_name, std::uint32_t count) {
         static const auto get_error = Gl<unsigned int (*)(void)>("glGetError");
-        if (get_error == nullptr || pending_error != 0) {
+        if (get_error == nullptr) {
             return;
         }
         const unsigned int error = get_error();
         if (error == 0) {
             return;
         }
-        pending_error = error;
+        if (pending_error == 0) {
+            pending_error = error;
+        }
         static std::mutex seen_mutex;
         static std::set<std::string> seen;
         {
@@ -597,6 +732,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         ARMBAT_LOG_WARN("Armbat", "gles: first error 0x%04x after %s (call %u)", error,
                             function_name.c_str(), count);
+        if (error == 0x0506) {  // GL_INVALID_FRAMEBUFFER_OPERATION
+            LogIncompleteFramebuffer(function_name);
+        }
     });
     registry.Add("glGetIntegerv", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
@@ -611,13 +749,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         switch (call.Arg(0)) {
             case 0x821b:  // GL_MAJOR_VERSION
-                *out = 2;
+                *out = GlesLimitedToEs2() ? 2 : 3;
                 return;
             case 0x821c:  // GL_MINOR_VERSION
                 *out = 0;
                 return;
             case 0x821d:  // GL_NUM_EXTENSIONS
-                *out = 0;
+                *out = GlesLimitedToEs2() ? 0 : static_cast<int>(ExtensionNames().size());
                 return;
             default:
                 function(call.Arg(0), out);
@@ -795,11 +933,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             state->pack_alignment = static_cast<int>(call.Arg(1));
         }
     });
-    // ES 2.0 has a single read buffer, so the desktop call that selects it has
-    // nothing to select. Engines still call it before glReadPixels; on a device
-    // the loader exports it from libGLESv2, and here the name has to exist or a
-    // glad-style loader leaves a null entry point that is then called.
-    registry.Add("glReadBuffer", [](HleCall&) {});
+    // The ES 3.0 call that picks the colour buffer glReadPixels reads.
+    registry.Add("glReadBuffer", [](HleCall& call) {
+        static const auto function = Gl<void (*)(unsigned int)>("glReadBuffer");
+        if (function != nullptr) function(call.Arg(0));
+    });
 
     registry.Add("glSampleCoverage", [](HleCall& call) {
         static const auto function = Gl<void (*)(float, unsigned char)>("glSampleCoverage");
@@ -3597,6 +3735,166 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function != nullptr) function(call.Arg(0), call.Arg(1));
     });
 
+    // The rest of the ES 3.x calls whose pointer argument is an offset into a
+    // bound buffer or a guest address depending on GL state, or a sync handle.
+    // Plain calls go through the forwarders in guest_gles3.cpp.
+    auto indices_for = [state](HleCall& call, int count, unsigned int type,
+                               std::uint32_t address, const char* name, bool* ok) {
+        std::uint32_t buffer = 0;
+        {
+            const std::lock_guard lock(state->mutex);
+            buffer = state->element_buffer;
+        }
+        const std::size_t index_size = IndexSize(type);
+        const std::size_t length =
+            index_size != 0 ? static_cast<std::size_t>(count) * index_size : 1;
+        return OffsetOrPointer(call, address, buffer, length != 0 ? length : 1, name, ok);
+    };
+    registry.Add("glDrawRangeElements", [indices_for](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, unsigned int, int, unsigned int,
+                        const void*)>("glDrawRangeElements");
+        const int count = static_cast<int>(call.Arg(3));
+        if (function == nullptr || count < 0) {
+            return;
+        }
+        bool ok = true;
+        void* indices = indices_for(call, count, call.Arg(4), call.Arg(5),
+                                    "glDrawRangeElements", &ok);
+        if (ok) function(call.Arg(0), call.Arg(1), call.Arg(2), count, call.Arg(4), indices);
+    });
+    registry.Add("glDrawElementsBaseVertex", [indices_for](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, int, unsigned int, const void*, int)>(
+                "glDrawElementsBaseVertex");
+        const int count = static_cast<int>(call.Arg(1));
+        if (function == nullptr || count < 0) {
+            return;
+        }
+        bool ok = true;
+        void* indices = indices_for(call, count, call.Arg(2), call.Arg(3),
+                                    "glDrawElementsBaseVertex", &ok);
+        if (ok) function(call.Arg(0), count, call.Arg(2), indices, static_cast<int>(call.Arg(4)));
+    });
+    registry.Add("glDrawRangeElementsBaseVertex", [indices_for](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, unsigned int, int, unsigned int, const void*,
+                        int)>("glDrawRangeElementsBaseVertex");
+        const int count = static_cast<int>(call.Arg(3));
+        if (function == nullptr || count < 0) {
+            return;
+        }
+        bool ok = true;
+        void* indices = indices_for(call, count, call.Arg(4), call.Arg(5),
+                                    "glDrawRangeElementsBaseVertex", &ok);
+        if (ok) {
+            function(call.Arg(0), call.Arg(1), call.Arg(2), count, call.Arg(4), indices,
+                     static_cast<int>(call.Arg(6)));
+        }
+    });
+    registry.Add("glDrawElementsInstancedBaseVertex", [indices_for](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, int, unsigned int, const void*, int, int)>(
+                "glDrawElementsInstancedBaseVertex");
+        const int count = static_cast<int>(call.Arg(1));
+        const int instances = static_cast<int>(call.Arg(4));
+        if (function == nullptr || count < 0 || instances < 0) {
+            return;
+        }
+        bool ok = true;
+        void* indices = indices_for(call, count, call.Arg(2), call.Arg(3),
+                                    "glDrawElementsInstancedBaseVertex", &ok);
+        if (ok) {
+            function(call.Arg(0), count, call.Arg(2), indices, instances,
+                     static_cast<int>(call.Arg(5)));
+        }
+    });
+    // ES 3.1 indirect draws read their command from GL_DRAW_INDIRECT_BUFFER;
+    // the argument is always an offset into it, never client memory.
+    registry.Add("glDrawArraysIndirect", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, const void*)>("glDrawArraysIndirect");
+        if (function != nullptr) {
+            function(call.Arg(0),
+                     reinterpret_cast<const void*>(static_cast<std::uintptr_t>(call.Arg(1))));
+        }
+    });
+    registry.Add("glDrawElementsIndirect", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, const void*)>("glDrawElementsIndirect");
+        if (function != nullptr) {
+            function(call.Arg(0), call.Arg(1),
+                     reinterpret_cast<const void*>(static_cast<std::uintptr_t>(call.Arg(2))));
+        }
+    });
+    registry.Add("glVertexAttribIPointer", [state](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, int, unsigned int, int, const void*)>(
+                "glVertexAttribIPointer");
+        if (function == nullptr) {
+            return;
+        }
+        std::uint32_t buffer = 0;
+        {
+            const std::lock_guard lock(state->mutex);
+            buffer = state->array_buffer;
+        }
+        bool ok = true;
+        void* pointer =
+            OffsetOrPointer(call, call.Arg(4), buffer, 1, "glVertexAttribIPointer", &ok);
+        if (ok) {
+            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
+                     static_cast<int>(call.Arg(3)), pointer);
+        }
+    });
+    registry.Add("glReadnPixels", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(int, int, int, int, unsigned int, unsigned int, int, void*)>(
+                "glReadnPixels");
+        const int capacity = static_cast<int>(call.Arg(6));
+        if (function == nullptr || capacity < 0) {
+            return;
+        }
+        const std::size_t length = capacity != 0 ? static_cast<std::size_t>(capacity) : 1;
+        const Buffer pixels = GuestBuffer(call, call.Arg(7), length);
+        if (!CheckBuffer("glReadnPixels", call.Arg(7), pixels, length)) {
+            return;
+        }
+        function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
+                 static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)), call.Arg(4),
+                 call.Arg(5), capacity, pixels.bytes);
+    });
+    // The pointer-labelled object of ES 3.2 is a sync object, and the guest
+    // holds the table handle rather than the driver's pointer.
+    registry.Add("glObjectPtrLabel", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(const void*, int, const char*)>("glObjectPtrLabel");
+        void* sync = FindSync(call.Arg(0), false);
+        const int length = static_cast<int>(call.Arg(1));
+        const std::size_t bytes = length > 0 ? static_cast<std::size_t>(length) : 1;
+        const Buffer label = GuestBuffer(call, call.Arg(2), bytes);
+        if (function == nullptr || sync == nullptr ||
+            !CheckBuffer("glObjectPtrLabel", call.Arg(2), label, bytes)) {
+            return;
+        }
+        function(sync, length, static_cast<const char*>(label.bytes));
+    });
+    registry.Add("glGetObjectPtrLabel", [](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(const void*, int, int*, char*)>("glGetObjectPtrLabel");
+        void* sync = FindSync(call.Arg(0), false);
+        const int capacity = static_cast<int>(call.Arg(1));
+        const std::size_t bytes = capacity > 0 ? static_cast<std::size_t>(capacity) : 1;
+        const Buffer length = GuestBuffer(call, call.Arg(2), sizeof(int));
+        const Buffer label = GuestBuffer(call, call.Arg(3), bytes);
+        if (function == nullptr || sync == nullptr || capacity < 0 ||
+            !CheckBuffer("glGetObjectPtrLabel", call.Arg(2), length, sizeof(int)) ||
+            !CheckBuffer("glGetObjectPtrLabel", call.Arg(3), label, bytes)) {
+            return;
+        }
+        function(sync, capacity, static_cast<int*>(length.bytes), static_cast<char*>(label.bytes));
+    });
+
     // Sync objects. The 64-bit timeout is the r2:r3 pair.
     registry.Add("glFenceSync", [](HleCall& call) {
         static const auto function = Gl<void* (*)(unsigned int, unsigned int)>("glFenceSync");
@@ -3666,6 +3964,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(sync, call.Arg(1), capacity, static_cast<int*>(length.bytes),
                  static_cast<int*>(values.bytes));
     });
+    RegisterGlesCoreForwarders(registry);
 }
 
 }  // namespace armbat

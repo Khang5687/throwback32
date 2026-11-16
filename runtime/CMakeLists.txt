@@ -1,6 +1,8 @@
 # Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests, the
-# fast-call shims, the Throwback32 speed tests, the signal test and the AAudio
-# shim.
+# fast-call shims, the Throwback32 speed tests, the signal test, the Tango
+# hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
+# mapshared.c), the AAudio shim, the libGLESv3 and libmediandk shims, the dex
+# native-signature reader and the ES 3.x core GL forwarders.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -19,13 +21,17 @@ add_library(armbat_core STATIC
     src/hle/guest_aaudio.cpp
     src/hle/guest_input.cpp
     src/hle/guest_gles.cpp
+    src/hle/guest_gles3.cpp
     src/kernel/guest_kernel.cpp
     src/kernel/guest_signal.cpp
     src/kernel/guest_memory.cpp
     src/kernel/guest_modules.cpp
+    src/kernel/guest_ptrace.cpp
+    src/kernel/guest_itimer.cpp
     src/loader/dynamic_loader.cpp
     src/loader/elf32_loader.cpp
     src/loader/guest_apk.cpp
+    src/loader/dex_methods.cpp
     src/loader/relocations.cpp
     src/jni/jni_bridge.cpp
     src/runtime/crash_handler.cpp
@@ -348,7 +354,8 @@ add_custom_target(guest_sysroot DEPENDS ${_sysroot_header_list} "${_boot_header}
 # library - as trampolines that trap into the HLE registry by symbol name.
 set(_shim_work "${CMAKE_BINARY_DIR}/shims")
 set(_shim_libraries
-    libEGL libGLESv1_CM libGLESv2 libandroid libjnigraphics liblog libOpenSLES)
+    libEGL libGLESv1_CM libGLESv2 libGLESv3 libandroid libjnigraphics liblog libmediandk
+    libOpenSLES)
 set(_shim_outputs "")
 # The generator reads the NDK stubs; a re-installed NDK has to rebuild the shims.
 set(_shim_stub_deps "")
@@ -391,9 +398,11 @@ set(_shim_embeds
     "libEGL:libegl:kEgl"
     "libGLESv1_CM:libglesv1:kGlesv1"
     "libGLESv2:libglesv2:kGlesv2"
+    "libGLESv3:libglesv3:kGlesv3"
     "libandroid:libandroid:kAndroid"
     "libjnigraphics:libjnigraphics:kJnigraphics"
     "liblog:liblog:kLog"
+    "libmediandk:libmediandk:kMediandk"
     "libOpenSLES:libopensles:kOpensles"
     "libaaudio:libaaudio:kAaudio"
 )
@@ -610,14 +619,19 @@ set(_tb32_bench_exe_flags ${ARMBAT_GUEST_ARCH_FLAGS}
     "-Wl,--build-id=none" "-lm")
 set(_tb32_bench_dir "${CMAKE_BINARY_DIR}/bench")
 set(_tb32_bench_outputs)
-# tests/signals/signals.c is not a speed test but is built the same way: the
-# library runs under throwback32-run, the executable is the native reference.
+# tests/signals/signals.c, the Tango hard-case probes in tests/hard (rows H1
+# and H2) and the SQLite-WAL/MMKV mapping test (mapshared) are not speed
+# tests but are built the same way: the library runs under throwback32-run,
+# the executable is the native reference.
 set(_tb32_bench_list
     "bench=${TB32_ZB_DIR}/bench_dynamic.c"
     "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
     "neonf=${TB32_SPEED_DIR}/neonf.c"
     "fastcalls=${TB32_SPEED_DIR}/fastcalls.c"
-    "signals=${PROJECT_SOURCE_DIR}/tests/signals/signals.c")
+    "signals=${PROJECT_SOURCE_DIR}/tests/signals/signals.c"
+    "t32hard=${PROJECT_SOURCE_DIR}/tests/hard/t32hard.c"
+    "toppage=${PROJECT_SOURCE_DIR}/tests/hard/toppage.c"
+    "mapshared=${PROJECT_SOURCE_DIR}/tests/hard/mapshared.c")
 foreach(_tb32_entry IN LISTS _tb32_bench_list)
     string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
     list(GET _tb32_parts 0 _tb32_name)

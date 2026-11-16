@@ -1,3 +1,4 @@
+// Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access.
 #pragma once
 
 #include <jni.h>
@@ -5,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace armbat {
 
@@ -68,6 +70,14 @@ public:
     // the entry point in the log.
     void DropGuestException(const char* where);
 
+    // Runs a guest function on the calling thread and stores its r0: nested on
+    // the thread's machine when it is a guest thread, on the context lent to it
+    // when it is a platform thread. A platform callback the guest registered (a
+    // looper source on the UI thread) has no other way into the guest. False
+    // when every context is lent out.
+    bool CallGuest(std::uint32_t entry, const std::vector<std::uint32_t>& args,
+                   std::uint32_t* result);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -77,6 +87,23 @@ private:
 // the first JNI call it made. A host thread that exits while attached leaves the
 // runtime waiting for it, so the thread's last act is to detach.
 void DetachHostThread();
+
+// Marks the calling thread as running a guest library's JNI_OnLoad while it
+// lives. On a device the platform calls the entry from Runtime.nativeLoad, a
+// frame of the core platform, and the runtime checks every field and method
+// lookup the entry makes against that frame; here the caller is the
+// container's class loader, an application frame, and lookups of members the
+// platform hides from applications are refused (JNA's Boolean.value). While a
+// scope is open, a lookup the check refuses is made again from a native thread
+// with no Java frames, which the runtime trusts as it trusts the platform's.
+class LibraryEntryScope {
+public:
+    LibraryEntryScope();
+    ~LibraryEntryScope();
+
+    LibraryEntryScope(const LibraryEntryScope&) = delete;
+    LibraryEntryScope& operator=(const LibraryEntryScope&) = delete;
+};
 
 // The bridge of the running container. There is one guest world per process, and
 // a platform import that is handed a Java object has no other way to reach the

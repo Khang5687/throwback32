@@ -1,8 +1,10 @@
-// Modified for Throwback32: SetGuestPathTrace/LogGuestPathTrace.
+// Modified for Throwback32: SetGuestPathTrace/LogGuestPathTrace; debug.armbat.probe code probes.
 #include "armbat/guest_modules.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string_view>
 
@@ -54,6 +56,66 @@ std::vector<GuestModule> Merged() {
     return modules;
 }
 
+// One probe: an absolute guest address, armed until it fires once. It lives
+// as long as the offset-0 mapping that armed it ([owner_base, owner_end)).
+struct Probe {
+    std::uint32_t address;
+    std::uint32_t owner_base;
+    std::uint32_t owner_end;
+    std::string label;
+    bool fired;
+};
+
+struct ProbeSpec {
+    std::string file;
+    std::vector<std::uint32_t> offsets;
+};
+
+std::mutex g_probe_mutex;
+std::vector<Probe> g_probes;
+std::atomic<std::size_t> g_armed_probes{0};
+
+// Read once, at the first file mapping: the log (and its switches directory)
+// is running by then.
+const ProbeSpec& Spec() {
+    static const ProbeSpec spec = [] {
+        ProbeSpec parsed;
+        const std::string value = LogSwitch("debug.armbat.probe");
+        const std::size_t colon = value.find(':');
+        if (colon == std::string::npos || colon == 0) {
+            return parsed;
+        }
+        parsed.file = value.substr(0, colon);
+        std::size_t start = colon + 1;
+        while (start < value.size()) {
+            std::size_t end = value.find(',', start);
+            if (end == std::string::npos) {
+                end = value.size();
+            }
+            const std::string item = value.substr(start, end - start);
+            char* rest = nullptr;
+            const unsigned long offset = std::strtoul(item.c_str(), &rest, 16);
+            if (!item.empty() && rest != nullptr && *rest == '\0') {
+                parsed.offsets.push_back(static_cast<std::uint32_t>(offset) & ~1u);
+            }
+            start = end + 1;
+        }
+        ARMBAT_LOG_INFO("Armbat", "probe: %zu offset(s) in %s", parsed.offsets.size(),
+                        parsed.file.c_str());
+        return parsed;
+    }();
+    return spec;
+}
+
+// Caller holds g_probe_mutex.
+void CountArmed() {
+    std::size_t armed = 0;
+    for (const Probe& probe : g_probes) {
+        armed += probe.fired ? 0 : 1;
+    }
+    g_armed_probes.store(armed, std::memory_order_release);
+}
+
 }  // namespace
 
 void RegisterGuestModuleMapping(std::uint32_t base, std::uint32_t length, const std::string& path) {
@@ -85,6 +147,76 @@ void UnregisterGuestMappings(std::uint32_t address, std::uint32_t length) {
         }
     }
     g_mappings = std::move(kept);
+    // A probe whose image is gone must not patch whatever is mapped there next.
+    // Often the arming mapping was only the header page a loader mapped to
+    // read the ELF header; the probes lie far past it.
+    std::lock_guard<std::mutex> probe_lock(g_probe_mutex);
+    if (!g_probes.empty()) {
+        g_probes.erase(std::remove_if(g_probes.begin(), g_probes.end(),
+                                      [&](const Probe& probe) {
+                                          return probe.owner_base < end &&
+                                                 probe.owner_end > address;
+                                      }),
+                       g_probes.end());
+        CountArmed();
+    }
+}
+
+void NoteGuestFileMapping(std::uint32_t base, std::uint32_t length, std::uint32_t file_offset,
+                          const std::string& path) {
+    if (base == 0 || file_offset != 0) {
+        return;
+    }
+    const ProbeSpec& spec = Spec();
+    if (spec.offsets.empty() || BaseName(path) != spec.file) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_probe_mutex);
+    for (const std::uint32_t offset : spec.offsets) {
+        const std::uint32_t address = base + offset;
+        char label[384];
+        std::snprintf(label, sizeof(label), "%s+0x%x (base 0x%08x, %s)", spec.file.c_str(), offset,
+                      base, path.c_str());
+        g_probes.push_back(Probe{address, base, base + length, label, false});
+    }
+    CountArmed();
+    ARMBAT_LOG_INFO("Armbat", "probe: armed %zu at base 0x%08x in %s", spec.offsets.size(), base,
+                    path.c_str());
+}
+
+std::uint32_t ApplyGuestProbes(std::uint32_t address, std::uint32_t word) {
+    if (g_armed_probes.load(std::memory_order_acquire) == 0) {
+        return word;
+    }
+    std::lock_guard<std::mutex> lock(g_probe_mutex);
+    for (const Probe& probe : g_probes) {
+        if (probe.fired || (probe.address & ~3u) != address) {
+            continue;
+        }
+        // BKPT #0x7b, in the halfword the probe names.
+        const unsigned shift = (probe.address & 2u) != 0 ? 16u : 0u;
+        word = (word & ~(0xffffu << shift)) | (0xbe7bu << shift);
+    }
+    return word;
+}
+
+int TakeGuestProbe(std::uint32_t pc, std::string* label) {
+    std::lock_guard<std::mutex> lock(g_probe_mutex);
+    for (Probe& probe : g_probes) {
+        if (probe.address != (pc & ~1u)) {
+            continue;
+        }
+        if (probe.fired) {
+            return 2;
+        }
+        probe.fired = true;
+        CountArmed();
+        if (label != nullptr) {
+            *label = probe.label;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 std::vector<GuestModule> GuestModules() {

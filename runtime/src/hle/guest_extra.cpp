@@ -1,4 +1,4 @@
-// Modified for Throwback32: raise, exit and _exit log who called them (raise also flushes, since it reaches the host process).
+// Modified for Throwback32: raise, exit and _exit log who called them (raise also flushes, since it reaches the host process); getauxval(AT_HWCAP2) answers kGuestHwcap2.
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -739,9 +739,9 @@ void RegisterExtraFunctions(HleRegistry& registry) {
                 call.Return(kHwcap);
                 return;
             case AT_HWCAP2:
-                // No AES/PMULL/SHA1/SHA2/CRC32: those are ARMv8-only and the
-                // emulated core does not have them.
-                call.Return(0);
+                // AES, PMULL, SHA2 and CRC32, which the A32 frontend decodes;
+                // no SHA1 (see guest_cpu.h).
+                call.Return(kGuestHwcap2);
                 return;
             case AT_PAGESZ:
                 call.Return(4096);

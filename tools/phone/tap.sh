@@ -15,6 +15,9 @@
 #   tap.sh swipe <fx1> <fy1> <fx2> <fy2>
 #                            a 250 ms swipe between two points given as
 #                            fractions of the whole screen (lane changes etc.)
+#   tap.sh allow-once x      "Only this time" on Android's permission box, only
+#                            when the box asks for our app ("Armbat Debug");
+#                            owner decision permission-only-this-time (Q658)
 #
 # Options (before the mode): --wait <s> keeps looking for a `text` label up to
 # <s> seconds (default 0: one look); --hold <ms> keeps the finger down that long
@@ -44,7 +47,7 @@ LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 DUMP=/data/local/tmp/open-tango32/ui.xml
 
 A() { adb -s "$SERIAL" "$@"; }
-usage() { echo "usage: $0 [--wait s] [--hold ms] [--dry-run] text <label> | guest <fx> <fy> | screen <fx> <fy> | swipe <fx1> <fy1> <fx2> <fy2>" >&2; exit 4; }
+usage() { echo "usage: $0 [--wait s] [--hold ms] [--dry-run] text <label> | guest <fx> <fy> | screen <fx> <fy> | swipe <fx1> <fy1> <fx2> <fy2> | allow-once x" >&2; exit 4; }
 
 WAIT=0
 DRY=0
@@ -120,6 +123,36 @@ find_text() {
     return $found
 }
 
+# Prints "x y" of the permission box's one-time button, only when the box is
+# on top, holds the focus, and its message names our app.
+find_allow_once() {
+    local top
+    top=$(A shell dumpsys activity activities | tr -d '\r' | grep -m1 -E 'topResumedActivity=|mResumedActivity=')
+    case "$top" in *permissioncontroller*GrantPermissionsActivity*) ;; *) echo "tap: no permission box on top ($top)" >&2; return 2 ;; esac
+    A shell "mkdir -p ${DUMP%/*} && uiautomator dump $DUMP" >/dev/null 2>&1 || return 1
+    A exec-out cat "$DUMP" 2>/dev/null | awk '
+        function attr(rec, name,    p, rest) {
+            p = index(rec, " " name "=\"")
+            if (p == 0) return ""
+            rest = substr(rec, p + length(name) + 3)
+            return substr(rest, 1, index(rest, "\"") - 1)
+        }
+        BEGIN { RS = "<node " }
+        NR > 1 && attr($0, "package") ~ /permissioncontroller/ {
+            if (attr($0, "resource-id") ~ /permission_message$/ && index(attr($0, "text"), "Armbat Debug")) ours = 1
+            if (attr($0, "resource-id") ~ /permission_allow_one_time_button$/) b = attr($0, "bounds")
+        }
+        END {
+            if (!ours || b == "") exit 1
+            gsub(/[\[\]]/, " ", b); gsub(/,/, " ", b); split(b, v, " ")
+            if (v[3] <= v[1] || v[4] <= v[2]) exit 1
+            printf "%d %d\n", (v[1] + v[3]) / 2, (v[2] + v[4]) / 2
+        }'
+    local found=$?
+    A shell rm -f "$DUMP" >/dev/null 2>&1
+    return $found
+}
+
 case "$MODE" in
     text)
         LABEL=$1
@@ -150,6 +183,14 @@ case "$MODE" in
         POINT=$(screen_size | awk -v fx="$1" -v fy="$2" '{ printf "%d %d\n", fx * $1, fy * $2 }')
         END=$(screen_size | awk -v fx="$3" -v fy="$4" '{ printf "%d %d\n", fx * $1, fy * $2 }')
         ;;
+    allow-once)
+        deadline=$(( $(date +%s) + WAIT ))
+        while :; do
+            POINT=$(find_allow_once) && break
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "tap: no 'Only this time' box for our app" >&2; exit 3; }
+            sleep 2
+        done
+        ;;
     *) usage ;;
 esac
 
@@ -160,7 +201,11 @@ if [ "$DRY" = 1 ]; then
     exit 0
 fi
 # The check again right before the tap: the look above may have taken seconds.
-in_front || exit 2
+if [ "$MODE" = allow-once ]; then
+    find_allow_once >/dev/null || exit 2
+else
+    in_front || exit 2
+fi
 if [ "$MODE" = swipe ]; then
     A shell input swipe "$X" "$Y" ${END% *} ${END#* } 250 || exit 1
     echo "tap: swipe $* -> $X,$Y to $END"

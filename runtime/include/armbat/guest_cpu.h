@@ -1,3 +1,4 @@
+// Modified for Throwback32: AT_HWCAP, AT_HWCAP2 and the Features line report what the A32 JIT decodes: integer divide, VFPv4, 32 D registers, and the ARMv8 AES, PMULL, SHA2 and CRC32 instructions (no SHA1, no LPAE).
 // The core the JIT emulates, described in one place.
 //
 // Three places tell a guest what the CPU can do: the initial stack's AT_HWCAP,
@@ -14,9 +15,14 @@
 
 namespace armbat {
 
-// ARMv7-A with VFPv3-D16 and Advanced SIMD, which is what the A32 frontend
-// decodes and the arm64 backend emits. No ARMv8 crypto, no integer divide: the
-// A32 side of this JIT does not have those instructions.
+// ARMv7-A with VFPv4 (32 D registers) and Advanced SIMD, plus the ARMv8 AArch32
+// instructions the A32 frontend decodes in both ARM and Thumb: SDIV/UDIV, AESE/
+// AESD/AESMC/AESIMC, VMULL.P64, SHA256H/H2/SU0/SU1 and CRC32/CRC32C (Thumb
+// CRC32 comes from patches/dynarmic/0003). Not reported: SHA1 (the decoder has
+// no SHA1C/P/M/SU0, and treats SHA1H/SU1 as undefined), LPAE (LDRD/STRD are not
+// promised to be single-copy atomic), and VFPv3D16, which contradicts VFPD32.
+// An arm64 kernel reports this set (plus those three and evtstrm) to a 32-bit
+// process, so a library that picks its code path by HWCAP takes a device's.
 constexpr std::uint32_t kGuestHwcap = (1u << 0)   // SWP
                                       | (1u << 1)  // HALF
                                       | (1u << 2)  // THUMB
@@ -26,18 +32,27 @@ constexpr std::uint32_t kGuestHwcap = (1u << 0)   // SWP
                                       | (1u << 11)  // THUMBEE
                                       | (1u << 12)  // NEON
                                       | (1u << 13)  // VFPv3
-                                      | (1u << 14)  // VFPv3D16
-                                      | (1u << 15);  // TLS
+                                      | (1u << 15)  // TLS
+                                      | (1u << 16)  // VFPv4
+                                      | (1u << 17)  // IDIVA
+                                      | (1u << 18)  // IDIVT
+                                      | (1u << 19);  // VFPD32
+
+constexpr std::uint32_t kGuestHwcap2 = (1u << 0)   // AES
+                                       | (1u << 1)  // PMULL
+                                       | (1u << 3)  // SHA2
+                                       | (1u << 4);  // CRC32
 
 // The same set in the vocabulary the kernel prints on the Features line. The
-// order is the one an ARMv7 kernel uses, so a parser that looks for a token
-// finds it wherever it looks in the list.
+// order is the one an ARM kernel uses (HWCAP names, then HWCAP2 names), so a
+// parser that looks for a token finds it wherever it looks in the list.
 constexpr const char* kGuestCpuFeatures =
-    "swp half thumb fastmult vfp edsp thumbee neon vfpv3 vfpv3d16 tls";
+    "swp half thumb fastmult vfp edsp thumbee neon vfpv3 tls vfpv4 idiva idivt vfpd32 "
+    "aes pmull sha2 crc32";
 
-// A Cortex-A9: implementer 0x41, part 0xc09, no integer divide. The values are
-// the ones the kernel reports, and cpufeatures matches on them to decide which
-// optional features to add on top of the HWCAP.
+// Implementer 0x41, part 0xc09 (a Cortex-A9 id). cpufeatures matches on these
+// to add optional features on top of the HWCAP; a Cortex-A9 adds none, so the
+// Features line and AT_HWCAP/AT_HWCAP2 above are the whole answer.
 inline std::string GuestCpuInfo(int cores) {
     // An emulated device with a hundred processors is not a device any
     // application was written for; the container's clone() has a fixed number

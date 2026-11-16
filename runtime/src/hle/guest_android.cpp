@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2.
 #include <android/log.h>
 #include <android/sensor.h>
 #include <pthread.h>
@@ -80,7 +80,9 @@ void Log(const std::string& line) {
             return;
         }
     }
-    ARMBAT_LOG_TEXT(LogLevel::Debug, "Armbat", line);
+    // Throwback32: Info, so a black window can be read off a normal run: which
+    // context and surface each thread made current, in the first few calls.
+    ARMBAT_LOG_TEXT(LogLevel::Info, "Armbat", line);
 }
 
 // The host window behind a guest handle and one of its dimensions. The window
@@ -211,6 +213,10 @@ struct Looper {
     std::uint32_t handle = 0;
     int wake_read = -1;
     int wake_write = -1;
+    // Throwback32: the platform looper this record stands for, or null for a
+    // looper the container runs. A platform thread that already loops in Java
+    // (the UI thread) has one, and its sources go to it (see HostLooperApi).
+    ALooper* host = nullptr;
     // One thread waits on the sources and another may attach or detach while it
     // does, so the list is guarded; the wait itself copies it and unlocks.
     std::mutex mutex;
@@ -303,6 +309,111 @@ bool LooperRemoveSource(Looper& looper, std::uint32_t fd) {
     }
     looper.sources.erase(end, looper.sources.end());
     return true;
+}
+
+// ---- platform loopers (Throwback32) ------------------------------------------
+//
+// ALooper_forThread on a thread whose loop is the platform's -- the UI thread,
+// which Java's Looper.loop drives -- answers that looper on a device. Unity 6
+// asks for it there, and with a null answer it leaves its UI-thread task queue
+// unbuilt and later posts to it through a null pointer. The guest's sources
+// go on the platform looper, and the platform calls them back on that thread,
+// which runs the guest function on its own guest context.
+
+struct HostLooperApi {
+    using ForThread = ALooper* (*)();
+    using AddFd = int (*)(ALooper*, int, int, int, ALooper_callbackFunc, void*);
+    using RemoveFd = int (*)(ALooper*, int);
+    using Wake = void (*)(ALooper*);
+
+    ForThread for_thread = nullptr;
+    AddFd add_fd = nullptr;
+    RemoveFd remove_fd = nullptr;
+    Wake wake = nullptr;
+};
+
+const HostLooperApi& HostLoopers() {
+    static const HostLooperApi api = [] {
+        HostLooperApi table;
+        void* library = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (library == nullptr) {
+            return table;
+        }
+        table.for_thread =
+            reinterpret_cast<HostLooperApi::ForThread>(::dlsym(library, "ALooper_forThread"));
+        table.add_fd = reinterpret_cast<HostLooperApi::AddFd>(::dlsym(library, "ALooper_addFd"));
+        table.remove_fd =
+            reinterpret_cast<HostLooperApi::RemoveFd>(::dlsym(library, "ALooper_removeFd"));
+        table.wake = reinterpret_cast<HostLooperApi::Wake>(::dlsym(library, "ALooper_wake"));
+        return table;
+    }();
+    return api;
+}
+
+// The record that stands for a platform looper, made on first use and kept:
+// the guest holds its handle for as long as the thread lives.
+Looper* HostBackedLooper(ALooper* host) {
+    LooperTable& table = Loopers();
+    const std::lock_guard lock(table.mutex);
+    for (const auto& [handle, looper] : table.by_handle) {
+        if (looper->host == host) {
+            return looper.get();
+        }
+    }
+    auto looper = std::make_unique<Looper>();
+    looper->handle = table.next_handle++;
+    looper->host = host;
+    Looper* const result = looper.get();
+    table.by_handle.emplace(result->handle, std::move(looper));
+    return result;
+}
+
+// The guest callback and cookie of one source on a platform looper. The
+// platform keeps the pointer until the source goes, and a callback may be
+// running on the looper's thread while another thread replaces the source, so
+// these are never freed: one per ALooper_addFd, a handful per process.
+struct HostLooperSource {
+    std::uint32_t callback = 0;
+    std::uint32_t data = 0;
+};
+
+int HostLooperCallback(int fd, int events, void* cookie) {
+    const HostLooperSource source = *static_cast<const HostLooperSource*>(cookie);
+    JniBridge* bridge = CurrentJniBridge();
+    std::uint32_t keep = 0;
+    if (bridge == nullptr ||
+        !bridge->CallGuest(source.callback,
+                           {static_cast<std::uint32_t>(fd), static_cast<std::uint32_t>(events),
+                            source.data},
+                           &keep)) {
+        ARMBAT_LOG_WARN("Armbat", "looper: no guest context for callback 0x%08x on fd %d",
+                        source.callback, fd);
+        return 0;  // the platform drops a source whose callback answers 0
+    }
+    return static_cast<int>(keep);
+}
+
+int HostLooperAddFd(Looper& looper, const LooperSource& guest) {
+    const HostLooperApi& api = HostLoopers();
+    if (api.add_fd == nullptr) {
+        return -1;
+    }
+    if (guest.callback == 0) {
+        // An ident source is read by whoever polls the looper; on the platform's
+        // own loop nobody does, which is what a device does with it too.
+        return api.add_fd(looper.host, static_cast<int>(guest.fd), static_cast<int>(guest.ident),
+                          static_cast<int>(guest.events), nullptr,
+                          reinterpret_cast<void*>(static_cast<std::uintptr_t>(guest.data)));
+    }
+    static std::mutex sources_mutex;
+    static std::deque<HostLooperSource> sources;
+    HostLooperSource* cookie = nullptr;
+    {
+        const std::lock_guard lock(sources_mutex);
+        cookie = &sources.emplace_back(HostLooperSource{guest.callback, guest.data});
+    }
+    return api.add_fd(looper.host, static_cast<int>(guest.fd), static_cast<int>(guest.ident),
+                      static_cast<int>(guest.events), HostLooperCallback, cookie);
 }
 
 // The three out parameters a wait fills in. They describe the source that
@@ -569,6 +680,109 @@ void ReturnFloat(HleCall& call, float value) {
 void* EglSymbol(const char* name) {
     static void* library = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
     return library != nullptr ? dlsym(library, name) : nullptr;
+}
+
+// ---- frame probe (Throwback32) ------------------------------------------------
+//
+// The switch debug.armbat.glprobe (see LogSwitch): an empty file
+// <log directory>/switches/debug.armbat.glprobe before a run, or the system
+// property of that name. On a few swaps the
+// window's back buffer is sampled just before it is presented, and the log
+// gets the average colour with the state around it: a frame drawn black, a
+// frame drawn into something else, and a thread with no surface current all
+// look the same on screen and different here. Debug only: the probe's own GL
+// calls can take a GL error the guest has not read yet.
+bool FrameProbeEnabled() {
+    static const bool enabled = [] {
+        const std::string value = LogSwitch("debug.armbat.glprobe");
+        const bool on = !value.empty() && value[0] != '0';
+        if (on) {
+            ARMBAT_LOG_INFO("Armbat", "glprobe: on");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+void* GlesSymbol(const char* name) {
+    static void* library = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+    return library != nullptr ? dlsym(library, name) : nullptr;
+}
+
+void ProbeFrame(void* display, void* surface) {
+    static std::atomic<std::uint32_t> swaps{0};
+    const std::uint32_t swap = swaps.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (swap > 3 && swap != 30 && swap % 600 != 0) {
+        return;
+    }
+    using GetIntegerv = void (*)(unsigned int, int*);
+    using BindFramebuffer = void (*)(unsigned int, unsigned int);
+    using CheckStatus = unsigned int (*)(unsigned int);
+    using PixelStorei = void (*)(unsigned int, int);
+    using ReadPixels = void (*)(int, int, int, int, unsigned int, unsigned int, void*);
+    using GetError = unsigned int (*)();
+    using QuerySurface = int (*)(void*, void*, int, int*);
+    using GetCurrentSurface = void* (*)(int);
+    static const auto get_integer = reinterpret_cast<GetIntegerv>(GlesSymbol("glGetIntegerv"));
+    static const auto bind = reinterpret_cast<BindFramebuffer>(GlesSymbol("glBindFramebuffer"));
+    static const auto check =
+        reinterpret_cast<CheckStatus>(GlesSymbol("glCheckFramebufferStatus"));
+    static const auto store = reinterpret_cast<PixelStorei>(GlesSymbol("glPixelStorei"));
+    static const auto read = reinterpret_cast<ReadPixels>(GlesSymbol("glReadPixels"));
+    static const auto get_error = reinterpret_cast<GetError>(GlesSymbol("glGetError"));
+    static const auto query = reinterpret_cast<QuerySurface>(EglSymbol("eglQuerySurface"));
+    static const auto current_surface =
+        reinterpret_cast<GetCurrentSurface>(EglSymbol("eglGetCurrentSurface"));
+    if (get_integer == nullptr || bind == nullptr || check == nullptr || store == nullptr ||
+        read == nullptr || get_error == nullptr || query == nullptr ||
+        current_surface == nullptr) {
+        return;
+    }
+    int width = 0;
+    int height = 0;
+    query(display, surface, 0x3057, &width);   // EGL_WIDTH
+    query(display, surface, 0x3056, &height);  // EGL_HEIGHT
+    void* const drawing = current_surface(0x3059);  // EGL_DRAW
+    int draw_binding = 0;
+    int read_binding = 0;
+    int pack_alignment = 4;
+    get_integer(0x8ca6, &draw_binding);    // GL_DRAW_FRAMEBUFFER_BINDING
+    get_integer(0x8caa, &read_binding);    // GL_READ_FRAMEBUFFER_BINDING
+    get_integer(0x0d05, &pack_alignment);  // GL_PACK_ALIGNMENT
+    constexpr unsigned int kReadFramebuffer = 0x8ca8;
+    bind(kReadFramebuffer, 0);
+    const unsigned int status = check(kReadFramebuffer);
+    store(0x0d05, 1);
+    // A 5x5 grid of single pixels: enough to tell black from a picture.
+    unsigned int sum[4] = {};
+    int lit = 0;
+    std::uint8_t center[4] = {};
+    for (int row = 0; row < 5; ++row) {
+        for (int column = 0; column < 5; ++column) {
+            std::uint8_t pixel[4] = {};
+            read((2 * column + 1) * width / 10, (2 * row + 1) * height / 10, 1, 1,
+                 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, pixel);
+            for (int c = 0; c < 4; ++c) {
+                sum[c] += pixel[c];
+            }
+            if ((pixel[0] | pixel[1] | pixel[2]) != 0) {
+                ++lit;
+            }
+            if (row == 2 && column == 2) {
+                std::memcpy(center, pixel, sizeof(center));
+            }
+        }
+    }
+    store(0x0d05, pack_alignment);
+    bind(kReadFramebuffer, static_cast<unsigned int>(read_binding));
+    const unsigned int error = get_error();
+    ARMBAT_LOG_INFO("Armbat",
+                    "glprobe: swap %u tid %d surface %dx%d (%s current) draw fb %d, window "
+                    "status 0x%04x, 25 samples avg rgba %u,%u,%u,%u, %d not black, center "
+                    "%02x%02x%02x%02x, error 0x%04x",
+                    swap, ::gettid(), width, height, drawing == surface ? "is" : "NOT",
+                    draw_binding, status, sum[0] / 25, sum[1] / 25, sum[2] / 25, sum[3] / 25,
+                    lit, center[0], center[1], center[2], center[3], error);
 }
 
 std::vector<std::int32_t> ReadInts(HleCall& call, std::uint32_t address, std::size_t limit) {
@@ -1149,10 +1363,16 @@ void RegisterSensorFunctions(HleRegistry& registry) {
         const std::uint32_t callback = call.Arg(3);
         const std::uint32_t data = call.Arg(4);
         if (queue->guest_looper != nullptr) {
-            LooperAddSource(*queue->guest_looper,
-                            LooperSource{static_cast<std::uint32_t>(queue->read_fd), ident,
-                                         static_cast<std::uint32_t>(ALOOPER_EVENT_INPUT),
-                                         callback, data});
+            const LooperSource source{static_cast<std::uint32_t>(queue->read_fd), ident,
+                                      static_cast<std::uint32_t>(ALOOPER_EVENT_INPUT), callback,
+                                      data};
+            // A platform looper (the UI thread's) is polled by the platform, not
+            // by the guest: the pipe goes there, or its events wait forever.
+            if (queue->guest_looper->host != nullptr) {
+                HostLooperAddFd(*queue->guest_looper, source);
+            } else {
+                LooperAddSource(*queue->guest_looper, source);
+            }
         }
         const std::uint32_t handle = RegisterHostHandle(queue.release());
         ARMBAT_LOG_INFO("Armbat",
@@ -1176,7 +1396,14 @@ void RegisterSensorFunctions(HleRegistry& registry) {
             queue->events.clear();
         }
         if (queue->guest_looper != nullptr) {
-            LooperRemoveSource(*queue->guest_looper, static_cast<std::uint32_t>(queue->read_fd));
+            if (queue->guest_looper->host != nullptr) {
+                if (HostLoopers().remove_fd != nullptr) {
+                    HostLoopers().remove_fd(queue->guest_looper->host, queue->read_fd);
+                }
+            } else {
+                LooperRemoveSource(*queue->guest_looper,
+                                   static_cast<std::uint32_t>(queue->read_fd));
+            }
         }
         SensorThread& sensors = Sensors();
         {
@@ -1320,6 +1547,108 @@ void RegisterSensorFunctions(HleRegistry& registry) {
         const auto get = SensorApi().is_wake_up;
         call.Return(sensor != nullptr && get != nullptr && get(sensor) ? 1u : 0u);
     });
+}
+
+// EGL extensions that add entry points, with those entry points. An extension
+// stays in the guest's list only when every one of them resolves in the HLE
+// table; one the table does not name adds no function and passes through.
+// EGL_KHR_stream* is a family of its own and goes whole.
+struct EglExtensionEntries {
+    const char* extension;
+    const char* functions[5];
+};
+
+std::string FilterEglExtensions(const HleRegistry& registry, const char* text) {
+    static const EglExtensionEntries kEntries[] = {
+        {"EGL_ANDROID_get_frame_timestamps",
+         {"eglGetNextFrameIdANDROID", "eglGetFrameTimestampsANDROID",
+          "eglGetFrameTimestampSupportedANDROID", "eglGetCompositorTimingANDROID",
+          "eglGetCompositorTimingSupportedANDROID"}},
+        {"EGL_ANDROID_presentation_time", {"eglPresentationTimeANDROID"}},
+        {"EGL_ANDROID_native_fence_sync", {"eglDupNativeFenceFDANDROID"}},
+        {"EGL_ANDROID_blob_cache", {"eglSetBlobCacheFuncsANDROID"}},
+        {"EGL_ANDROID_get_native_client_buffer", {"eglGetNativeClientBufferANDROID"}},
+        {"EGL_ANDROID_create_native_client_buffer", {"eglCreateNativeClientBufferANDROID"}},
+        {"EGL_ANDROID_image_native_buffer", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_ANDROID_front_buffer_auto_refresh", {"eglSurfaceAttrib"}},
+        {"EGL_KHR_mutable_render_buffer", {"eglSurfaceAttrib"}},
+        {"EGL_KHR_fence_sync",
+         {"eglCreateSyncKHR", "eglDestroySyncKHR", "eglClientWaitSyncKHR",
+          "eglGetSyncAttribKHR"}},
+        {"EGL_KHR_reusable_sync",
+         {"eglCreateSyncKHR", "eglDestroySyncKHR", "eglClientWaitSyncKHR",
+          "eglGetSyncAttribKHR", "eglSignalSyncKHR"}},
+        {"EGL_KHR_wait_sync", {"eglWaitSyncKHR"}},
+        {"EGL_KHR_cl_event2", {"eglCreateSync64KHR"}},
+        {"EGL_EXT_client_sync", {"eglClientSignalSyncEXT"}},
+        {"EGL_EXT_sync_reuse", {"eglUnsignalSyncEXT"}},
+        {"EGL_KHR_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_KHR_image_base", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_KHR_image_pixmap", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_KHR_gl_texture_2D_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_KHR_gl_texture_cubemap_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_KHR_gl_texture_3D_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_KHR_gl_renderbuffer_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_EXT_image_dma_buf_import", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
+        {"EGL_EXT_image_dma_buf_import_modifiers",
+         {"eglQueryDmaBufFormatsEXT", "eglQueryDmaBufModifiersEXT"}},
+        {"EGL_KHR_swap_buffers_with_damage", {"eglSwapBuffersWithDamageKHR"}},
+        {"EGL_EXT_swap_buffers_with_damage", {"eglSwapBuffersWithDamageEXT"}},
+        {"EGL_KHR_partial_update", {"eglSetDamageRegionKHR"}},
+        {"EGL_KHR_lock_surface", {"eglLockSurfaceKHR", "eglUnlockSurfaceKHR"}},
+        {"EGL_KHR_lock_surface2", {"eglLockSurfaceKHR", "eglUnlockSurfaceKHR"}},
+        {"EGL_KHR_lock_surface3",
+         {"eglLockSurfaceKHR", "eglUnlockSurfaceKHR", "eglQuerySurface64KHR"}},
+        {"EGL_KHR_debug", {"eglDebugMessageControlKHR", "eglQueryDebugKHR", "eglLabelObjectKHR"}},
+        {"EGL_KHR_display_reference", {"eglQueryDisplayAttribKHR"}},
+        {"EGL_EXT_platform_base",
+         {"eglGetPlatformDisplayEXT", "eglCreatePlatformWindowSurfaceEXT",
+          "eglCreatePlatformPixmapSurfaceEXT"}},
+        {"EGL_EXT_device_base",
+         {"eglQueryDeviceAttribEXT", "eglQueryDeviceStringEXT", "eglQueryDevicesEXT",
+          "eglQueryDisplayAttribEXT"}},
+        {"EGL_EXT_device_query",
+         {"eglQueryDeviceAttribEXT", "eglQueryDeviceStringEXT", "eglQueryDisplayAttribEXT"}},
+        {"EGL_EXT_device_enumeration", {"eglQueryDevicesEXT"}},
+        {"EGL_EXT_surface_compression", {"eglQuerySupportedCompressionRatesEXT"}},
+        {"EGL_EXT_compositor", {"eglCompositorSetContextListEXT", "eglCompositorSwapPolicyEXT"}},
+    };
+    std::string kept;
+    std::string dropped;
+    const char* cursor = text;
+    while (*cursor != '\0') {
+        while (*cursor == ' ') {
+            ++cursor;
+        }
+        const char* end = cursor;
+        while (*end != '\0' && *end != ' ') {
+            ++end;
+        }
+        if (end == cursor) {
+            break;
+        }
+        const std::string name(cursor, end);
+        cursor = end;
+        bool served = name.rfind("EGL_KHR_stream", 0) != 0;
+        for (const EglExtensionEntries& entry : kEntries) {
+            if (served && name == entry.extension) {
+                for (const char* function : entry.functions) {
+                    served = served && (function == nullptr || registry.Resolve(function) != 0);
+                }
+            }
+        }
+        std::string& list = served ? kept : dropped;
+        if (!list.empty()) {
+            list += ' ';
+        }
+        list += name;
+    }
+    static std::atomic<bool> reported{false};
+    if (!dropped.empty() && !reported.exchange(true)) {
+        ARMBAT_LOG_INFO("Armbat", "egl: extensions not offered to the guest: %s",
+                        dropped.c_str());
+    }
+    return kept;
 }
 
 }  // namespace
@@ -1757,7 +2086,25 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         call.Return(g_thread_looper != nullptr ? g_thread_looper->handle : 0u);
     });
     registry.Add("ALooper_forThread", [](HleCall& call) {
-        call.Return(g_thread_looper != nullptr ? g_thread_looper->handle : 0u);
+        if (g_thread_looper != nullptr) {
+            call.Return(g_thread_looper->handle);
+            return;
+        }
+        // A platform thread with a loop of its own: the UI thread (see
+        // HostBackedLooper). Every other thread has none until it prepares one.
+        const HostLooperApi& api = HostLoopers();
+        ALooper* const host = api.for_thread != nullptr ? api.for_thread() : nullptr;
+        if (host == nullptr) {
+            call.Return(0);
+            return;
+        }
+        Looper* const looper = HostBackedLooper(host);
+        static std::atomic<int> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+            ARMBAT_LOG_INFO("Armbat", "looper: tid %d answers its platform looper as %u",
+                            ::gettid(), looper->handle);
+        }
+        call.Return(looper->handle);
     });
     registry.Add("ALooper_acquire", [](HleCall&) {});
     registry.Add("ALooper_release", [](HleCall&) {});
@@ -1767,6 +2114,12 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // phantom event that drains somebody else's queue.
     registry.Add("ALooper_wake", [](HleCall& call) {
         Looper* looper = LooperForHandle(call.Arg(0));
+        if (looper != nullptr && looper->host != nullptr) {
+            if (HostLoopers().wake != nullptr) {
+                HostLoopers().wake(looper->host);
+            }
+            return;
+        }
         if (looper == nullptr || looper->wake_write < 0) {
             return;
         }
@@ -1783,6 +2136,17 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         }
         const LooperSource source{call.Arg(1), call.Arg(2), call.Arg(3), call.Arg(4),
                                   call.Arg(5)};
+        if (looper->host != nullptr) {
+            const int result = HostLooperAddFd(*looper, source);
+            ARMBAT_LOG_INFO("Armbat",
+                            "looper: platform addFd fd=%d ident=%d events=0x%x callback=0x%08x "
+                            "data=0x%08x -> %d",
+                            static_cast<int>(source.fd), static_cast<int>(source.ident),
+                            static_cast<unsigned>(source.events), source.callback, source.data,
+                            result);
+            call.Return(static_cast<std::uint32_t>(result));
+            return;
+        }
         LooperAddSource(*looper, source);
         ARMBAT_LOG_INFO("Armbat",
                             "looper: addFd fd=%d ident=%d events=0x%x callback=0x%08x data=0x%08x",
@@ -1792,6 +2156,14 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     });
     registry.Add("ALooper_removeFd", [](HleCall& call) {
         Looper* looper = LooperForHandle(call.Arg(0));
+        if (looper != nullptr && looper->host != nullptr) {
+            const HostLooperApi& api = HostLoopers();
+            call.Return(static_cast<std::uint32_t>(
+                api.remove_fd != nullptr
+                    ? api.remove_fd(looper->host, static_cast<int>(call.Arg(1)))
+                    : -1));
+            return;
+        }
         const bool removed = looper != nullptr && LooperRemoveSource(*looper, call.Arg(1));
         call.Return(removed ? 1u : static_cast<std::uint32_t>(-1));
     });
@@ -2131,7 +2503,8 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             }
             call.CopyOut(call.Arg(2), handles.data(), handles.size() * sizeof(std::uint32_t));
         }
-        if (call.Arg(4) != 0) {
+        // EGL writes num_config only when the call succeeds.
+        if (result != 0 && call.Arg(4) != 0) {
             call.CopyOut(call.Arg(4), &found, sizeof(found));
         }
         std::string line = "eglChooseConfig(display=" + std::to_string(call.Arg(0)) + " count=" +
@@ -2167,21 +2540,69 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             std::to_string(value));
         call.Return(static_cast<std::uint32_t>(result));
     });
+    // RetroArch counts the configs first (configs == NULL) and gives up on
+    // EGL when the count fails, so the call is the platform's, with every
+    // config it hands out entered in the handle table like eglChooseConfig's.
+    registry.Add("eglGetConfigs", [](HleCall& call) {
+        using Function = int (*)(void*, void**, int, int*);
+        const auto function = reinterpret_cast<Function>(EglSymbol("eglGetConfigs"));
+        void* display = LookupHostHandle(call.Arg(0));
+        const int count = static_cast<int>(call.Arg(2));
+        int found = 0;
+        int result = 0;
+        if (function != nullptr && display != nullptr) {
+            if (call.Arg(1) == 0 || count <= 0) {
+                result = function(display, nullptr, 0, &found);
+            } else {
+                std::vector<void*> configs(static_cast<std::size_t>(count), nullptr);
+                result = function(display, configs.data(), count, &found);
+                if (result != 0) {
+                    const int produced = std::min(found, count);
+                    std::vector<std::uint32_t> handles(static_cast<std::size_t>(produced), 0);
+                    for (int i = 0; i < produced; ++i) {
+                        handles[static_cast<std::size_t>(i)] =
+                            RegisterHostHandle(configs[static_cast<std::size_t>(i)]);
+                    }
+                    call.CopyOut(call.Arg(1), handles.data(),
+                                 handles.size() * sizeof(std::uint32_t));
+                }
+            }
+        }
+        if (result != 0 && call.Arg(3) != 0) {
+            call.CopyOut(call.Arg(3), &found, sizeof(found));
+        }
+        Log("eglGetConfigs(display=" + std::to_string(call.Arg(0)) + " size=" +
+            std::to_string(count) + ") -> " + std::to_string(result) + " found=" +
+            std::to_string(found));
+        call.Return(static_cast<std::uint32_t>(result));
+    });
     registry.Add("eglCreateContext", [](HleCall& call) {
         using Function = void* (*)(void*, void*, void*, const int*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglCreateContext"));
-        std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3), 64);
-        // The container forwards GLES 2.0 only: ask for a 2.0 context even when
-        // the guest would prefer a newer one, so the driver never hands back a
-        // context whose ES3 entry points we cannot serve.
-        for (std::size_t i = 0; i + 1 < attribs.size(); i += 2) {
-            if (attribs[i] == 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */ && attribs[i + 1] > 2) {
-                attribs[i + 1] = 2;
-            }
-        }
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3), 64);
+        // Throwback32: the version the guest asks for goes through as it is. The
+        // ES 3.0 surface is served now, and the driver answers ES 3.x for 2
+        // anyway; rewriting 3 to 2 under a minor version the guest also sent
+        // (Unity probes 3.0 to 3.2 that way) asked the driver for an ES 2.1 or
+        // 2.2 that does not exist.
         std::string attrib_text;
         for (const std::int32_t value : attribs) {
             attrib_text += " " + std::to_string(value);
+        }
+        // Debug switch "gles2": a context above ES 2 is refused, as on a device
+        // whose driver has only ES 2, so the renderer falls back to its ES 2 path.
+        if (GlesLimitedToEs2()) {
+            for (std::size_t index = 0; index + 1 < attribs.size(); index += 2) {
+                if (attribs[index] == 0x3038) {  // EGL_NONE
+                    break;
+                }
+                if (attribs[index] == 0x3098 && attribs[index + 1] > 2) {  // CLIENT_VERSION
+                    Log("eglCreateContext: version " + std::to_string(attribs[index + 1]) +
+                        " refused (gles2 switch)");
+                    call.Return(0);
+                    return;
+                }
+            }
         }
         void* context = function != nullptr
                             ? function(LookupHostHandle(call.Arg(0)),
@@ -2242,10 +2663,23 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglSwapBuffers", [](HleCall& call) {
         using Function = int (*)(void*, void*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglSwapBuffers"));
-        const int result = function != nullptr
-                               ? function(LookupHostHandle(call.Arg(0)),
-                                          LookupHostHandle(call.Arg(1)))
-                               : 0;
+        void* const display = LookupHostHandle(call.Arg(0));
+        void* const surface = LookupHostHandle(call.Arg(1));
+        if (FrameProbeEnabled()) {
+            ProbeFrame(display, surface);
+        }
+        const int result = function != nullptr ? function(display, surface) : 0;
+        if (result == 0) {
+            // A frame that never reaches the window: the surface is gone or was
+            // never this thread's. Said a few times, with EGL's reason.
+            using GetError = int (*)();
+            static const auto get_error = reinterpret_cast<GetError>(EglSymbol("eglGetError"));
+            static std::atomic<int> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+                ARMBAT_LOG_WARN("Armbat", "egl: eglSwapBuffers(surface=%u) failed, error 0x%04x",
+                                call.Arg(1), get_error != nullptr ? get_error() : 0);
+            }
+        }
         call.Return(static_cast<std::uint32_t>(result));
     });
     registry.Add("eglSwapInterval", [](HleCall& call) {
@@ -2334,6 +2768,16 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         if (text == nullptr) {
             call.Return(0);
             return;
+        }
+        // The driver's list names extensions whose entry points the container
+        // does not serve. eglGetProcAddress answers null for those, and Unity
+        // calls eglGetFrameTimestampSupportedANDROID straight through that null
+        // once the list says EGL_ANDROID_get_frame_timestamps. Only what the
+        // guest can reach is advertised.
+        std::string filtered;
+        if (attribute == 0x3055) {  // EGL_EXTENSIONS
+            filtered = FilterEglExtensions(registry, text);
+            text = filtered.c_str();
         }
         // The string lives in the host library, so it has to be copied where the
         // guest can reach it. Keep one cell per attribute: callers do hold on to

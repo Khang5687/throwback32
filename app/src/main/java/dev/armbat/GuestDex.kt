@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it.
 package dev.armbat
 
 import android.content.Context
@@ -83,12 +83,34 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 9
+    private const val CACHE_VERSION = 11
 
     private const val CACHE_MARKER = ".ok"
     private const val PATCH_PREFIX = "patch-"
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
     private const val GUEST_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestDexClassLoader;"
+    private const val REMOTE_VIEWS_CLASS = "Landroid/widget/RemoteViews;"
+    private const val GUEST_REMOTE_VIEWS_CLASS = "Ldev/armbat/GuestRemoteViews;"
+
+    /**
+     * Framework classes whose `new` in the archive builds the container's
+     * subclass instead: the allocation and its constructor both change, and
+     * the subclass declares the same constructors.
+     */
+    private val CONSTRUCTOR_SUBSTITUTES = mapOf(
+        DEX_CLASS_LOADER_CLASS to GUEST_DEX_CLASS_LOADER_CLASS,
+        REMOTE_VIEWS_CLASS to GUEST_REMOTE_VIEWS_CLASS,
+    )
+
+    // The archive's RemoteViews name layouts the notification shade cannot
+    // inflate ([GuestRemoteViews]); the builder's setters drop them.
+    private const val NOTIFICATION_BUILDER_CLASS = "Landroid/app/Notification\$Builder;"
+    private val NOTIFICATION_BUILDER_METHODS = setOf(
+        "setCustomContentView",
+        "setCustomBigContentView",
+        "setCustomHeadsUpContentView",
+        "setContent",
+    )
     private const val PLATFORM_DEX = "guestplatform.dex"
 
     private const val PENDING_INTENT_CLASS = "Landroid/app/PendingIntent;"
@@ -114,14 +136,18 @@ object GuestDex {
     private const val GUEST_MEDIA = "Ldev/armbat/GuestMedia;"
     private val VIDEO_VIEW_METHODS = setOf("setVideoPath", "setVideoURI")
 
-    // How a guest ends its own process. Runtime's are instance calls, so they
-    // take the VideoView route; the rest keep their static prototype.
+    // How a guest ends its own process, and what it is told its process is.
+    // Runtime's and ActivityManager's are instance calls, so they take the
+    // VideoView route; the rest keep their static prototype.
     private const val GUEST_PROCESS = "Ldev/armbat/GuestProcess;"
     private const val PROCESS_CLASS = "Landroid/os/Process;"
-    private val PROCESS_METHODS = setOf("killProcess", "sendSignal")
+    private val PROCESS_METHODS = setOf("killProcess", "sendSignal", "myProcessName")
     private const val SYSTEM_CLASS = "Ljava/lang/System;"
     private const val RUNTIME_CLASS = "Ljava/lang/Runtime;"
     private val RUNTIME_METHODS = setOf("exit", "halt")
+    private const val ACTIVITY_MANAGER_CLASS = "Landroid/app/ActivityManager;"
+    private val ACTIVITY_MANAGER_METHODS = setOf("getHistoricalProcessExitReasons", "getRunningAppProcesses")
+    private const val APPLICATION_CLASS = "Landroid/app/Application;"
 
     // The page console a WebView client passes to its base class.
     private const val WEB_CHROME_CLIENT_CLASS = "Landroid/webkit/WebChromeClient;"
@@ -228,6 +254,7 @@ object GuestDex {
                         PENDING_INTENT_CLASS,
                         ENVIRONMENT_CLASS,
                         DEX_CLASS_LOADER_CLASS,
+                        REMOTE_VIEWS_CLASS,
                         VIDEO_VIEW_CLASS,
                         PROCESS_CLASS,
                         SYSTEM_CLASS,
@@ -255,23 +282,25 @@ object GuestDex {
         }
         val rewriter = DexRewriter(object : RewriterModule() {
             override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
-                // Track uninitialized DexClassLoader allocations by register.
-                // Constructor arguments can contain other allocations, so keep
-                // independent identities for nested loaders and follow move-object
-                // aliases until the matching invoke-direct initializes each one.
+                // Track uninitialized allocations of a substituted class
+                // (CONSTRUCTOR_SUBSTITUTES) by register. Constructor arguments
+                // can contain other allocations, so keep independent identities
+                // for nested objects and follow move-object aliases until the
+                // matching invoke-direct initializes each one.
                 val pendingDexLoaderObjects = mutableMapOf<Int, Int>()
                 var nextDexLoaderObjectId = 0
                 return object : InstructionRewriter(rewriters) {
                     override fun rewrite(instruction: Instruction): Instruction {
                         if (instruction is Instruction21c && instruction.opcode == Opcode.NEW_INSTANCE) {
                             pendingDexLoaderObjects.remove(instruction.registerA)
-                            if ((instruction.reference as? TypeReference)?.type == DEX_CLASS_LOADER_CLASS) {
+                            val substitute = CONSTRUCTOR_SUBSTITUTES[(instruction.reference as? TypeReference)?.type]
+                            if (substitute != null) {
                                 val objectId = nextDexLoaderObjectId++
                                 pendingDexLoaderObjects[instruction.registerA] = objectId
                                 return ImmutableInstruction21c(
                                     Opcode.NEW_INSTANCE,
                                     instruction.registerA,
-                                    ImmutableTypeReference(GUEST_DEX_CLASS_LOADER_CLASS),
+                                    ImmutableTypeReference(substitute),
                                 )
                             }
                         }
@@ -379,7 +408,7 @@ object GuestDex {
             val code = method.implementation ?: continue
             for (instruction in code.instructions) {
                 if (instruction is Instruction21c && instruction.opcode == Opcode.NEW_INSTANCE &&
-                    (instruction.reference as? TypeReference)?.type == DEX_CLASS_LOADER_CLASS
+                    (instruction.reference as? TypeReference)?.type in CONSTRUCTOR_SUBSTITUTES
                 ) {
                     return true
                 }
@@ -534,9 +563,10 @@ object GuestDex {
         }
 
     /**
-     * Changes the constructor paired with a rewritten DexClassLoader allocation.
-     * The replacement subclasses DexClassLoader, so guest code can continue to
-     * hold it and pass it anywhere a platform DexClassLoader is expected.
+     * Changes the constructor paired with a rewritten allocation of a
+     * CONSTRUCTOR_SUBSTITUTES class. The replacement subclasses the framework
+     * class, so guest code can continue to hold it and pass it anywhere the
+     * framework type is expected.
      */
     private fun rewriteDexLoaderConstructor(
         instruction: Instruction,
@@ -544,11 +574,12 @@ object GuestDex {
     ): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
             ?: return null
-        if (reference.definingClass != DEX_CLASS_LOADER_CLASS || reference.name != "<init>") {
+        val substitute = CONSTRUCTOR_SUBSTITUTES[reference.definingClass]
+        if (substitute == null || reference.name != "<init>") {
             return null
         }
         val target = ImmutableMethodReference(
-            GUEST_DEX_CLASS_LOADER_CLASS,
+            substitute,
             reference.name,
             reference.parameterTypes,
             reference.returnType,
@@ -615,6 +646,11 @@ object GuestDex {
      *   platform's "signal 9", and the log records still queued die with it;
      *   [GuestProcess] writes why and from where, flushes, then does the call.
      *
+     * ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses,
+     *   Application.getProcessName, Process.myProcessName: the process is the
+     *   container's while the guest's context names the archive's package;
+     *   [GuestProcess] answers as the archive's process.
+     *
      * WebChromeClient.onConsoleMessage, as a super call: the page's console
      *   reaches logcat only, where a phone's per-process quota drops it during
      *   a busy start; a client that hands the message on to its base class
@@ -627,10 +663,16 @@ object GuestDex {
      *   instance calls named on any subclass, so [Lineage] decides which
      *   framework type the call site's class is.
      *
+     * Notification.Builder.setCustomContentView/setCustomBigContentView/
+     *   setCustomHeadsUpContentView/setContent: views with the archive's
+     *   layout make a notification the shade cannot inflate, and the system
+     *   kills the app that posts one; [GuestRemoteViews] drops them.
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
-     * WebChromeClient) take the receiver as their first argument and become a
-     * static call on the same registers.
+     * ActivityManager, WebChromeClient, Notification.Builder) take the
+     * receiver as their first argument and become a static call on the same
+     * registers.
      */
     private fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
@@ -647,6 +689,19 @@ object GuestDex {
             )
             RUNTIME_CLASS -> Triple(
                 GUEST_PROCESS.takeIf { reference.name in RUNTIME_METHODS },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            ACTIVITY_MANAGER_CLASS -> Triple(
+                GUEST_PROCESS.takeIf { reference.name in ACTIVITY_MANAGER_METHODS },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            NOTIFICATION_BUILDER_CLASS -> Triple(
+                GUEST_REMOTE_VIEWS_CLASS.takeIf {
+                    reference.name in NOTIFICATION_BUILDER_METHODS &&
+                        reference.parameterTypes.map { it.toString() } == listOf(REMOTE_VIEWS_CLASS)
+                },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )
@@ -696,6 +751,8 @@ object GuestDex {
                 GUEST_PROCESS.takeIf { reference.name in PROCESS_METHODS }
             SYSTEM_CLASS ->
                 GUEST_PROCESS.takeIf { reference.name == "exit" }
+            APPLICATION_CLASS ->
+                GUEST_PROCESS.takeIf { reference.name == "getProcessName" && reference.parameterTypes.isEmpty() }
             else -> null
         } ?: return null
         val target = ImmutableMethodReference(

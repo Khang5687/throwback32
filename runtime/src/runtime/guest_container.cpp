@@ -1,9 +1,21 @@
-// Modified for Throwback32: adds FindExport; THROWBACK32_NEON_GUEST_FPCR and
+// Modified for Throwback32: adds FindExport; a native-stubs/<package> directory itself maps to the guest library directory; THROWBACK32_NEON_GUEST_FPCR and
 // THROWBACK32_FASTCALLS switches; the AAudio callback runner; the Vulkan
 // loader and vendor libraries are absent to guests; a clone()d thread starts
 // with its parent's signal mask; a guest exit_group ends the host process;
 // fault reports carry the guest's recent paths; a relative cache directory is
-// made absolute before the path mapper sees it.
+// made absolute before the path mapper sees it; the crash handler knows the
+// arena, so a guest's SIGBUS is reported as the guest's; teardown waits for
+// the host threads of exited guest threads and stops the watchdog before it
+// frees anything they use, and takes every machine out of the live-thread
+// table first; a cloned thread's PrepareThread gets the whole
+// clone request, so a crash dumper's child can take its fake process; an
+// archive library with no Java, JNI_OnLoad or native-activity entry that no
+// sibling needs is opened only when asked for (THROWBACK32_PRELOAD=all opens
+// all at launch); LoadApk takes the split APKs of a split install; an APK
+// whose native code is for another ABI only (arm64-v8a) says so in its report;
+// Apk() hands the archive to the JNI bridge, which reads its dex for natives;
+// a platform thread's machine on a lent context has an entry gate, and a
+// signal for the lender is redirected to that machine.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -16,6 +28,7 @@
 #include <functional>
 #include <future>
 #include <initializer_list>
+#include <condition_variable>
 #include <mutex>
 #include <unordered_map>
 
@@ -255,6 +268,64 @@ std::atomic<void*> g_context_owner{nullptr};
 
 struct GuestContainer::Impl {
     ~Impl() {
+        // Members go after this body, the arena last. Two kinds of host thread
+        // still use them: the watchdog, and the host thread of a guest thread
+        // that has exited -- the guest's pthread_join returns at the futex wake
+        // in FinishThread, while its host thread still hands back its monitor
+        // slot and releases its machine and JIT. A runner that tears the
+        // container down right after the join freed both under them (the
+        // signals test's SIGSEGV after its last PASS).
+        {
+            const std::lock_guard lock(watchdog_mutex);
+            stopping = true;
+        }
+        watchdog_cv.notify_all();
+        if (watchdog.joinable()) {
+            watchdog.join();
+        }
+        {
+            std::unique_lock lock(host_threads_mutex);
+            const bool drained = host_threads_cv.wait_for(
+                lock, std::chrono::seconds(5), [this] { return exiting_threads == 0; });
+            if (!drained || host_threads != 0) {
+                // A thread still in guest code is ended only by the process,
+                // and its machine runs on the arena: this teardown is unsafe.
+                ARMBAT_LOG_ERROR("Armbat",
+                                 "teardown: %u guest threads still running, %u still exiting",
+                                 host_threads - exiting_threads, exiting_threads);
+            }
+        }
+        // The live-thread table holds plain pointers, and the signal resend
+        // loop, kill() and the ptrace code walk it from their own threads. The
+        // main machine and the platform threads' machines stay registered for
+        // the process's life, so they leave the table here, before the members
+        // that own them go: a walk that ran after that read a freed machine
+        // (host SIGSEGV at 0x38, HasPendingSignal on a null impl, in 2 of 5
+        // THROWBACK32_RUN_TEARDOWN runs). The table's lock makes the removal
+        // wait out a walk in progress.
+        // The signal redirect reads `attached` under its lock from inside a
+        // walk of that table, so it goes first, and the table is left with the
+        // context lock released.
+        SetGuestSignalRedirect(nullptr);
+        if (machine != nullptr) {
+            UnregisterLiveGuestThread(*machine);
+        }
+        {
+            std::vector<std::shared_ptr<A32Machine>> attached_machines;
+            {
+                const std::lock_guard lock(context_mutex);
+                attached_machines = attached;
+            }
+            for (const auto& attached_machine : attached_machines) {
+                UnregisterLiveGuestThread(*attached_machine);
+            }
+        }
+        {
+            const std::lock_guard lock(spawned_mutex);
+            for (const auto& child : spawned) {
+                UnregisterLiveGuestThread(*child);
+            }
+        }
         g_context_owner.store(nullptr, std::memory_order_release);
         SetGuestPathTrace(nullptr);
     }
@@ -287,6 +358,7 @@ struct GuestContainer::Impl {
         // on a real host crash while a fastmem miss is handled where it is
         // understood.
         InstallCrashHandler(nullptr);
+        SetCrashArena(arena.Base(), arena.Size());
         A32Machine::Config machine_config;
         // THROWBACK32_NEON_GUEST_FPCR=0 turns off A32Machine::Config::neon_guest_fpcr
         // (on by default; it trades exact ARMv7 NEON denormal and NaN results
@@ -424,14 +496,18 @@ struct GuestContainer::Impl {
             // new thread to exist rather than for it to start working.
             auto tid_ready = std::make_shared<std::promise<std::uint32_t>>();
             std::future<std::uint32_t> tid = tid_ready->get_future();
-            std::thread([this, child, start, tid_ready] {
+            {
+                const std::lock_guard lock(host_threads_mutex);
+                ++host_threads;
+            }
+            std::thread([this, child, start, tid_ready]() mutable {
                 const std::uint32_t self = static_cast<std::uint32_t>(::gettid());
                 // Registered before clone() returns its tid: a signal the parent
                 // sends at once (a collector's first stop) must find the thread.
                 child->SetBlockedSignals(start.blocked_signals);
                 armbat::RegisterLiveGuestThread(*child);
                 tid_ready->set_value(self);
-                kernel->PrepareThread(start.clear_tid);
+                kernel->PrepareThread(start);
                 ARMBAT_LOG_INFO("Armbat",
                                     "clone: tid=%u entry=0x%08x sp=0x%08x tls=0x%08x thumb=%d",
                                     self, start.entry, start.sp, start.tls, start.thumb ? 1 : 0);
@@ -443,6 +519,10 @@ struct GuestContainer::Impl {
                                         child->LastError().c_str());
                 } else {
                     ARMBAT_LOG_INFO("Armbat", "thread %u: exited", self);
+                }
+                {
+                    const std::lock_guard lock(host_threads_mutex);
+                    ++exiting_threads;
                 }
                 kernel->FinishThread();
                 // The thread is gone: hand its exclusive-monitor slot back and
@@ -472,6 +552,15 @@ struct GuestContainer::Impl {
                 // The thread may have called into the framework, which attaches
                 // it to the Java runtime on first use.
                 DetachHostThread();
+                // The last use of the container: the machine and its JIT go
+                // first, then teardown may proceed.
+                child.reset();
+                {
+                    const std::lock_guard lock(host_threads_mutex);
+                    --exiting_threads;
+                    --host_threads;
+                    host_threads_cv.notify_all();
+                }
             }).detach();
             return tid.get();
         });
@@ -493,11 +582,17 @@ struct GuestContainer::Impl {
 
         // A guest call that never returns looks exactly like a healthy process
         // until the platform kills it, so say where it is every few seconds.
-        std::thread([this] {
+        watchdog = std::thread([this] {
             int ticks = 0;
             unsigned long long last_dispatches = 0;
             for (;;) {
-                std::this_thread::sleep_for(std::chrono::seconds(5));
+                {
+                    std::unique_lock lock(watchdog_mutex);
+                    if (watchdog_cv.wait_for(lock, std::chrono::seconds(5),
+                                             [this] { return stopping; })) {
+                        return;
+                    }
+                }
                 ++ticks;
                 if (kernel != nullptr) {
                     kernel->DumpParkedFutexes();
@@ -571,7 +666,7 @@ struct GuestContainer::Impl {
                 RequestGuestSample();
                 machine->SampleNow();
             }
-        }).detach();
+        });
         return true;
     }
 
@@ -671,6 +766,22 @@ struct GuestContainer::Impl {
                 free_contexts.push_back(i);
             }
         }
+        // A collector stops a thread through its pthread, which for a platform
+        // thread running guest code is the lender's: the signal is meant for
+        // the machine borrowing that context.
+        SetGuestSignalRedirect([this](A32Machine& target) -> A32Machine* {
+            if (target.EntryGated()) {
+                return nullptr;  // a borrower itself
+            }
+            const std::uint32_t tls = target.TlsBase();
+            const std::lock_guard lock(context_mutex);
+            for (const auto& borrower : attached) {
+                if (borrower->TlsBase() == tls) {
+                    return borrower.get();
+                }
+            }
+            return nullptr;
+        });
         ARMBAT_LOG_INFO("Armbat", "contexts: %d guest threads at 0x%08x",
                             context_count, contexts_addr);
     }
@@ -685,6 +796,9 @@ struct GuestContainer::Impl {
         attached_machine->SetTickBudget(kUnlimitedTicks);
         attached_machine->CopySvcHandlersFrom(*machine);
         attached_machine->CopySafePointHandlerFrom(*machine);
+        // Between its calls the platform thread is in Java, where nothing
+        // takes a signal; a proxy does, behind this gate.
+        attached_machine->EnableEntryGate(&StartGuestSignalProxy);
         attached_machine->SetReturnTrap(machine->ReturnTrap());
         attached_machine->SetTlsBase(tls);
         attached_machine->SetSp(sp);
@@ -739,6 +853,9 @@ struct GuestContainer::Impl {
     // thread ART hands a native call to.
     void ReleaseContext(int index, A32Machine* attached_machine) {
         armbat::UnregisterLiveGuestThread(*attached_machine);
+        // A proxy may still be taking a signal on it; it is done with the
+        // machine once the gate closes.
+        attached_machine->CloseEntryGate();
         const std::uint32_t processor = attached_machine->ProcessorId();
         if (const auto monitor = attached_machine->Settings().exclusive_monitor) {
             monitor->ClearProcessor(processor);
@@ -848,12 +965,15 @@ struct GuestContainer::Impl {
             // the container's stand-in directory, whose files are 64-bit: a
             // guest that resolves a name itself and hands the path to its own
             // loader must get the armv7 library it actually is.
+            // The per-package directory itself is the library directory too:
+            // Gecko stats MOZ_ANDROID_LIBDIR, and an ENOENT there is a device
+            // that has no libraries.
             const std::string stub_root = cache_dir + "/native-stubs/";
             if (path.compare(0, stub_root.size(), stub_root) == 0) {
                 const std::string rest = path.substr(stub_root.size());
                 const std::size_t slash = rest.find('/');
-                return app_lib_dir + "/" +
-                       (slash == std::string::npos ? rest : rest.substr(slash + 1));
+                return slash == std::string::npos ? app_lib_dir
+                                                  : app_lib_dir + "/" + rest.substr(slash + 1);
             }
             if (path.compare(0, host_data_dir.size(), host_data_dir) == 0) {
                 return path;
@@ -1045,6 +1165,18 @@ struct GuestContainer::Impl {
     // for; the soname is what the image calls itself and the two differ (the
     // archive's libunity.so names itself libunity_proxy.so).
     std::vector<PendingOnLoad> on_load;
+    // Archive libraries left unloaded at launch (see LoadApk): no Java entry
+    // point, no native-activity entry, and nothing in the archive links against
+    // them. The guest's Java side loads one by name (CallOnLoad), its native
+    // side through its own dlopen, or nobody does: some are programs the
+    // archive runs as a process, whose constructor is their whole main().
+    // `path` is the file's path as a lasting guest string.
+    struct DeferredLibrary {
+        std::string file;
+        std::string soname;
+        std::uint32_t path = 0;
+    };
+    std::vector<DeferredLibrary> deferred;
     // Java_* entry points of the libraries the bionic path loaded, for the JNI
     // bridge to register with the host runtime.
     std::vector<GuestExport> bionic_exports;
@@ -1060,6 +1192,17 @@ struct GuestContainer::Impl {
     // run out of them in a long session; they are handed back here instead.
     std::mutex processor_mutex;
     std::vector<std::uint32_t> free_processors;
+    // Host threads of clone()d guest threads that have not finished, and how
+    // many of them are past the guest's exit (see ~Impl).
+    std::mutex host_threads_mutex;
+    std::condition_variable host_threads_cv;
+    std::uint32_t host_threads = 0;
+    std::uint32_t exiting_threads = 0;
+    // The every-five-seconds status line; stopped and joined by ~Impl.
+    std::thread watchdog;
+    std::mutex watchdog_mutex;
+    std::condition_variable watchdog_cv;
+    bool stopping = false;
 
     // Guest contexts lent to platform threads: the stacks and TLS blocks of
     // guest threads that do nothing but park, plus the machines the container
@@ -1153,6 +1296,7 @@ GuestHeap& GuestContainer::Heap() { return *impl_->heap; }
 HleRegistry& GuestContainer::Imports() { return *impl_->hle; }
 DynamicLoader& GuestContainer::Modules() { return *impl_->dynamic; }
 Elf32Loader& GuestContainer::Loader() { return *impl_->loader; }
+const GuestApk* GuestContainer::Apk() const { return impl_->apk.get(); }
 JniBridge& GuestContainer::Jni() { return *impl_->jni; }
 
 bool GuestContainer::RunOnGuestThread(std::uint32_t entry, const std::vector<std::uint32_t>& args,
@@ -1205,7 +1349,7 @@ const std::vector<GuestContainer::GuestExport>& GuestContainer::BionicExports() 
     return impl_->bionic_exports;
 }
 
-std::uint32_t GuestContainer::FindExport(const std::string& name) const {
+std::uint32_t GuestContainer::FindExport(const std::string& name) {
     if (impl_->bionic == nullptr) {
         return 0;
     }
@@ -1213,6 +1357,29 @@ std::uint32_t GuestContainer::FindExport(const std::string& name) const {
         if (const std::uint32_t address = impl_->bionic->Dlsym(handle, name); address != 0) {
             return address;
         }
+    }
+    // Only a deferred library whose own table exports the name is opened:
+    // opening the others would run constructors nobody asked for (the reason
+    // they were deferred), and a libc name such as fflush is found through any
+    // opened library's dependencies.
+    for (auto library = impl_->deferred.begin(); library != impl_->deferred.end(); ++library) {
+        const std::string path = impl_->app_lib_dir + "/" + library->file;
+        const std::vector<unsigned char> image = ReadWholeFile(path);
+        const std::vector<std::string> names = ReadDynamicFunctionNames(image.data(), image.size());
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+            continue;
+        }
+        const std::string file = library->file;
+        impl_->deferred.erase(library);
+        const std::uint32_t handle = impl_->bionic->Dlopen(path, 2 /*RTLD_NOW*/);
+        if (handle == 0) {
+            ARMBAT_LOG_WARN("Armbat", "startup: %s: %s", file.c_str(),
+                            impl_->bionic->LastError().c_str());
+            return 0;
+        }
+        ARMBAT_LOG_INFO("Armbat", "startup: %s linked to find %s", file.c_str(), name.c_str());
+        impl_->bionic_handles.push_back(handle);
+        return impl_->bionic->Dlsym(handle, name);
     }
     return 0;
 }
@@ -1460,31 +1627,55 @@ bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* versi
     if (file.size() < 3 || file.compare(file.size() - 3, 3, ".so") != 0) {
         file += ".so";
     }
-    for (auto entry = impl_->on_load.begin(); entry != impl_->on_load.end(); ++entry) {
-        if (entry->file != file && entry->soname != file && entry->soname != library) {
-            continue;
-        }
-        // The entry runs on the thread that is loading the library, the way an
-        // imported native does: JNI_OnLoad is guest code reached from Java, and
-        // a platform thread has no ARM stack or TLS of its own. The boot machine
-        // cannot stand in for it -- that thread may still be parked in the boot
-        // program, and its registers and TLS belong to it alone.
-        const std::uint32_t vm = impl_->jni->GuestVm();
-        std::uint32_t value = 0;
+    // Guest code runs on the thread that is loading the library, the way an
+    // imported native does: JNI_OnLoad (and a constructor) is guest code
+    // reached from Java, and a platform thread has no ARM stack or TLS of its
+    // own. The boot machine cannot stand in for it -- that thread may still be
+    // parked in the boot program, and its registers and TLS belong to it alone.
+    auto run_here = [this](std::uint32_t function, std::uint32_t first, std::uint32_t second,
+                           std::uint32_t* value) {
         if (A32Machine* current = CurrentGuestMachine(); current != nullptr) {
             // A load issued by guest code that this call already runs: it nests
             // on that thread's machine, where the Java frame above it lives.
             if (current->Executing()) {
-                current->CallNested(entry->entry, {vm, 0});
+                current->CallNested(function, {first, second});
             } else {
-                current->CallFunction(entry->entry, {vm, 0});
+                current->CallFunction(function, {first, second});
             }
-            value = current->Reg(0);
+            *value = current->Reg(0);
+            return true;
+        }
+        std::uint32_t high = 0;
+        return RunOnGuestThread(function, {first, second}, value, &high);
+    };
+    // A library left unloaded at launch is loaded now, as the platform does on
+    // System.loadLibrary; its constructors run on this thread.
+    for (auto lazy = impl_->deferred.begin(); lazy != impl_->deferred.end(); ++lazy) {
+        if (lazy->file != file && lazy->soname != file && lazy->soname != library) {
+            continue;
+        }
+        const Impl::DeferredLibrary wanted = *lazy;
+        impl_->deferred.erase(lazy);
+        std::uint32_t handle = 0;
+        if (wanted.path == 0 || impl_->bionic == nullptr ||
+            !run_here(impl_->bionic->DlopenEntry(), wanted.path, 2 /*RTLD_NOW*/, &handle) ||
+            handle == 0) {
+            ARMBAT_LOG_WARN("Armbat", "startup: %s requested, guest dlopen failed",
+                            wanted.file.c_str());
         } else {
-            std::uint32_t high = 0;
-            if (!RunOnGuestThread(entry->entry, {vm, 0}, &value, &high)) {
-                return false;
-            }
+            ARMBAT_LOG_INFO("Armbat", "startup: %s linked on request, handle=0x%08x",
+                            wanted.file.c_str(), handle);
+        }
+        break;
+    }
+    for (auto entry = impl_->on_load.begin(); entry != impl_->on_load.end(); ++entry) {
+        if (entry->file != file && entry->soname != file && entry->soname != library) {
+            continue;
+        }
+        const std::uint32_t vm = impl_->jni->GuestVm();
+        std::uint32_t value = 0;
+        if (!run_here(entry->entry, vm, 0, &value)) {
+            return false;
         }
         // A refusing entry leaves the library unloaded on the platform, and the
         // next load tries it again: a caller that has set up the state the entry
@@ -1502,7 +1693,8 @@ bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* versi
 }
 
 std::string GuestContainer::LoadApk(const std::string& apk_path, const std::string& cache_argument,
-                                    std::uint32_t target_sdk, std::string* error) {
+                                    std::uint32_t target_sdk, std::string* error,
+                                    const std::vector<std::string>& split_paths) {
     // The path mapper tells host paths from guest ones by their absolute
     // prefix and takes the app's data directory from the cache's parent. A
     // relative cache ("cache" from throwback32-run) has an empty parent, so
@@ -1527,6 +1719,19 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         *error = apk_error;
         return report + "open failed: " + apk_error + "\n";
     }
+    // A split install: the libraries are in the ABI config split and an asset
+    // pack may hold any folder of assets/. A split that cannot be read fails
+    // the launch, as a broken install would: a game missing part of its data
+    // dies later in a far less readable place.
+    for (const std::string& split : split_paths) {
+        if (!apk.AddSplit(split, &apk_error)) {
+            *error = split + ": " + apk_error;
+            return report + "split open failed: " + *error + "\n";
+        }
+    }
+    if (!split_paths.empty()) {
+        report += "splits: " + std::to_string(split_paths.size()) + "\n";
+    }
     const std::vector<std::string> libraries = apk.NativeLibraries();
     report += "entries: " + std::to_string(apk.Entries().size()) + "\n";
     if (const GuestApk::Entry* dex = apk.Find("classes.dex")) {
@@ -1535,8 +1740,34 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     report += "arm32 libraries: " + std::to_string(libraries.size()) + "\n";
     if (libraries.empty()) {
         // Not a failure: plenty of applications are pure Java. The shell says so
-        // instead of pretending the native side did anything.
+        // instead of pretending the native side did anything. A build whose
+        // native code is for another ABI only is a different case: it will fail
+        // the moment it loads a library, so the report names what it carries.
         report += "no lib/armeabi-v7a or lib/armeabi entries\n";
+        std::vector<std::string> other_abis;
+        for (const GuestApk::Entry& entry : apk.Entries()) {
+            if (entry.name.rfind("lib/", 0) != 0) {
+                continue;
+            }
+            const std::size_t slash = entry.name.find('/', 4);
+            if (slash == std::string::npos) {
+                continue;
+            }
+            const std::string abi = entry.name.substr(4, slash - 4);
+            if (std::find(other_abis.begin(), other_abis.end(), abi) == other_abis.end()) {
+                other_abis.push_back(abi);
+            }
+        }
+        if (!other_abis.empty()) {
+            std::string list;
+            for (const std::string& abi : other_abis) {
+                list += (list.empty() ? "" : ", ") + abi;
+            }
+            report += "wrong build: native code only for " + list +
+                      "; a 32-bit guest needs the armeabi-v7a build of this app\n";
+            ARMBAT_LOG_WARN("Armbat", "apk: native code only for %s, none for armeabi-v7a: "
+                                      "this is not a 32-bit build", list.c_str());
+        }
         return report;
     }
     report += "abi: " + apk.AbiDirectory() + "\n";
@@ -1615,6 +1846,7 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     launch_stamp("libraries extracted");
     report += "bionic: app libraries " + std::to_string(extracted.size()) + "\n";
     impl_->on_load.clear();
+    impl_->deferred.clear();
     impl_->bionic_exports.clear();
     impl_->bionic_handles.clear();
 
@@ -1633,6 +1865,60 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
             if (found != by_name.end() && found->second != index) {
                 dependencies[index].push_back(found->second);
             }
+        }
+    }
+    // The dynamic function names of every library, read once.
+    std::vector<std::vector<std::string>> functions(extracted.size());
+    for (std::size_t index = 0; index < extracted.size(); ++index) {
+        const std::vector<unsigned char> image =
+            ReadWholeFile(impl_->app_lib_dir + "/" + extracted[index].file);
+        functions[index] = ReadDynamicFunctionNames(image.data(), image.size());
+    }
+
+    // Opening every library at launch exists to hand the JNI bridge each
+    // library's Java_* entry points and JNI_OnLoad up front, and to give
+    // DT_NEEDED siblings a known path. A library with none of that waits until
+    // something asks for it, as on a device, because opening runs its
+    // constructors: libapminsightb.so (APM Insight, Subway Surfers, Shadow
+    // Fight 3) is a program the archive starts as a process, and its
+    // constructor reads stdin and calls exit(1), which ended the whole game.
+    // THROWBACK32_PRELOAD=all opens everything at launch, as before.
+    const char* preload_env = std::getenv("THROWBACK32_PRELOAD");
+    const bool preload_all = preload_env != nullptr && std::strcmp(preload_env, "all") == 0;
+    std::vector<char> deferred(extracted.size(), 0);
+    if (!preload_all) {
+        std::vector<char> needed_by_sibling(extracted.size(), 0);
+        for (const std::vector<std::size_t>& list : dependencies) {
+            for (std::size_t dependency : list) {
+                needed_by_sibling[dependency] = 1;
+            }
+        }
+        for (std::size_t index = 0; index < extracted.size(); ++index) {
+            if (needed_by_sibling[index]) {
+                continue;
+            }
+            bool entry_point = false;
+            for (const std::string& name : functions[index]) {
+                if (name == "JNI_OnLoad" || name.rfind("Java_", 0) == 0 ||
+                    name == "ANativeActivity_onCreate" || name == "GameActivity_onCreate") {
+                    entry_point = true;
+                    break;
+                }
+            }
+            if (entry_point) {
+                continue;
+            }
+            const std::string path = impl_->app_lib_dir + "/" + extracted[index].file;
+            const std::uint32_t guest_path = impl_->bionic->CopyString(path);
+            if (guest_path == 0) {
+                continue;  // no lasting copy of the path: open it now instead
+            }
+            deferred[index] = 1;
+            impl_->deferred.push_back(
+                Impl::DeferredLibrary{extracted[index].file, extracted[index].soname, guest_path});
+            report += "  " + extracted[index].file + "  deferred until loaded\n";
+            ARMBAT_LOG_INFO("Armbat", "startup: %s deferred until loaded",
+                            extracted[index].file.c_str());
         }
     }
 
@@ -1664,9 +1950,8 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         // the host runtime so the archive's Java side can call its own native
         // methods. Their names come from the file, their addresses from the
         // guest's linker.
-        const std::vector<unsigned char> image = ReadWholeFile(path);
         std::size_t java_symbols = 0;
-        for (const std::string& name : ReadDynamicFunctionNames(image.data(), image.size())) {
+        for (const std::string& name : functions[index]) {
             if (name.rfind("Java_", 0) != 0) {
                 continue;
             }
@@ -1713,7 +1998,9 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         order.push_back(index);
     };
     for (std::size_t index = 0; index < extracted.size(); ++index) {
-        visit(index);
+        if (!deferred[index]) {
+            visit(index);
+        }
     }
 
     std::vector<char> opened(extracted.size(), 0);

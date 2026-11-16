@@ -524,6 +524,10 @@ void RegisterAaudioFunctions(HleRegistry& registry) {
     for (const char* name : {"AAudioStream_getFramesWritten", "AAudioStream_getFramesRead"}) {
         AddStreamGetter64(registry, name);
     }
+    // Whether the stream runs on the low-latency MMAP path. The answer only
+    // tunes buffer sizes in the engines that ask; the shared path is the
+    // conservative one, so the guest is told it is not on MMAP.
+    registry.Add("AAudioStream_isMMapUsed", [](HleCall& call) { call.Return(0); });
     static std::unordered_map<std::int32_t, std::uint32_t> result_texts;
     static std::unordered_map<std::int32_t, std::uint32_t> state_texts;
     registry.Add("AAudio_convertResultToText", [&registry](HleCall& call) {

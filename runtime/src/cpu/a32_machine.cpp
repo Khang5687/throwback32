@@ -1,4 +1,4 @@
-// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths.
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -9,7 +9,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <csignal>
 #include <ctime>
+#include <condition_variable>
 #include <mutex>
 
 #include <android/log.h>
@@ -53,6 +55,19 @@ std::uint64_t SteadyNanos() {
 // of the thread that made the call: a Jit is owned by one OS thread, never
 // shared. Null means "this thread is not inside guest code".
 thread_local A32Machine* t_current_machine = nullptr;
+// The machine whose entry gate this thread holds as a proxy (see
+// A32Machine::EnableEntryGate): its runs on this thread pass the gate.
+thread_local A32Machine* t_gate_holder = nullptr;
+
+void WakeFutex(std::atomic<std::uint32_t>& word) {
+    ::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE_PRIVATE, INT_MAX,
+              nullptr, nullptr, 0);
+}
+
+void WaitFutex(std::atomic<std::uint32_t>& word, std::uint32_t value) {
+    ::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAIT_PRIVATE, value,
+              nullptr, nullptr, 0);
+}
 
 struct RunningMachine {
     A32Machine* previous;
@@ -337,7 +352,7 @@ public:
         }
         std::uint32_t value;
         std::memcpy(&value, arena_.Ptr(addr), sizeof(value));
-        return value;
+        return ApplyGuestProbes(addr, value);
     }
 
     void InterpreterFallback(VAddr pc, size_t num_instructions) override {
@@ -362,6 +377,9 @@ public:
         }
         const std::uint32_t entry_r0 = machine != nullptr ? machine->Reg(0) : 0;
         if (svc_handlers != nullptr) {
+            if (machine != nullptr) {
+                machine->EnterHostCall();
+            }
             for (auto& handler : *svc_handlers) {
                 if (handler && handler(svc, *machine)) {
                     // A blocking syscall is where a parked thread learns it was
@@ -372,10 +390,14 @@ public:
                     // sigsuspend before its restart flag was set and slept
                     // forever, waiting for a signal that had already arrived.
                     if (machine != nullptr) {
+                        machine->LeaveHostCall();
                         machine->SvcExitSafePoint(svc, entry_r0);
                     }
                     return;
                 }
+            }
+            if (machine != nullptr) {
+                machine->LeaveHostCall();
             }
         }
         Fail("unhandled SVC #" + std::to_string(svc));
@@ -385,6 +407,33 @@ public:
     }
 
     void ExceptionRaised(VAddr pc, Dynarmic::A32::Exception exception) override {
+        // A diagnostic probe (debug.armbat.probe) is not the guest's breakpoint:
+        // log it, put the real instruction back and run it. Dynarmic has
+        // already moved r15 past the BKPT; the flush makes the next fetch of
+        // that block see the original code.
+        if (exception == Dynarmic::A32::Exception::Breakpoint && jit_ != nullptr) {
+            std::string label;
+            if (const int probe = TakeGuestProbe(pc, &label); probe != 0) {
+                if (probe == 1) {
+                    const auto& r = jit_->Regs();
+                    ARMBAT_LOG_INFO("Armbat",
+                                    "probe: hit %s tid=%d pc=0x%08x lr=0x%08x sp=0x%08x "
+                                    "r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x r4=0x%08x "
+                                    "r5=0x%08x r6=0x%08x r7=0x%08x r8=0x%08x r9=0x%08x "
+                                    "r10=0x%08x r11=0x%08x r12=0x%08x",
+                                    label.c_str(), static_cast<int>(::gettid()), pc, r[14], r[13],
+                                    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9],
+                                    r[10], r[11], r[12]);
+                }
+                jit_->Regs()[15] = pc;
+                if (machine != nullptr) {
+                    machine->InvalidateCacheRange(pc & ~3u, 8);
+                } else {
+                    jit_->InvalidateCacheRange(pc & ~3u, 8);
+                }
+                return;
+            }
+        }
         std::uint32_t word = 0;
         (void)machine->ReadGuestWord(pc, &word);
         std::string around;
@@ -394,9 +443,45 @@ public:
                 around += " " + Hex(previous);
             }
         }
-        Fail("guest exception " + std::to_string(static_cast<int>(exception)) + " at " + Hex(pc) +
-             " word=" + Hex(word) + " before:" + around +
-             " cpsr=" + Hex(jit_ != nullptr ? jit_->Cpsr() : 0));
+        const std::string report = "guest exception " + std::to_string(static_cast<int>(exception)) +
+                                   " at " + Hex(pc) + " word=" + Hex(word) + " before:" + around +
+                                   " cpsr=" + Hex(jit_ != nullptr ? jit_->Cpsr() : 0);
+        // A device's kernel turns these into signals for the guest's own
+        // handler: a runtime probes for an instruction under SIGILL, and
+        // __builtin_trap() is a UDF. Only an unanswered signal ends the run.
+        int signal = 0;
+        int code = 0;
+        switch (exception) {
+        case Dynarmic::A32::Exception::UndefinedInstruction:
+        case Dynarmic::A32::Exception::UnpredictableInstruction:
+        case Dynarmic::A32::Exception::DecodeError:
+            signal = SIGILL;
+            code = ILL_ILLOPC;
+            break;
+        case Dynarmic::A32::Exception::Breakpoint:
+            signal = SIGTRAP;
+            code = TRAP_BRKPT;
+            break;
+        case Dynarmic::A32::Exception::SendEvent:
+        case Dynarmic::A32::Exception::SendEventLocal:
+        case Dynarmic::A32::Exception::WaitForInterrupt:
+        case Dynarmic::A32::Exception::WaitForEvent:
+        case Dynarmic::A32::Exception::Yield:
+        case Dynarmic::A32::Exception::PreloadData:
+        case Dynarmic::A32::Exception::PreloadDataWithIntentToWrite:
+        case Dynarmic::A32::Exception::PreloadInstruction:
+            return;  // hints: the block already moved r15 past them
+        default:
+            break;
+        }
+        if (signal != 0 && machine != nullptr && jit_ != nullptr) {
+            machine->NoteInstructionTrap(pc, signal, code, report);
+            // The same halt as a memory fault: RunJit puts r15 back on the
+            // instruction and offers the signal to the guest.
+            jit_->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+            return;
+        }
+        Fail(report);
         if (jit_ != nullptr) {
             jit_->HaltExecution(Dynarmic::HaltReason::UserDefined1);
         }
@@ -732,11 +817,13 @@ struct A32Machine::Impl {
                                 static_cast<void*>(&target), ::gettid(), running_tid.load(),
                                 stack.size(), static_cast<void*>(stack.front()));
         }
+        GateScope gate_scope(this);
         RunningMachine running(owner, &running_tid);
         auto& regs = target.Regs();
         regs.fill(0);
         regs[13] = stack_pointer;
         fault.pending = false;
+        trap.pending = false;
 
         std::size_t index = 0;
         for (std::uint32_t arg : args) {
@@ -775,6 +862,15 @@ struct A32Machine::Impl {
         bool pending = false;
     };
 
+    // An instruction the CPU rejected (see ExceptionRaised).
+    struct Trap {
+        std::uint32_t pc = 0;
+        int signal = 0;
+        int code = 0;
+        std::string report;
+        bool pending = false;
+    };
+
     static std::string DescribeFault(const Fault& failed) {
         char address[16];
         std::snprintf(address, sizeof(address), "0x%08x", failed.address);
@@ -785,6 +881,7 @@ struct A32Machine::Impl {
 
     // The JIT's run loop: CacheInvalidation is a normal exit path, not a failure.
     std::uint32_t RunJit(Dynarmic::A32::Jit& target) {
+        GateScope gate_scope(this);
         RunningMachine running(owner, &running_tid);
         // A run that keeps faulting without making progress is a handler that
         // resumes somewhere that faults again; the report is worth more than
@@ -797,6 +894,11 @@ struct A32Machine::Impl {
             halt_reason = target.Run();
             if ((static_cast<std::uint32_t>(halt_reason) &
                  static_cast<std::uint32_t>(HaltReason::MemoryAbort)) != 0) {
+                // dynarmic leaves r15 past a rejected instruction; the signal
+                // context and a retry both need it on the instruction itself.
+                if (trap.pending) {
+                    target.Regs()[15] = trap.pc;
+                }
                 // A guest access the arena could not serve. On the device the
                 // access raises SIGSEGV and the guest's own handler decides
                 // what happens: Mono turns a near-null read into a
@@ -808,6 +910,37 @@ struct A32Machine::Impl {
                 // The run stopped on the faulting instruction and not at the
                 // end of its block, so the context the handler is given is the
                 // one the guest would have seen.
+                // A handler left by longjmp is only noticed at an SVC whose sp is
+                // off the handler's stack, and the code it jumped back to may
+                // fault first: a loop that faults in the very frame the signal
+                // interrupted (sigsetjmp; *NULL = 1) runs every SVC below that
+                // frame, where the handler's frame was. Delivering there would
+                // nest one host frame per fault until the cap stops the run
+                // (t32hard segv_null_longjmp died silently after 8). A fault
+                // whose sp is off the handler's stack ends this level as
+                // abandoned instead; the level below takes the same fault again.
+                if (!contexts.empty() && &target == stack.back() &&
+                    contexts.back().depth + 1 == stack.size()) {
+                    ContextRun& run = contexts.back();
+                    const std::uint32_t sp = target.Regs()[13];
+                    if (!run.returned && (sp < run.stack_low || sp >= run.stack_high)) {
+                        run.abandoned = true;
+                        fault.pending = false;
+                        trap.pending = false;
+                        break;
+                    }
+                }
+                if (trap.pending) {
+                    const Trap taken = trap;
+                    trap.pending = false;
+                    if (owner != nullptr && delivered < 4096 &&
+                        DeliverGuestTrap(*owner, taken.signal, taken.code, taken.pc)) {
+                        ++delivered;
+                        continue;
+                    }
+                    CallbacksOf(target)->NoteError(taken.report);
+                    break;
+                }
                 if (owner != nullptr && fault.pending && delivered < 4096 &&
                     DeliverGuestFault(*owner, fault.address, fault.write)) {
                     fault.pending = false;
@@ -818,19 +951,24 @@ struct A32Machine::Impl {
                 fault.pending = false;
                 // Report through the callbacks of the Jit that faulted: the pc
                 // and the register file in the report are that run's.
-                Callbacks* const source = [&] {
-                    for (std::size_t index = 0; index < jits.size(); ++index) {
-                        if (jits[index].get() == &target) {
-                            return callback_set[index].get();
-                        }
-                    }
-                    return callback_set.front().get();
-                }();
-                source->NoteError(DescribeFault(failed));
+                CallbacksOf(target)->NoteError(DescribeFault(failed));
                 break;
             }
-            if ((static_cast<std::uint32_t>(halt_reason) &
-                 static_cast<std::uint32_t>(HaltReason::UserDefined2)) != 0) {
+            // UserDefined1 ends the run (the return trap, Stop(), a handler's
+            // sigreturn, a failure). A safe point asked for in the same slice
+            // by another thread does not resume it: running on would execute
+            // whatever follows the svc that ended it. After bionic's __restore
+            // that is __restore_rt, an rt_sigreturn on a plain frame, which
+            // reads the context 128 bytes off and resumes at pc 0 with every
+            // register zero (SF3 and Stack Ball, after a GC restart signal).
+            // The signal stays pending, and the request is set again (Run
+            // took every flag): this level's next run starts with the safe
+            // point, and a nested level that ended leaves it to the level below,
+            // which RequestSignal halted as well.
+            const bool ended = (static_cast<std::uint32_t>(halt_reason) &
+                                static_cast<std::uint32_t>(HaltReason::UserDefined1)) != 0;
+            if (!ended && (static_cast<std::uint32_t>(halt_reason) &
+                           static_cast<std::uint32_t>(HaltReason::UserDefined2)) != 0) {
                 // Another thread asked this machine to stop so it could run a
                 // signal handler here. That is a safe point, not the end of the
                 // run: deliver and continue with the same register file.
@@ -839,6 +977,10 @@ struct A32Machine::Impl {
                     owner->RunSafePoint();
                 }
                 continue;
+            }
+            if (ended && (static_cast<std::uint32_t>(halt_reason) &
+                          static_cast<std::uint32_t>(HaltReason::UserDefined2)) != 0) {
+                target.HaltExecution(HaltReason::UserDefined2);
             }
             if (halt_reason == HaltReason::CacheInvalidation) {
                 target.ClearHalt(HaltReason::CacheInvalidation);
@@ -851,6 +993,15 @@ struct A32Machine::Impl {
             // more work, so it gets another slice.
         }
         return target.Regs()[0];
+    }
+
+    Callbacks* CallbacksOf(const Dynarmic::A32::Jit& target) {
+        for (std::size_t index = 0; index < jits.size(); ++index) {
+            if (jits[index].get() == &target) {
+                return callback_set[index].get();
+            }
+        }
+        return callback_set.front().get();
     }
 
     GuestArena& arena;
@@ -886,7 +1037,68 @@ struct A32Machine::Impl {
     // Thread currently running this machine, so a machine that is busy can be
     // attributed instead of guessed at.
     std::atomic<std::uint32_t> running_tid{0};
+    // The entry gate (see A32Machine::EnableEntryGate). Only the outermost
+    // run of the owning thread passes it; nested runs and a proxy's runs are
+    // already inside.
+    static constexpr std::uint32_t kGateIdle = 0;
+    static constexpr std::uint32_t kGateRunning = 1;
+    static constexpr std::uint32_t kGateHeld = 2;
+    static constexpr std::uint32_t kGateHeldAgain = 3;
+    static constexpr std::uint32_t kGateClosed = 4;
+    std::atomic<std::uint32_t> gate{kGateIdle};
+    bool gated = false;
+    A32Machine::SafePointHandler idle_signal_handler;
+
+    bool EnterGate() {
+        if (!gated || t_current_machine == owner || t_gate_holder == owner) {
+            return false;
+        }
+        for (;;) {
+            std::uint32_t state = kGateIdle;
+            if (gate.compare_exchange_weak(state, kGateRunning)) {
+                return true;
+            }
+            if (state == kGateRunning || state == kGateClosed) {
+                return false;  // not this thread's gate to pass
+            }
+            if (state != kGateIdle) {
+                WaitFutex(gate, state);  // a proxy is taking this thread's signals
+            }
+        }
+    }
+
+    void LeaveGate() {
+        gate.store(kGateIdle);
+        WakeFutex(gate);
+        // A signal that came in after the last safe point would wait for the
+        // next call into guest code, which may never come.
+        if (idle_signal_handler && owner->SignalDeliverable()) {
+            idle_signal_handler(*owner);
+        }
+    }
+
+    struct GateScope {
+        Impl* impl;
+        bool entered;
+        explicit GateScope(Impl* target) : impl(target), entered(target->EnterGate()) {}
+        ~GateScope() {
+            if (entered) {
+                impl->LeaveGate();
+            }
+        }
+        GateScope(const GateScope&) = delete;
+        GateScope& operator=(const GateScope&) = delete;
+    };
+
     std::atomic<const char*> hle_call{nullptr};
+    // ptrace-style stop (see RequestTraceStop). `host_calls` counts the host
+    // calls this thread is inside (they nest through guest callbacks); the
+    // flags and the condition variable are shared with the tracer.
+    std::atomic<std::uint32_t> host_calls{0};
+    std::atomic<bool> trace_stop{false};
+    std::atomic<bool> trace_parked{false};
+    std::mutex trace_mutex;
+    std::condition_variable trace_cv;
     std::atomic<std::uint32_t> last_syscall{0};
     std::atomic<std::uint64_t> syscall_count{0};
     std::uint64_t tick_budget = 1ull << 60;
@@ -894,6 +1106,7 @@ struct A32Machine::Impl {
     std::uint32_t tls_base = 0;
     std::uint32_t return_trap = 0;
     Fault fault;
+    Trap trap;
     std::vector<A32Machine::SvcHandler> svc_handlers;
     std::vector<std::unique_ptr<Callbacks>> callback_set;
     std::vector<std::unique_ptr<Dynarmic::A32::Jit>> jits;
@@ -1042,6 +1255,14 @@ std::uint32_t A32Machine::MemoryFaultAddress() const { return impl_->fault.addre
 
 void A32Machine::ClearMemoryFault() { impl_->fault.pending = false; }
 
+void A32Machine::NoteInstructionTrap(std::uint32_t pc, int signal, int code, std::string report) {
+    impl_->trap.pc = pc;
+    impl_->trap.signal = signal;
+    impl_->trap.code = code;
+    impl_->trap.report = std::move(report);
+    impl_->trap.pending = true;
+}
+
 std::uint32_t A32Machine::Cpsr() const { return impl_->Current().Cpsr(); }
 
 void A32Machine::SetCpsr(std::uint32_t value) { impl_->Current().SetCpsr(value); }
@@ -1117,6 +1338,7 @@ A32Machine::ContextEnd A32Machine::RunGuestContext(GuestContext& context,
     impl_->contexts.push_back(Impl::ContextRun{depth, stack_low, stack_high});
     impl_->stack.push_back(&nested);
     impl_->fault.pending = false;
+    impl_->trap.pending = false;
     impl_->RunJit(nested);
     impl_->stack.pop_back();
     const Impl::ContextRun run = impl_->contexts.back();
@@ -1188,6 +1410,65 @@ std::uint32_t A32Machine::SignalOrigin(std::uint32_t signal) const {
         return 0;
     }
     return impl_->signal_origins[signal - 1].load(std::memory_order_relaxed);
+}
+
+void A32Machine::RequestTraceStop() {
+    {
+        const std::lock_guard lock(impl_->trace_mutex);
+        impl_->trace_stop.store(true, std::memory_order_release);
+    }
+    const std::lock_guard lock(g_machines_mutex);
+    for (auto& jit : impl_->jits) {
+        jit->HaltExecution(HaltReason::UserDefined2);
+    }
+}
+
+void A32Machine::ReleaseTraceStop() {
+    {
+        const std::lock_guard lock(impl_->trace_mutex);
+        impl_->trace_stop.store(false, std::memory_order_release);
+    }
+    impl_->trace_cv.notify_all();
+}
+
+bool A32Machine::WaitTraceStopped(std::chrono::milliseconds timeout) {
+    std::unique_lock lock(impl_->trace_mutex);
+    // A machine nobody runs (a platform thread's, between calls) is as still as
+    // a parked one: its next run halts at the stop before any guest code.
+    return impl_->trace_cv.wait_for(lock, timeout, [this] {
+        return !impl_->trace_stop.load(std::memory_order_acquire) ||
+               impl_->trace_parked.load(std::memory_order_acquire) ||
+               impl_->host_calls.load(std::memory_order_acquire) != 0 ||
+               impl_->running_tid.load(std::memory_order_acquire) == 0;
+    });
+}
+
+void A32Machine::EnterHostCall() {
+    impl_->host_calls.fetch_add(1, std::memory_order_acq_rel);
+    if (impl_->trace_stop.load(std::memory_order_acquire)) {
+        // A tracer may be waiting for this thread to stop; inside a host call it
+        // counts as stopped. Taking the lock orders this with its wait.
+        {
+            const std::lock_guard lock(impl_->trace_mutex);
+        }
+        impl_->trace_cv.notify_all();
+    }
+}
+
+void A32Machine::LeaveHostCall() {
+    impl_->host_calls.fetch_sub(1, std::memory_order_acq_rel);
+    ParkIfTraceStopRequested();
+}
+
+void A32Machine::ParkIfTraceStopRequested() {
+    if (!impl_->trace_stop.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock lock(impl_->trace_mutex);
+    impl_->trace_parked.store(true, std::memory_order_release);
+    impl_->trace_cv.notify_all();
+    impl_->trace_cv.wait(lock, [this] { return !impl_->trace_stop.load(std::memory_order_acquire); });
+    impl_->trace_parked.store(false, std::memory_order_release);
 }
 
 bool A32Machine::HasPendingSignal() const {
@@ -1273,7 +1554,66 @@ bool A32Machine::SignalDeliverable() const {
     return impl_->safe_point_handler && HasPendingSignal();
 }
 
+void A32Machine::EnableEntryGate(SafePointHandler idle_signal_handler) {
+    impl_->idle_signal_handler = std::move(idle_signal_handler);
+    impl_->gated = true;
+}
+
+bool A32Machine::EntryGated() const { return impl_->gated; }
+
+bool A32Machine::HoldEntryGate() {
+    auto& gate = impl_->gate;
+    std::uint32_t state = gate.load();
+    for (;;) {
+        if (state == Impl::kGateIdle) {
+            if (gate.compare_exchange_weak(state, Impl::kGateHeld)) {
+                return true;
+            }
+        } else if (state == Impl::kGateHeld) {
+            if (gate.compare_exchange_weak(state, Impl::kGateHeldAgain)) {
+                return false;
+            }
+        } else {
+            return false;  // the owner runs (it takes the signal), or closed
+        }
+    }
+}
+
+bool A32Machine::ReleaseEntryGate() {
+    std::uint32_t state = Impl::kGateHeld;
+    if (impl_->gate.compare_exchange_strong(state, Impl::kGateIdle)) {
+        WakeFutex(impl_->gate);
+        return true;
+    }
+    impl_->gate.store(Impl::kGateHeld);  // another pass was asked for
+    return false;
+}
+
+void A32Machine::CloseEntryGate() {
+    if (!impl_->gated) {
+        return;
+    }
+    for (;;) {
+        std::uint32_t state = Impl::kGateIdle;
+        if (impl_->gate.compare_exchange_weak(state, Impl::kGateClosed)) {
+            return;
+        }
+        if (state != Impl::kGateHeld && state != Impl::kGateHeldAgain) {
+            if (state == Impl::kGateIdle) {
+                continue;
+            }
+            return;
+        }
+        WaitFutex(impl_->gate, state);
+    }
+}
+
+void A32Machine::SetEntryGateHolder(A32Machine* machine) { t_gate_holder = machine; }
+
 void A32Machine::RunSafePoint() {
+    // A tracer's stop comes first: the thread must not run a handler while a
+    // dumper reads its registers.
+    ParkIfTraceStopRequested();
     if (SignalDeliverable()) {
         impl_->safe_point_handler(*this);
     }

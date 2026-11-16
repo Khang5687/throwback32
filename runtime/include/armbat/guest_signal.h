@@ -1,7 +1,8 @@
-// Modified for Throwback32: kernel-style signal frames on the guest stack, sigreturn, masks, sigaltstack, SA_RESTART and SIG_DFL actions.
+// Modified for Throwback32: kernel-style signal frames on the guest stack, sigreturn, masks, sigaltstack, SA_RESTART and SIG_DFL actions; pselect6/ppoll wait with the guest's temporary mask; DeliverGuestTrap (SIGILL/SIGTRAP from an instruction); signals for a context lender go to its borrower, and a proxy thread takes them while the borrower is out of guest code.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 namespace armbat {
 
@@ -63,6 +64,11 @@ void DeliverGuestSignals(A32Machine& machine);
 // fault and ends the run.
 bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write);
 
+// The same for an instruction the CPU rejects: `signal` SIGILL (code
+// ILL_ILLOPC) for an undefined instruction, SIGTRAP (TRAP_BRKPT) for BKPT;
+// si_addr is `pc`. r15 must already hold `pc`. Same return as DeliverGuestFault.
+bool DeliverGuestTrap(A32Machine& machine, int signal, int code, std::uint32_t pc);
+
 // tkill/tgkill: queues `signal` on the guest thread `tid` (a host tid, which is
 // what the guest's clone() returned) and interrupts it. Signal 0 only checks
 // that the thread exists. Returns 0 or -errno (ESRCH for a dead thread).
@@ -71,6 +77,19 @@ int SendGuestThreadSignal(std::uint32_t tid, int signal);
 // kill() of the container's own process: the signal goes to the calling thread
 // unless that thread blocks it, else to any live thread that does not.
 int SendGuestProcessSignal(int signal);
+
+// A lent context: a platform thread runs guest code on the TLS of a parked
+// guest thread (the lender), so to the guest it IS that thread, and a signal
+// sent to the lender's tid means it. The container answers, for a machine,
+// the machine borrowing its context, or null.
+using GuestSignalRedirect = std::function<A32Machine*(A32Machine& machine)>;
+void SetGuestSignalRedirect(GuestSignalRedirect redirect);
+
+// For a machine with an entry gate (A32Machine::EnableEntryGate) whose thread
+// is out of guest code: holds the gate and takes its deliverable signals on a
+// new host thread, which waits in the handler as the stopped thread would.
+// Does nothing while the owner runs the machine or a proxy already holds it.
+void StartGuestSignalProxy(A32Machine& machine);
 
 // rt_sigprocmask on the calling thread. `how` is SIG_BLOCK/SIG_UNBLOCK/
 // SIG_SETMASK; `set` may be null (query only).
@@ -82,6 +101,20 @@ int GuestSigprocmask(A32Machine& machine, std::uint32_t how, const std::uint64_t
 // with `mask` still in place; its frame saves the mask from before the call,
 // so the handler's return puts that one back.
 int GuestSigsuspend(A32Machine& machine, std::uint64_t mask);
+
+// pselect6/ppoll with a sigset: `mask` replaces the calling thread's mask for
+// the wait, as rt_sigsuspend's does. Returns false when a signal the new mask
+// lets through is already pending: the call then returns -EINTR without
+// waiting, and the delivery on the way out puts the caller's mask back.
+// Returns true: wait, then call GuestEndMaskedWait.
+bool GuestBeginMaskedWait(A32Machine& machine, std::uint64_t mask);
+
+// After the wait: when it ended with EINTR (`interrupted`) and a signal the
+// temporary mask lets through is pending, that signal is delivered on the way
+// out with the temporary mask in place and its frame saves the caller's (the
+// kernel's saved_sigmask). Otherwise the caller's mask is put back now, and a
+// signal it blocks stays pending, as on Linux.
+void GuestEndMaskedWait(A32Machine& machine, bool interrupted);
 
 // sigreturn (`rt` false, frame = ucontext at sp) and rt_sigreturn (`rt` true,
 // frame = siginfo then ucontext at sp). Ends the handler's run when it is the

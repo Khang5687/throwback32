@@ -1,4 +1,4 @@
-// Modified for Throwback32: serves the fast-call shims and the AAudio shim.
+// Modified for Throwback32: serves the fast-call shims, the AAudio shim and the libGLESv3 and libmediandk shims.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -23,8 +23,10 @@
 #include "shim_libegl.h"
 #include "shim_libglesv1.h"
 #include "shim_libglesv2.h"
+#include "shim_libglesv3.h"
 #include "shim_libjnigraphics.h"
 #include "shim_liblog.h"
+#include "shim_libmediandk.h"
 #include "shim_libopensles.h"
 #include "sysroot_libc.h"
 #include "sysroot_libdl.h"
@@ -59,10 +61,13 @@ const Image kImages[] = {
     {"libEGL.so", "/system/lib/libEGL.so", shims::kEglImage, shims::kEglSize},
     {"libGLESv1_CM.so", "/system/lib/libGLESv1_CM.so", shims::kGlesv1Image, shims::kGlesv1Size},
     {"libGLESv2.so", "/system/lib/libGLESv2.so", shims::kGlesv2Image, shims::kGlesv2Size},
+    {"libGLESv3.so", "/system/lib/libGLESv3.so", shims::kGlesv3Image, shims::kGlesv3Size},
     {"libandroid.so", "/system/lib/libandroid.so", shims::kAndroidImage, shims::kAndroidSize},
     {"libjnigraphics.so", "/system/lib/libjnigraphics.so", shims::kJnigraphicsImage,
      shims::kJnigraphicsSize},
     {"liblog.so", "/system/lib/liblog.so", shims::kLogImage, shims::kLogSize},
+    {"libmediandk.so", "/system/lib/libmediandk.so", shims::kMediandkImage,
+     shims::kMediandkSize},
     {"libOpenSLES.so", "/system/lib/libOpenSLES.so", shims::kOpenslesImage, shims::kOpenslesSize},
     {"libaaudio.so", "/system/lib/libaaudio.so", shims::kAaudioImage, shims::kAaudioSize},
     // Not part of the platform image: the container's answer to a name lookup,

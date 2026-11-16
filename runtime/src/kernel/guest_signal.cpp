@@ -1,4 +1,4 @@
-// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask.
+// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it, and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -28,6 +28,7 @@
 #include "armbat/guest_arena.h"
 #include "armbat/guest_modules.h"
 #include "armbat/guest_pthread.h"
+#include "armbat/guest_ptrace.h"
 
 namespace armbat {
 namespace {
@@ -99,6 +100,7 @@ constexpr std::uint32_t kVfpFpscr = 8 + 256;
 constexpr std::uint32_t kVfpFpexc = 272;
 constexpr std::uint32_t kFpexcEnable = 0x40000000u;
 
+constexpr std::uint32_t kTrapUndefined = 6;
 constexpr std::uint32_t kTrapDataAbort = 14;
 constexpr std::uint32_t kFsrWrite = 1u << 11;
 
@@ -171,7 +173,13 @@ void ResendLoop() {
             const std::uint64_t since = machine.PendingSignalSince();
             if (since != 0 && now > since && now - since >= kResendNanos &&
                 machine.HleCallName() == nullptr) {
-                ::syscall(__NR_tgkill, ::getpid(), static_cast<int>(tid), kWakeupSignal);
+                const std::uint32_t busy = machine.BusyThread();
+                if (machine.EntryGated() && busy == 0) {
+                    StartGuestSignalProxy(machine);  // its thread is in Java
+                } else {
+                    ::syscall(__NR_tgkill, ::getpid(),
+                              static_cast<int>(machine.EntryGated() ? busy : tid), kWakeupSignal);
+                }
             }
             return false;
         });
@@ -384,7 +392,24 @@ Outcome RunHandler(A32Machine& machine, int signal, const GuestSigaction& action
     }
     const bool rt = (action.flags & kSaSiginfo) != 0;
     const std::uint32_t size = rt ? kRtSigframeSize : kSigframeSize;
-    const std::uint32_t frame = (sp - size) & ~7u;
+    std::uint32_t frame = (sp - size) & ~7u;
+    if (frame_on_alt && !on_alt && !g_arena->IsMapped(frame, size)) {
+        // The alternate stack the guest registered is gone: a sigaltstack
+        // pointing at memory that was unmapped (or never mapped) since. The
+        // kernel would kill the thread here. Running the handler on the
+        // interrupted stack instead lets the guest's crash reporter say what
+        // happened, which is the only thing it was going to do.
+        const std::uint32_t fallback = (interrupted_sp - size) & ~7u;
+        ARMBAT_LOG_WARN("Armbat",
+                        "signal: the alternate stack 0x%08x+0x%x of tid %d is not mapped; "
+                        "signal %d runs on the thread stack at sp 0x%08x",
+                        alt.sp, alt.size, ::gettid(), signal, interrupted_sp);
+        if (g_arena->IsMapped(fallback, size)) {
+            sp = interrupted_sp;
+            frame = fallback;
+            frame_on_alt = false;
+        }
+    }
     if (!g_arena->IsMapped(frame, size)) {
         ARMBAT_LOG_WARN("Armbat",
                         "signal: no room for the frame of signal %d below sp 0x%08x on tid %d",
@@ -468,6 +493,22 @@ Outcome RunHandler(A32Machine& machine, int signal, const GuestSigaction& action
         A32Machine::GuestContext resumed = interrupted;
         std::uint64_t mask = saved_mask;
         ReadUcontext(returned_uc, resumed, &mask);
+        if (resumed.regs[15] == 0 && resumed.regs[13] == 0) {
+            // A sigreturn that hands back an empty register file ends the thread
+            // at address 0 with nothing else to say. Which frame it read, and
+            // whether that is the frame this delivery wrote, tells a frame
+            // overwritten while the handler ran from a sigreturn of another one.
+            const std::uint32_t* words = Words(returned_uc + kUcMcontext);
+            ARMBAT_LOG_ERROR("Armbat",
+                             "signal: handler for %d on tid %d returned an empty context: "
+                             "frame 0x%08x uc 0x%08x, sigreturn read 0x%08x (%s), alt %d "
+                             "0x%08x+0x%x, interrupted pc=0x%08x sp=0x%08x, words %08x %08x "
+                             "%08x %08x",
+                             signal, ::gettid(), frame, uc, returned_uc,
+                             returned_uc == uc ? "same" : "another", frame_on_alt ? 1 : 0,
+                             alt.sp, alt.size, interrupted.regs[15], interrupted_sp, words[0],
+                             words[1], words[2], words[3]);
+        }
         machine.RestoreContext(resumed);
         machine.SetBlockedSignals(mask);
         return resumed.regs[15] == interrupted.regs[15] && resumed.cpsr == interrupted.cpsr
@@ -497,6 +538,19 @@ Outcome RunHandler(A32Machine& machine, int signal, const GuestSigaction& action
     return Outcome::kFailed;
 }
 
+// Who stands behind a context lender (see SetGuestSignalRedirect).
+std::mutex g_redirect_mutex;
+GuestSignalRedirect g_redirect;
+
+A32Machine* Redirected(A32Machine& machine) {
+    GuestSignalRedirect redirect;
+    {
+        const std::lock_guard lock(g_redirect_mutex);
+        redirect = g_redirect;
+    }
+    return redirect ? redirect(machine) : nullptr;
+}
+
 // Queues `signal` on `target`, run by host thread `tid`, and interrupts it.
 int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t origin) {
     const GuestSigaction action = GetGuestSignalAction(signal);
@@ -513,6 +567,23 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
         return 0;
     }
     target.RequestSignal(static_cast<std::uint32_t>(signal), origin);
+    // Which thread a signal lands on. A context lender is a guest thread parked
+    // for good whose TLS a platform thread borrows: a collector that stops
+    // "that" thread by its pthread reaches the lender, and the borrower, which
+    // runs the code, goes on unstopped and unscanned.
+    {
+        const std::string where = DescribeGuestAddress(target.Reg(15));
+        const bool lender = where.rfind("libarmbat_attach.so", 0) == 0;
+        static std::atomic<int> traced{0};
+        static std::atomic<int> lenders{0};
+        if (lender ? lenders.fetch_add(1, std::memory_order_relaxed) < 40
+                   : traced.fetch_add(1, std::memory_order_relaxed) < 40) {
+            ARMBAT_LOG_INFO("Armbat", "signal: %d from tid %u to tid %u at %s%s%s", signal,
+                            origin & ~A32Machine::kSignalFromProcess, tid, where.c_str(),
+                            blocked ? " (blocked)" : "",
+                            lender ? " (a context lender: its borrower is not stopped)" : "");
+        }
+    }
     if (blocked) {
         return 0;  // a wakeup would only make the thread's syscall fail with EINTR
     }
@@ -536,6 +607,18 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
         }
     }
 
+    // A machine a platform thread borrows, between its calls into guest code:
+    // nobody runs it, so a proxy takes the signal on it (see
+    // StartGuestSignalProxy). Inside a call, the thread running it is woken.
+    if (target.EntryGated()) {
+        const std::uint32_t busy = target.BusyThread();
+        if (busy == 0) {
+            StartGuestSignalProxy(target);
+            return 0;
+        }
+        tid = busy;
+    }
+
     // A thread blocked in a syscall has no instruction stream to interrupt: the
     // host signal makes that syscall fail with EINTR, and its way out is the
     // safe point where the handler is delivered.
@@ -547,6 +630,43 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
 }
 
 }  // namespace
+
+void SetGuestSignalRedirect(GuestSignalRedirect redirect) {
+    const std::lock_guard lock(g_redirect_mutex);
+    g_redirect = std::move(redirect);
+}
+
+void StartGuestSignalProxy(A32Machine& machine) {
+    if (!machine.HoldEntryGate()) {
+        return;  // its thread runs it (and takes the signal), or a proxy already does
+    }
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+        const std::uint64_t since = machine.PendingSignalSince();
+        ARMBAT_LOG_INFO("Armbat",
+                        "signal: a borrowed context between calls takes its signals on a proxy "
+                        "thread (pending %llu ms)",
+                        static_cast<unsigned long long>(
+                            since != 0 ? (SteadyNanos() - since) / 1'000'000ull : 0ull));
+    }
+    // The gate is held from here until the proxy lets go; the owner waits at
+    // its next call into guest code, and the machine lives until the gate
+    // closes (CloseEntryGate), so the thread may keep a plain reference.
+    std::thread([&machine] {
+        UnblockGuestSignalWakeup();
+        A32Machine::SetEntryGateHolder(&machine);
+        do {
+            // The frame goes below the stack pointer of the last call, which
+            // is the context's base between calls; a machine that never ran
+            // has none yet.
+            if (machine.Reg(13) == 0) {
+                machine.SetReg(13, machine.Sp());
+            }
+            machine.RunSafePoint();
+        } while (!machine.ReleaseEntryGate());
+        A32Machine::SetEntryGateHolder(nullptr);
+    }).detach();
+}
 
 void InitGuestSignals(GuestArena& arena) {
     g_arena = &arena;
@@ -666,11 +786,24 @@ void DeliverGuestSignals(A32Machine& machine) {
     }
 }
 
-bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
-    // A fault while SIGSEGV is blocked is fatal on a device (the kernel resets
-    // the action and kills the process); that is the case inside a SIGSEGV
-    // handler, unless it was installed with SA_NODEFER. Nested deliveries are
-    // capped: each one is a host frame as well as a guest one.
+namespace {
+
+// A signal raised by the instruction at r15 (a fault, an undefined
+// instruction, a breakpoint) goes to this thread's handler at once.
+bool DeliverSynchronous(A32Machine& machine, int signal, std::uint32_t code,
+                        std::uint32_t address, const FaultDetail& detail) {
+    // A crash dumper's child is a process of its own: a fault there kills only
+    // it (the parent's wait sees the signal) and never runs the parent's handlers.
+    if (guest_ptrace::CurrentPid() != 0) {
+        ARMBAT_LOG_WARN("Armbat", "clone: child pid %d took signal %d at 0x%08x; it ends alone",
+                        guest_ptrace::CurrentPid(), signal, address);
+        guest_ptrace::NoteFatalSignal(signal);
+        return false;
+    }
+    // A fault while its signal is blocked is fatal on a device (the kernel
+    // resets the action and kills the process); that is the case inside the
+    // same handler, unless it was installed with SA_NODEFER. Nested deliveries
+    // are capped: each one is a host frame as well as a guest one.
     constexpr int kMaxFaultNesting = 8;
     static thread_local int depth = 0;
     // A handler that returns the context unchanged is a handler that only
@@ -680,34 +813,38 @@ bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
     static thread_local std::uint32_t retry_pc = 0;
     static thread_local int retries = 0;
 
-    if ((machine.BlockedSignals() & Bit(SIGSEGV)) != 0 || depth >= kMaxFaultNesting ||
+    if ((machine.BlockedSignals() & Bit(signal)) != 0 || depth >= kMaxFaultNesting ||
         !g_ready.load(std::memory_order_acquire) || g_arena == nullptr) {
         return false;
     }
-    const GuestSigaction action = GetGuestSignalAction(SIGSEGV);
+    const GuestSigaction action = GetGuestSignalAction(signal);
     if (action.handler == kSigDfl || action.handler == kSigIgn) {
         return false;
     }
     const std::uint32_t fault_pc = machine.Reg(15);
-    const std::array<std::uint32_t, 5> info{static_cast<std::uint32_t>(SIGSEGV), 0,
-                                            static_cast<std::uint32_t>(kSegvMaperr), address, 0};
-    FaultDetail detail;
-    detail.address = address;
-    detail.trap_no = kTrapDataAbort;
-    detail.error_code = write ? kFsrWrite : 0u;
+    const std::array<std::uint32_t, 5> info{static_cast<std::uint32_t>(signal), 0, code, address,
+                                            0};
+
+    // One line for the first one a thread takes per signal: a runtime that
+    // converts faults into exceptions does it often, and each one is normal there.
+    // Logged before the handler runs: a crash reporter's handler may never return.
+    static thread_local std::uint64_t logged = 0;
+    if ((logged & Bit(signal)) == 0) {
+        logged |= Bit(signal);
+        const char* const name = signal == SIGSEGV ? "sigsegv"
+                                 : signal == SIGILL ? "sigill"
+                                                    : "sigtrap";
+        ARMBAT_LOG_INFO("Armbat",
+                        "fault: %s at 0x%08x taken by the guest, pc=0x%08x lr=0x%08x sp=0x%08x "
+                        "r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x",
+                        name, address, fault_pc, machine.Reg(14), machine.Reg(13), machine.Reg(0),
+                        machine.Reg(1), machine.Reg(2), machine.Reg(3));
+    }
 
     ++depth;
-    const Outcome outcome = RunHandler(machine, SIGSEGV, action, info, detail);
+    const Outcome outcome = RunHandler(machine, signal, action, info, detail);
     --depth;
 
-    // One line for the first fault a thread takes: a runtime that converts
-    // faults into exceptions does it often, and each one is normal there.
-    static thread_local bool logged = false;
-    if (!logged) {
-        logged = true;
-        ARMBAT_LOG_INFO("Armbat", "fault: sigsegv at 0x%08x taken by the guest, pc=0x%08x",
-                        address, fault_pc);
-    }
     switch (outcome) {
     case Outcome::kFailed:
         return false;
@@ -729,6 +866,25 @@ bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
     return true;
 }
 
+}  // namespace
+
+bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
+    FaultDetail detail;
+    detail.address = address;
+    detail.trap_no = kTrapDataAbort;
+    detail.error_code = write ? kFsrWrite : 0u;
+    return DeliverSynchronous(machine, SIGSEGV, static_cast<std::uint32_t>(kSegvMaperr), address,
+                              detail);
+}
+
+bool DeliverGuestTrap(A32Machine& machine, int signal, int code, std::uint32_t pc) {
+    // As the ARM kernel reports them: si_addr is the instruction, and an
+    // undefined instruction is trap 6 with no fault status.
+    FaultDetail detail;
+    detail.trap_no = signal == SIGILL ? kTrapUndefined : 0u;
+    return DeliverSynchronous(machine, signal, static_cast<std::uint32_t>(code), pc, detail);
+}
+
 int SendGuestThreadSignal(std::uint32_t tid, int signal) {
     if (signal < 0 || signal > 64) {
         return -EINVAL;
@@ -742,7 +898,22 @@ int SendGuestThreadSignal(std::uint32_t tid, int signal) {
         if (busy != tid && registered != tid) {
             return false;
         }
-        result = signal == 0 ? 0 : QueueSignal(machine, tid, signal, sender);
+        if (signal == 0) {
+            result = 0;
+        } else if (A32Machine* const borrower = Redirected(machine)) {
+            // The lender's identity is the borrower's now: the code a
+            // collector means to stop runs there.
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+                ARMBAT_LOG_INFO("Armbat",
+                                "signal: %d for tid %u (a context lender) goes to the thread "
+                                "borrowing its context (tid %u)",
+                                signal, tid, borrower->BusyThread());
+            }
+            result = QueueSignal(*borrower, borrower->BusyThread(), signal, sender);
+        } else {
+            result = QueueSignal(machine, tid, signal, sender);
+        }
         return true;
     });
     return result;
@@ -777,8 +948,10 @@ int SendGuestProcessSignal(int signal) {
             if (!accepts(machine)) {
                 return false;
             }
-            const std::uint32_t busy = machine.BusyThread();
-            result = QueueSignal(machine, busy != 0 ? busy : registered, signal, origin);
+            A32Machine* const borrower = Redirected(machine);
+            A32Machine& target = borrower != nullptr ? *borrower : machine;
+            const std::uint32_t busy = target.BusyThread();
+            result = QueueSignal(target, busy != 0 ? busy : registered, signal, origin);
             return true;
         });
     if (!sent && caller != nullptr) {
@@ -835,6 +1008,27 @@ int GuestSigsuspend(A32Machine& machine, std::uint64_t mask) {
         machine.WaitForSignal(ticket);
     }
     return -EINTR;
+}
+
+bool GuestBeginMaskedWait(A32Machine& machine, std::uint64_t mask) {
+    t_suspend_mask = machine.BlockedSignals();
+    machine.SetBlockedSignals(mask);
+    // A signal queued after this check wakes the host wait with EINTR (or the
+    // resend loop does, if the wakeup lands before the wait blocks).
+    return !machine.HasPendingSignal();
+}
+
+void GuestEndMaskedWait(A32Machine& machine, bool interrupted) {
+    if (!t_suspend_mask.has_value()) {
+        return;
+    }
+    // As restore_saved_sigmask_unless(ret == -EINTR): only a wait a signal
+    // ended keeps the temporary mask for the delivery on the way out.
+    if (interrupted && machine.HasPendingSignal()) {
+        return;
+    }
+    machine.SetBlockedSignals(*t_suspend_mask);
+    t_suspend_mask.reset();
 }
 
 std::int32_t GuestSigreturn(A32Machine& machine, bool rt) {
@@ -899,6 +1093,16 @@ int GuestSigaltstack(A32Machine& machine, std::uint32_t new_stack, std::uint32_t
     }
     if (next.has_value()) {
         machine.SetSignalAltStack(*next);
+        // A bounded trace: an alternate stack that is gone by the time a
+        // signal needs it is only explained by who registered it, and where.
+        static std::atomic<int> reported{0};
+        if (next->size != 0 && reported.fetch_add(1) < 32) {
+            ARMBAT_LOG_INFO("Armbat",
+                            "signal: tid %d set its alternate stack 0x%08x+0x%x (%s) lr=0x%08x",
+                            ::gettid(), next->sp, next->size,
+                            g_arena->IsMapped(next->sp, next->size) ? "mapped" : "not mapped",
+                            machine.Reg(14));
+        }
     }
     return 0;
 }

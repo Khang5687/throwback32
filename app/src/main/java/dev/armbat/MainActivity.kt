@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ); launch steps logged.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen.
 package dev.armbat
 
 import android.app.Activity
@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -140,9 +141,12 @@ class MainActivity : ComponentActivity() {
         if (BuildConfig.DEBUG && savedInstanceState == null) {
             devImport = intent?.getStringExtra("import")
             devImportObb = intent?.getStringExtra("import-obb")
-            // The library has to be a folder this process made; see GuestStorage.
-            if ((devImport != null || devImportObb != null) && !GuestStorage.usePrivateTree()) {
-                ArmbatLog.w("Armbat", "dev import: no private library folder")
+            // Debug builds start in their own tree (see GuestStorage) instead of
+            // opening the all files access screen: after a fresh install a plain
+            // `am start` sat on that screen and blocked every scripted run. The
+            // library has to be a folder this process made.
+            if (!Environment.isExternalStorageManager() && !GuestStorage.usePrivateTree()) {
+                ArmbatLog.w("Armbat", "debug launch: no private library folder")
             }
         }
         storageReady = GuestStorage.isAvailable()
@@ -613,8 +617,15 @@ class MainActivity : ComponentActivity() {
                 val result = withContext(Dispatchers.IO) {
                     // A rebuilt test archive keeps its version: replace it
                     // when the bytes differ, or the old build keeps running.
+                    // A split install is several ':'-separated files or a
+                    // folder that holds them.
                     runCatching {
-                        library.import(Uri.fromFile(java.io.File(path)), replaceChanged = true)
+                        val named = path.split(':').filter { it.isNotEmpty() }.map { java.io.File(it) }
+                        val files = named.singleOrNull()?.takeIf { it.isDirectory }
+                            ?.listFiles { file -> file.isFile && file.extension.equals("apk", true) }
+                            ?.sortedBy { it.name }
+                            ?: named
+                        library.importSet(files, replaceChanged = true)
                     }.getOrElse { error ->
                         ArmbatLog.e("Armbat", "dev import $path failed", error)
                         Library.Import.Unreadable

@@ -1,3 +1,4 @@
+// Modified for Throwback32: LogSwitch reads developer switches from <log directory>/switches.
 #pragma once
 
 #include <cstdarg>
@@ -40,6 +41,12 @@ LogLevel LogFileLevel();
 bool LogRunning();
 std::string LogDirectory();
 std::string LogFilePath();
+
+// A developer switch by its property name (debug.armbat.*): the file
+// <log directory>/switches/<name> -- its first word, or "1" when it is empty --
+// else the system property, else "". The file is for runs that may not set
+// system properties; it is read after LogStart, when the directory is known.
+std::string LogSwitch(const char* name);
 
 // One record. `format` follows printf; a record that does not fit is truncated.
 void LogWrite(LogLevel level, const char* tag, const char* format, ...)

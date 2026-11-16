@@ -1,3 +1,4 @@
+// Modified for Throwback32: the factories return PendingIntent? (null for FLAG_NO_CREATE with no match, as the platform does).
 package dev.armbat
 
 import android.app.PendingIntent
@@ -26,6 +27,11 @@ import android.os.Bundle
  * notification opens the archive the way its own component would have.
  *
  * A guest that already passes either mutability flag is not touched.
+ *
+ * Every factory returns what the platform returns, null included: with
+ * FLAG_NO_CREATE the platform answers null when no matching PendingIntent
+ * exists, and callers such as WorkManager's ForceStopRunnable test for exactly
+ * that. A non-null Kotlin return type would throw there instead.
  */
 object GuestPendingIntents {
 
@@ -80,7 +86,7 @@ object GuestPendingIntents {
         requestCode: Int,
         intent: Intent,
         flags: Int,
-    ): PendingIntent = PendingIntent.getActivity(
+    ): PendingIntent? = PendingIntent.getActivity(
         sender(context),
         requestCode,
         route(context, intent),
@@ -94,7 +100,7 @@ object GuestPendingIntents {
         intent: Intent,
         flags: Int,
         options: Bundle?,
-    ): PendingIntent = PendingIntent.getActivity(
+    ): PendingIntent? = PendingIntent.getActivity(
         sender(context),
         requestCode,
         route(context, intent),
@@ -108,7 +114,7 @@ object GuestPendingIntents {
         requestCode: Int,
         intents: Array<Intent>,
         flags: Int,
-    ): PendingIntent = PendingIntent.getActivities(
+    ): PendingIntent? = PendingIntent.getActivities(
         sender(context),
         requestCode,
         intents.map { route(context, it) }.toTypedArray(),
@@ -122,7 +128,7 @@ object GuestPendingIntents {
         intents: Array<Intent>,
         flags: Int,
         options: Bundle?,
-    ): PendingIntent = PendingIntent.getActivities(
+    ): PendingIntent? = PendingIntent.getActivities(
         sender(context),
         requestCode,
         intents.map { route(context, it) }.toTypedArray(),
@@ -136,7 +142,7 @@ object GuestPendingIntents {
         requestCode: Int,
         intent: Intent,
         flags: Int,
-    ): PendingIntent =
+    ): PendingIntent? =
         PendingIntent.getBroadcast(sender(context), requestCode, intent, legacy(flags))
 
     @JvmStatic
@@ -145,7 +151,7 @@ object GuestPendingIntents {
         requestCode: Int,
         intent: Intent,
         flags: Int,
-    ): PendingIntent =
+    ): PendingIntent? =
         PendingIntent.getService(sender(context), requestCode, intent, legacy(flags))
 
     @JvmStatic
@@ -154,7 +160,7 @@ object GuestPendingIntents {
         requestCode: Int,
         intent: Intent,
         flags: Int,
-    ): PendingIntent =
+    ): PendingIntent? =
         PendingIntent.getForegroundService(sender(context), requestCode, intent, legacy(flags))
 
     private fun sender(context: Context): Context = host ?: context

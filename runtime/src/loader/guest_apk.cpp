@@ -1,3 +1,4 @@
+// Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split.
 #include "armbat/guest_apk.h"
 
 #include <zlib.h>
@@ -172,6 +173,8 @@ bool GuestApk::Open(const std::string& path, std::string* error) {
     entries_.clear();
     index_.clear();
     directories_.clear();
+    splits_.clear();
+    native_ = nullptr;
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
@@ -307,7 +310,27 @@ const GuestApk::Entry* GuestApk::Find(const std::string& name) const {
     return it == index_.end() ? nullptr : &entries_[it->second];
 }
 
+bool GuestApk::AddSplit(const std::string& path, std::string* error) {
+    auto split = std::make_unique<GuestApk>();
+    if (!split->Open(path, error)) {
+        return false;
+    }
+    // The platform picks one ABI directory for the whole install, v7a first,
+    // from whichever APK of it has one.
+    const std::string& current = NativeSource().abi_directory_;
+    const std::string& offered = split->abi_directory_;
+    if (!offered.empty() &&
+        (current.empty() || (current == "lib/armeabi/" && offered == "lib/armeabi-v7a/"))) {
+        native_ = split.get();
+    }
+    splits_.push_back(std::move(split));
+    return true;
+}
+
 std::vector<std::string> GuestApk::NativeLibraries() const {
+    if (native_ != nullptr) {
+        return native_->NativeLibraries();
+    }
     std::vector<std::string> names;
     if (abi_directory_.empty()) {
         return names;
@@ -343,6 +366,11 @@ bool GuestApk::ReadAsset(const std::string& name, std::vector<std::uint8_t>* out
     }
     const Entry* entry = Find(relative);
     if (entry == nullptr) {
+        for (const auto& split : splits_) {
+            if (split->Find(relative) != nullptr) {
+                return split->ReadAsset(name, out, error);
+            }
+        }
         if (error) *error = "'" + relative + "' is not in the archive";
         return false;
     }
@@ -361,6 +389,11 @@ int GuestApk::OpenAssetFileDescriptor(const std::string& name, std::uint64_t* st
     }
     const Entry* entry = Find(relative);
     if (entry == nullptr) {
+        for (const auto& split : splits_) {
+            if (split->Find(relative) != nullptr) {
+                return split->OpenAssetFileDescriptor(name, start, length, error);
+            }
+        }
         if (error) *error = "'" + relative + "' is not in the archive";
         return -1;
     }
@@ -436,11 +469,24 @@ std::vector<std::string> GuestApk::ListAssets(const std::string& directory) cons
     while (!prefix.empty() && prefix.back() == '/') {
         prefix.pop_back();
     }
+    // One directory may be spread over several APKs of a split install (an
+    // asset pack per folder of assets/); the listing is their union.
+    std::vector<std::string> names;
     const auto it = directories_.find(prefix);
-    if (it == directories_.end()) {
-        return {};
+    if (it != directories_.end()) {
+        names = it->second;
     }
-    return it->second;
+    for (const auto& split : splits_) {
+        const auto found = split->directories_.find(prefix);
+        if (found != split->directories_.end()) {
+            names.insert(names.end(), found->second.begin(), found->second.end());
+        }
+    }
+    if (!splits_.empty()) {
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+    }
+    return names;
 }
 
 bool GuestApk::Extract(const std::string& name, const std::string& host_path,
@@ -468,6 +514,9 @@ bool GuestApk::LoadNativeLibraries(DynamicLoader& dynamic, Elf32Loader& loader,
                                    const std::string& directory,
                                    std::vector<LoadedNative>* loaded,
                                    std::string* error) const {
+    if (native_ != nullptr) {
+        return native_->LoadNativeLibraries(dynamic, loader, directory, loaded, error);
+    }
     if (loaded != nullptr) {
         loaded->clear();
     }
@@ -585,6 +634,9 @@ bool GuestApk::LoadNativeLibraries(DynamicLoader& dynamic, Elf32Loader& loader,
 bool GuestApk::ExtractNativeLibraries(const std::string& directory,
                                       std::vector<ExtractedNative>* libraries,
                                       std::string* error) const {
+    if (native_ != nullptr) {
+        return native_->ExtractNativeLibraries(directory, libraries, error);
+    }
     if (libraries != nullptr) {
         libraries->clear();
     }

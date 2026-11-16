@@ -1,3 +1,4 @@
+// Modified for Throwback32: PageSize() and MappedRanges() for the guest's /proc/self/maps and PROT_NONE pages.
 #pragma once
 
 #include <cstddef>
@@ -33,6 +34,10 @@ public:
 
     std::byte* Base() const { return base_; }
     std::uint64_t Size() const { return size_; }
+    // The host page: the granularity of Map/Unmap and of IsMapped.
+    std::uint64_t PageSize() const { return page_size_; }
+    // Committed ranges as (start, length), in address order.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> MappedRanges() const;
 
     // Commits [addr, addr+len) as readable and writable.
     bool Map(std::uint32_t addr, std::uint64_t len);

@@ -1,4 +1,4 @@
-// Modified for Throwback32: scan() logs a library folder it cannot list; import() can replace a same-version archive whose bytes changed.
+// Modified for Throwback32: scan() logs a library folder it cannot list; import() can replace a same-version archive whose bytes changed; importSet() adds a split install (base + splits, kept in <stem>.splits/), and delete, size and ABI lists cover the splits.
 package dev.armbat
 
 import android.content.Context
@@ -50,7 +50,112 @@ class Library(private val context: Context) {
 
     fun delete(app: ApkInfo) {
         File(app.path).delete()
+        ApkSplits.directory(app.path).deleteRecursively()
         app.iconPath?.let { File(it).delete() }
+    }
+
+    /**
+     * Adds a split install: a base APK and its splits (an ABI config split,
+     * density or language splits, asset packs), given as files in any order.
+     * One file is a plain import.
+     *
+     * The base is the one APK the platform parses as a package: a split's
+     * manifest names its split, and the parser refuses it as a base. The set is
+     * staged in a hidden folder inside the library, so moving it into place is
+     * a rename on the same storage even for a game of half a gigabyte, and
+     * scan() never sees a half-copied set: it lists files only.
+     */
+    fun importSet(files: List<File>, replaceChanged: Boolean = false): Import {
+        if (files.size == 1) {
+            return import(Uri.fromFile(files.single()), replaceChanged)
+        }
+        val directory = GuestStorage.root()
+        if (files.isEmpty() || (!directory.isDirectory && !directory.mkdirs())) {
+            return Import.Unreadable
+        }
+        if (files.map { it.name }.toSet().size != files.size) {
+            ArmbatLog.w("Armbat", "import set: two files share a name")
+            return Import.Unreadable
+        }
+        val staging = File(directory, ".incoming-set")
+        staging.deleteRecursively()
+        try {
+            if (!staging.mkdirs()) {
+                return Import.Unreadable
+            }
+            val staged = files.map { source ->
+                File(staging, source.name).also { target ->
+                    source.inputStream().use { input ->
+                        target.outputStream().use { output -> input.copyTo(output, 1 shl 20) }
+                    }
+                }
+            }
+            val bases = staged.filter { inspect(it.absolutePath) != null }
+            // A parser that accepted a split too: the base is the one with code.
+            val base = bases.singleOrNull()
+                ?: bases.filter { hasEntry(it, "classes.dex") }.singleOrNull()
+                ?: run {
+                    ArmbatLog.w("Armbat", "import set: ${bases.size} files parse as a base APK")
+                    return Import.Unreadable
+                }
+            val splits = staged - base
+            val parsed = inspect(base.absolutePath) ?: return Import.Unreadable
+
+            val existing = scan().filter { it.packageName == parsed.packageName }
+            val sameVersion = existing.filter { it.version == parsed.version }
+            val replaced = sameVersion.isNotEmpty()
+            if (replaced &&
+                (!replaceChanged || sameVersion.any { sameSet(it.path, base, splits) })
+            ) {
+                return Import.Duplicate(parsed)
+            }
+            for (previous in existing) {
+                delete(previous)
+            }
+
+            val stems = "${parsed.packageName}-${parsed.version.ifBlank { "app" }}"
+            val target = File(directory, stems.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".apk")
+            val splitDirectory = ApkSplits.directory(target.absolutePath)
+            target.delete()
+            splitDirectory.deleteRecursively()
+            if (!splitDirectory.mkdirs()) {
+                return Import.Unreadable
+            }
+            for (split in splits) {
+                moveInto(split, File(splitDirectory, split.name))
+            }
+            // The base goes last: until it exists the library shows nothing.
+            moveInto(base, target)
+            GuestStorage.ensure(parsed.packageName)
+            prewarm(target, parsed.packageName)
+            ArmbatLog.i("Armbat", "import set: ${parsed.packageName} base + ${splits.size} splits")
+            return inspect(target.absolutePath)?.let { Import.Added(it, replaced) } ?: Import.Unreadable
+        } catch (error: java.io.IOException) {
+            ArmbatLog.e("Armbat", "import set failed", error)
+            return Import.Unreadable
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    private fun moveInto(source: File, target: File) {
+        if (!source.renameTo(target)) {
+            source.copyTo(target, overwrite = true)
+            source.delete()
+        }
+    }
+
+    private fun hasEntry(apk: File, name: String): Boolean =
+        runCatching { ZipFile(apk).use { it.getEntry(name) != null } }.getOrDefault(false)
+
+    /** Whether the stored install at [path] is this base and these splits, byte for byte. */
+    private fun sameSet(path: String, base: File, splits: List<File>): Boolean {
+        val stored = ApkSplits.paths(path).map(::File)
+        if (stored.map { it.name }.sorted() != splits.map { it.name }.sorted()) {
+            return false
+        }
+        val byName = splits.associateBy { it.name }
+        return sameBytes(File(path), base) && stored.all { sameBytes(it, byName.getValue(it.name)) }
     }
 
     /**
@@ -109,6 +214,9 @@ class Library(private val context: Context) {
         if (target.exists()) {
             target.delete()
         }
+        // A single archive has no splits; a folder left by a split install of
+        // the same name would be read as this archive's.
+        ApkSplits.directory(target.absolutePath).deleteRecursively()
         val written = runCatching {
             if (!incoming.renameTo(target)) {
                 incoming.copyTo(target, overwrite = true)
@@ -198,14 +306,17 @@ class Library(private val context: Context) {
 
         val arm32 = mutableListOf<String>()
         val arm64 = mutableListOf<String>()
-        runCatching {
-            ZipFile(path).use { zip ->
-                for (entry in zip.entries()) {
-                    val name = entry.name
-                    if (!name.startsWith("lib/") || !name.endsWith(".so")) continue
-                    when (name.split('/').getOrNull(1)) {
-                        "armeabi-v7a", "armeabi" -> arm32 += name.substringAfterLast('/')
-                        "arm64-v8a" -> arm64 += name.substringAfterLast('/')
+        // A split install keeps its libraries in the ABI split.
+        for (apk in ApkSplits.all(path)) {
+            runCatching {
+                ZipFile(apk).use { zip ->
+                    for (entry in zip.entries()) {
+                        val name = entry.name
+                        if (!name.startsWith("lib/") || !name.endsWith(".so")) continue
+                        when (name.split('/').getOrNull(1)) {
+                            "armeabi-v7a", "armeabi" -> arm32 += name.substringAfterLast('/')
+                            "arm64-v8a" -> arm64 += name.substringAfterLast('/')
+                        }
                     }
                 }
             }
@@ -220,7 +331,7 @@ class Library(private val context: Context) {
             label = label,
             packageName = archive.packageName,
             version = archive.versionName ?: "",
-            sizeBytes = File(path).length(),
+            sizeBytes = ApkSplits.all(path).sumOf { File(it).length() },
             arm32 = arm32,
             arm64 = arm64,
             iconPath = icon?.absolutePath,

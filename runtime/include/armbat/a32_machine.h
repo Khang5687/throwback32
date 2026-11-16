@@ -1,7 +1,8 @@
-// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames.
+// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames; ptrace-style trace stops (RequestTraceStop, host call tracking); NoteInstructionTrap (UDF/BKPT become guest signals); the entry gate of a borrowed machine.
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -143,6 +144,12 @@ public:
     std::uint32_t MemoryFaultAddress() const;
     void ClearMemoryFault();
 
+    // Called from the JIT when the guest runs an instruction the CPU rejects
+    // (UDF, an unallocated encoding, BKPT). The run stops with r15 on that
+    // instruction, and the guest's handler for `signal` (SIGILL, SIGTRAP) gets
+    // it before the run is reported as failed. `report` is that failure text.
+    void NoteInstructionTrap(std::uint32_t pc, int signal, int code, std::string report);
+
     // Guest CPSR of the code that is running. A signal context carries it, and
     // the handler's copy decides which instruction set the thread resumes in.
     std::uint32_t Cpsr() const;
@@ -159,6 +166,23 @@ public:
     static constexpr std::uint32_t kSignalFromProcess = 0x80000000u;
     void RequestSignal(std::uint32_t signal, std::uint32_t origin = 0);
     std::uint32_t SignalOrigin(std::uint32_t signal) const;
+
+    // ptrace-style stops, for a guest crash reporter whose dumper attaches to
+    // the other threads (Breakpad). RequestTraceStop halts every Jit level the
+    // way RequestSignal does; the thread parks at its next safe point, or when
+    // the host call it is in returns. While it sits inside a host call it
+    // counts as stopped already: a call blocked in futex or poll may never
+    // return on its own, and its register file is the one the call was made
+    // with (pc after the svc). ReleaseTraceStop lets it go on.
+    void RequestTraceStop();
+    void ReleaseTraceStop();
+    // Waits until the thread is parked or inside a host call; false on timeout.
+    bool WaitTraceStopped(std::chrono::milliseconds timeout);
+    // Called on the owning thread around every host call (the SVC callback)
+    // and at safe points.
+    void EnterHostCall();
+    void LeaveHostCall();
+    void ParkIfTraceStopRequested();
 
     // Clears and returns the lowest queued signal that is not blocked, or 0.
     std::uint32_t TakePendingSignal();
@@ -213,6 +237,31 @@ public:
 
     // True when a signal is deliverable and a safe point handler can take it.
     bool SignalDeliverable() const;
+
+    // Throwback32: the entry gate of a machine a platform thread borrows (a
+    // lent context). Signals for that thread's guest identity arrive while it
+    // is in Java as often as while it runs guest code; between calls another
+    // host thread (a proxy) takes them on this machine, and the gate keeps the
+    // owner from re-entering guest code until the proxy is done, as a stopped
+    // thread stays stopped. States: idle, running (the owner is inside), held
+    // (a proxy is inside), held with another pass asked for, closed.
+    //
+    // EnableEntryGate turns it on; `idle_signal_handler` is called on the owner
+    // when it leaves guest code with a signal deliverable.
+    void EnableEntryGate(SafePointHandler idle_signal_handler);
+    bool EntryGated() const;
+    // idle -> held: true when the caller is now the proxy. A held gate is
+    // marked for another pass instead, and false is returned.
+    bool HoldEntryGate();
+    // held -> idle: true when done. False when another pass was asked for
+    // meanwhile: the gate stays held and the proxy runs again.
+    bool ReleaseEntryGate();
+    // Waits until no proxy holds the gate, then closes it for good. The owner
+    // calls it before the machine goes away.
+    void CloseEntryGate();
+    // Marks the calling thread as the proxy of `machine` (null to clear), so
+    // its runs do not wait at the gate it holds.
+    static void SetEntryGateHolder(A32Machine* machine);
 
     // Called by the SVC callback on entry and after a handled call. Entry first
     // checks whether a running signal handler was left by a longjmp; then, when

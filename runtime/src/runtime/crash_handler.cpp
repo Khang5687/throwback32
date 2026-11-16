@@ -1,3 +1,4 @@
+// Modified for Throwback32: a SIGBUS on an address inside the guest arena (a shared file mapping whose file shrank under it) is reported as the guest's fault, in the "guest killed by signal" form, instead of as a container crash.
 #include "armbat/crash_handler.h"
 
 #include <atomic>
@@ -24,6 +25,10 @@ namespace {
 A32Machine* g_machine = nullptr;
 thread_local A32Machine* t_machine = nullptr;
 A32Machine* CurrentMachine() { return t_machine != nullptr ? t_machine : g_machine; }
+
+// The guest arena, so a fault address can be told apart from the container's.
+std::atomic<std::uintptr_t> g_arena_base{0};
+std::atomic<std::uint64_t> g_arena_size{0};
 
 char* AppendText(char* out, const char* text) {
     while (*text != '\0') {
@@ -67,16 +72,33 @@ void Handler(int signal, siginfo_t* info, void* context) {
 #if defined(__aarch64__)
     pc = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
 #endif
+    const std::uintptr_t address =
+        reinterpret_cast<std::uintptr_t>(info != nullptr ? info->si_addr : nullptr);
+    const std::uintptr_t arena_base = g_arena_base.load(std::memory_order_relaxed);
+    const std::uint64_t arena_size = g_arena_size.load(std::memory_order_relaxed);
 
     char buffer[640];
     char* end = buffer;
-    end = AppendText(end, "fatal: host signal ");
-    end = AppendDec(end, static_cast<std::uintptr_t>(signal));
-    end = AppendText(end, " at host pc=");
-    end = AppendHex(end, pc);
-    end = AppendText(end, " addr=");
-    end = AppendHex(end, reinterpret_cast<std::uintptr_t>(info != nullptr ? info->si_addr : nullptr));
-
+    if (signal == SIGBUS && arena_base != 0 && address >= arena_base &&
+        address - arena_base < arena_size) {
+        // Every page of the arena is either anonymous memory or a guest's
+        // MAP_SHARED file; only the second can raise SIGBUS, when the guest
+        // shrank the file under its own mapping. A device kills the guest for
+        // that touch too, wherever it happens -- here it can be inside the JIT's
+        // fastmem path or an HLE memcpy, which is still the guest's access.
+        end = AppendText(end, "signal: guest killed by signal 7 (SIGBUS) at guest address ");
+        end = AppendHex(end, address - arena_base);
+        end = AppendText(end, ": a MAP_SHARED file mapping past the end of its file (the guest "
+                              "truncated the file under it); host pc=");
+        end = AppendHex(end, pc);
+    } else {
+        end = AppendText(end, "fatal: host signal ");
+        end = AppendDec(end, static_cast<std::uintptr_t>(signal));
+        end = AppendText(end, " at host pc=");
+        end = AppendHex(end, pc);
+        end = AppendText(end, " addr=");
+        end = AppendHex(end, address);
+    }
     if (A32Machine* machine = CurrentMachine(); machine != nullptr) {
         end = AppendText(end, "\nRegs:");
         for (std::size_t i = 0; i < 16; ++i) {
@@ -225,6 +247,11 @@ void InstallCrashHandler(A32Machine* machine) {
     for (int signal : {SIGILL, SIGSEGV, SIGBUS, SIGFPE}) {
         ::sigaction(signal, &action, nullptr);
     }
+}
+
+void SetCrashArena(const void* base, std::uint64_t size) {
+    g_arena_base.store(reinterpret_cast<std::uintptr_t>(base), std::memory_order_relaxed);
+    g_arena_size.store(size, std::memory_order_relaxed);
 }
 
 }  // namespace armbat

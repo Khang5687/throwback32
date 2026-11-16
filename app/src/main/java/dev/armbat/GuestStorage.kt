@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds can keep the tree in the app's own external files dir.
+// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing.
 package dev.armbat
 
 import android.content.Context
@@ -33,8 +33,8 @@ import androidx.core.net.toUri
  * (/sdcard/Android/data/<container>/files/armbat), so a test run on a phone
  * where the grant cannot be scripted still works. The folder's existence is
  * the opt-in, and the shared tree wins whenever all files access is granted.
- * The container creates the folder itself ([usePrivateTree], from the dev
- * hook's `import` extra): on a OnePlus 13 a folder made there by adb shell
+ * The container creates the folder itself ([usePrivateTree], on every debug
+ * launch without the grant): on a OnePlus 13 a folder made there by adb shell
  * counted as present but showed an empty library and took no log file.
  */
 object GuestStorage {
