@@ -325,6 +325,7 @@ internal object GuestSlotWorld {
         val archiveInfo = runCatching {
             context.packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_META_DATA)?.applicationInfo
         }.getOrNull()
+        GuestAlarms.targetSdk = archiveInfo?.targetSdkVersion ?: 0
         val dexFiles = GuestDex.prepare(
             context,
             apkPath,

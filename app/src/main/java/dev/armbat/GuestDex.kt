@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms.
 package dev.armbat
 
 import android.content.Context
@@ -152,6 +152,17 @@ object GuestDex {
     private const val ACTIVITY_MANAGER_CLASS = "Landroid/app/ActivityManager;"
     private val ACTIVITY_MANAGER_METHODS = setOf("getHistoricalProcessExitReasons", "getRunningAppProcesses")
     private const val APPLICATION_CLASS = "Landroid/app/Application;"
+
+    // A library the guest loads by its file path ([GuestLibraries]).
+    private const val GUEST_LIBRARIES = "Ldev/armbat/GuestLibraries;"
+    private const val STRING_CLASS = "Ljava/lang/String;"
+
+    private fun isLoad(reference: MethodReference): Boolean =
+        reference.name == "load" && reference.parameterTypes.map { it.toString() } == listOf(STRING_CLASS)
+
+    // cancel(null) answers by the archive's target SDK ([GuestAlarms]).
+    private const val ALARM_MANAGER_CLASS = "Landroid/app/AlarmManager;"
+    private const val GUEST_ALARMS = "Ldev/armbat/GuestAlarms;"
 
     // The page console a WebView client passes to its base class.
     private const val WEB_CHROME_CLIENT_CLASS = "Landroid/webkit/WebChromeClient;"
@@ -611,8 +622,8 @@ object GuestDex {
             ) {
                 ImmutableInstruction3rc(
                     instruction.opcode,
-                    instruction.registerCount,
                     instruction.startRegister,
+                    instruction.registerCount,
                     target,
                 )
             } else null
@@ -681,7 +692,7 @@ object GuestDex {
      * receiver as their first argument and become a static call on the same
      * registers.
      */
-    private fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
+    internal fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
             as? MethodReference ?: return null
         uiRedirect(instruction, reference, lineage)?.let { return it }
@@ -695,7 +706,19 @@ object GuestDex {
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )
             RUNTIME_CLASS -> Triple(
-                GUEST_PROCESS.takeIf { reference.name in RUNTIME_METHODS },
+                when {
+                    reference.name in RUNTIME_METHODS -> GUEST_PROCESS
+                    isLoad(reference) -> GUEST_LIBRARIES
+                    else -> null
+                },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            ALARM_MANAGER_CLASS -> Triple(
+                GUEST_ALARMS.takeIf {
+                    reference.name == "cancel" &&
+                        reference.parameterTypes.map { it.toString() } == listOf("Landroid/app/PendingIntent;")
+                },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )
@@ -742,8 +765,8 @@ object GuestDex {
                 instruction is Instruction3rc && instruction.opcode == rangeOpcode ->
                     ImmutableInstruction3rc(
                         Opcode.INVOKE_STATIC_RANGE,
-                        instruction.registerCount,
                         instruction.startRegister,
+                        instruction.registerCount,
                         target,
                     )
                 else -> null
@@ -756,8 +779,11 @@ object GuestDex {
                 GUEST_ENVIRONMENT.takeIf { reference.name in ENVIRONMENT_METHODS }
             PROCESS_CLASS ->
                 GUEST_PROCESS.takeIf { reference.name in PROCESS_METHODS }
-            SYSTEM_CLASS ->
-                GUEST_PROCESS.takeIf { reference.name == "exit" }
+            SYSTEM_CLASS -> when {
+                reference.name == "exit" -> GUEST_PROCESS
+                isLoad(reference) -> GUEST_LIBRARIES
+                else -> null
+            }
             APPLICATION_CLASS ->
                 GUEST_PROCESS.takeIf { reference.name == "getProcessName" && reference.parameterTypes.isEmpty() }
             LOG_CLASS ->
@@ -783,8 +809,8 @@ object GuestDex {
             )
             is Instruction3rc -> ImmutableInstruction3rc(
                 instruction.opcode,
-                instruction.registerCount,
                 instruction.startRegister,
+                instruction.registerCount,
                 target,
             )
             else -> null
@@ -835,8 +861,8 @@ object GuestDex {
             )
             is Instruction3rc -> ImmutableInstruction3rc(
                 Opcode.INVOKE_STATIC_RANGE,
-                instruction.registerCount,
                 instruction.startRegister,
+                instruction.registerCount,
                 target,
             )
             else -> null
@@ -849,7 +875,7 @@ object GuestDex {
      * a call site needs it; the chain ends at a class the archive does not
      * define, which the container's class loader knows.
      */
-    private class Lineage(private val files: List<File>) {
+    internal class Lineage(private val files: List<File>) {
         private val supers: Map<String, String?> by lazy {
             val map = HashMap<String, String?>()
             for (file in files) {

@@ -210,7 +210,7 @@ internal object GuestReceivers {
         if (declared.isEmpty()) {
             return
         }
-        val filters = runCatching { readFilters(manager.archiveApkPath(), application.packageName) }
+        val filters = runCatching { readFilters(manager.archiveApkPath(), application.packageName, "receiver") }
             .onFailure { ArmbatLog.w(TAG, "receivers: manifest filters not read", it) }
             .getOrDefault(emptyMap())
         val receivers = declared.map {
@@ -478,12 +478,22 @@ internal object GuestReceivers {
     }
 
     /**
-     * The intent filters of each `<receiver>`, by class name. PackageInfo
-     * drops them, so the compiled manifest is read through an AssetManager of
-     * the base APK alone (the guest's own also holds the splits' and the
-     * framework's manifests).
+     * The intent filters of the archive's `<service>` elements, by class name,
+     * for the package manager's implicit service queries: PackageInfo drops
+     * them there too. GcmNetworkManager refuses to schedule unless a query for
+     * its task action in the archive's own package finds the service.
      */
-    private fun readFilters(apkPath: String?, packageName: String): Map<String, List<Filter>> {
+    @JvmStatic
+    fun serviceFilters(apkPath: String?, packageName: String): Map<String, List<IntentFilter>> =
+        readFilters(apkPath, packageName, "service").mapValues { (_, filters) -> filters.map { it.build() } }
+
+    /**
+     * The intent filters of each [component] element (`receiver`, `service`),
+     * by class name. PackageInfo drops them, so the compiled manifest is read
+     * through an AssetManager of the base APK alone (the guest's own also
+     * holds the splits' and the framework's manifests).
+     */
+    private fun readFilters(apkPath: String?, packageName: String, component: String): Map<String, List<Filter>> {
         if (apkPath == null) {
             return emptyMap()
         }
@@ -497,16 +507,16 @@ internal object GuestReceivers {
             check(cookie != 0) { "$apkPath not added" }
             val parser = assets.openXmlResourceParser(cookie, ApkManifest.FILE)
             val result = HashMap<String, MutableList<Filter>>()
-            var receiver: String? = null
+            var owner: String? = null
             var filter: Filter? = null
             var event = parser.eventType
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG) {
                     when (parser.name) {
-                        "receiver" -> receiver = parser.getAttributeValue(ANDROID_NS, "name")?.let {
+                        component -> owner = parser.getAttributeValue(ANDROID_NS, "name")?.let {
                             if (it.startsWith(".")) packageName + it else if ('.' !in it) "$packageName.$it" else it
                         }
-                        "intent-filter" -> if (receiver != null) {
+                        "intent-filter" -> if (owner != null) {
                             filter = Filter(parser.getAttributeIntValue(ANDROID_NS, "priority", 0))
                         }
                         "action" -> filter?.let { f -> parser.getAttributeValue(ANDROID_NS, "name")?.let(f.actions::add) }
@@ -525,12 +535,12 @@ internal object GuestReceivers {
                     }
                 } else if (event == XmlPullParser.END_TAG) {
                     when (parser.name) {
-                        "receiver" -> receiver = null
+                        component -> owner = null
                         "intent-filter" -> {
                             val done = filter
-                            val owner = receiver
-                            if (done != null && owner != null) {
-                                result.getOrPut(owner) { ArrayList() } += done
+                            val declaredBy = owner
+                            if (done != null && declaredBy != null) {
+                                result.getOrPut(declaredBy) { ArrayList() } += done
                             }
                             filter = null
                         }

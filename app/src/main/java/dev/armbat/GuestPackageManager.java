@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree; an implicit queryIntentServices or resolveService for the archive's package (or for no package) finds the archive's services through their manifest intent filters.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -30,6 +30,7 @@ final class GuestPackageManager extends PackageManager {
     private volatile java.util.Map<String, android.content.pm.ServiceInfo> archiveServices;
     private volatile java.util.List<android.content.pm.ProviderInfo> archiveProviderList;
     private volatile java.util.List<android.content.pm.ActivityInfo> archiveReceiverList;
+    private volatile java.util.Map<String, java.util.List<android.content.IntentFilter>> archiveServiceFilters;
 
     GuestPackageManager(PackageManager base, ApplicationInfo archive, String archivePath,
                         String nativeLibraryDir, String hostPackage) {
@@ -320,6 +321,62 @@ final class GuestPackageManager extends PackageManager {
         copy.applicationInfo =
                 merged(found.applicationInfo != null ? found.applicationInfo : archive, flags);
         return copy;
+    }
+
+    /**
+     * The archive's services an implicit intent reaches, as the platform
+     * resolves them for an installed package: by the intent filters the
+     * manifest gives each service. An intent for another package reaches none
+     * of them. GcmNetworkManager (YouTube) asks for its task action in its own
+     * package and throws "There is no GcmTaskService component registered"
+     * when nothing answers.
+     */
+    private java.util.List<android.content.pm.ResolveInfo> archiveServicesFor(android.content.Intent intent,
+                                                                              int flags) {
+        java.util.List<android.content.pm.ResolveInfo> answer = new java.util.ArrayList<>();
+        if (intent == null || intent.getComponent() != null || archiveApkPath() == null) {
+            return answer;
+        }
+        String target = intent.getPackage();
+        if (target != null && !target.equals(guestPackage())) {
+            return answer;
+        }
+        java.util.Map<String, java.util.List<android.content.IntentFilter>> filters = archiveServiceFilters;
+        if (filters == null) {
+            synchronized (this) {
+                filters = archiveServiceFilters;
+                if (filters == null) {
+                    try {
+                        filters = GuestReceivers.serviceFilters(archivePath, guestPackage());
+                    } catch (RuntimeException error) {
+                        // An archive the platform cannot parse declares nothing.
+                        ArmbatLog.INSTANCE.w("Armbat", "services: manifest filters not read", error);
+                        filters = java.util.Collections.emptyMap();
+                    }
+                    archiveServiceFilters = filters;
+                }
+            }
+        }
+        for (java.util.Map.Entry<String, java.util.List<android.content.IntentFilter>> entry : filters.entrySet()) {
+            for (android.content.IntentFilter filter : entry.getValue()) {
+                if (filter.match(intent.getAction(), intent.getType(), intent.getScheme(), intent.getData(),
+                        intent.getCategories(), "Armbat") < 0) {
+                    continue;
+                }
+                android.content.pm.ServiceInfo service = archiveService(
+                        new android.content.ComponentName(guestPackage(), entry.getKey()), flags);
+                if (service != null) {
+                    android.content.pm.ResolveInfo resolved = new android.content.pm.ResolveInfo();
+                    resolved.serviceInfo = service;
+                    if ((flags & PackageManager.GET_RESOLVED_FILTER) != 0) {
+                        resolved.filter = filter;
+                    }
+                    answer.add(resolved);
+                }
+                break;
+            }
+        }
+        return answer;
     }
 
     /**
@@ -1294,7 +1351,19 @@ final class GuestPackageManager extends PackageManager {
             answer.add(resolved);
             return answer;
         }
-        return withoutAbsent(base.queryIntentServices(arg0, arg1));
+        java.util.List<android.content.pm.ResolveInfo> declaredByFilter = archiveServicesFor(arg0, arg1);
+        // An intent for the archive's package is answered from the archive
+        // alone: the platform would answer from the phone's native install of
+        // the same package, or from nothing.
+        if (arg0 != null && guestPackage().equals(arg0.getPackage())) {
+            return declaredByFilter;
+        }
+        java.util.List<android.content.pm.ResolveInfo> platform = withoutAbsent(base.queryIntentServices(arg0, arg1));
+        if (declaredByFilter.isEmpty()) {
+            return platform;
+        }
+        declaredByFilter.addAll(platform);
+        return declaredByFilter;
     }
 
     @Override
@@ -1340,6 +1409,13 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.ResolveInfo resolveService(android.content.Intent arg0, int arg1) {
+        java.util.List<android.content.pm.ResolveInfo> declared = archiveServicesFor(arg0, arg1);
+        if (!declared.isEmpty()) {
+            return declared.get(0);
+        }
+        if (arg0 != null && guestPackage().equals(arg0.getPackage())) {
+            return null;
+        }
         android.content.pm.ResolveInfo found = base.resolveService(arg0, arg1);
         return found != null && found.serviceInfo != null && isAbsentPackage(found.serviceInfo.packageName)
                 ? null : found;
