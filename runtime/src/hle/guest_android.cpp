@@ -1,7 +1,8 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature.
 #include <android/log.h>
 #include <android/sensor.h>
 #include <pthread.h>
+#include <sys/mman.h>
 
 #include "armbat/log.h"
 #include <dlfcn.h>
@@ -2076,6 +2077,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // which is a different kind of work from the flat calls above.
     RegisterOpenslesFunctions(registry);
     RegisterAaudioFunctions(registry);
+    RegisterMediandkFunctions(registry);
     RegisterSensorFunctions(registry);
 
     // ---- looper -----------------------------------------------------------
@@ -2995,6 +2997,111 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         }
         call.Return(0);
     });
+
+    // Calls past API 24 (tools/gen_platform_shims.py NEWER_FUNCTIONS). The
+    // guest reads the phone's API level, so it makes them; a null import would
+    // jump to address 0. Each answers what the platform answers, or, for a
+    // feature the container does not offer, the failure its callers handle.
+    const auto fail_errno = [](HleCall& call, std::uint32_t error) {
+        call.CopyOut(call.ErrnoCell(), &error, sizeof(error));
+        call.Return(static_cast<std::uint32_t>(-1));
+    };
+
+    // ASharedMemory (API 26): the same ashmem region a guest /dev/ashmem open
+    // gets. The name only shows in a real device's /proc.
+    registry.Add("ASharedMemory_create", [fail_errno](HleCall& call) {
+        const int fd = g_kernel != nullptr ? g_kernel->CreateAshmemRegion(call.Arg(1)) : -ENOSYS;
+        if (fd < 0) {
+            fail_errno(call, static_cast<std::uint32_t>(-fd));
+            return;
+        }
+        call.Return(static_cast<std::uint32_t>(fd));
+    });
+    registry.Add("ASharedMemory_getSize", [](HleCall& call) {
+        std::uint32_t size = 0;
+        const bool region = g_kernel != nullptr &&
+                            g_kernel->AshmemRegionSize(static_cast<int>(call.Arg(0)), &size);
+        call.Return(region ? size : 0);
+    });
+    // The protection mask is accepted and not enforced, as the guest's own
+    // ASHMEM_SET_PROT_MASK is: it narrows what another process may map, and
+    // the container has no other process.
+    registry.Add("ASharedMemory_setProt", [fail_errno](HleCall& call) {
+        std::uint32_t size = 0;
+        if (g_kernel == nullptr ||
+            !g_kernel->AshmemRegionSize(static_cast<int>(call.Arg(0)), &size)) {
+            fail_errno(call, ENOTTY);
+            return;
+        }
+        if ((call.Arg(1) & ~static_cast<std::uint32_t>(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
+            fail_errno(call, EINVAL);
+            return;
+        }
+        call.Return(0);
+    });
+
+    // AHardwareBuffer (API 26): the container has no gralloc buffers to share
+    // with the guest. allocate fails and leaves no buffer, which callers check
+    // (Firefox's AndroidHardwareBuffer::Create returns null); every other call
+    // needs a buffer, so none can reach a real one.
+    registry.Add("AHardwareBuffer_allocate", [](HleCall& call) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+            ARMBAT_LOG_INFO("Armbat", "AHardwareBuffer_allocate: no hardware buffers, refused");
+        }
+        const std::uint32_t none = 0;
+        if (call.Arg(1) != 0) {
+            call.CopyOut(call.Arg(1), &none, sizeof(none));
+        }
+        call.Return(static_cast<std::uint32_t>(-EINVAL));
+    });
+    registry.Add("AHardwareBuffer_acquire", [](HleCall&) {});
+    registry.Add("AHardwareBuffer_release", [](HleCall&) {});
+    registry.Add("AHardwareBuffer_describe", [](HleCall& call) {
+        constexpr std::size_t kDescSize = 40;  // AHardwareBuffer_Desc
+        if (call.Arg(1) != 0) {
+            call.Zero(call.Arg(1), kDescSize);
+        }
+    });
+    for (const char* name : {"AHardwareBuffer_lock", "AHardwareBuffer_unlock",
+                             "AHardwareBuffer_sendHandleToUnixSocket",
+                             "AHardwareBuffer_recvHandleFromUnixSocket"}) {
+        registry.Add(name, [](HleCall& call) { call.Return(static_cast<std::uint32_t>(-EINVAL)); });
+    }
+
+    // System font iterator (API 29): no iterator, which callers handle by
+    // listing the font directory themselves (Firefox scans /system/fonts).
+    // With no iterator there is never a font to ask about.
+    registry.Add("ASystemFontIterator_open", [](HleCall& call) { call.Return(0); });
+    registry.Add("ASystemFontIterator_next", [](HleCall& call) { call.Return(0); });
+    registry.Add("ASystemFontIterator_close", [](HleCall&) {});
+    registry.Add("AFont_close", [](HleCall&) {});
+    registry.Add("AFont_getFontFilePath", [](HleCall& call) { call.Return(0); });
+
+    // android_res_nquery (API 29): a negative errno is the documented failure;
+    // callers fall back to getaddrinfo, which the container answers.
+    registry.Add("android_res_nquery", [](HleCall& call) {
+        call.Return(static_cast<std::uint32_t>(-ENOSYS));
+    });
+
+    // Performance hints (API 33): no manager, the documented answer where the
+    // device has none, and so no session.
+    registry.Add("APerformanceHint_getManager", [](HleCall& call) { call.Return(0); });
+    registry.Add("APerformanceHint_createSession", [](HleCall& call) { call.Return(0); });
+    registry.Add("APerformanceHint_closeSession", [](HleCall&) {});
+    registry.Add("APerformanceHint_updateTargetWorkDuration",
+                 [](HleCall& call) { call.Return(EINVAL); });
+    registry.Add("APerformanceHint_reportActualWorkDuration",
+                 [](HleCall& call) { call.Return(EINVAL); });
+
+    // AMediaDrm calls of API 29. AMediaDrm_createByUUID has no registry entry
+    // and answers null, so no drm object exists to act on.
+    constexpr std::uint32_t kMediaErrorInvalidObject = static_cast<std::uint32_t>(-10003);
+    for (const char* name : {"AMediaDrm_setOnExpirationUpdateListener",
+                             "AMediaDrm_setOnKeysChangeListener",
+                             "AMediaDrm_getKeyRequestWithDefaultUrlAndType"}) {
+        registry.Add(name, [](HleCall& call) { call.Return(kMediaErrorInvalidObject); });
+    }
 
     RegisterGlesFunctions(registry);
 }

@@ -1,4 +1,5 @@
-﻿// Guest routines compiled as ARMv7 A32 and executed through the JIT.
+﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes).
+// Guest routines compiled as ARMv7 A32 and executed through the JIT.
 //
 // Contract: every exported function ends with SVC #0xFFFFFF after placing its
 // result in r0. The host halts the JIT in CallSVC and reads r0. SVC #0 is
@@ -61,6 +62,23 @@ GUEST_EXPORT void neon_qadd_i16(s16* dst, const s16* a, const s16* b, u32 count)
         const int16x8_t va = vld1q_s16(a + i);
         const int16x8_t vb = vld1q_s16(b + i);
         vst1q_s16(dst + i, vqaddq_s16(va, vb));
+    }
+    guest_exit(0);
+}
+
+// 64-bit saturating add/sub: ARMv7 allows .U64/.S64 lanes for VQADD/VQSUB, and
+// Firefox's libxul runs VQSUB.U64. For each lane pair i, dst holds four
+// blocks of count results: qsub.u64, qadd.u64, qsub.s64, qadd.s64.
+GUEST_EXPORT void neon_qaddsub_64(uint64_t* dst, const uint64_t* a, const uint64_t* b, u32 count) {
+    for (u32 i = 0; i + 2 <= count; i += 2) {
+        const uint64x2_t ua = vld1q_u64(a + i);
+        const uint64x2_t ub = vld1q_u64(b + i);
+        const int64x2_t sa = vreinterpretq_s64_u64(ua);
+        const int64x2_t sb = vreinterpretq_s64_u64(ub);
+        vst1q_u64(dst + i, vqsubq_u64(ua, ub));
+        vst1q_u64(dst + count + i, vqaddq_u64(ua, ub));
+        vst1q_u64(dst + 2 * count + i, vreinterpretq_u64_s64(vqsubq_s64(sa, sb)));
+        vst1q_u64(dst + 3 * count + i, vreinterpretq_u64_s64(vqaddq_s64(sa, sb)));
     }
     guest_exit(0);
 }

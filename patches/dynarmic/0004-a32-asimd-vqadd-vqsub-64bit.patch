@@ -1,0 +1,27 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+index b90b2a0f..fac83e36 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+@@ -313,9 +313,8 @@ bool TranslatorVisitor::asimd_VQADD(bool U, bool D, size_t sz, size_t Vn, size_t
+         return UndefinedInstruction();
+     }
+ 
+-    if (sz == 0b11) {
+-        return UndefinedInstruction();
+-    }
++    // Throwback32: size 0b11 is valid here (64-bit lanes, ARMv7 VQADD.S64/.U64);
++    // only the halving/compare/multiply ops treat it as undefined.
+ 
+     const size_t esize = 8 << sz;
+     const auto d = ToVector(Q, Vd, D);
+@@ -427,9 +426,7 @@ bool TranslatorVisitor::asimd_VQSUB(bool U, bool D, size_t sz, size_t Vn, size_t
+         return UndefinedInstruction();
+     }
+ 
+-    if (sz == 0b11) {
+-        return UndefinedInstruction();
+-    }
++    // Throwback32: size 0b11 is valid here (64-bit lanes, ARMv7 VQSUB.S64/.U64).
+ 
+     const size_t esize = 8 << sz;
+     const auto d = ToVector(Q, Vd, D);

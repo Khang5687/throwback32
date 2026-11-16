@@ -1,4 +1,4 @@
-// Modified for Throwback32: each process (one guest launch) starts a fresh current.log; the previous run moves to current.1.log; developer switches (LogSwitch) are files in <log directory>/switches before system properties.
+// Modified for Throwback32: each process (one guest launch) starts a fresh current.log; the previous run moves to current.1.log; developer switches (LogSwitch) are files in <log directory>/switches before system properties; a guest service slot process writes <stem>.log (slot0.log...) instead, so it never rotates the main process's file.
 #include "armbat/log.h"
 
 #include <android/log.h>
@@ -31,9 +31,10 @@ namespace {
 // is a few minutes of a game loading and enough of a world session to explain a
 // fault. A process hosts one guest world, so a fresh file per process is a
 // fresh file per launch. The older files stay next to it so the run that
-// produced a crash is still there after the next one started.
-constexpr const char* kCurrentName = "current.log";
-constexpr const char* kRotatedPrefix = "current.";
+// produced a crash is still there after the next one started. The file is
+// <stem>.log, rotated to <stem>.N.log: "current" for the main process, the
+// slot's name for a guest service slot, which runs beside the main process.
+constexpr const char* kDefaultStem = "current";
 constexpr std::uint64_t kRotateBytes = 8ull * 1024 * 1024;
 constexpr int kFilesToKeep = 4;
 
@@ -89,6 +90,7 @@ struct State {
     std::mutex flush_mutex;
     std::condition_variable flush_cv;
     std::string directory;
+    std::string stem = kDefaultStem;
     std::string path;
     std::thread writer;
 };
@@ -267,11 +269,11 @@ bool WriteFully(int fd, const char* data, std::size_t length) {
 }
 
 std::string RotatedName(int index) {
-    return S().directory + "/" + kRotatedPrefix + std::to_string(index) + ".log";
+    return S().directory + "/" + S().stem + "." + std::to_string(index) + ".log";
 }
 
-// Moves current.N.log up by one, dropping the oldest, and current.log to
-// current.1.log. The caller has closed or not yet opened current.log.
+// Moves <stem>.N.log up by one, dropping the oldest, and <stem>.log to
+// <stem>.1.log. The caller has closed or not yet opened <stem>.log.
 void ShiftFiles() {
     std::error_code ignored;
     std::filesystem::remove(RotatedName(kFilesToKeep), ignored);
@@ -296,7 +298,7 @@ void Rotate() {
     state.fd.store(fresh, std::memory_order_release);
     if (fresh >= 0) {
         const std::string note = "-- log rotated at " + std::to_string(NowMicros() / 1000) +
-                                 " ms; previous file is current.1.log\n";
+                                 " ms; previous file is " + state.stem + ".1.log\n";
         (void)WriteFully(fresh, note.data(), note.size());
     }
 }
@@ -497,7 +499,7 @@ std::string LogSwitch(const char* name) {
     return {};
 }
 
-bool LogStart(const std::string& directory) {
+bool LogStart(const std::string& directory, const std::string& stem) {
     State& state = S();
     if (state.started.load(std::memory_order_acquire)) {
         return true;
@@ -513,7 +515,8 @@ bool LogStart(const std::string& directory) {
     }
     std::error_code error;
     std::filesystem::create_directories(target, error);
-    const std::string path = target + "/" + kCurrentName;
+    state.stem = stem.empty() ? kDefaultStem : stem;
+    const std::string path = target + "/" + state.stem + ".log";
     state.directory = target;
     state.path = path;
     // The previous launch keeps its own file: two runs in one file are how a

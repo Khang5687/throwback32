@@ -1,4 +1,4 @@
-// Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread; the guest has its own working directory; a clone() without CLONE_VM (a crash dumper's fork) carries its fake process, which PrepareThread adopts; SetGuestAuxv records the guest's auxiliary vector for /proc/self/auxv.
+// Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread; the guest has its own working directory; a clone() without CLONE_VM (a crash dumper's fork) carries its fake process, which PrepareThread adopts; SetGuestAuxv records the guest's auxiliary vector for /proc/self/auxv; CreateAshmemRegion gives ASharedMemory_create a guest ashmem descriptor. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (FixCachedPid): the guest's getpid() answers the process, not the boot thread.
 #pragma once
 
 #include <array>
@@ -111,6 +111,14 @@ public:
     // makes it eligible for guest close(), just like a descriptor from open().
     void RegisterGuestFd(int fd);
 
+    // A guest-owned ashmem region of `size` bytes, the same memfd a guest
+    // /dev/ashmem open gets, already sized: what ASharedMemory_create answers.
+    // Returns the descriptor or -errno (-EINVAL for size 0, as the platform).
+    int CreateAshmemRegion(std::uint32_t size);
+    // The size of the guest-owned ashmem region behind `fd`; false when `fd`
+    // is not one (ASharedMemory_getSize then answers 0, as the platform).
+    bool AshmemRegionSize(int fd, std::uint32_t* size) const;
+
     std::uint64_t Calls() const { return calls_; }
     std::uint64_t LastNumber() const { return last_number_; }
 
@@ -189,6 +197,16 @@ private:
     std::uint64_t calls_ = 0;
     std::uint64_t last_number_ = 0;
     std::uint32_t last_unimplemented_ = 0;
+    // bionic seeds its cached pid from the main thread's set_tid_address, whose
+    // answer is the calling thread's tid. The guest boots on a container thread,
+    // not the process's first one, so without a fix getpid() answers that
+    // thread's tid. Firefox's child sends getpid() in its IPC hello and the
+    // parent asserts it equals the pid Java reported (Process.myPid()).
+    void FixCachedPid(std::uint32_t tid_address, std::int32_t tid);
+    std::atomic<bool> pid_fix_armed_{false};
+    std::atomic<bool> pid_fix_pending_{false};
+    std::uint32_t pid_fix_address_ = 0;
+    std::int32_t pid_fix_tid_ = 0;
 };
 
 }  // namespace armbat

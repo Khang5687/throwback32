@@ -15,7 +15,10 @@
 // whose native code is for another ABI only (arm64-v8a) says so in its report;
 // Apk() hands the archive to the JNI bridge, which reads its dex for natives;
 // a platform thread's machine on a lent context has an entry gate, and a
-// signal for the lender is redirected to that machine.
+// signal for the lender is redirected to that machine; WriteTextFile replaces
+// the file by rename, so a second process of the same container (a guest
+// service slot) never truncates a file the first one is reading; 96 lent
+// contexts instead of 24 (Firefox's JNA calls come from dozens of threads).
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -122,8 +125,13 @@ constexpr std::uint32_t kWorkerJobsAddr = 0x00d00000;
 // One context per platform thread that is inside a guest call. Unity reaches
 // native code from a dozen Java threads (network, audio, the engine's own), so
 // the pool covers the peak of a busy engine rather than the container's
-// historical few; a thread that exits hands its slot back.
-constexpr std::uint32_t kWorkerSlots = 24;
+// historical few; a thread that exits hands its slot back. A thread keeps its
+// context while it lives, and Firefox's Kotlin pools (the IO dispatcher alone
+// grows to 64 threads) call its Rust components through JNA: 24 ran out, the
+// next Native.malloc answered 0 and JNA threw OutOfMemoryError. Each lender is
+// a parked guest thread whose stack costs address space, not memory, until a
+// borrowed call touches it.
+constexpr std::uint32_t kWorkerSlots = 96;
 
 // Mirror of `struct armbat_context` in runtime/guest/attach.c: the two sides
 // talk through one page, so the layout is a contract, not an implementation
@@ -236,9 +244,12 @@ std::vector<unsigned char> ReadWholeFile(const std::string& path) {
 // Replaces a small text file in the container's own directory. The files that
 // describe the emulated device to the guest are written this way: they are
 // regenerated on every boot, so a stale one from an older container never lies
-// about the core the JIT currently implements.
+// about the core the JIT currently implements. The new text goes to a file of
+// its own and is renamed over the old one: a slot process booting a second
+// world writes these while the main process's guest may be reading them.
 bool WriteTextFile(const std::string& path, const std::string& text) {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const std::string temporary = path + ".tmp-" + std::to_string(::getpid());
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         return false;
     }
@@ -250,11 +261,15 @@ bool WriteTextFile(const std::string& path, const std::string& text) {
                 continue;
             }
             ::close(fd);
+            ::unlink(temporary.c_str());
             return false;
         }
         written += static_cast<std::size_t>(count);
     }
-    ::close(fd);
+    if (::close(fd) != 0 || ::rename(temporary.c_str(), path.c_str()) != 0) {
+        ::unlink(temporary.c_str());
+        return false;
+    }
     return true;
 }
 

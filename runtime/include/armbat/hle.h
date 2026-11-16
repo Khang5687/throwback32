@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch.
 #pragma once
 
 #include <cstddef>
@@ -293,6 +293,10 @@ void RegisterAaudioFunctions(HleRegistry& registry);
 // Stops every AAudio callback pump and closes the host streams. Called before
 // the container tears down the arena the pumps run on.
 void StopAaudioStreams();
+
+// Throwback32: NdkMedia extractor, codec and format, forwarded to the
+// platform's libmediandk (guest_mediandk.cpp).
+void RegisterMediandkFunctions(HleRegistry& registry);
 
 // libm, the rest of libc that platform libraries call, and liblog. The bionic
 // path needs this for liblog alone: its shim traps __android_log_print by name,

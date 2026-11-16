@@ -1,4 +1,4 @@
-// Modified for Throwback32: LogSwitch reads developer switches from <log directory>/switches.
+// Modified for Throwback32: LogSwitch reads developer switches from <log directory>/switches; LogStart takes the file's stem.
 #pragma once
 
 #include <cstdarg>
@@ -22,14 +22,16 @@ enum class LogLevel : int {
 // Starts the asynchronous logger.
 //
 // A record is formatted on the calling thread and handed to a fixed-size
-// lock-free queue; a writer thread drains it into `directory/current.log` and
+// lock-free queue; a writer thread drains it into `directory/<stem>.log` and
 // mirrors it to logcat. Nothing blocks on the disk, and nothing allocates for
 // the file: a call costs a timestamp and a vsnprintf.
 //
 // The directory is created when missing; `ARMBAT_LOG_DIR` is used when the
-// caller passes an empty string. Returns false when the file cannot be opened,
-// in which case records still reach logcat, exactly as before.
-bool LogStart(const std::string& directory);
+// caller passes an empty string. The stem is "current" unless a second process
+// of the container (a guest service slot) logs beside the main one. Returns
+// false when the file cannot be opened, in which case records still reach
+// logcat, exactly as before.
+bool LogStart(const std::string& directory, const std::string& stem = "current");
 
 // Stops the writer thread after draining what is queued.
 void LogStop();

@@ -1,4 +1,4 @@
-// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest, and an incomplete draw framebuffer is described; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; ES 3.0-3.2 indexed, indirect and base-vertex draws, integer attribute pointers, glReadnPixels, glReadBuffer and sync-object labels are served, the plain rest through guest_gles3.cpp; GL_MAJOR/MINOR, the GLSL version and GL_NUM_EXTENSIONS/glGetStringi agree with the ES 3.0 version string and the filtered extension list; entry points missing from libGLESv2.so come from eglGetProcAddress; unresolved GL names get a stub that raises GL_INVALID_OPERATION; the "gles2" debug switch makes the version answers ES 2.0.
+// Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest, and an incomplete draw framebuffer is described; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; ES 3.0-3.2 indexed, indirect and base-vertex draws, integer attribute pointers, glReadnPixels, glReadBuffer and sync-object labels are served, the plain rest through guest_gles3.cpp; GL_MAJOR/MINOR, the GLSL version and GL_NUM_EXTENSIONS/glGetStringi agree with the ES 3.0 version string and the filtered extension list; entry points missing from libGLESv2.so come from eglGetProcAddress; unresolved GL names get a stub that raises GL_INVALID_OPERATION; the "gles2" debug switch makes the version answers ES 2.0. With a buffer bound to GL_PIXEL_UNPACK_BUFFER or GL_PIXEL_PACK_BUFFER, the pointer of a texture upload or glReadPixels is an offset into that buffer and goes to the driver unchanged (WebRender streams its glyph cache this way).
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -382,6 +382,22 @@ unsigned int BoundBuffer(unsigned int target) {
         get(query, &bound);
     }
     return static_cast<unsigned int>(bound);
+}
+
+// With a buffer bound to GL_PIXEL_UNPACK_BUFFER (uploads) or GL_PIXEL_PACK_BUFFER
+// (glReadPixels), the pointer argument is a byte offset into that buffer, not a
+// guest address, and the driver takes it as is. WebRender streams its glyph
+// cache through an unpack buffer: read as guest addresses, its small offsets
+// were unmapped, every upload was dropped, and pages drew without text.
+constexpr unsigned int kPixelPackBuffer = 0x88EB;
+constexpr unsigned int kPixelUnpackBuffer = 0x88EC;
+
+Buffer PixelBuffer(HleCall& call, unsigned int target, std::uint32_t address,
+                   std::size_t length) {
+    if (BoundBuffer(target) != 0) {
+        return Buffer{reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), true};
+    }
+    return GuestBuffer(call, address, length);
 }
 
 // Sync objects are host pointers; the guest holds a small number instead.
@@ -2830,7 +2846,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         const std::size_t length = ImageSize(call.Arg(3), call.Arg(4), call.Arg(6), call.Arg(7),
                                              alignment);
-        const Buffer pixels = GuestBuffer(call, call.Arg(8), length != 0 ? length : 1);
+        const Buffer pixels = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(8), length != 0 ? length : 1);
         if (!CheckBuffer("glTexImage2D", call.Arg(8), pixels, length != 0 ? length : 1)) {
             return;
         }
@@ -2861,7 +2877,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         // guest allocated flat -- still holds the pixels the guest meant to
         // send; dropping the call instead leaves the texture with whatever it
         // had, which looks like a half-rendered frame.
-        Buffer pixels = GuestBuffer(call, call.Arg(8), length != 0 ? length : 1);
+        Buffer pixels = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(8), length != 0 ? length : 1);
         if (!pixels.valid) {
             pixels = GuestBuffer(call, call.Arg(8), 1);
         }
@@ -2905,7 +2921,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         const std::size_t slice = ImageSize(call.Arg(3), call.Arg(4), call.Arg(7),
                                             call.Arg(8), alignment);
         const std::size_t length = slice * static_cast<std::size_t>(call.Arg(5));
-        const Buffer pixels = GuestBuffer(call, call.Arg(9), length != 0 ? length : 1);
+        const Buffer pixels = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(9), length != 0 ? length : 1);
         if (!CheckBuffer("glTexImage3D", call.Arg(9), pixels, length != 0 ? length : 1)) {
             return;
         }
@@ -2927,7 +2943,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         const std::size_t slice = ImageSize(call.Arg(5), call.Arg(6), call.Arg(8),
                                             call.Arg(9), alignment);
         const std::size_t length = slice * static_cast<std::size_t>(call.Arg(7));
-        const Buffer pixels = GuestBuffer(call, call.Arg(10), length != 0 ? length : 1);
+        const Buffer pixels = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(10), length != 0 ? length : 1);
         if (!CheckBuffer("glTexSubImage3D", call.Arg(10), pixels,
                          length != 0 ? length : 1)) {
             return;
@@ -2945,7 +2961,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function == nullptr) return;
         const int size = static_cast<int>(call.Arg(7));
         if (size < 0) return;
-        const Buffer data = GuestBuffer(call, call.Arg(8), static_cast<std::size_t>(size));
+        const Buffer data = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(8), static_cast<std::size_t>(size));
         if (!CheckBuffer("glCompressedTexImage3D", call.Arg(8), data,
                          static_cast<std::size_t>(size))) {
             return;
@@ -2962,7 +2978,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function == nullptr) return;
         const int size = static_cast<int>(call.Arg(9));
         if (size < 0) return;
-        const Buffer data = GuestBuffer(call, call.Arg(10), static_cast<std::size_t>(size));
+        const Buffer data = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(10), static_cast<std::size_t>(size));
         if (!CheckBuffer("glCompressedTexSubImage3D", call.Arg(10), data,
                          static_cast<std::size_t>(size))) {
             return;
@@ -3122,7 +3138,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (size < 0) {
             return;
         }
-        const Buffer data = GuestBuffer(call, call.Arg(7), static_cast<std::size_t>(size));
+        const Buffer data = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(7), static_cast<std::size_t>(size));
         if (!CheckBuffer("glCompressedTexImage2D", call.Arg(7), data,
                          static_cast<std::size_t>(size))) {
             return;
@@ -3142,7 +3158,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (size < 0) {
             return;
         }
-        const Buffer data = GuestBuffer(call, call.Arg(8), static_cast<std::size_t>(size));
+        const Buffer data = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(8), static_cast<std::size_t>(size));
         if (!CheckBuffer("glCompressedTexSubImage2D", call.Arg(8), data,
                          static_cast<std::size_t>(size))) {
             return;
@@ -3401,7 +3417,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         const std::size_t length = ImageSize(call.Arg(2), call.Arg(3), call.Arg(4), call.Arg(5),
                                              alignment);
-        const Buffer pixels = GuestBuffer(call, call.Arg(6), length != 0 ? length : 1);
+        const Buffer pixels = PixelBuffer(call, kPixelPackBuffer, call.Arg(6), length != 0 ? length : 1);
         if (!CheckBuffer("glReadPixels", call.Arg(6), pixels, length != 0 ? length : 1)) {
             return;
         }
@@ -3856,7 +3872,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         const std::size_t length = capacity != 0 ? static_cast<std::size_t>(capacity) : 1;
-        const Buffer pixels = GuestBuffer(call, call.Arg(7), length);
+        const Buffer pixels = PixelBuffer(call, kPixelPackBuffer, call.Arg(7), length);
         if (!CheckBuffer("glReadnPixels", call.Arg(7), pixels, length)) {
             return;
         }

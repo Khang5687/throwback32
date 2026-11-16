@@ -1,4 +1,4 @@
-// Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split.
+// Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split; Extract replaces a file by rename instead of truncating it in place.
 #include "armbat/guest_apk.h"
 
 #include <zlib.h>
@@ -489,22 +489,35 @@ std::vector<std::string> GuestApk::ListAssets(const std::string& directory) cons
     return names;
 }
 
+// The bytes go to a file of their own, which is then renamed over the target.
+// Truncating the target in place would pull the pages out from under any
+// process that has the old file mapped: a guest service slot boots a second
+// world from the same archive while the main process runs its libraries from
+// these very files, and a truncated mapping is SIGBUS on the next page-in.
 bool GuestApk::Extract(const std::string& name, const std::string& host_path,
                        std::string* error) const {
     std::vector<std::uint8_t> bytes;
     if (!Read(name, &bytes, error)) {
         return false;
     }
-    std::FILE* file = std::fopen(host_path.c_str(), "wb");
+    const std::string temporary = host_path + ".tmp-" + std::to_string(::getpid());
+    std::FILE* file = std::fopen(temporary.c_str(), "wb");
     if (file == nullptr) {
-        if (error) *error = "cannot create '" + host_path + "'";
+        if (error) *error = "cannot create '" + temporary + "'";
         return false;
     }
     const bool written =
         bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
-    std::fclose(file);
-    if (!written) {
-        if (error) *error = "short write to '" + host_path + "'";
+    const bool closed = std::fclose(file) == 0;
+    if (!written || !closed) {
+        ::unlink(temporary.c_str());
+        if (error) *error = "short write to '" + temporary + "'";
+        return false;
+    }
+    if (::rename(temporary.c_str(), host_path.c_str()) != 0) {
+        const int saved = errno;
+        ::unlink(temporary.c_str());
+        if (error) *error = "cannot replace '" + host_path + "': " + std::strerror(saved);
         return false;
     }
     return true;

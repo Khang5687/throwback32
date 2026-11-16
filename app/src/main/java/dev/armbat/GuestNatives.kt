@@ -1,4 +1,4 @@
-// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install.
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch.
 package dev.armbat
 
 import android.app.Activity
@@ -137,4 +137,21 @@ internal object GuestNatives {
      * how the container keeps both inside the guest.
      */
     external fun setActivityParent(activity: Activity, parent: Activity): Boolean
+
+    /**
+     * Calls the guest Activity's dispatchActivityResult(who, requestCode,
+     * resultCode, data, reason), which hands a fragment's permission answer to
+     * that fragment. The platform hides the method from this application's
+     * classes, reflection included; native code looks it up the way
+     * [setActivityUiThread] writes its field and calls it on this thread.
+     * False when the method cannot be found.
+     */
+    external fun dispatchActivityResult(
+        activity: Activity,
+        who: String,
+        requestCode: Int,
+        resultCode: Int,
+        data: android.content.Intent?,
+        reason: String,
+    ): Boolean
 }

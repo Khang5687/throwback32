@@ -1,9 +1,11 @@
+// Modified for Throwback32: the host player opens in the guest player's own play state (was always playing), so buffers an engine queues before it plays are not consumed, and no queue callback runs, until it does; the host queue holds as many buffers as the guest's buffer-queue locator asks for (at least 2, at most 32), so a stopped player can be primed in full.
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 #include <android/log.h>
 
 #include "armbat/log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -76,6 +78,9 @@ enum class Kind : std::uint32_t { Engine, OutputMix, Player, Recorder };
 // samples, not when the player is created.
 struct PcmFormat {
     std::uint32_t locator = 0;
+    // numBuffers of a buffer-queue locator: how many buffers the guest may
+    // have queued at once. 0 when the locator is not a buffer queue.
+    std::uint32_t queue_buffers = 0;
     std::uint32_t channels = 0;
     std::uint32_t rate = 0;
     std::uint32_t bits = 0;
@@ -96,10 +101,14 @@ struct AudioDevice {
     SLPlayItf play = nullptr;
     SLAndroidSimpleBufferQueueItf queue = nullptr;
 
-    // The host queue holds a couple of buffers at once; the copies have to stay
-    // alive until it has played them, and the free slot count is what the
-    // guest's Enqueue waits for.
-    static constexpr std::uint32_t kQueueDepth = 2;
+    // The host queue holds the guest's own number of buffers; the copies have
+    // to stay alive until it has played them, and the free slot count is what
+    // the guest's Enqueue waits for. An engine primes all of them while its
+    // player is stopped, before anything drains, so a shorter host queue
+    // would stall and drop the rest.
+    static constexpr std::uint32_t kMinQueueDepth = 2;
+    static constexpr std::uint32_t kMaxQueueDepth = 32;
+    std::uint32_t depth = kMinQueueDepth;
     std::mutex mutex;
     std::condition_variable room;
     std::deque<std::vector<std::uint8_t>> buffers;
@@ -538,6 +547,11 @@ bool ReadPcmFormat(HleCall& call, std::uint32_t source, PcmFormat* format) {
     }
     if (locator_pointer != 0) {
         call.CopyIn(locator_pointer, &format->locator, sizeof(format->locator));
+        constexpr std::uint32_t kLocatorBufferQueue = 0x00000006;   // SL_DATALOCATOR_BUFFERQUEUE
+        constexpr std::uint32_t kLocatorAndroidQueue = 0x800007BD;  // ..._ANDROIDSIMPLEBUFFERQUEUE
+        if (format->locator == kLocatorBufferQueue || format->locator == kLocatorAndroidQueue) {
+            call.CopyIn(locator_pointer + 4, &format->queue_buffers, sizeof(format->queue_buffers));
+        }
     }
     if (format_pointer == 0) {
         return false;
@@ -607,9 +621,24 @@ void HostQueueCallback(SLAndroidSimpleBufferQueueItf queue, void* context) {
     }
 }
 
+// The host engine's play state for a guest one (SL_PLAYSTATE_* share values,
+// but the guest's is a plain number read from its memory).
+SLuint32 HostPlayState(std::uint32_t guest_state) {
+    return guest_state == kPlayPlaying  ? SL_PLAYSTATE_PLAYING
+           : guest_state == kPlayPaused ? SL_PLAYSTATE_PAUSED
+                                        : SL_PLAYSTATE_STOPPED;
+}
+
 // Interleaved signed 16-bit PCM, which is what every Android engine hands to
 // OpenSL ES. Anything else is left silent rather than played as noise.
-std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format) {
+//
+// The device opens on the guest's first Enqueue, which an engine makes while
+// its player is still stopped: it primes the queue, then sets it playing. So
+// the host player starts in the guest player's state. Started playing, it
+// would consume the priming buffers at once and run the guest's queue callback
+// on the callback thread while the engine is still priming on its own; Unity
+// advances one ring position from both and copies with a negative length.
+std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format, std::uint32_t play_state) {
     if (format.bits != 16 || format.channels == 0 || format.channels > 2 || format.rate < 8000) {
         LogOnce("opensles-format", "opensles: no output for " + std::to_string(format.rate) +
                                        " Hz " + std::to_string(format.channels) + " ch " +
@@ -617,6 +646,8 @@ std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format) {
         return nullptr;
     }
     auto device = std::make_shared<AudioDevice>();
+    device->depth = std::clamp(format.queue_buffers, AudioDevice::kMinQueueDepth,
+                               AudioDevice::kMaxQueueDepth);
     // The HLE mirrors the platform's own API surface, deprecated entry points
     // included, so this one warning is expected rather than actionable.
 #pragma clang diagnostic push
@@ -641,7 +672,7 @@ std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format) {
     (*device->mix_object)->Realize(device->mix_object, SL_BOOLEAN_FALSE);
 
     SLDataLocator_AndroidSimpleBufferQueue locator = {
-        SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, AudioDevice::kQueueDepth};
+        SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, device->depth};
     SLDataFormat_PCM pcm = {};
     pcm.formatType = SL_DATAFORMAT_PCM;
     pcm.numChannels = format.channels;
@@ -673,7 +704,7 @@ std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format) {
         return nullptr;
     }
     (*device->queue)->RegisterCallback(device->queue, HostQueueCallback, device.get());
-    (*device->play)->SetPlayState(device->play, SL_PLAYSTATE_PLAYING);
+    (*device->play)->SetPlayState(device->play, HostPlayState(play_state));
     LogOnce("opensles-device", "opensles: output device " + std::to_string(format.rate) + " Hz " +
                                    std::to_string(format.channels) + " ch 16-bit opened");
     return device;
@@ -689,7 +720,7 @@ void EnqueueToDevice(AudioDevice* device, const void* data, std::size_t bytes) {
     const auto* last = first + bytes;
     std::unique_lock lock(device->mutex);
     const bool room = device->room.wait_for(lock, std::chrono::milliseconds(100), [device] {
-        return device->in_flight < AudioDevice::kQueueDepth;
+        return device->in_flight < device->depth;
     });
     if (!room) {
         // The device stopped draining: drop the buffer instead of freezing the
@@ -732,7 +763,8 @@ void EngineCreateAudioPlayer(HleCall& call) {
         LogOnce("opensles-player-format",
                 "opensles: player " + std::to_string(format.rate) + " Hz " +
                     std::to_string(format.channels) + " ch " + std::to_string(format.bits) +
-                    "-bit locator=0x" + std::to_string(format.locator));
+                    "-bit locator=0x" + std::to_string(format.locator) +
+                    " buffers=" + std::to_string(format.queue_buffers));
         const std::lock_guard lock(g_mutex);
         if (ObjectState* state = Owner(block)) {
             state->format = format;
@@ -764,9 +796,7 @@ void PlaySetPlayState(HleCall& call) {
     // The host engine owns the device now, so stopping the guest's player has
     // to stop the samples too; otherwise a paused game keeps playing.
     if (state->device != nullptr && state->device->play != nullptr) {
-        const SLuint32 target = state->play_state == kPlayPlaying ? SL_PLAYSTATE_PLAYING
-                                : state->play_state == kPlayPaused ? SL_PLAYSTATE_PAUSED
-                                                                   : SL_PLAYSTATE_STOPPED;
+        const SLuint32 target = HostPlayState(state->play_state);
         (*state->device->play)->SetPlayState(state->device->play, target);
     }
     if (state->play_state == kPlayPlaying) {
@@ -841,7 +871,7 @@ void QueueEnqueue(HleCall& call) {
         }
         ++state->buffers_queued;
         if (state->device == nullptr && !state->device_failed) {
-            state->device = OpenDevice(state->format);
+            state->device = OpenDevice(state->format, state->play_state);
             state->device_failed = state->device == nullptr;
         }
         device = state->device;

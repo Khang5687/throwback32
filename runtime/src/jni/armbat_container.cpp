@@ -1,4 +1,4 @@
-// Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope.
+// Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread.
 #include <jni.h>
 
 #include <android/log.h>
@@ -583,6 +583,36 @@ bool WriteTrustedField(JNIEnv* env, jobject target, const char* name, const char
     return written;
 }
 
+// Looks a method up the same way, from a thread attached to the VM with no
+// Java frame on it. The non-SDK check runs when the method is looked up, not
+// when it is called, and a method ID is valid on every thread, so the caller
+// calls it on its own thread afterwards.
+jmethodID FindTrustedMethod(JNIEnv* env, const char* class_name, const char* name, const char* signature) {
+    JavaVM* vm = nullptr;
+    if (env->GetJavaVM(&vm) != JNI_OK) {
+        return nullptr;
+    }
+    jmethodID method = nullptr;
+    std::thread worker([&] {
+        JNIEnv* worker_env = nullptr;
+        if (vm->AttachCurrentThreadAsDaemon(&worker_env, nullptr) != JNI_OK) {
+            return;
+        }
+        jclass type = worker_env->FindClass(class_name);
+        if (type != nullptr) {
+            method = worker_env->GetMethodID(type, name, signature);
+            worker_env->DeleteLocalRef(type);
+        }
+        if (worker_env->ExceptionCheck()) {
+            worker_env->ExceptionDescribe();
+            worker_env->ExceptionClear();
+        }
+        vm->DetachCurrentThread();
+    });
+    worker.join();
+    return method;
+}
+
 }  // namespace
 
 // Writes Activity.mUiThread.
@@ -608,4 +638,25 @@ Java_dev_armbat_GuestNatives_setActivityParent(JNIEnv* env, jclass /*self*/, job
     return WriteTrustedField(env, activity, "mParent", "Landroid/app/Activity;", parent)
                ? JNI_TRUE
                : JNI_FALSE;
+}
+
+// Calls Activity.dispatchActivityResult(who, requestCode, resultCode, data,
+// reason), the step ActivityThread takes to hand an activity a result. It
+// routes a "@android:requestPermissions:" answer to the fragment that asked and
+// clears the activity's request in flight. The platform hides the method from
+// this application's classes, reflection included, so it is looked up from a
+// trusted thread (once) and called here, on the caller's thread. An exception
+// the guest throws from its callback stays pending for the caller.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_armbat_GuestNatives_dispatchActivityResult(JNIEnv* env, jclass /*self*/, jobject activity,
+                                                    jstring who, jint request_code, jint result_code,
+                                                    jobject data, jstring reason) {
+    static const jmethodID method = FindTrustedMethod(
+        env, "android/app/Activity", "dispatchActivityResult",
+        "(Ljava/lang/String;IILandroid/content/Intent;Ljava/lang/String;)V");
+    if (method == nullptr || activity == nullptr) {
+        return JNI_FALSE;
+    }
+    env->CallVoidMethod(activity, method, who, request_code, result_code, data, reason);
+    return JNI_TRUE;
 }

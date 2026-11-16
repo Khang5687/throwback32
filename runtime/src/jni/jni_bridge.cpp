@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -8,6 +8,9 @@
 
 #include <atomic>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+
+#include <cerrno>
 
 #include <algorithm>
 #include <array>
@@ -577,7 +580,11 @@ struct JniBridge::Impl {
     std::uint32_t env_pointer = 0;
     std::uint32_t vm_pointer = 0;
 
+    // The executable view the platform calls, and the view trampolines are
+    // written through. The two are the same mapping only when the memfd
+    // could not be mapped twice (see MapTrampolines).
     std::uint8_t* trampolines = nullptr;
+    std::uint8_t* trampoline_writes = nullptr;
     std::size_t trampolines_used = 0;
     bool trampolines_sealed = false;
     // A deque, not a vector: a native method that is running can make its own
@@ -843,10 +850,12 @@ struct JniBridge::Impl {
         if (object == nullptr) {
             // A null from ExceptionOccurred means "no exception", which is the
             // normal answer, not a failure worth a log line. The rest is a
-            // bounded sample: a guest that reads optional files produces them by
-            // the dozen and each one buries a line that matters.
+            // bounded sample per JNI function: a guest that reads optional files
+            // produces them by the dozen and each one buries a line that
+            // matters, and one busy call site (JNA's callback) must not use up
+            // the sample of every other.
             if (current_env_index != 0 && current_env_index != JNI_IDX(ExceptionOccurred) &&
-                LogAllowed("jni-null", 40)) {
+                LogAllowed(("jni-null-" + std::to_string(current_env_index)).c_str(), 10)) {
                 const std::string thrown = PendingException(env);
                 if (thrown.empty()) {
                     ARMBAT_LOG_ERROR("Armbat",
@@ -1190,8 +1199,15 @@ struct JniBridge::Impl {
             }
             return nullptr;
         }
-        refs[handle - 1].touched = true;
-        return refs[handle - 1].object;
+        const Ref& entry = refs[handle - 1];
+        if (entry.object == nullptr && LogAllowed("jni-released", 40)) {
+            // The guest kept a handle past its release, and Java now sees null
+            // where the guest passed an object.
+            ARMBAT_LOG_ERROR("Armbat", "jni: #%zu at 0x%08x uses released handle %u",
+                             current_env_index, current_env_lr, handle);
+        }
+        entry.touched = true;
+        return entry.object;
     }
 
     // ---- guest tables -----------------------------------------------------
@@ -1343,19 +1359,61 @@ struct JniBridge::Impl {
         vm_pointer = imports.AllocateData(4);
         *reinterpret_cast<std::uint32_t*>(arena.Ptr(vm_pointer)) = vm_table;
 
-        void* code = mmap(nullptr, kTrampolineStride * kTrampolineCount, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (!MapTrampolines(error)) {
+            return false;
+        }
+
+        InstallFunctions();
+        return true;
+    }
+
+    // One memfd mapped twice: trampolines are written through a writable view
+    // and run from a read-only executable one, the way ART keeps its JIT
+    // cache. A guest thread that registers natives (a late JNI_OnLoad, an
+    // SDK's RegisterNatives) then never changes the protection of code another
+    // thread may be running: with one mapping flipped writable for the write,
+    // Stack Ball's render thread faulted on the first instruction of its
+    // nativeRender trampoline while ByteDance's npth registered its natives.
+    // A process that cannot map the memfd executable keeps the one private
+    // mapping and its sealing (UnsealTrampolines), as before.
+    bool MapTrampolines(std::string* error) {
+        const std::size_t size = kTrampolineStride * kTrampolineCount;
+        const int fd = static_cast<int>(::syscall(__NR_memfd_create, "armbat-jni-trampolines", MFD_CLOEXEC));
+        if (fd >= 0) {
+            void* write_view = MAP_FAILED;
+            void* exec_view = MAP_FAILED;
+            if (ftruncate(fd, static_cast<off_t>(size)) == 0) {
+                write_view = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                exec_view = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+            }
+            close(fd);
+            if (write_view != MAP_FAILED && exec_view != MAP_FAILED) {
+                trampolines = static_cast<std::uint8_t*>(exec_view);
+                trampoline_writes = static_cast<std::uint8_t*>(write_view);
+                ARMBAT_LOG_INFO("Armbat", "jni: trampolines at %p, written at %p (%zu x %zu bytes)",
+                                exec_view, write_view, static_cast<std::size_t>(kTrampolineCount),
+                                static_cast<std::size_t>(kTrampolineStride));
+                return true;
+            }
+            if (write_view != MAP_FAILED) {
+                munmap(write_view, size);
+            }
+            if (exec_view != MAP_FAILED) {
+                munmap(exec_view, size);
+            }
+        }
+        ARMBAT_LOG_WARN("Armbat", "jni: trampoline memfd cannot be mapped twice (errno %d); sealing one mapping",
+                        errno);
+        void* code = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (code == MAP_FAILED) {
             *error = "cannot reserve trampolines";
             return false;
         }
         trampolines = static_cast<std::uint8_t*>(code);
-        ARMBAT_LOG_INFO("Armbat",
-                            "jni: trampolines at %p (%zu x %zu bytes)", code,
-                            static_cast<std::size_t>(kTrampolineCount),
-                            static_cast<std::size_t>(kTrampolineStride));
-
-        InstallFunctions();
+        trampoline_writes = trampolines;
+        ARMBAT_LOG_INFO("Armbat", "jni: trampolines at %p (%zu x %zu bytes)", code,
+                        static_cast<std::size_t>(kTrampolineCount),
+                        static_cast<std::size_t>(kTrampolineStride));
         return true;
     }
 
@@ -1480,7 +1538,16 @@ struct JniBridge::Impl {
                                             : JNILocalRefType);
         });
         add(JNI_IDX(NewLocalRef), [this](HleCall& call) {
-            call.Return(Handle(HostEnv(), Resolve(call.Arg(1))));
+            // ART answers a reference of its own, which the guest deletes on
+            // its own. Gecko's LocalRef copies through NewLocalRef and then
+            // deletes the source; one shared handle died with the source.
+            JNIEnv* env = HostEnv();
+            jobject object = Resolve(call.Arg(1));
+            if (object == nullptr) {
+                call.Return(0);
+                return;
+            }
+            call.Return(Handle(env, env->NewLocalRef(object)));
         });
         add(JNI_IDX(DeleteGlobalRef), [this](HleCall& call) {
             MarkDeleted(call.Arg(1), true);
@@ -2616,13 +2683,16 @@ struct JniBridge::Impl {
                (static_cast<std::uint32_t>(rt2) << 10) | (31u << 5) | static_cast<std::uint32_t>(rt);
     }
 
-    // Writes a dispatcher stub into the next free slot. The region has to be
-    // writable: see UnsealTrampolines. Returns nullptr when the slots run out.
+    // Writes a dispatcher stub into the next free slot through the writable
+    // view (with one mapping, the region has to be unsealed: see
+    // UnsealTrampolines) and returns its address in the executable view.
+    // Returns nullptr when the slots run out.
     void* MakeTrampoline(std::uint32_t id) {
         if (trampolines == nullptr || trampolines_used >= kTrampolineCount) {
             return nullptr;
         }
-        auto* code = reinterpret_cast<std::uint32_t*>(trampolines + trampolines_used * kTrampolineStride);
+        const std::size_t offset = trampolines_used * kTrampolineStride;
+        auto* code = reinterpret_cast<std::uint32_t*>(trampoline_writes + offset);
         ++trampolines_used;
 
         code[0] = 0xD10243FFu;  // sub sp, sp, #0x90
@@ -2663,7 +2733,11 @@ struct JniBridge::Impl {
         code[19] = 0xF94043FEu;                      // ldr x30, [sp, #128]
         code[20] = 0x910243FFu;                      // add sp, sp, #0x90
         code[21] = 0xD65F03C0u;                      // ret
-        return code;
+        // The instruction cache may still hold the slot's old contents (or
+        // nothing), and no mprotect flushes it.
+        char* entry = reinterpret_cast<char*>(trampolines + offset);
+        __builtin___clear_cache(entry, entry + kTrampolineStride);
+        return entry;
     }
 
     static std::uint64_t ArmBatNativeDispatch(std::uint64_t* frame, std::uint64_t* stack_args,
@@ -2671,7 +2745,7 @@ struct JniBridge::Impl {
     std::uint64_t Dispatch(std::uint64_t* frame, std::uint64_t* stack_args, std::uint32_t id);
 
     void UnsealTrampolines() {
-        if (trampolines == nullptr || !trampolines_sealed) {
+        if (trampolines == nullptr || trampoline_writes != trampolines || !trampolines_sealed) {
             return;
         }
         // The guest's own JNI_OnLoad registers natives long after the startup
@@ -2682,7 +2756,7 @@ struct JniBridge::Impl {
     }
 
     void SealTrampolines() {
-        if (trampolines == nullptr) {
+        if (trampolines == nullptr || trampoline_writes != trampolines) {
             return;
         }
         mprotect(trampolines, kTrampolineStride * kTrampolineCount, PROT_READ | PROT_EXEC);
@@ -3851,6 +3925,9 @@ JniBridge::~JniBridge() {
     }
     if (impl_->trampolines != nullptr) {
         munmap(impl_->trampolines, kTrampolineStride * kTrampolineCount);
+        if (impl_->trampoline_writes != impl_->trampolines) {
+            munmap(impl_->trampoline_writes, kTrampolineStride * kTrampolineCount);
+        }
     }
 }
 

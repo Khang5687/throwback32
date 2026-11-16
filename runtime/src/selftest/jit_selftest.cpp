@@ -1,4 +1,4 @@
-// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR.
+// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes.
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -180,6 +180,55 @@ SuiteReport RunJitSelftest() {
     }
     if (sat_ok && neon_ok) {
         report.Pass("neon.qadd_i16", Format("%u lanes saturated", kSamples));
+    }
+
+    // 64-bit saturating add/sub (VQADD/VQSUB .U64/.S64). The pairs cross both
+    // unsigned bounds and both signed bounds, so a wrapping or 32-bit result fails.
+    {
+        constexpr std::uint32_t kLanes = 8;
+        constexpr std::uint64_t kA[kLanes] = {5, 0xfffffffffffffff0ull, 0x8000000000000003ull, 0x7fffffffffffffffull,
+                                              0, 0x8000000000000000ull, 123456789, 0x7ffffffffffffff0ull};
+        constexpr std::uint64_t kB[kLanes] = {10, 0x20, 0x7ffffffffffffff0ull, 1,
+                                              0x8000000000000000ull, 1, 987654321, 0x20};
+        auto* qa = reinterpret_cast<std::uint64_t*>(arena.Ptr(kBufferA));
+        auto* qb = reinterpret_cast<std::uint64_t*>(arena.Ptr(kBufferB));
+        auto* qd = reinterpret_cast<std::uint64_t*>(arena.Ptr(kBufferC));
+        std::memcpy(qa, kA, sizeof(kA));
+        std::memcpy(qb, kB, sizeof(kB));
+        std::memset(qd, 0xa5, 4 * sizeof(kA));
+        machine.Call(GuestSym(generated::sym::neon_qaddsub_64), {kBufferC, kBufferA, kBufferB, kLanes});
+        const auto clamp_signed = [](__int128 value) {
+            constexpr __int128 kMax = INT64_MAX;
+            constexpr __int128 kMin = INT64_MIN;
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(value > kMax ? kMax : value < kMin ? kMin : value));
+        };
+        const char* const kOps[4] = {"qsub.u64", "qadd.u64", "qsub.s64", "qadd.s64"};
+        bool q64_ok = true;
+        for (std::uint32_t op = 0; op < 4 && q64_ok; ++op) {
+            for (std::uint32_t i = 0; i < kLanes && q64_ok; ++i) {
+                const std::uint64_t a = kA[i];
+                const std::uint64_t b = kB[i];
+                const auto sa = static_cast<__int128>(static_cast<std::int64_t>(a));
+                const auto sb = static_cast<__int128>(static_cast<std::int64_t>(b));
+                std::uint64_t want = 0;
+                switch (op) {
+                case 0: want = a < b ? 0 : a - b; break;
+                case 1: want = a + b < a ? UINT64_MAX : a + b; break;
+                case 2: want = clamp_signed(sa - sb); break;
+                default: want = clamp_signed(sa + sb); break;
+                }
+                const std::uint64_t got = qd[op * kLanes + i];
+                if (got != want) {
+                    q64_ok = false;
+                    report.Fail("neon.qaddsub_64", Format("%s lane %u: got 0x%016llx want 0x%016llx", kOps[op], i,
+                                                          static_cast<unsigned long long>(got),
+                                                          static_cast<unsigned long long>(want)));
+                }
+            }
+        }
+        if (q64_ok) {
+            report.Pass("neon.qaddsub_64", Format("%u lanes x 4 ops", kLanes));
+        }
     }
 
     // Narrowing add/sub: the operands are read as double-width elements made of

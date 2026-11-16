@@ -1,4 +1,4 @@
-// Modified for Throwback32: lib_fstat_size reads st_size at offset 20, where the ARM kernel's struct stat has it.
+// Modified for Throwback32: lib_fstat_size reads st_size at offset 20, where the ARM kernel's struct stat has it. lib_futex_wake_junk wakes with junk in r3-r5, the way Rust's three-argument futex_wake reaches the kernel.
 // Guest code that talks to the kernel directly, the way bionic does: `SVC #0`
 // with the syscall number in r7 and arguments in r0-r5. Armbat reserves
 // SVC #0xFFFFFF for "return to host", so #0 stays free for the Linux ABI.
@@ -19,6 +19,7 @@
 #define SYS_nanosleep 162
 #define SYS_mmap2 192
 #define SYS_clock_gettime 263
+#define SYS_futex 240
 #define SYS_getrandom 384
 
 #define PROT_READ 1
@@ -273,4 +274,14 @@ int lib_mprotect_probe(void) {
     const int result = syscall3(SYS_mprotect, mapping, 4096, PROT_READ);
     syscall2(SYS_munmap, mapping, 4096);
     return result;
+}
+
+// Rust's futex_wake calls syscall() with three arguments, so r3-r5 hold
+// whatever bionic's stub loaded from the stack. A wake ignores them; with
+// nobody waiting it must answer 0, never EFAULT.
+int lib_futex_wake_junk(void) {
+    static int word;
+    const int kFutexWakePrivate = 1 | 128;
+    return syscall6(SYS_futex, (int)&word, kFutexWakePrivate, 1, 0x00000004, 0x00000010,
+                    (int)0xdeadbeef);
 }

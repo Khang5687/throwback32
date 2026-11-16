@@ -1,4 +1,4 @@
-// Modified for Throwback32: GuestStorage.init runs first, so the log can use the debug-only tree; getAssets() answers with the guest's assets once a guest runs.
+// Modified for Throwback32: GuestStorage.init runs first, so the log can use the debug-only tree; getAssets() answers with the guest's assets once a guest runs; a guest service slot process logs to its own file.
 package dev.armbat
 
 import android.app.Application
@@ -22,7 +22,7 @@ class ArmbatApp : Application() {
     override fun onCreate() {
         super.onCreate()
         GuestStorage.init(this)
-        ArmbatLog.init(this)
+        ArmbatLog.init(this, GuestSlotService.logStem(Application.getProcessName()) ?: "current")
 		GuestDexRuntime.initialize(this)
         installCrashHandler()
         GuestPendingIntents.host = this

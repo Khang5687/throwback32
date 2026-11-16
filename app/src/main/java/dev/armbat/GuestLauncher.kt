@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler refuses the archive's jobs (GuestJobScheduler) where the platform's threw at their uninstalled job service.; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs.
 package dev.armbat
 
 import android.app.Activity
@@ -84,7 +84,7 @@ class GuestLauncher(private val host: Activity) {
      * parent and at the extracted dex directory, so every lookup is answered
      * from the APK's zip first, as the loader of an installed package does.
      */
-    private class GuestClassLoader(
+    internal class GuestClassLoader(
         dexPath: String,
         optimizedDirectory: String,
         libraryPath: String?,
@@ -168,11 +168,11 @@ class GuestLauncher(private val host: Activity) {
     }
 
     /** The archive's Application, shared by a guest context and every copy of it. */
-    private class ApplicationSlot {
+    internal class ApplicationSlot {
         @Volatile var application: Application? = null
     }
 
-    private class GuestContext(
+    internal class GuestContext(
         base: Context,
         private val guestResources: Resources,
         private val guestLoader: ClassLoader,
@@ -183,6 +183,7 @@ class GuestLauncher(private val host: Activity) {
         private val guestPackage: String,
         private val startGuest: (Intent) -> Boolean,
         private val services: GuestServices,
+        private val slots: GuestSlots,
         private val guestResourcesFor: (android.content.res.Configuration) -> Resources?,
         val applicationSlot: ApplicationSlot = ApplicationSlot(),
     ) : ContextWrapper(base) {
@@ -214,6 +215,7 @@ class GuestLauncher(private val host: Activity) {
                 guestPackage,
                 startGuest,
                 services,
+                slots,
                 guestResourcesFor,
                 applicationSlot,
             )
@@ -255,28 +257,6 @@ class GuestLauncher(private val host: Activity) {
             }
             return super.createPackageContext(packageName, flags)
         }
-
-        /**
-         * The storage permissions the platform stopped granting.
-         *
-         * An archive built for the Android 4 era checks READ and
-         * WRITE_EXTERNAL_STORAGE before it starts its engine. Both are capped by
-         * target SDK on a current release: the platform answers "denied" to
-         * every application, whatever the user chose, and the archive stops at
-         * its own permission screen. The container cannot run at all without
-         * all files access, which is strictly more than those permissions ever
-         * gave, so the guest is answered from that grant.
-         *
-         * The answer has to be the same in every form the archive can ask it
-         * in. The context returns "denied" from the container's own uid for a
-         * permission the container does not declare, so an archive that asks
-         * `checkCallingOrSelfPermission` (Unity's player does, before it starts
-         * its engine) is told "denied" for storage while `checkPermission`
-         * says "granted", and it then walks a runtime-permission path that a
-         * current platform no longer supports.
-         */
-        private fun grantedByAllFiles(permission: String): Boolean =
-            GuestStorage.isAvailable() && permission in STORAGE_FROM_ALL_FILES
 
         override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
             if (grantedByAllFiles(permission)) {
@@ -422,9 +402,17 @@ class GuestLauncher(private val host: Activity) {
             }.getOrNull()
         }
 
+        /**
+         * The archive's job services are not installed, so its jobs are
+         * refused here rather than thrown at by the platform; see
+         * GuestJobScheduler.
+         */
+        private val guestJobScheduler by lazy { GuestJobScheduler(guestPackage) }
+
         override fun getSystemService(name: String): Any? = when (name) {
             LAYOUT_INFLATER_SERVICE -> guestInflater
             android.content.Context.TELEPHONY_SERVICE -> guestTelephony ?: super.getSystemService(name)
+            android.content.Context.JOB_SCHEDULER_SERVICE -> guestJobScheduler
             else -> super.getSystemService(name)
         }
 
@@ -559,19 +547,109 @@ class GuestLauncher(private val host: Activity) {
                 action.startsWith("com.bda.controller.")
         }
 
-        override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+        override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean =
+            bind(service, conn, flags, null, null) { super.bindService(service, conn, flags) }
+
+        /**
+         * The API 34 forms carry their flags in a BindServiceFlags whose only
+         * reader is hidden (getValue). When the platform refuses that read, the
+         * call goes to the platform as before, and the log says so.
+         */
+        private fun flagsOf(flags: Context.BindServiceFlags): Int? = runCatching {
+            (Context.BindServiceFlags::class.java.getMethod("getValue").invoke(flags) as Long).toInt()
+        }.onFailure { ArmbatLog.w(TAG, "bindService: BindServiceFlags unreadable, the platform takes the call: $it") }
+            .getOrNull()
+
+        override fun bindService(
+            service: Intent,
+            conn: ServiceConnection,
+            flags: Context.BindServiceFlags,
+        ): Boolean {
+            val value = flagsOf(flags) ?: return super.bindService(service, conn, flags)
+            return bind(service, conn, value, null, null) { super.bindService(service, conn, flags) }
+        }
+
+        override fun bindService(
+            service: Intent,
+            flags: Int,
+            executor: java.util.concurrent.Executor,
+            conn: ServiceConnection,
+        ): Boolean = bind(service, conn, flags, executor, null) {
+            super.bindService(service, flags, executor, conn)
+        }
+
+        override fun bindService(
+            service: Intent,
+            flags: Context.BindServiceFlags,
+            executor: java.util.concurrent.Executor,
+            conn: ServiceConnection,
+        ): Boolean {
+            val value = flagsOf(flags) ?: return super.bindService(service, flags, executor, conn)
+            return bind(service, conn, value, executor, null) { super.bindService(service, flags, executor, conn) }
+        }
+
+        override fun bindIsolatedService(
+            service: Intent,
+            flags: Int,
+            instanceName: String,
+            executor: java.util.concurrent.Executor,
+            conn: ServiceConnection,
+        ): Boolean = bind(service, conn, flags, executor, instanceName) {
+            super.bindIsolatedService(service, flags, instanceName, executor, conn)
+        }
+
+        override fun bindIsolatedService(
+            service: Intent,
+            flags: Context.BindServiceFlags,
+            instanceName: String,
+            executor: java.util.concurrent.Executor,
+            conn: ServiceConnection,
+        ): Boolean {
+            val value = flagsOf(flags)
+                ?: return super.bindIsolatedService(service, flags, instanceName, executor, conn)
+            return bind(service, conn, value, executor, instanceName) {
+                super.bindIsolatedService(service, flags, instanceName, executor, conn)
+            }
+        }
+
+        /**
+         * Every form of bindService lands here. A service the archive puts in a
+         * process of its own goes to a slot process ([GuestSlots]), one of this
+         * process to [GuestServices], anything else to the platform. Gecko binds
+         * its content processes with the Executor form; before, only the plain
+         * form was routed and those binds reached the platform, which has no
+         * such service.
+         */
+        private fun bind(
+            service: Intent,
+            conn: ServiceConnection,
+            flags: Int,
+            executor: java.util.concurrent.Executor?,
+            instanceName: String?,
+            platform: () -> Boolean,
+        ): Boolean {
             if (isUnavailableService(service)) {
                 ArmbatLog.i(TAG, "bindService refused: ${service.`package` ?: service.action} is not part of this device")
                 return false
             }
-            services.bind(service, conn, flags)?.let { return it }
-            return super.bindService(service, conn, flags)
+            slots.bind(service, conn, flags, executor, instanceName)?.let { return it }
+            services.bind(service, conn, flags, executor)?.let { return it }
+            return platform()
+        }
+
+        override fun updateServiceGroup(conn: ServiceConnection, group: Int, importance: Int) {
+            // A service of this process has no process to rank.
+            if (slots.updateServiceGroup(conn, group, importance) || services.owns(conn)) {
+                return
+            }
+            super.updateServiceGroup(conn, group, importance)
         }
 
         override fun unbindService(conn: ServiceConnection) {
-            if (!services.unbind(conn)) {
-                super.unbindService(conn)
+            if (slots.unbind(conn) || services.unbind(conn)) {
+                return
             }
+            super.unbindService(conn)
         }
 
         override fun startService(service: Intent): ComponentName? {
@@ -579,16 +657,19 @@ class GuestLauncher(private val host: Activity) {
                 ArmbatLog.i(TAG, "startService refused: ${service.`package` ?: service.action} is not part of this device")
                 return null
             }
+            slots.start(service)?.let { return it }
             services.start(service)?.let { return it }
             return super.startService(service)
         }
 
         override fun startForegroundService(service: Intent): ComponentName? {
+            slots.start(service)?.let { return it }
             services.start(service)?.let { return it }
             return super.startForegroundService(service)
         }
 
         override fun stopService(service: Intent): Boolean {
+            slots.stop(service)?.let { return it }
             services.stop(service)?.let { return it }
             return super.stopService(service)
         }
@@ -941,6 +1022,38 @@ class GuestLauncher(private val host: Activity) {
             host.startActivity(intent, options)
             return null
         }
+
+        /**
+         * The form Activity.startActivityForResult(String who, ...) uses, which
+         * is how an activity's and a fragment's requestPermissions leave
+         * (who = "@android:requestPermissions:" plus the fragment's id). The
+         * guest activity carries the container's token, so the platform would
+         * hand the answer to the container's activity, whose fragments are not
+         * the guest's: it was dropped there, and an engine that waits for it
+         * (Unity 2018 does before it resumes) never drew.
+         */
+        @Suppress("UNUSED_PARAMETER")
+        fun execStartActivity(
+            who: Context,
+            contextThread: IBinder?,
+            token: IBinder?,
+            target: String?,
+            intent: Intent,
+            requestCode: Int,
+            options: android.os.Bundle?,
+        ): Instrumentation.ActivityResult? {
+            val activity = who as? Activity
+            if (activity != null && target != null && target.startsWith(PERMISSIONS_WHO_PREFIX)) {
+                requestGuestPermissions(activity, target, intent, requestCode)
+                return null
+            }
+            if (startGuestActivity(intent, requestCode)) {
+                return null
+            }
+            ArmbatLog.i(TAG, "guest startActivity leaves the container: $intent")
+            host.startActivity(intent, options)
+            return null
+        }
     }
 
     private val instrumentation by lazy { GuestInstrumentation() }
@@ -968,37 +1081,6 @@ class GuestLauncher(private val host: Activity) {
         val virtualHeight: Int,
         val densityDpi: Int,
     )
-
-    // The guest runs on the 32-bit ARM CPU the JIT emulates, so the ABI fields
-    // of Build name that CPU, as a 32-bit device's do, and not the phone's
-    // arm64. Code picks per-ABI files by them: GeckoView reads its
-    // preferences from "<Build.CPU_ABI>/greprefs.js" in its omni.ja and finds
-    // no "arm64-v8a" one, so Gecko starts without preferences and crashes.
-    // The process holds only this guest. SUPPORTED_64_BIT_ABIS is left as it
-    // is: the host's own WebView loading goes by it.
-    @Suppress("DEPRECATION")
-    private fun presentGuestAbi() {
-        val abis = arrayOf(GUEST_ABI, GUEST_ABI2)
-        for ((name, value) in listOf<Pair<String, Any>>(
-            "CPU_ABI" to GUEST_ABI,
-            "CPU_ABI2" to GUEST_ABI2,
-            "SUPPORTED_ABIS" to abis,
-            "SUPPORTED_32_BIT_ABIS" to abis.clone(),
-        )) {
-            try {
-                val field = Build::class.java.getField(name)
-                field.isAccessible = true
-                field.set(null, value)
-            } catch (e: ReflectiveOperationException) {
-                ArmbatLog.w(TAG, "guest abi: Build.$name not set: $e")
-            }
-        }
-        ArmbatLog.i(
-            TAG,
-            "guest abi: Build.CPU_ABI=${Build.CPU_ABI} SUPPORTED_ABIS=" +
-                Build.SUPPORTED_ABIS.joinToString(","),
-        )
-    }
 
     private fun prepare(apkPath: String): Prepared {
         val activity = launchableActivity(apkPath)
@@ -1049,7 +1131,7 @@ class GuestLauncher(private val host: Activity) {
         // against.
         val targetSdk = activity.applicationInfo?.targetSdkVersion ?: 0
         stage(LaunchStage.NATIVE)
-        val nativeDir = nativeLibraries(apkPath)
+        val nativeDir = nativeLibraries(host, apkPath)
         val loader = GuestClassLoader(
             dexFiles.joinToString(File.pathSeparator) { it.absolutePath },
             host.codeCacheDir.absolutePath,
@@ -1189,6 +1271,13 @@ class GuestLauncher(private val host: Activity) {
             prepared.packageName,
             startGuest = { startGuestActivity(it, -1) },
             services = services,
+            slots = GuestSlots(
+                host,
+                prepared.apkPath,
+                prepared.packageName,
+                GuestServiceProcesses.read(host, prepared.apkPath),
+                ownProcess = null,
+            ),
             guestResourcesFor = { configuration ->
                 configured[configuration] ?: ApkResources.of(
                     host,
@@ -1205,7 +1294,12 @@ class GuestLauncher(private val host: Activity) {
         // instance, and every helper that needs a ContentResolver reads it), so
         // the container's Application is not a substitute: that state stays
         // null and the guest's first framework call throws.
-        val application = guestApplication(prepared, context, context.applicationSlot)
+        val application = guestApplication(
+            prepared.archiveInfo?.className,
+            prepared.loader,
+            context,
+            context.applicationSlot,
+        )
         val session = Session(prepared, context, application, screen, virtualWidth, virtualHeight)
         this.session = session
         stage(LaunchStage.ACTIVITY)
@@ -1834,6 +1928,87 @@ class GuestLauncher(private val host: Activity) {
         }.onFailure { ArmbatLog.w(TAG, "guest activity result: $it") }
     }
 
+    /** A guest permission request the container's activity is asking for. */
+    private class PendingPermissions(
+        val activity: Activity,
+        val who: String,
+        val requestCode: Int,
+        val permissions: Array<String>,
+    )
+
+    private val pendingPermissions = HashMap<Int, PendingPermissions>()
+    private var nextPermissionCode = FIRST_PERMISSION_CODE
+
+    /**
+     * Asks the platform for the guest's permissions through the container's
+     * activity, which holds every permission the guest can have. The storage
+     * ones are answered from all files access without asking, the same answer
+     * the guest's checkSelfPermission gives.
+     */
+    private fun requestGuestPermissions(activity: Activity, who: String, intent: Intent, requestCode: Int) {
+        val permissions = intent.getStringArrayExtra(EXTRA_PERMISSION_NAMES) ?: emptyArray()
+        host.runOnUiThread {
+            val code = nextPermissionCode
+            nextPermissionCode = if (code >= LAST_PERMISSION_CODE) FIRST_PERMISSION_CODE else code + 1
+            pendingPermissions[code] = PendingPermissions(activity, who, requestCode, permissions)
+            val asked = permissions.filterNot { grantedByAllFiles(it) }.toTypedArray()
+            ArmbatLog.i(TAG, "guest permission request $requestCode for ${permissions.joinToString()}")
+            if (asked.isEmpty()) {
+                deliverGuestPermissions(code, emptyArray(), IntArray(0))
+            } else {
+                host.requestPermissions(asked, code)
+            }
+        }
+    }
+
+    /**
+     * The container's activity got an answer. If it is one the guest asked
+     * for, the guest activity receives it the way the platform delivers it,
+     * through dispatchActivityResult with the request's who, so a fragment's
+     * request reaches that fragment and the activity's own request flag is
+     * cleared. Returns false for the container's own requests.
+     */
+    fun deliverGuestPermissions(code: Int, permissions: Array<String>, results: IntArray): Boolean {
+        val pending = pendingPermissions.remove(code) ?: return false
+        val answers = permissions.indices.associate { permissions[it] to results.getOrNull(it) }
+        // The platform answers "denied" when a request is cancelled (no
+        // permissions in the answer); a name it did not answer stays denied.
+        val granted = IntArray(pending.permissions.size) { index ->
+            val name = pending.permissions[index]
+            when {
+                grantedByAllFiles(name) -> PackageManager.PERMISSION_GRANTED
+                else -> answers[name] ?: PackageManager.PERMISSION_DENIED
+            }
+        }
+        ArmbatLog.i(
+            TAG,
+            "guest permission result ${pending.requestCode}: " +
+                pending.permissions.indices.joinToString { "${pending.permissions[it]}=${granted[it]}" },
+        )
+        val data = Intent()
+            .putExtra(EXTRA_PERMISSION_NAMES, pending.permissions)
+            .putExtra(EXTRA_PERMISSION_RESULTS, granted)
+        // The platform hides dispatchActivityResult from reflection
+        // (NoSuchMethodException on Android 16), so native code calls it.
+        val dispatched = GuestNatives.dispatchActivityResult(
+            pending.activity,
+            pending.who,
+            pending.requestCode,
+            Activity.RESULT_OK,
+            data,
+            "permissions",
+        )
+        if (!dispatched) {
+            ArmbatLog.w(TAG, "guest permission result: dispatchActivityResult not found")
+            // The activity's own request can still be answered directly; a
+            // fragment's cannot be found without the platform's dispatch.
+            if (pending.who == PERMISSIONS_WHO_PREFIX) {
+                pending.activity.onRequestPermissionsResult(pending.requestCode, pending.permissions, granted)
+            }
+        }
+        return true
+    }
+
     /** The result an archive set before finishing, as the platform reads it. */
     private fun resultCode(activity: Activity): Int = runCatching {
         Activity::class.java.getDeclaredField("mResultCode").let {
@@ -2200,27 +2375,6 @@ class GuestLauncher(private val host: Activity) {
     }
 
     /**
-     * Points the process's Application assets at the guest (see
-     * [ApkResources.processAssets]), with the WebView package's APKs under it
-     * so a WebView the guest creates still finds its own files.
-     */
-    private fun installProcessAssets(apkPath: String) {
-        val webView = runCatching { android.webkit.WebView.getCurrentWebViewPackage() }.getOrNull()
-        val webViewPaths = ApkResources.webViewPaths()
-        val assets = ApkResources.processAssets(apkPath, webViewPaths)
-        ArmbatApp.guestAssets = assets
-        ArmbatLog.i(
-            TAG,
-            if (assets != null) {
-                "process assets: guest archive + ${webViewPaths.size} WebView paths " +
-                    "(${webView?.packageName ?: "no WebView"})"
-            } else {
-                "process assets: guest archive could not be added; container assets stay"
-            },
-        )
-    }
-
-    /**
      * Whether the archive asked for a landscape window.
      *
      * The manifest's screenOrientation uses the same numbers as the platform's
@@ -2377,130 +2531,6 @@ class GuestLauncher(private val host: Activity) {
     }
 
     /**
-     * The directory the guest's class loader resolves native library names in.
-     *
-     * An archive that only ships armeabi-v7a has no arm64 file for
-     * System.loadLibrary to find, and the runtime refuses to continue when the
-     * name is missing. The container puts its empty stand-in there under every
-     * name the archive uses; the code that name refers to runs in the guest
-     * world instead.
-     *
-     * The directory lives in the container's own cache, never in the data tree
-     * the guest reads: an archive that keeps its own copies of the libraries
-     * under files/ would otherwise find 64-bit stand-ins in place of the armv7
-     * files it wrote, and the guest's loader cannot map those.
-     */
-    private fun nativeLibraries(apkPath: String): String? {
-        // Android picks one ABI directory per application: armeabi-v7a when the
-        // archive has one, armeabi otherwise. An archive built before the v7a
-        // ABI existed still runs here, and System.loadLibrary has to find a
-        // stand-in for it like any other. A split install keeps its libraries
-        // in the ABI config split, so every APK of the install is read.
-        val byAbi = LinkedHashMap<String, MutableList<String>>()
-        for (path in ApkSplits.all(apkPath)) {
-            ZipFile(path).use { zip ->
-                val entries = zip.entries()
-                while (entries.hasMoreElements()) {
-                    val entry = entries.nextElement().name
-                    val abi = when {
-                        entry.startsWith("lib/armeabi-v7a/") -> "lib/armeabi-v7a/"
-                        entry.startsWith("lib/armeabi/") -> "lib/armeabi/"
-                        else -> continue
-                    }
-                    if (entry.endsWith(".so")) {
-                        byAbi.getOrPut(abi) { mutableListOf() } += entry.substringAfterLast('/')
-                    }
-                }
-            }
-        }
-        val names = byAbi["lib/armeabi-v7a/"] ?: byAbi["lib/armeabi/"] ?: return null
-        if (names.isEmpty()) {
-            return null
-        }
-
-        // The container's own APK stores native libraries uncompressed and does
-        // not extract them to nativeLibraryDir, so the stand-in is read out of
-        // the archive itself.
-        val stub = ZipFile(host.applicationInfo.sourceDir).use { zip ->
-            val entry = zip.getEntry("lib/arm64-v8a/${STUB_LIBRARY}") ?: return null
-            zip.getInputStream(entry).use { it.readBytes() }
-        }
-
-        val directory = File(
-            host.codeCacheDir,
-            "native-stubs/${File(apkPath).nameWithoutExtension}",
-        )
-        directory.deleteRecursively()
-        directory.mkdirs()
-        for (name in names) {
-            File(directory, name).writeBytes(stub)
-        }
-        // Earlier builds wrote the same stand-ins under files/, where an archive
-        // that keeps its own copy of the libraries finds them first. Remove that
-        // directory only while it still holds nothing but the stand-ins.
-        val legacy = File(host.filesDir, "native/${File(apkPath).nameWithoutExtension}")
-        val leftovers = legacy.listFiles()
-        if (leftovers != null && leftovers.isNotEmpty() &&
-            leftovers.all { it.isFile && it.length().toInt() == stub.size &&
-                it.readBytes().contentEquals(stub) }
-        ) {
-            legacy.deleteRecursively()
-        }
-        return directory.absolutePath
-    }
-
-    private fun attachBaseContext(activity: ContextWrapper, context: Context) {
-        val method = ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
-        method.isAccessible = true
-        method.invoke(activity, context)
-    }
-
-    /**
-     * The Application a guest process starts with, made from the manifest's
-     * <application android:name> exactly as the platform makes it.
-     *
-     * An archive that names none still gets one: that is what a device
-     * installs, and it is the framework's own class attached to the archive's
-     * base context. Falling back to the container's Application instead handed
-     * the guest a context whose services are the container's -- HockeyApp asks
-     * getApplication() for the phone service, receives the platform's
-     * TelephonyManager, and the archive's cast to the guest class of that name
-     * fails before its activity has started.
-     */
-    private fun guestApplication(
-        prepared: Prepared,
-        context: Context,
-        slot: ApplicationSlot,
-    ): Application {
-        val className = prepared.archiveInfo?.className
-        val application = if (className.isNullOrEmpty()) {
-            Application()
-        } else {
-            runCatching {
-                val type = Class.forName(className, true, prepared.loader)
-                check(Application::class.java.isAssignableFrom(type)) {
-                    "$className is not an Application"
-                }
-                val created = type.getDeclaredConstructor().newInstance() as Application
-                ArmbatLog.i(TAG, "application: $className")
-                created
-            }.getOrElse {
-                ArmbatLog.w(TAG, "application $className: $it")
-                Application()
-            }
-        }
-        // The platform's Application.attach sets the application context before
-        // attachBaseContext, so code in attachBaseContext and onCreate that asks
-        // its context for the application gets this instance.
-        slot.application = application
-        // What Application.attach does before onCreate: the base context is
-        // where getPackageName, getResources and getContentResolver answer from.
-        attachBaseContext(application, context)
-        application.onCreate()
-        return application
-    }
-
-    /**
      * Activity.onCreate dispatches to the fragment manager, and the fragment
      * manager refuses to run until attachHost has been called: that happens in
      * Activity.attach, which is not used here.
@@ -2515,13 +2545,6 @@ class GuestLauncher(private val host: Activity) {
         method.invoke(controller, null)
     }
 
-    private fun activityThread(): Any? = runCatching {
-        val type = Class.forName("android.app.ActivityThread")
-        val method = type.getDeclaredMethod("currentActivityThread")
-        method.isAccessible = true
-        method.invoke(null)
-    }.getOrNull()
-
     private fun newWindow(context: Context): Window {
         runCatching {
             val type = Class.forName("com.android.internal.policy.PhoneWindow")
@@ -2535,26 +2558,7 @@ class GuestLauncher(private val host: Activity) {
         return method.invoke(null, context) as Window
     }
 
-    private fun field(target: Any, name: String, value: Any?) {
-        var type: Class<*>? = target.javaClass
-        while (type != null) {
-            try {
-                val field = type.getDeclaredField(name)
-                field.isAccessible = true
-                field.set(target, value)
-                return
-            } catch (missing: NoSuchFieldException) {
-                type = type.superclass
-            }
-        }
-        throw NoSuchFieldException("${target.javaClass.simpleName}.$name")
-    }
-
-    private fun optional(target: Any, name: String, value: Any?) {
-        runCatching { field(target, name, value) }
-    }
-
-    private companion object {
+    internal companion object {
         const val TAG = "Armbat"
         const val NATIVE_ACTIVITY = "android.app.NativeActivity"
         const val TELEPHONY_MANAGER = "android.telephony.TelephonyManager"
@@ -2584,5 +2588,260 @@ class GuestLauncher(private val host: Activity) {
         // The densities the platform recognises. A virtual screen takes the one
         // nearest its reference, so a guest sees a real device's configuration.
         val DENSITY_BUCKETS = intArrayOf(120, 160, 240, 320, 480, 640)
+        // How Activity and Fragment requestPermissions name their request, and
+        // the platform's extras for its names and answers
+        // (PackageManager.EXTRA_REQUEST_PERMISSIONS_*, hidden constants).
+        const val PERMISSIONS_WHO_PREFIX = "@android:requestPermissions:"
+        const val EXTRA_PERMISSION_NAMES = "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES"
+        const val EXTRA_PERMISSION_RESULTS = "android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS"
+        // The container activity's request codes for guest permission requests,
+        // apart from any code of its own and inside the 16 bits AndroidX allows.
+        const val FIRST_PERMISSION_CODE = 0x7a00
+        const val LAST_PERMISSION_CODE = 0x7aff
+
+        /**
+         * The storage permissions the platform stopped granting.
+         *
+         * An archive built for the Android 4 era checks READ and
+         * WRITE_EXTERNAL_STORAGE before it starts its engine. Both are capped by
+         * target SDK on a current release: the platform answers "denied" to
+         * every application, whatever the user chose, and the archive stops at
+         * its own permission screen. The container cannot run at all without
+         * all files access, which is strictly more than those permissions ever
+         * gave, so the guest is answered from that grant.
+         *
+         * The answer has to be the same in every form the archive can ask it
+         * in, a permission request's answer included. The context returns
+         * "denied" from the container's own uid for a
+         * permission the container does not declare, so an archive that asks
+         * `checkCallingOrSelfPermission` (Unity's player does, before it starts
+         * its engine) is told "denied" for storage while `checkPermission`
+         * says "granted", and it then walks a runtime-permission path that a
+         * current platform no longer supports.
+         */
+        private fun grantedByAllFiles(permission: String): Boolean =
+            GuestStorage.isAvailable() && permission in STORAGE_FROM_ALL_FILES
+
+        // The guest runs on the 32-bit ARM CPU the JIT emulates, so the ABI
+        // fields of Build name that CPU, as a 32-bit device's do, and not the
+        // phone's arm64. Code picks per-ABI files by them: GeckoView reads its
+        // preferences from "<Build.CPU_ABI>/greprefs.js" in its omni.ja and
+        // finds no "arm64-v8a" one, so Gecko starts without preferences and
+        // crashes. The process holds only this guest. SUPPORTED_64_BIT_ABIS is
+        // left as it is: the host's own WebView loading goes by it.
+        @Suppress("DEPRECATION")
+        internal fun presentGuestAbi() {
+            val abis = arrayOf(GUEST_ABI, GUEST_ABI2)
+            for ((name, value) in listOf<Pair<String, Any>>(
+                "CPU_ABI" to GUEST_ABI,
+                "CPU_ABI2" to GUEST_ABI2,
+                "SUPPORTED_ABIS" to abis,
+                "SUPPORTED_32_BIT_ABIS" to abis.clone(),
+            )) {
+                try {
+                    val field = Build::class.java.getField(name)
+                    field.isAccessible = true
+                    field.set(null, value)
+                } catch (e: ReflectiveOperationException) {
+                    ArmbatLog.w(TAG, "guest abi: Build.$name not set: $e")
+                }
+            }
+            ArmbatLog.i(
+                TAG,
+                "guest abi: Build.CPU_ABI=${Build.CPU_ABI} SUPPORTED_ABIS=" +
+                    Build.SUPPORTED_ABIS.joinToString(","),
+            )
+        }
+
+        /**
+         * Points the process's Application assets at the guest (see
+         * [ApkResources.processAssets]), with the WebView package's APKs under
+         * it so a WebView the guest creates still finds its own files.
+         */
+        internal fun installProcessAssets(apkPath: String) {
+            val webView = runCatching { android.webkit.WebView.getCurrentWebViewPackage() }.getOrNull()
+            val webViewPaths = ApkResources.webViewPaths()
+            val assets = ApkResources.processAssets(apkPath, webViewPaths)
+            ArmbatApp.guestAssets = assets
+            ArmbatLog.i(
+                TAG,
+                if (assets != null) {
+                    "process assets: guest archive + ${webViewPaths.size} WebView paths " +
+                        "(${webView?.packageName ?: "no WebView"})"
+                } else {
+                    "process assets: guest archive could not be added; container assets stay"
+                },
+            )
+        }
+
+        /**
+         * The directory the guest's class loader resolves native library names
+         * in.
+         *
+         * An archive that only ships armeabi-v7a has no arm64 file for
+         * System.loadLibrary to find, and the runtime refuses to continue when
+         * the name is missing. The container puts its empty stand-in there
+         * under every name the archive uses; the code that name refers to runs
+         * in the guest world instead.
+         *
+         * The directory lives in the container's own cache, never in the data
+         * tree the guest reads: an archive that keeps its own copies of the
+         * libraries under files/ would otherwise find 64-bit stand-ins in place
+         * of the armv7 files it wrote, and the guest's loader cannot map those.
+         *
+         * A slot process of the same archive asks for the same directory while
+         * the main process has its files loaded, so the directory is only
+         * changed where it differs: a stand-in already in place stays, and only
+         * names the archive does not use are removed.
+         */
+        internal fun nativeLibraries(context: Context, apkPath: String): String? {
+            // Android picks one ABI directory per application: armeabi-v7a when
+            // the archive has one, armeabi otherwise. An archive built before
+            // the v7a ABI existed still runs here, and System.loadLibrary has to
+            // find a stand-in for it like any other. A split install keeps its
+            // libraries in the ABI config split, so every APK of the install is
+            // read.
+            val byAbi = LinkedHashMap<String, MutableList<String>>()
+            for (path in ApkSplits.all(apkPath)) {
+                ZipFile(path).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement().name
+                        val abi = when {
+                            entry.startsWith("lib/armeabi-v7a/") -> "lib/armeabi-v7a/"
+                            entry.startsWith("lib/armeabi/") -> "lib/armeabi/"
+                            else -> continue
+                        }
+                        if (entry.endsWith(".so")) {
+                            byAbi.getOrPut(abi) { mutableListOf() } += entry.substringAfterLast('/')
+                        }
+                    }
+                }
+            }
+            val names = byAbi["lib/armeabi-v7a/"] ?: byAbi["lib/armeabi/"] ?: return null
+            if (names.isEmpty()) {
+                return null
+            }
+
+            // The container's own APK stores native libraries uncompressed and
+            // does not extract them to nativeLibraryDir, so the stand-in is read
+            // out of the archive itself.
+            val stub = ZipFile(context.applicationInfo.sourceDir).use { zip ->
+                val entry = zip.getEntry("lib/arm64-v8a/${STUB_LIBRARY}") ?: return null
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+
+            val directory = File(
+                context.codeCacheDir,
+                "native-stubs/${File(apkPath).nameWithoutExtension}",
+            )
+            directory.mkdirs()
+            val wanted = names.toSet()
+            directory.listFiles()?.filter { it.name !in wanted }?.forEach { it.deleteRecursively() }
+            for (name in wanted) {
+                val file = File(directory, name)
+                if (file.isFile && file.length() == stub.size.toLong() && file.readBytes().contentEquals(stub)) {
+                    continue
+                }
+                val temporary = File(directory, "$name.tmp-${android.os.Process.myPid()}")
+                temporary.writeBytes(stub)
+                if (!temporary.renameTo(file)) {
+                    temporary.delete()
+                    throw java.io.IOException("cannot replace ${file.absolutePath}")
+                }
+            }
+            // Earlier builds wrote the same stand-ins under files/, where an
+            // archive that keeps its own copy of the libraries finds them first.
+            // Remove that directory only while it still holds nothing but the
+            // stand-ins.
+            val legacy = File(context.filesDir, "native/${File(apkPath).nameWithoutExtension}")
+            val leftovers = legacy.listFiles()
+            if (leftovers != null && leftovers.isNotEmpty() &&
+                leftovers.all { it.isFile && it.length().toInt() == stub.size &&
+                    it.readBytes().contentEquals(stub) }
+            ) {
+                legacy.deleteRecursively()
+            }
+            return directory.absolutePath
+        }
+
+        internal fun attachBaseContext(target: ContextWrapper, context: Context) {
+            val method = ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
+            method.isAccessible = true
+            method.invoke(target, context)
+        }
+
+        /**
+         * The Application a guest process starts with, made from the manifest's
+         * <application android:name> exactly as the platform makes it: in the
+         * main process and in every slot process the archive's services use.
+         *
+         * An archive that names none still gets one: that is what a device
+         * installs, and it is the framework's own class attached to the
+         * archive's base context. Falling back to the container's Application
+         * instead handed the guest a context whose services are the
+         * container's -- HockeyApp asks getApplication() for the phone service,
+         * receives the platform's TelephonyManager, and the archive's cast to
+         * the guest class of that name fails before its activity has started.
+         */
+        internal fun guestApplication(
+            className: String?,
+            loader: ClassLoader,
+            context: Context,
+            slot: ApplicationSlot,
+        ): Application {
+            val application = if (className.isNullOrEmpty()) {
+                Application()
+            } else {
+                runCatching {
+                    val type = Class.forName(className, true, loader)
+                    check(Application::class.java.isAssignableFrom(type)) {
+                        "$className is not an Application"
+                    }
+                    val created = type.getDeclaredConstructor().newInstance() as Application
+                    ArmbatLog.i(TAG, "application: $className")
+                    created
+                }.getOrElse {
+                    ArmbatLog.w(TAG, "application $className: $it")
+                    Application()
+                }
+            }
+            // The platform's Application.attach sets the application context
+            // before attachBaseContext, so code in attachBaseContext and onCreate
+            // that asks its context for the application gets this instance.
+            slot.application = application
+            // What Application.attach does before onCreate: the base context is
+            // where getPackageName, getResources and getContentResolver answer
+            // from.
+            attachBaseContext(application, context)
+            application.onCreate()
+            return application
+        }
+
+        internal fun activityThread(): Any? = runCatching {
+            val type = Class.forName("android.app.ActivityThread")
+            val method = type.getDeclaredMethod("currentActivityThread")
+            method.isAccessible = true
+            method.invoke(null)
+        }.getOrNull()
+
+        internal fun field(target: Any, name: String, value: Any?) {
+            var type: Class<*>? = target.javaClass
+            while (type != null) {
+                try {
+                    val field = type.getDeclaredField(name)
+                    field.isAccessible = true
+                    field.set(target, value)
+                    return
+                } catch (missing: NoSuchFieldException) {
+                    type = type.superclass
+                }
+            }
+            throw NoSuchFieldException("${target.javaClass.simpleName}.$name")
+        }
+
+        internal fun optional(target: Any, name: String, value: Any?) {
+            runCatching { field(target, name, value) }
+        }
     }
 }

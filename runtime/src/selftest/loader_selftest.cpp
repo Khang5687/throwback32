@@ -1,4 +1,4 @@
-// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over.
+// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments.
 #include "armbat/selftest.h"
 
 #include <algorithm>
@@ -595,6 +595,11 @@ SuiteReport RunLoaderSelftest() {
     const std::uint32_t protect = call_in(*syscalls, "lib_mprotect_probe", {});
     report.Check("kernel.mprotect", protect == 0, detail::Format("mprotect returned %d",
                                                                  static_cast<std::int32_t>(protect)));
+
+    const std::uint32_t woken = call_in(*syscalls, "lib_futex_wake_junk", {});
+    report.Check("kernel.futex_wake", woken == 0,
+                 detail::Format("a wake with junk in r3-r5 returned %d (0: nobody waiting)",
+                                static_cast<std::int32_t>(woken)));
 
     std::remove(temp_path.c_str());
 

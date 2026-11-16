@@ -39,6 +39,16 @@ object GuestProcess {
     @Volatile
     var guestPackage: String = ""
 
+    /**
+     * In a slot process ([GuestSlotService]): the process the archive's manifest
+     * names for the service the slot runs (`org.mozilla.fennec_fdroid:tab0`).
+     * A library that sets itself up only in the main process (Fenix's
+     * Application does) then skips that work there, as on a device. Null in
+     * the main process.
+     */
+    @Volatile
+    var guestProcess: String? = null
+
     @JvmStatic
     fun getHistoricalProcessExitReasons(
         manager: ActivityManager,
@@ -59,7 +69,7 @@ object GuestProcess {
         // Each call unparcels fresh objects, so they are renamed in place.
         for (info in processes) {
             if (info.pid == own) {
-                info.processName = guestName(info.processName)
+                info.processName = guestProcess ?: guestName(info.processName)
                 info.pkgList = info.pkgList?.map { guestName(it) }?.toTypedArray()
             }
         }
@@ -67,11 +77,11 @@ object GuestProcess {
     }
 
     @JvmStatic
-    fun getProcessName(): String? = guestName(Application.getProcessName())
+    fun getProcessName(): String? = guestProcess ?: guestName(Application.getProcessName())
 
     @RequiresApi(33)
     @JvmStatic
-    fun myProcessName(): String? = guestName(android.os.Process.myProcessName())
+    fun myProcessName(): String? = guestProcess ?: guestName(android.os.Process.myProcessName())
 
     /** [name] with the container's package replaced by the archive's. */
     private fun guestName(name: String?): String? {

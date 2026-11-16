@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import java.lang.reflect.Proxy
+import java.util.concurrent.Executor
 
 /**
  * The archive's own services, run in this process.
@@ -43,6 +44,8 @@ internal class GuestServices(
     private val resolve: (Intent) -> ComponentName?,
     /** A new, attached, not yet created instance of the archive's service. */
     private val create: (ComponentName, IBinder, Any?) -> Service,
+    /** Runs on the main thread when the last running service was destroyed. */
+    private val idle: () -> Unit = {},
 ) {
     private class Binding(val intent: Intent) {
         var binder: IBinder? = null
@@ -66,6 +69,12 @@ internal class GuestServices(
     // connection is not the platform's (the platform throws for one it never saw).
     private val connections = java.util.Collections.synchronizedSet(
         java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ServiceConnection, Boolean>()),
+    )
+
+    // The Executor a connection was bound with, when it gave one: its callbacks
+    // run there instead of on the main thread, as the platform runs them.
+    private val executors = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<ServiceConnection, Executor>(),
     )
 
     private val activityManager: Any? by lazy {
@@ -115,11 +124,17 @@ internal class GuestServices(
         return true
     }
 
-    /** Context.bindService for the archive; null when the intent is not the archive's. */
-    fun bind(intent: Intent, connection: ServiceConnection, flags: Int): Boolean? {
+    /**
+     * Context.bindService for the archive; null when the intent is not the
+     * archive's. [executor] is the one bindService's Executor forms pass.
+     */
+    fun bind(intent: Intent, connection: ServiceConnection, flags: Int, executor: Executor? = null): Boolean? {
         val component = resolve(intent) ?: return null
         val delivered = Intent(intent).setComponent(component)
         connections.add(connection)
+        if (executor != null) {
+            executors[connection] = executor
+        }
         ArmbatLog.i(TAG, "service: bind ${component.className} flags=0x${flags.toString(16)}")
         main.post {
             val record = running[component]
@@ -135,11 +150,15 @@ internal class GuestServices(
         return true
     }
 
+    /** Whether [connection] is bound to one of the archive's services here. */
+    fun owns(connection: ServiceConnection): Boolean = connection in connections
+
     /** Context.unbindService; false when the connection is not one of the archive's. */
     fun unbind(connection: ServiceConnection): Boolean {
         if (!connections.remove(connection)) {
             return false
         }
+        executors.remove(connection)
         main.post {
             waiting.values.forEach { list -> list.removeAll { it.second === connection } }
             for (record in running.values.toList()) {
@@ -195,13 +214,22 @@ internal class GuestServices(
         binding.connections.add(connection)
         val binder = binding.binder
         ArmbatLog.i(TAG, "service: connected ${record.component.className} binder=${binder != null}")
-        runCatching {
-            if (binder != null) {
-                connection.onServiceConnected(record.component, binder)
-            } else {
-                connection.onNullBinding(record.component)
-            }
-        }.onFailure { ArmbatLog.e(TAG, "service ${record.component.className}: connection", it) }
+        val component = record.component
+        val deliver = {
+            runCatching {
+                if (binder != null) {
+                    connection.onServiceConnected(component, binder)
+                } else {
+                    connection.onNullBinding(component)
+                }
+            }.onFailure { ArmbatLog.e(TAG, "service ${component.className}: connection", it) }
+        }
+        val executor = executors[connection]
+        if (executor != null) {
+            executor.execute { deliver() }
+        } else {
+            deliver()
+        }
     }
 
     /** onDestroy once the service is neither started nor bound. */
@@ -213,6 +241,9 @@ internal class GuestServices(
         runCatching { record.service.onDestroy() }
             .onFailure { ArmbatLog.e(TAG, "service ${record.component.className} onDestroy", it) }
         ArmbatLog.i(TAG, "service: destroyed ${record.component.className}")
+        if (running.isEmpty()) {
+            idle()
+        }
     }
 
     /**

@@ -2,7 +2,8 @@
 # fast-call shims, the Throwback32 speed tests, the signal test, the Tango
 # hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
 # mapshared.c), the AAudio shim, the libGLESv3 and libmediandk shims, the dex
-# native-signature reader and the ES 3.x core GL forwarders.
+# native-signature reader, the ES 3.x core GL forwarders and the NdkMedia
+# forwarders (linked against the platform's libmediandk).
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -19,6 +20,7 @@ add_library(armbat_core STATIC
     src/hle/guest_android.cpp
     src/hle/guest_opensles.cpp
     src/hle/guest_aaudio.cpp
+    src/hle/guest_mediandk.cpp
     src/hle/guest_input.cpp
     src/hle/guest_gles.cpp
     src/hle/guest_gles3.cpp
@@ -52,7 +54,7 @@ target_include_directories(armbat_core PUBLIC include "${CMAKE_BINARY_DIR}/gener
 # Dynarmic's headers are part of our own public headers; z/log/OpenSLES are
 # implementation details and must not leak into every consumer.
 target_link_libraries(armbat_core PUBLIC dynarmic)
-target_link_libraries(armbat_core PRIVATE z log OpenSLES armbat_warnings)
+target_link_libraries(armbat_core PRIVATE z log OpenSLES mediandk armbat_warnings)
 target_compile_features(armbat_core PUBLIC cxx_std_20)
 # The container is linked into one image whose only dynamic entry points are the
 # JNI functions, so dead code and the symbol table can be trimmed at link time.

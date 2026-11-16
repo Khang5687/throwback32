@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the pool carries android.permission.NFC. -->
+<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -160,5 +160,19 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="application execution runtime" />
         </service>
+
+        <!--
+            Guest service slots (GuestSlotService, GuestSlots): an archive's
+            service whose manifest names another process runs in one of these,
+            each its own process with a second copy of the archive's world.
+        -->
+        <service android:name=".GuestSlotService$S0" android:exported="false" android:process=":slot0" />
+        <service android:name=".GuestSlotService$S1" android:exported="false" android:process=":slot1" />
+        <service android:name=".GuestSlotService$S2" android:exported="false" android:process=":slot2" />
+        <service android:name=".GuestSlotService$S3" android:exported="false" android:process=":slot3" />
+        <service android:name=".GuestSlotService$S4" android:exported="false" android:process=":slot4" />
+        <service android:name=".GuestSlotService$S5" android:exported="false" android:process=":slot5" />
+        <service android:name=".GuestSlotService$S6" android:exported="false" android:process=":slot6" />
+        <service android:name=".GuestSlotService$S7" android:exported="false" android:process=":slot7" />
     </application>
 </manifest>

@@ -1,3 +1,4 @@
+// Modified for Throwback32: ArmbatLog.nativeStart takes the log file's stem (one per process).
 #include <jni.h>
 
 #include <android/log.h>
@@ -66,10 +67,11 @@ Java_dev_armbat_Native_runSelfTest(JNIEnv* env, jobject /*self*/) {
 // holds the launch, the guest's output and the fault that followed. A logger
 // per side would interleave two clocks and two formats in one session.
 extern "C" JNIEXPORT jboolean JNICALL
-Java_dev_armbat_ArmbatLog_nativeStart(JNIEnv* env, jobject /*self*/, jstring directory) {
+Java_dev_armbat_ArmbatLog_nativeStart(JNIEnv* env, jobject /*self*/, jstring directory,
+                                      jstring stem) {
     const std::string path = StringOf(env, directory);
     InstallLogSink();
-    return armbat::LogStart(path) ? JNI_TRUE : JNI_FALSE;
+    return armbat::LogStart(path, StringOf(env, stem)) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL

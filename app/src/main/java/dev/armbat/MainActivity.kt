@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest.
 package dev.armbat
 
 import android.app.Activity
@@ -340,6 +340,24 @@ class MainActivity : ComponentActivity() {
             return
         }
         super.startActivityFromChild(child, intent, requestCode, options)
+    }
+
+    /**
+     * The guest's permission requests are asked through this activity (see
+     * GuestLauncher.requestGuestPermissions), so their answers arrive here and
+     * go back to the guest activity that asked.
+     */
+    @Deprecated("Activity's own permission callback, which the guest's requests use")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray,
+    ) {
+        if (guest.deliverGuestPermissions(requestCode, permissions, grantResults)) {
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     /**

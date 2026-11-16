@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000.
+﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -469,6 +469,21 @@ bool IsAshmemStat(int fd, const struct stat& host) {
     return device != 0 && S_ISREG(host.st_mode) && host.st_dev == device && IsAshmemFd(fd);
 }
 
+// A new ashmem region: the memfd every /dev/ashmem open and every
+// ASharedMemory_create hands out. Close-on-exec always: the guest never execs,
+// and a host-side exec must not inherit it. Returns the descriptor or -errno.
+int OpenAshmemMemfd() {
+    const int fd = static_cast<int>(::syscall(__NR_memfd_create, kAshmemMemfdName, MFD_CLOEXEC));
+    if (fd < 0) {
+        return -errno;
+    }
+    struct stat memfd {};
+    if (::fstat(fd, &memfd) == 0) {
+        g_ashmem_dev.store(memfd.st_dev, std::memory_order_relaxed);
+    }
+    return fd;
+}
+
 // fstat on an ashmem descriptor answers what the driver's does: a character
 // device, size 0, with /dev/ashmem's device number. libcutils'
 // __ashmem_is_ashmem compares exactly that with the descriptor it opened
@@ -806,6 +821,9 @@ constexpr std::size_t kHostCmsgHeader = 16;
 // A message with more segments than this is not a game's write path but a broken
 // length; refusing keeps the allocation bounded.
 constexpr std::uint32_t kMaxIoVecs = 1024;
+// A receive's host control buffer: twice the guest's capacity covers the wider
+// framing of every message that fits the guest's; the cap bounds a broken length.
+constexpr std::size_t kMaxHostControl = 64 * 1024;
 
 std::size_t AlignUp(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -871,10 +889,13 @@ bool BuildHostControl(GuestArena& arena, std::uint32_t control, std::uint32_t le
 
 // Turns the host's ancillary data back into the guest's framing. Returns the
 // number of bytes written into the guest buffer; a short buffer is the guest's
-// MSG_CTRUNC, never a fault.
+// MSG_CTRUNC, never a fault. *consumed is how far into the host data the
+// delivered messages reach: descriptors past it never reach the guest.
 std::uint32_t BuildGuestControl(GuestArena& arena, const void* control, std::size_t length,
-                                std::uint32_t destination, std::uint32_t capacity, bool* truncated) {
+                                std::uint32_t destination, std::uint32_t capacity, bool* truncated,
+                                std::size_t* consumed) {
     *truncated = false;
+    *consumed = 0;
     if (control == nullptr || length < kHostCmsgHeader || destination == 0 || capacity == 0) {
         return 0;
     }
@@ -904,6 +925,7 @@ std::uint32_t BuildGuestControl(GuestArena& arena, const void* control, std::siz
                     data_length);
         written = needed;
         offset += AlignUp(static_cast<std::size_t>(header->cmsg_len), 8);
+        *consumed = offset;
     }
     return static_cast<std::uint32_t>(written);
 }
@@ -1050,6 +1072,14 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
     last_number_ = number;
     machine.NoteSyscall(number);
 
+    // bionic copied set_tid_address's answer into its cached pid before this,
+    // the boot thread's next call; see FixCachedPid.
+    if (pid_fix_pending_.load(std::memory_order_acquire) && number != kSysSetTidAddress &&
+        static_cast<std::int32_t>(::gettid()) == pid_fix_tid_ &&
+        pid_fix_pending_.exchange(false, std::memory_order_acq_rel)) {
+        FixCachedPid(pid_fix_address_, pid_fix_tid_);
+    }
+
     t_halt_requested = false;
     const std::int32_t result = number >= kArmNrBase ? DispatchPrivate(number, args)
                                                      : Dispatch(number, args);
@@ -1163,6 +1193,35 @@ void GuestKernel::RegisterGuestFd(int fd) {
     TrackGuestFd(fd);
 }
 
+int GuestKernel::CreateAshmemRegion(std::uint32_t size) {
+    if (size == 0) {
+        return -EINVAL;
+    }
+    const int fd = OpenAshmemMemfd();
+    if (fd < 0) {
+        return fd;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        const int error = errno;
+        ::close(fd);
+        return -error;
+    }
+    TrackGuestFd(fd);
+    return fd;
+}
+
+bool GuestKernel::AshmemRegionSize(int fd, std::uint32_t* size) const {
+    if (!IsGuestFd(fd) || !IsAshmemFd(fd)) {
+        return false;
+    }
+    struct stat file {};
+    if (::fstat(fd, &file) != 0) {
+        return false;
+    }
+    *size = static_cast<std::uint32_t>(std::min<off_t>(file.st_size, UINT32_MAX));
+    return true;
+}
+
 namespace {
 
 // `name` (relative) seen from the directory `base` (absolute), with "." and
@@ -1245,6 +1304,40 @@ void GuestKernel::CloseGuestFd(int fd) {
 void GuestKernel::ForgetGuestFd(int fd) {
     const std::lock_guard lock(fds_mutex_);
     guest_fds_.erase(fd);
+}
+
+// bionic's main thread (pthread_internal_t: next, prev, tid, then the cached pid
+// in the low 31 bits of the next word) takes both its tid and its cached pid
+// from set_tid_address. On a device the main thread's tid is the pid; here the
+// guest boots on a container thread, so the cached pid would be that thread's
+// tid and every getpid() in the guest would name a thread instead of the
+// process. Only a layout that holds the answer in both words is rewritten.
+void GuestKernel::FixCachedPid(std::uint32_t tid_address, std::int32_t tid) {
+    const auto pid = static_cast<std::int32_t>(::getpid());
+    if (tid == pid) {
+        return;
+    }
+    std::uint32_t words[2] = {0, 0};
+    if (!arena_.IsMapped(tid_address, sizeof(words))) {
+        ARMBAT_LOG_WARN("Armbat", "pid: main thread tid at 0x%08x is not mapped; getpid() stays %d",
+                        tid_address, tid);
+        return;
+    }
+    std::memcpy(words, arena_.Ptr(tid_address), sizeof(words));
+    if (static_cast<std::int32_t>(words[0]) != tid ||
+        (words[1] & 0x7fffffffu) != static_cast<std::uint32_t>(tid)) {
+        ARMBAT_LOG_WARN("Armbat",
+                        "pid: main thread at 0x%08x holds tid=%d cached=%u, not %d; getpid() stays "
+                        "the boot thread's",
+                        tid_address, static_cast<std::int32_t>(words[0]),
+                        words[1] & 0x7fffffffu, tid);
+        return;
+    }
+    const std::uint32_t cached =
+        (words[1] & 0x80000000u) | (static_cast<std::uint32_t>(pid) & 0x7fffffffu);
+    std::memcpy(arena_.Ptr(tid_address + 4), &cached, sizeof(cached));
+    ARMBAT_LOG_INFO("Armbat", "pid: guest getpid() answers %d (the process), not boot thread %d",
+                    pid, tid);
 }
 
 bool GuestKernel::IsGuestFd(int fd) const {
@@ -1556,17 +1649,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             // An application targeting a current SDK is denied /dev/ashmem
             // (EACCES), and the container is one. A memfd is the same thing --
             // anonymous shared memory behind a descriptor -- and the ashmem
-            // ioctls are answered for it below. Close-on-exec always: the
-            // guest never execs, and a host-side exec must not inherit it.
-            const int fd = static_cast<int>(::syscall(
-                __NR_memfd_create, kAshmemMemfdName, MFD_CLOEXEC));
-            const int code = fd < 0 ? -errno : 0;
-            if (fd >= 0) {
-                struct stat memfd {};
-                if (::fstat(fd, &memfd) == 0) {
-                    g_ashmem_dev.store(memfd.st_dev, std::memory_order_relaxed);
-                }
-            }
+            // ioctls are answered for it below.
+            const int fd = OpenAshmemMemfd();
+            const int code = fd < 0 ? fd : 0;
             TracePath(path, "memfd:" + std::string(kAshmemMemfdName), code);
             if (fd < 0) {
                 return code;
@@ -2205,49 +2290,65 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     // futex: the guest's own lock words live in the arena, so the host kernel can
     // wait on them directly. Guest threads then sleep in the host instead of
     // spinning under the JIT.
+    //
+    // What the fourth and fifth arguments are depends on the operation, as in
+    // the kernel: a timeout pointer for the waits, a count and a second word for
+    // the requeues and FUTEX_WAKE_OP, nothing at all for a wake. Rust's
+    // futex_wake passes only three arguments, so the rest are whatever bionic's
+    // syscall() stub found on the stack; checking them as pointers failed such
+    // a wake with EFAULT whenever the junk was not mapped. The waiter then slept
+    // on a word that already said "notified" (a Glean thread holding a lock the
+    // UI thread needed, until an ANR dump's signal woke it).
     case kSysFutex: {
         const std::uint32_t address = args[0];
         const int operation = static_cast<int>(args[1]);
         const std::uint32_t value = args[2];
-        const std::uint32_t timeout_address = args[3];
-        const std::uint32_t address2 = args[4];
+        const int command = operation & FUTEX_CMD_MASK;
+        const bool takes_timeout = command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET ||
+                                   command == FUTEX_LOCK_PI || command == FUTEX_LOCK_PI2 ||
+                                   command == FUTEX_WAIT_REQUEUE_PI;
+        const bool takes_count = command == FUTEX_REQUEUE || command == FUTEX_CMP_REQUEUE ||
+                                 command == FUTEX_WAKE_OP || command == FUTEX_CMP_REQUEUE_PI;
+        const bool takes_address2 = takes_count || command == FUTEX_WAIT_REQUEUE_PI;
 
         if (!arena_.IsMapped(address, sizeof(std::uint32_t))) {
             return -EFAULT;
         }
         int* target = reinterpret_cast<int*>(arena_.Ptr(address));
         int* target2 = nullptr;
-        if (address2 != 0) {
-            if (!arena_.IsMapped(address2, sizeof(std::uint32_t))) {
+        if (takes_address2) {
+            if (!arena_.IsMapped(args[4], sizeof(std::uint32_t))) {
                 return -EFAULT;
             }
-            target2 = reinterpret_cast<int*>(arena_.Ptr(address2));
+            target2 = reinterpret_cast<int*>(arena_.Ptr(args[4]));
         }
 
         timespec timeout{};
         const timespec* timeout_pointer = nullptr;
-        if (timeout_address != 0) {
-            if (!arena_.IsMapped(timeout_address, sizeof(GuestTimespec))) {
+        if (takes_timeout && args[3] != 0) {
+            if (!arena_.IsMapped(args[3], sizeof(GuestTimespec))) {
                 return -EFAULT;
             }
             GuestTimespec guest{};
-            std::memcpy(&guest, arena_.Ptr(timeout_address), sizeof(guest));
+            std::memcpy(&guest, arena_.Ptr(args[3]), sizeof(guest));
             timeout.tv_sec = guest.seconds;
             timeout.tv_nsec = guest.nanoseconds;
             timeout_pointer = &timeout;
         }
+        // The kernel reads the fourth argument as a count for these; a pointer
+        // there would requeue an address's worth of waiters.
+        const void* fourth = takes_count
+                                 ? reinterpret_cast<const void*>(static_cast<std::uintptr_t>(args[3]))
+                                 : timeout_pointer;
 
         // A parked thread is the usual shape of a guest hang. Record it so the
         // watchdog can report who is parked on what, and otherwise behave
         // exactly like a futex: a wait without a timeout waits forever.
-        const int base_operation = operation & 0x7f;
-        const bool waiting =
-            base_operation == FUTEX_WAIT || base_operation == FUTEX_WAIT_BITSET;
+        const bool waiting = command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET;
         if (waiting && timeout_pointer == nullptr) {
             FutexWaitBegin(address, static_cast<std::int32_t>(value), operation, CallingMachine(machine_));
         }
-        const long result =
-            ::syscall(SYS_futex, target, operation, value, timeout_pointer, target2, args[5]);
+        const long result = ::syscall(SYS_futex, target, operation, value, fourth, target2, args[5]);
         const int error = errno;
         if (waiting && timeout_pointer == nullptr) {
             FutexWaitEnd();
@@ -2255,8 +2356,17 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return result < 0 ? -error : static_cast<std::int32_t>(result);
     }
 
-    case kSysSetTidAddress:
-        return static_cast<std::int32_t>(::gettid());
+    case kSysSetTidAddress: {
+        // The first call is bionic's main thread, which also caches the answer
+        // as its pid: FixCachedPid corrects that on the thread's next call.
+        const auto tid = static_cast<std::int32_t>(::gettid());
+        if (!pid_fix_armed_.exchange(true, std::memory_order_acq_rel)) {
+            pid_fix_address_ = args[0];
+            pid_fix_tid_ = tid;
+            pid_fix_pending_.store(true, std::memory_order_release);
+        }
+        return tid;
+    }
 
     case kSysSetRobustList:
         return 0;
@@ -2763,9 +2873,23 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 std::memcpy(&address, arena_.Ptr(guest.name), address_length);
             }
         }
+        // A receive's buffer holds nothing yet: only its capacity matters, and
+        // the host needs room for the same messages in its wider framing (a
+        // 16-byte header, 8-byte alignment). Translating the guest's empty
+        // buffer handed the host none, so the kernel dropped every SCM_RIGHTS
+        // descriptor and set MSG_CTRUNC; Gecko's IPC passes handles that way.
         std::vector<char> control;
-        if (!BuildHostControl(arena_, guest.control, guest.control_length, control)) {
-            return -EFAULT;
+        if (sending) {
+            if (!BuildHostControl(arena_, guest.control, guest.control_length, control)) {
+                return -EFAULT;
+            }
+        } else if (guest.control != 0 && guest.control_length != 0) {
+            if (!arena_.IsMapped(guest.control, guest.control_length)) {
+                return -EFAULT;
+            }
+            control.assign(std::min<std::size_t>(std::size_t{guest.control_length} * 2 + 16,
+                                                 kMaxHostControl),
+                           0);
         }
 
         msghdr host{};
@@ -2797,13 +2921,39 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         if (guest.control != 0 && guest.control_length != 0) {
             bool truncated = false;
+            std::size_t consumed = 0;
             const std::uint32_t written =
                 BuildGuestControl(arena_, host.msg_control, host.msg_controllen, guest.control,
-                                  guest.control_length, &truncated);
+                                  guest.control_length, &truncated, &consumed);
             std::memcpy(arena_.Ptr(message_address + offsetof(GuestMsghdr, control_length)),
                         &written, sizeof(written));
             if (truncated) {
                 guest_flags |= MSG_CTRUNC;
+            }
+            // Descriptors the guest received are its own; ones its buffer could
+            // not hold would otherwise stay open in this process forever.
+            const char* bytes = static_cast<const char*>(host.msg_control);
+            std::size_t offset = 0;
+            while (bytes != nullptr && offset + kHostCmsgHeader <= host.msg_controllen) {
+                const auto* header = reinterpret_cast<const cmsghdr*>(bytes + offset);
+                if (header->cmsg_len < kHostCmsgHeader ||
+                    offset + header->cmsg_len > host.msg_controllen) {
+                    break;
+                }
+                if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
+                    const std::size_t count = (header->cmsg_len - kHostCmsgHeader) / sizeof(int);
+                    for (std::size_t index = 0; index < count; ++index) {
+                        int fd = -1;
+                        std::memcpy(&fd, bytes + offset + kHostCmsgHeader + index * sizeof(int),
+                                    sizeof(fd));
+                        if (offset < consumed) {
+                            TrackGuestFd(fd);
+                        } else if (fd >= 0) {
+                            ::close(fd);
+                        }
+                    }
+                }
+                offset += AlignUp(static_cast<std::size_t>(header->cmsg_len), 8);
             }
         }
         std::memcpy(arena_.Ptr(message_address + offsetof(GuestMsghdr, flags)), &guest_flags,

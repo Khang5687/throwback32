@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there, with the captures of the last 4 earlier processes; each start records how the previous process ended.
+// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there, with the captures of the last earlier processes; each start records how the previous process ended; a slot process logs to its own <slotN>.log and skips the previous-exit line.
 package dev.armbat
 
 import android.content.Context
@@ -47,10 +47,14 @@ object ArmbatLog {
      * Starts the native logger. Called from [ArmbatApp] before any activity, so
      * a launch is in the file from its first line.
      *
+     * [stem] names the file: `current` for the main process, the slot's name
+     * (`slot3`) for a guest service slot, which runs beside the main process
+     * and must not rotate its file.
+     *
      * Logging keeps working when this fails: records then go straight to logcat
      * through the platform, which is what the application did before.
      */
-    fun init(context: Context) {
+    fun init(context: Context, stem: String = MAIN_STEM) {
         if (installed) {
             return
         }
@@ -62,7 +66,7 @@ object ArmbatLog {
         }
         native = runCatching {
             System.loadLibrary("armbat_jni")
-            nativeStart(directory.absolutePath)
+            nativeStart(directory.absolutePath, stem)
         }.getOrDefault(false)
         if (!native) {
             Log.w("Armbat", "log: file logging unavailable, logcat only")
@@ -74,7 +78,11 @@ object ArmbatLog {
         if (stored in LEVELS) {
             nativeSetLevel(stored)
         }
-        logPreviousExit(context)
+        // The platform's last exit is the package's, which a slot would report
+        // a second time next to the main process's own line.
+        if (stem == MAIN_STEM) {
+            logPreviousExit(context)
+        }
     }
 
     /**
@@ -178,8 +186,8 @@ object ArmbatLog {
      * reach logcat but not the native writer; a phone whose logcat is busy or
      * filtered still leaves them in the file. The reader is a child process and
      * ends with this one. Only the captures of the last [KEPT_CAPTURES] earlier
-     * processes are kept, as many as the log keeps rotated files; every start
-     * used to add one for good.
+     * processes are kept: as many as the log keeps rotated files, plus one per
+     * slot process; every start used to add one for good.
      */
     private fun captureLogcat(directory: File) {
         val pid = android.os.Process.myPid()
@@ -199,7 +207,8 @@ object ArmbatLog {
         }.onFailure { Log.w("Armbat", "log: logcat capture failed: $it") }
     }
 
-    private const val KEPT_CAPTURES = 4
+    private const val MAIN_STEM = "current"
+    private const val KEPT_CAPTURES = 4 + GuestSlotService.SLOTS
     private val CAPTURE = Regex("logcat-\\d+\\.(txt|err)")
 
     /** Where the records are going, or an empty string while the file is off. */
@@ -261,7 +270,7 @@ object ArmbatLog {
         else -> "info"
     }
 
-    private external fun nativeStart(directory: String): Boolean
+    private external fun nativeStart(directory: String, stem: String): Boolean
 
     private external fun nativeWrite(level: Int, tag: String, message: String)
 

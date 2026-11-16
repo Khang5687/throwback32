@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3 and libmediandk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings.
+# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3 and libmediandk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings; NEWER_FUNCTIONS adds named calls past API 24 that the HLE registry implements. Every media key of the newest NDK (API 35), with its AOSP string, is exported (NEWER_OBJECTS): a guest that reads the phone's API level reads a newer key's pointer without a check.
 """Generates the guest platform shim libraries.
 
 A 32-bit game links against the Android platform libraries (libEGL, libGLESv2,
@@ -17,10 +17,12 @@ counterpart and contains one tiny trampoline per symbol:
         bx lr
     1:  .asciz "name"
 
-Nothing is hard-coded per game or per SDK: the symbol list comes from the NDK's
-own API-24 stub library for that platform library, which is the same list a real
-device exposes. A name the container does not implement yet resolves and returns
-zero, and logs itself once.
+Nothing is hard-coded per game: the symbol list comes from the NDK's own API-24
+stub library for that platform library, which is the same list a real device
+exposes. A name the container does not implement yet resolves and returns zero,
+and logs itself once. The two additions are NEWER_FUNCTIONS, calls past API 24
+that the container implements, and NEWER_OBJECTS, the media keys up to the
+newest NDK: a guest reading the phone's API level uses both.
 
 Exported objects (the SL_IID_* interface identifiers) become pointers to a
 unique descriptor: a magic word, a pointer to the symbol's own name, and two
@@ -76,35 +78,207 @@ EXTRA_SYMBOL_SOURCES = {
     "libGLESv3": ["libGLESv2"],
 }
 
-# Exported objects that are `const char *` on a device: the media format keys.
-# A guest that compares a key or logs it reads a string, so these hold the
-# platform's own values (AOSP NdkMediaFormat.cpp, the same as MediaFormat's
-# Java KEY_* constants) instead of a descriptor.
+# Exported objects that are `const char *` on a device: the media format and
+# codec keys. A guest that compares a key or logs it reads a string, so these
+# hold the platform's own values (AOSP frameworks/av media/ndk NdkMediaFormat.cpp
+# and NdkMediaCodec.cpp, the same as MediaFormat's Java KEY_* constants) instead
+# of a descriptor. The list is every key the API 35 stub declares.
 STRING_OBJECTS = {
+    "AMEDIACODEC_KEY_HDR10_PLUS_INFO": "hdr10-plus-info",
+    "AMEDIACODEC_KEY_LOW_LATENCY": "low-latency",
+    "AMEDIACODEC_KEY_OFFSET_TIME": "time-offset-us",
+    "AMEDIACODEC_KEY_REQUEST_SYNC_FRAME": "request-sync",
+    "AMEDIACODEC_KEY_SUSPEND": "drop-input-frames",
+    "AMEDIACODEC_KEY_SUSPEND_TIME": "drop-start-time-us",
+    "AMEDIACODEC_KEY_VIDEO_BITRATE": "video-bitrate",
+    "AMEDIAFORMAT_KEY_AAC_DRC_ATTENUATION_FACTOR": "aac-drc-cut-level",
+    "AMEDIAFORMAT_KEY_AAC_DRC_BOOST_FACTOR": "aac-drc-boost-level",
+    "AMEDIAFORMAT_KEY_AAC_DRC_HEAVY_COMPRESSION": "aac-drc-heavy-compression",
+    "AMEDIAFORMAT_KEY_AAC_DRC_TARGET_REFERENCE_LEVEL": "aac-target-ref-level",
+    "AMEDIAFORMAT_KEY_AAC_ENCODED_TARGET_LEVEL": "aac-encoded-target-level",
+    "AMEDIAFORMAT_KEY_AAC_MAX_OUTPUT_CHANNEL_COUNT": "aac-max-output-channel_count",
     "AMEDIAFORMAT_KEY_AAC_PROFILE": "aac-profile",
+    "AMEDIAFORMAT_KEY_AAC_SBR_MODE": "aac-sbr-mode",
+    "AMEDIAFORMAT_KEY_ALBUM": "album",
+    "AMEDIAFORMAT_KEY_ALBUMART": "albumart",
+    "AMEDIAFORMAT_KEY_ALBUMARTIST": "albumartist",
+    "AMEDIAFORMAT_KEY_ALLOW_FRAME_DROP": "allow-frame-drop",
+    "AMEDIAFORMAT_KEY_ARTIST": "artist",
+    "AMEDIAFORMAT_KEY_AUDIO_PRESENTATION_INFO": "audio-presentation-info",
+    "AMEDIAFORMAT_KEY_AUDIO_SESSION_ID": "audio-session-id",
+    "AMEDIAFORMAT_KEY_AUTHOR": "author",
+    "AMEDIAFORMAT_KEY_BITRATE_MODE": "bitrate-mode",
+    "AMEDIAFORMAT_KEY_BITS_PER_SAMPLE": "bits-per-sample",
     "AMEDIAFORMAT_KEY_BIT_RATE": "bitrate",
+    "AMEDIAFORMAT_KEY_CAPTURE_RATE": "capture-rate",
+    "AMEDIAFORMAT_KEY_CDTRACKNUMBER": "cdtracknum",
     "AMEDIAFORMAT_KEY_CHANNEL_COUNT": "channel-count",
     "AMEDIAFORMAT_KEY_CHANNEL_MASK": "channel-mask",
     "AMEDIAFORMAT_KEY_COLOR_FORMAT": "color-format",
+    "AMEDIAFORMAT_KEY_COLOR_RANGE": "color-range",
+    "AMEDIAFORMAT_KEY_COLOR_STANDARD": "color-standard",
+    "AMEDIAFORMAT_KEY_COLOR_TRANSFER": "color-transfer",
+    "AMEDIAFORMAT_KEY_COMPILATION": "compilation",
+    "AMEDIAFORMAT_KEY_COMPLEXITY": "complexity",
+    "AMEDIAFORMAT_KEY_COMPOSER": "composer",
+    "AMEDIAFORMAT_KEY_CREATE_INPUT_SURFACE_SUSPENDED": "create-input-buffers-suspended",
+    "AMEDIAFORMAT_KEY_CRYPTO_DEFAULT_IV_SIZE": "crypto-default-iv-size",
+    "AMEDIAFORMAT_KEY_CRYPTO_ENCRYPTED_BYTE_BLOCK": "crypto-encrypted-byte-block",
+    "AMEDIAFORMAT_KEY_CRYPTO_ENCRYPTED_SIZES": "crypto-encrypted-sizes",
+    "AMEDIAFORMAT_KEY_CRYPTO_IV": "crypto-iv",
+    "AMEDIAFORMAT_KEY_CRYPTO_KEY": "crypto-key",
+    "AMEDIAFORMAT_KEY_CRYPTO_MODE": "crypto-mode",
+    "AMEDIAFORMAT_KEY_CRYPTO_PLAIN_SIZES": "crypto-plain-sizes",
+    "AMEDIAFORMAT_KEY_CRYPTO_SKIP_BYTE_BLOCK": "crypto-skip-byte-block",
+    "AMEDIAFORMAT_KEY_CSD": "csd",
+    "AMEDIAFORMAT_KEY_CSD_0": "csd-0",
+    "AMEDIAFORMAT_KEY_CSD_1": "csd-1",
+    "AMEDIAFORMAT_KEY_CSD_2": "csd-2",
+    "AMEDIAFORMAT_KEY_CSD_AVC": "csd-avc",
+    "AMEDIAFORMAT_KEY_CSD_HEVC": "csd-hevc",
+    "AMEDIAFORMAT_KEY_D263": "d263",
+    "AMEDIAFORMAT_KEY_DATE": "date",
+    "AMEDIAFORMAT_KEY_DISCNUMBER": "discnum",
+    "AMEDIAFORMAT_KEY_DISPLAY_CROP": "crop",
+    "AMEDIAFORMAT_KEY_DISPLAY_HEIGHT": "display-height",
+    "AMEDIAFORMAT_KEY_DISPLAY_WIDTH": "display-width",
     "AMEDIAFORMAT_KEY_DURATION": "durationUs",
+    "AMEDIAFORMAT_KEY_ENCODER_DELAY": "encoder-delay",
+    "AMEDIAFORMAT_KEY_ENCODER_PADDING": "encoder-padding",
+    "AMEDIAFORMAT_KEY_ESDS": "esds",
+    "AMEDIAFORMAT_KEY_EXIF_OFFSET": "exif-offset",
+    "AMEDIAFORMAT_KEY_EXIF_SIZE": "exif-size",
     "AMEDIAFORMAT_KEY_FLAC_COMPRESSION_LEVEL": "flac-compression-level",
+    "AMEDIAFORMAT_KEY_FRAME_COUNT": "frame-count",
     "AMEDIAFORMAT_KEY_FRAME_RATE": "frame-rate",
+    "AMEDIAFORMAT_KEY_GENRE": "genre",
+    "AMEDIAFORMAT_KEY_GRID_COLUMNS": "grid-cols",
+    "AMEDIAFORMAT_KEY_GRID_ROWS": "grid-rows",
+    "AMEDIAFORMAT_KEY_HAPTIC_CHANNEL_COUNT": "haptic-channel-count",
+    "AMEDIAFORMAT_KEY_HDR10_PLUS_INFO": "hdr10-plus-info",
+    "AMEDIAFORMAT_KEY_HDR_STATIC_INFO": "hdr-static-info",
     "AMEDIAFORMAT_KEY_HEIGHT": "height",
+    "AMEDIAFORMAT_KEY_ICC_PROFILE": "icc-profile",
+    "AMEDIAFORMAT_KEY_INTRA_REFRESH_PERIOD": "intra-refresh-period",
     "AMEDIAFORMAT_KEY_IS_ADTS": "is-adts",
     "AMEDIAFORMAT_KEY_IS_AUTOSELECT": "is-autoselect",
     "AMEDIAFORMAT_KEY_IS_DEFAULT": "is-default",
     "AMEDIAFORMAT_KEY_IS_FORCED_SUBTITLE": "is-forced-subtitle",
+    "AMEDIAFORMAT_KEY_IS_SYNC_FRAME": "is-sync-frame",
     "AMEDIAFORMAT_KEY_I_FRAME_INTERVAL": "i-frame-interval",
     "AMEDIAFORMAT_KEY_LANGUAGE": "language",
+    "AMEDIAFORMAT_KEY_LAST_SAMPLE_INDEX_IN_CHUNK": "last-sample-index-in-chunk",
+    "AMEDIAFORMAT_KEY_LATENCY": "latency",
+    "AMEDIAFORMAT_KEY_LEVEL": "level",
+    "AMEDIAFORMAT_KEY_LOCATION": "location",
+    "AMEDIAFORMAT_KEY_LOOP": "loop",
+    "AMEDIAFORMAT_KEY_LOW_LATENCY": "low-latency",
+    "AMEDIAFORMAT_KEY_LYRICIST": "lyricist",
+    "AMEDIAFORMAT_KEY_MANUFACTURER": "manufacturer",
+    "AMEDIAFORMAT_KEY_MAX_BIT_RATE": "max-bitrate",
+    "AMEDIAFORMAT_KEY_MAX_B_FRAMES": "max-bframes",
+    "AMEDIAFORMAT_KEY_MAX_FPS_TO_ENCODER": "max-fps-to-encoder",
     "AMEDIAFORMAT_KEY_MAX_HEIGHT": "max-height",
     "AMEDIAFORMAT_KEY_MAX_INPUT_SIZE": "max-input-size",
+    "AMEDIAFORMAT_KEY_MAX_PTS_GAP_TO_ENCODER": "max-pts-gap-to-encoder",
     "AMEDIAFORMAT_KEY_MAX_WIDTH": "max-width",
     "AMEDIAFORMAT_KEY_MIME": "mime",
+    "AMEDIAFORMAT_KEY_MPEG2_STREAM_HEADER": "mpeg2-stream-header",
+    "AMEDIAFORMAT_KEY_MPEGH_COMPATIBLE_SETS": "mpegh-compatible-sets",
+    "AMEDIAFORMAT_KEY_MPEGH_PROFILE_LEVEL_INDICATION": "mpegh-profile-level-indication",
+    "AMEDIAFORMAT_KEY_MPEGH_REFERENCE_CHANNEL_LAYOUT": "mpegh-reference-channel-layout",
+    "AMEDIAFORMAT_KEY_MPEG_USER_DATA": "mpeg-user-data",
+    "AMEDIAFORMAT_KEY_OPERATING_RATE": "operating-rate",
+    "AMEDIAFORMAT_KEY_PCM_BIG_ENDIAN": "pcm-big-endian",
+    "AMEDIAFORMAT_KEY_PCM_ENCODING": "pcm-encoding",
+    "AMEDIAFORMAT_KEY_PRIORITY": "priority",
+    "AMEDIAFORMAT_KEY_PROFILE": "profile",
+    "AMEDIAFORMAT_KEY_PSSH": "pssh",
     "AMEDIAFORMAT_KEY_PUSH_BLANK_BUFFERS_ON_STOP": "push-blank-buffers-on-shutdown",
     "AMEDIAFORMAT_KEY_REPEAT_PREVIOUS_FRAME_AFTER": "repeat-previous-frame-after",
+    "AMEDIAFORMAT_KEY_ROTATION": "rotation-degrees",
+    "AMEDIAFORMAT_KEY_SAMPLE_FILE_OFFSET": "sample-file-offset",
     "AMEDIAFORMAT_KEY_SAMPLE_RATE": "sample-rate",
+    "AMEDIAFORMAT_KEY_SAMPLE_TIME_BEFORE_APPEND": "sample-time-before-append",
+    "AMEDIAFORMAT_KEY_SAR_HEIGHT": "sar-height",
+    "AMEDIAFORMAT_KEY_SAR_WIDTH": "sar-width",
+    "AMEDIAFORMAT_KEY_SEI": "sei",
+    "AMEDIAFORMAT_KEY_SLICE_HEIGHT": "slice-height",
+    "AMEDIAFORMAT_KEY_SLOW_MOTION_MARKERS": "slow-motion-markers",
     "AMEDIAFORMAT_KEY_STRIDE": "stride",
+    "AMEDIAFORMAT_KEY_TARGET_TIME": "target-time",
+    "AMEDIAFORMAT_KEY_TEMPORAL_LAYERING": "ts-schema",
+    "AMEDIAFORMAT_KEY_TEMPORAL_LAYER_COUNT": "temporal-layer-count",
+    "AMEDIAFORMAT_KEY_TEMPORAL_LAYER_ID": "temporal-layer-id",
+    "AMEDIAFORMAT_KEY_TEXT_FORMAT_DATA": "text-format-data",
+    "AMEDIAFORMAT_KEY_THUMBNAIL_CSD_AV1C": "thumbnail-csd-av1c",
+    "AMEDIAFORMAT_KEY_THUMBNAIL_CSD_HEVC": "thumbnail-csd-hevc",
+    "AMEDIAFORMAT_KEY_THUMBNAIL_HEIGHT": "thumbnail-height",
+    "AMEDIAFORMAT_KEY_THUMBNAIL_TIME": "thumbnail-time",
+    "AMEDIAFORMAT_KEY_THUMBNAIL_WIDTH": "thumbnail-width",
+    "AMEDIAFORMAT_KEY_TILE_HEIGHT": "tile-height",
+    "AMEDIAFORMAT_KEY_TILE_WIDTH": "tile-width",
+    "AMEDIAFORMAT_KEY_TIME_US": "timeUs",
+    "AMEDIAFORMAT_KEY_TITLE": "title",
+    "AMEDIAFORMAT_KEY_TRACK_ID": "track-id",
+    "AMEDIAFORMAT_KEY_TRACK_INDEX": "track-index",
+    "AMEDIAFORMAT_KEY_VALID_SAMPLES": "valid-samples",
     "AMEDIAFORMAT_KEY_WIDTH": "width",
+    "AMEDIAFORMAT_KEY_XMP_OFFSET": "xmp-offset",
+    "AMEDIAFORMAT_KEY_XMP_SIZE": "xmp-size",
+    "AMEDIAFORMAT_KEY_YEAR": "year",
+}
+
+# Objects newer than the shims' API level. A guest reads the phone's own API
+# level and then a newer key straight through its GOT, with no null check:
+# Unity's video player in Shadow Fight 3 reads AMEDIAFORMAT_KEY_ROTATION (API
+# 28) right after AMediaExtractor_setDataSourceFd, and a missing key is a
+# load from address 0.
+NEWER_OBJECTS = {
+    "libmediandk": sorted(STRING_OBJECTS),
+}
+
+# Calls newer than the shims' API level that the container implements in the
+# HLE registry. The guest reads the phone's own API level, so an app that checks
+# it (or whose floor is past API 24) calls these directly; left out, the linker
+# binds a weak import to null and the call jumps to address 0. Firefox's
+# shared memory calls ASharedMemory_create with no check at all (its floor is
+# API 26). Only names with a registry entry belong here: an unimplemented name
+# would answer 0, which for most of these means success.
+NEWER_FUNCTIONS = {
+    "libandroid": [
+        # API 26
+        "ASharedMemory_create",
+        "ASharedMemory_getSize",
+        "ASharedMemory_setProt",
+        "AHardwareBuffer_allocate",
+        "AHardwareBuffer_acquire",
+        "AHardwareBuffer_release",
+        "AHardwareBuffer_describe",
+        "AHardwareBuffer_lock",
+        "AHardwareBuffer_unlock",
+        "AHardwareBuffer_sendHandleToUnixSocket",
+        "AHardwareBuffer_recvHandleFromUnixSocket",
+        # API 29
+        "ASystemFontIterator_open",
+        "ASystemFontIterator_next",
+        "ASystemFontIterator_close",
+        "AFont_close",
+        "AFont_getFontFilePath",
+        "android_res_nquery",
+        # API 33
+        "APerformanceHint_getManager",
+        "APerformanceHint_createSession",
+        "APerformanceHint_closeSession",
+        "APerformanceHint_updateTargetWorkDuration",
+        "APerformanceHint_reportActualWorkDuration",
+    ],
+    "libmediandk": [
+        # API 29
+        "AMediaDrm_setOnExpirationUpdateListener",
+        "AMediaDrm_setOnKeysChangeListener",
+        "AMediaDrm_getKeyRequestWithDefaultUrlAndType",
+    ],
 }
 
 
@@ -268,6 +442,14 @@ def build(ndk: str, out_dir: str, api: int, libraries: list[str]) -> int:
                 if name not in names:
                     names.add(name)
                     symbols.append((name, kind))
+        for name in NEWER_FUNCTIONS.get(library, []):
+            if name not in names:
+                names.add(name)
+                symbols.append((name, STT_FUNC))
+        for name in NEWER_OBJECTS.get(library, []):
+            if name not in names:
+                names.add(name)
+                symbols.append((name, STT_OBJECT))
         funcs = sum(1 for _, kind in symbols if kind == STT_FUNC)
         source = os.path.join(text_dir, library + ".S")
         with open(source, "w", encoding="ascii", newline="\n") as handle:
