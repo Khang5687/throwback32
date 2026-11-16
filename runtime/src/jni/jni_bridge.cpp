@@ -1,5 +1,6 @@
 ﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers.
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
+// Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -78,8 +79,44 @@ thread_local std::vector<std::vector<PendingRef>> g_local_frames;
 
 // The handle a native just returned. Its reference has to outlive the native
 // call itself -- ART turns it into a Java value after the call returns -- so it
-// is released when this thread enters the next native call.
-thread_local PendingRef g_deferred_return;
+// is released when this thread enters the next native call. A thread that
+// exits after its last native call has no next call: its exit hands the handle
+// to the orphan list, and the next native call on any thread releases it.
+// Before, each such Java thread kept one global reference for good.
+struct OwnedRef {
+    PendingRef ref;
+    const void* owner = nullptr;  // the JniBridge::Impl whose handle it is
+};
+
+struct OrphanedReturns {
+    std::mutex mutex;
+    std::vector<OwnedRef> returns;
+    // returns.size(), read without the lock so a native call pays nothing when
+    // no thread has exited.
+    std::atomic<std::size_t> count{0};
+};
+
+// Never destroyed: a thread may exit while the process runs its static
+// destructors.
+OrphanedReturns& Orphans() {
+    static auto* orphans = new OrphanedReturns;
+    return *orphans;
+}
+
+struct DeferredReturn {
+    OwnedRef pending;
+    ~DeferredReturn() {
+        if (pending.ref.handle == 0) {
+            return;
+        }
+        OrphanedReturns& orphans = Orphans();
+        const std::lock_guard lock(orphans.mutex);
+        orphans.returns.push_back(pending);
+        orphans.count.store(orphans.returns.size(), std::memory_order_release);
+    }
+};
+
+thread_local DeferredReturn g_deferred_return;
 
 // Handles this thread made on the guest's behalf. A guest thread that runs its
 // own native loop never enters Java, so no frame ever returns to release them,
@@ -602,10 +639,17 @@ struct JniBridge::Impl {
     // address and written back once control passes to Java. The key is the host
     // address: it names the memory itself, so a buffer the collector frees and a
     // later one reuses the same block still maps to the right contents.
+    //
+    // A mirror lives only as long as its buffer. ByteBuffer.allocateDirect's
+    // memory is a non-movable array in ART's own heap; once the collector frees
+    // it, a write-back lands on whatever dlmalloc put there next, chunk headers
+    // included. Apple Flinger (libGDX) died that way after two minutes: "Corrupt
+    // heap detected in: dispose_chunk" in the next collection.
     struct DirectMirror {
         std::byte* host = nullptr;
         std::uint32_t guest = 0;
         std::uint64_t capacity = 0;
+        jweak buffer = nullptr;  // the buffer whose memory `host` is
     };
     std::vector<DirectMirror> mirrors;
     std::mutex mirrors_mutex;
@@ -1180,7 +1224,7 @@ struct JniBridge::Impl {
         bool found = false;
         for (auto it = frame.begin(); it != frame.end();) {
             if (it->handle == handle) {
-                g_deferred_return = *it;
+                g_deferred_return.pending = OwnedRef{*it, this};
                 it = frame.erase(it);
                 found = true;
                 continue;
@@ -1188,6 +1232,27 @@ struct JniBridge::Impl {
             ++it;
         }
         (void)found;
+    }
+
+    // Releases the returns of threads that exited after their last native call
+    // (see DeferredReturn). A handle of another bridge -- one this process had
+    // before the container was rebuilt -- went with that bridge's tables.
+    void ReleaseOrphanedReturns() {
+        OrphanedReturns& orphans = Orphans();
+        if (orphans.count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
+        std::vector<OwnedRef> returns;
+        {
+            const std::lock_guard lock(orphans.mutex);
+            returns.swap(orphans.returns);
+            orphans.count.store(0, std::memory_order_release);
+        }
+        for (const OwnedRef& orphan : returns) {
+            if (orphan.owner == this) {
+                ReleaseRef(orphan.ref.handle, orphan.ref.guest_owned, orphan.ref.generation);
+            }
+        }
     }
 
     jobject Resolve(std::uint32_t handle) const {
@@ -1271,15 +1336,22 @@ struct JniBridge::Impl {
             return 0;
         }
         const std::lock_guard lock(mirrors_mutex);
-        for (const DirectMirror& mirror : mirrors) {
-            if (mirror.host != host || mirror.capacity != bytes_needed) {
+        for (auto it = mirrors.begin(); it != mirrors.end(); ++it) {
+            if (it->host != host || it->capacity != bytes_needed) {
                 continue;
             }
-            std::memcpy(arena.Ptr(mirror.guest), host, mirror.capacity);
-            return mirror.guest;
+            if (env->IsSameObject(it->buffer, nullptr)) {
+                // Its buffer is gone and this one took over the memory.
+                DropMirror(env, *it);
+                mirrors.erase(it);
+                break;
+            }
+            std::memcpy(arena.Ptr(it->guest), host, it->capacity);
+            return it->guest;
         }
         const std::uint32_t guest = container.Heap().Allocate(static_cast<std::uint32_t>(bytes_needed));
         if (guest == 0) {
+            mirror_count.store(mirrors.size(), std::memory_order_release);
             // Answering null is what the old code did for every host buffer, and
             // the guest dereferences it; there is nothing better to hand out.
             if (!mirror_refused) {
@@ -1291,9 +1363,29 @@ struct JniBridge::Impl {
             return 0;
         }
         std::memcpy(arena.Ptr(guest), host, static_cast<std::size_t>(bytes_needed));
-        mirrors.push_back(DirectMirror{host, guest, bytes_needed});
+        mirrors.push_back(DirectMirror{host, guest, bytes_needed, env->NewWeakGlobalRef(buffer)});
         mirror_count.store(mirrors.size(), std::memory_order_release);
+        // Every mirror is copied at every Java boundary, so a count that keeps
+        // doubling is time and memory a session loses.
+        const std::size_t count = mirrors.size();
+        if (count >= 64 && (count & (count - 1)) == 0) {
+            std::uint64_t total = 0;
+            for (const DirectMirror& mirror : mirrors) {
+                total += mirror.capacity;
+            }
+            ARMBAT_LOG_INFO("Armbat", "jni: %zu direct buffers mirrored, %llu KiB", count,
+                            static_cast<unsigned long long>(total / 1024));
+        }
         return guest;
+    }
+
+    // Caller holds mirrors_mutex.
+    void DropMirror(JNIEnv* env, DirectMirror& mirror) {
+        container.Heap().Release(mirror.guest);
+        if (mirror.buffer != nullptr) {
+            env->DeleteWeakGlobalRef(mirror.buffer);
+        }
+        mirror = DirectMirror{};
     }
 
     // JNI counts a direct buffer's capacity in elements, not bytes: an IntBuffer
@@ -1328,13 +1420,43 @@ struct JniBridge::Impl {
     // passes to Java: at the end of a native method Java called and before a
     // Java method the guest calls. Without a boundary the guest's writes would
     // stay in the arena copy and Java would read the data from before them.
+    //
+    // Each buffer is held by a local reference while its bytes are written, so
+    // the collector cannot free it under the copy; a buffer already collected
+    // loses its mirror instead of being written. A pending exception is set
+    // aside meanwhile: NewLocalRef is not one of the calls JNI allows with one.
     void FlushDirectBuffers() {
         if (mirror_count.load(std::memory_order_acquire) == 0) {
             return;
         }
-        const std::lock_guard lock(mirrors_mutex);
-        for (const DirectMirror& mirror : mirrors) {
-            std::memcpy(mirror.host, arena.Ptr(mirror.guest), mirror.capacity);
+        JNIEnv* env = HostEnv();
+        if (env == nullptr) {
+            return;
+        }
+        jthrowable pending = env->ExceptionOccurred();
+        if (pending != nullptr) {
+            env->ExceptionClear();
+        }
+        {
+            const std::lock_guard lock(mirrors_mutex);
+            std::size_t keep = 0;
+            for (std::size_t i = 0; i < mirrors.size(); ++i) {
+                DirectMirror& mirror = mirrors[i];
+                jobject alive = env->NewLocalRef(mirror.buffer);
+                if (alive == nullptr) {
+                    DropMirror(env, mirror);
+                    continue;
+                }
+                std::memcpy(mirror.host, arena.Ptr(mirror.guest), mirror.capacity);
+                env->DeleteLocalRef(alive);
+                mirrors[keep++] = mirror;
+            }
+            mirrors.resize(keep);
+            mirror_count.store(keep, std::memory_order_release);
+        }
+        if (pending != nullptr) {
+            env->Throw(pending);
+            env->DeleteLocalRef(pending);
         }
     }
 
@@ -2540,7 +2662,13 @@ struct JniBridge::Impl {
                                       reinterpret_cast<const T*>(arena.Ptr(block)));
             }
         }
-        imports.ReleaseData(block);
+        // JNI_COMMIT copies back and keeps the elements: the guest goes on using
+        // the block and releases it again later. Freeing it here handed the
+        // block to the next Get while the guest still wrote into it, and the
+        // second release freed it twice.
+        if (call.Arg(3) != JNI_COMMIT) {
+            imports.ReleaseData(block);
+        }
     }
 
     template <typename T>
@@ -3857,10 +3985,12 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
     }
 
     // ART reads a reference the native returns only after this function is gone,
-    // so that one handle is released by the next native call on this thread.
-    ReleaseRef(g_deferred_return.handle, g_deferred_return.guest_owned,
-               g_deferred_return.generation);
-    g_deferred_return = PendingRef{};
+    // so that one handle is released by the next native call on this thread,
+    // and those of threads that exited since by whichever call comes next.
+    const PendingRef deferred = g_deferred_return.pending.ref;
+    g_deferred_return.pending = OwnedRef{};
+    ReleaseRef(deferred.handle, deferred.guest_owned, deferred.generation);
+    ReleaseOrphanedReturns();
 
     // Everything this call hands the guest lives for exactly this call.
     const std::size_t frame_base = g_local_frames.size();
