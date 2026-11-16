@@ -13,8 +13,19 @@
 // reaches them, and one that calls a fetched name blind gets the error stub. The guest is armeabi-v7a soft-float: floats arrive as
 // bits in core registers, and integers wider than a register never occur by
 // value in this list.
+//
+// The same forwarder serves the ES 1.1 core calls guest_gles.cpp has no
+// handler for, the ES 1 OES calls engines import or look up (from
+// libGLESv1_CM, <GLES/gl.h> and <GLES/glext.h>), and the OES names of the
+// program-binary calls. GLfixed is a 32-bit integer, passed as one.
 
 #include <GLES3/gl32.h>
+// The ES 1.1 core and the ES 1 OES calls below, with the same forwarder.
+#ifndef GL_GLEXT_PROTOTYPES
+#define GL_GLEXT_PROTOTYPES 1
+#endif
+#include <GLES/gl.h>
+#include <GLES/glext.h>
 #include <dlfcn.h>
 
 #include <atomic>
@@ -39,6 +50,23 @@ namespace {
 
 void* CoreSymbol(const char* name) {
     static void* library = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+    void* symbol = library != nullptr ? ::dlsym(library, name) : nullptr;
+    if (symbol != nullptr) {
+        return symbol;
+    }
+    using GetProcAddress = void* (*)(const char*);
+    static const auto get_proc_address = [] {
+        void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        return egl != nullptr ? reinterpret_cast<GetProcAddress>(::dlsym(egl, "eglGetProcAddress"))
+                              : nullptr;
+    }();
+    return get_proc_address != nullptr ? get_proc_address(name) : nullptr;
+}
+
+// The fixed-function (ES 1.x) calls live in libGLESv1_CM.so; its OES extension
+// calls may only come from eglGetProcAddress.
+void* Es1Symbol(const char* name) {
+    static void* library = dlopen("libGLESv1_CM.so", RTLD_NOW | RTLD_LOCAL);
     void* symbol = library != nullptr ? ::dlsym(library, name) : nullptr;
     if (symbol != nullptr) {
         return symbol;
@@ -93,11 +121,11 @@ bool Convert(HleCall& call, std::size_t index, T* out) {
     }
 }
 
-template <typename Signature>
+template <typename Signature, void* (*Resolve)(const char*) = CoreSymbol>
 struct Forwarder;
 
-template <typename R, typename... A>
-struct Forwarder<R(A...)> {
+template <typename R, typename... A, void* (*Resolve)(const char*)>
+struct Forwarder<R(A...), Resolve> {
     using Function = R (*)(A...);
 
     static void Add(HleRegistry& registry, const char* name) {
@@ -108,7 +136,7 @@ struct Forwarder<R(A...)> {
         registry.Add(name, [name, cache](HleCall& call) {
             Function function = cache->load(std::memory_order_acquire);
             if (function == nullptr) {
-                function = reinterpret_cast<Function>(CoreSymbol(name));
+                function = reinterpret_cast<Function>(Resolve(name));
                 cache->store(function, std::memory_order_release);
             }
             Invoke(call, name, function, std::index_sequence_for<A...>{});
@@ -362,6 +390,62 @@ void RegisterGlesCoreForwarders(HleRegistry& registry) {
     Forwarder<decltype(glTexParameterIiv)>::Add(registry, "glTexParameterIiv");
     Forwarder<decltype(glTexParameterIuiv)>::Add(registry, "glTexParameterIuiv");
     Forwarder<decltype(glTexStorage3DMultisample)>::Add(registry, "glTexStorage3DMultisample");
+
+    // Throwback32: the OES names of the ES 3.0 program-binary calls, which ES 2
+    // engines import (Halfbrick's), from the same driver.
+    Forwarder<decltype(glGetProgramBinary)>::Add(registry, "glGetProgramBinaryOES");
+    Forwarder<decltype(glProgramBinary)>::Add(registry, "glProgramBinaryOES");
+
+    // Throwback32: the rest of the ES 1.1 core (queries and fixed-point forms
+    // that guest_gles.cpp has no handler for) and the ES 1 OES calls engines
+    // import or look up, all forwarded to libGLESv1_CM.
+    Forwarder<decltype(glClearColorx), Es1Symbol>::Add(registry, "glClearColorx");
+    Forwarder<decltype(glGetClipPlanef), Es1Symbol>::Add(registry, "glGetClipPlanef");
+    Forwarder<decltype(glGetClipPlanex), Es1Symbol>::Add(registry, "glGetClipPlanex");
+    Forwarder<decltype(glGetFixedv), Es1Symbol>::Add(registry, "glGetFixedv");
+    Forwarder<decltype(glGetLightfv), Es1Symbol>::Add(registry, "glGetLightfv");
+    Forwarder<decltype(glGetLightxv), Es1Symbol>::Add(registry, "glGetLightxv");
+    Forwarder<decltype(glGetMaterialfv), Es1Symbol>::Add(registry, "glGetMaterialfv");
+    Forwarder<decltype(glGetMaterialxv), Es1Symbol>::Add(registry, "glGetMaterialxv");
+    Forwarder<decltype(glGetTexEnvfv), Es1Symbol>::Add(registry, "glGetTexEnvfv");
+    Forwarder<decltype(glGetTexEnviv), Es1Symbol>::Add(registry, "glGetTexEnviv");
+    Forwarder<decltype(glGetTexEnvxv), Es1Symbol>::Add(registry, "glGetTexEnvxv");
+    Forwarder<decltype(glGetTexParameterxv), Es1Symbol>::Add(registry, "glGetTexParameterxv");
+    Forwarder<decltype(glLineWidthx), Es1Symbol>::Add(registry, "glLineWidthx");
+    Forwarder<decltype(glLogicOp), Es1Symbol>::Add(registry, "glLogicOp");
+    Forwarder<decltype(glMultiTexCoord4f), Es1Symbol>::Add(registry, "glMultiTexCoord4f");
+    Forwarder<decltype(glMultiTexCoord4x), Es1Symbol>::Add(registry, "glMultiTexCoord4x");
+    Forwarder<decltype(glPointParameterx), Es1Symbol>::Add(registry, "glPointParameterx");
+    Forwarder<decltype(glPointParameterxv), Es1Symbol>::Add(registry, "glPointParameterxv");
+    Forwarder<decltype(glPointSizex), Es1Symbol>::Add(registry, "glPointSizex");
+    Forwarder<decltype(glPolygonOffsetx), Es1Symbol>::Add(registry, "glPolygonOffsetx");
+    Forwarder<decltype(glSampleCoveragex), Es1Symbol>::Add(registry, "glSampleCoveragex");
+    Forwarder<decltype(glTexEnviv), Es1Symbol>::Add(registry, "glTexEnviv");
+    Forwarder<decltype(glTexParameterx), Es1Symbol>::Add(registry, "glTexParameterx");
+    Forwarder<decltype(glTexParameterxv), Es1Symbol>::Add(registry, "glTexParameterxv");
+    Forwarder<decltype(glGenerateMipmapOES), Es1Symbol>::Add(registry, "glGenerateMipmapOES");
+    Forwarder<decltype(glBlendEquationOES), Es1Symbol>::Add(registry, "glBlendEquationOES");
+    Forwarder<decltype(glBlendEquationSeparateOES), Es1Symbol>::Add(registry,
+                                             "glBlendEquationSeparateOES");
+    Forwarder<decltype(glBlendFuncSeparateOES), Es1Symbol>::Add(registry, "glBlendFuncSeparateOES");
+    Forwarder<decltype(glDrawTexsOES), Es1Symbol>::Add(registry, "glDrawTexsOES");
+    Forwarder<decltype(glDrawTexiOES), Es1Symbol>::Add(registry, "glDrawTexiOES");
+    Forwarder<decltype(glDrawTexxOES), Es1Symbol>::Add(registry, "glDrawTexxOES");
+    Forwarder<decltype(glDrawTexfOES), Es1Symbol>::Add(registry, "glDrawTexfOES");
+    Forwarder<decltype(glDrawTexsvOES), Es1Symbol>::Add(registry, "glDrawTexsvOES");
+    Forwarder<decltype(glDrawTexivOES), Es1Symbol>::Add(registry, "glDrawTexivOES");
+    Forwarder<decltype(glDrawTexxvOES), Es1Symbol>::Add(registry, "glDrawTexxvOES");
+    Forwarder<decltype(glDrawTexfvOES), Es1Symbol>::Add(registry, "glDrawTexfvOES");
+    Forwarder<decltype(glTexGenfOES), Es1Symbol>::Add(registry, "glTexGenfOES");
+    Forwarder<decltype(glTexGenfvOES), Es1Symbol>::Add(registry, "glTexGenfvOES");
+    Forwarder<decltype(glTexGeniOES), Es1Symbol>::Add(registry, "glTexGeniOES");
+    Forwarder<decltype(glTexGenivOES), Es1Symbol>::Add(registry, "glTexGenivOES");
+    Forwarder<decltype(glTexGenxOES), Es1Symbol>::Add(registry, "glTexGenxOES");
+    Forwarder<decltype(glTexGenxvOES), Es1Symbol>::Add(registry, "glTexGenxvOES");
+    Forwarder<decltype(glGetTexGenfvOES), Es1Symbol>::Add(registry, "glGetTexGenfvOES");
+    Forwarder<decltype(glGetTexGenivOES), Es1Symbol>::Add(registry, "glGetTexGenivOES");
+    Forwarder<decltype(glGetTexGenxvOES), Es1Symbol>::Add(registry, "glGetTexGenxvOES");
+    Forwarder<decltype(glQueryMatrixxOES), Es1Symbol>::Add(registry, "glQueryMatrixxOES");
 }
 
 }  // namespace armbat

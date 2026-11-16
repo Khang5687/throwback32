@@ -52,6 +52,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "armbat/guest_arena.h"
 #include "armbat/handles.h"
@@ -812,11 +813,83 @@ void RegisterCodec(HleRegistry& registry) {
 
 // No crypto scheme is offered (see the top): the answers a device without the
 // scheme gives, named so they do not log as unimplemented.
+//
+// Throwback32: DRM (AMediaDrm) follows the same rule. Without a scheme there
+// is no drm object: createByUUID answers null, and a call on a drm finds none,
+// which the platform answers with AMEDIA_ERROR_INVALID_OBJECT. A drm session
+// would only make keys for a crypto object, and protected samples need one.
+//
+// A codec crypto info is plain data (subsample sizes, key, iv, pattern), so it
+// is the platform's own object; queueSecureInputBuffer still refuses it.
+struct CryptoInfo {
+    AMediaCodecCryptoInfo* host = nullptr;
+};
+std::unordered_map<std::uint32_t, std::shared_ptr<CryptoInfo>> g_crypto_infos;
+
 void RegisterCrypto(HleRegistry& registry) {
     registry.Add("AMediaCrypto_isCryptoSchemeSupported", [](HleCall& call) { call.Return(0); });
     registry.Add("AMediaCrypto_requiresSecureDecoderComponent", [](HleCall& call) { call.Return(0); });
     registry.Add("AMediaCrypto_new", [](HleCall& call) { call.Return(0); });
     registry.Add("AMediaCrypto_delete", [](HleCall&) {});
+
+    registry.Add("AMediaDrm_isCryptoSchemeSupported", [](HleCall& call) { call.Return(0); });
+    registry.Add("AMediaDrm_createByUUID", [](HleCall& call) { call.Return(0); });
+    registry.Add("AMediaDrm_release", [](HleCall&) {});
+    for (const char* name :
+         {"AMediaDrm_setOnEventListener", "AMediaDrm_openSession", "AMediaDrm_closeSession",
+          "AMediaDrm_getKeyRequest", "AMediaDrm_provideKeyResponse", "AMediaDrm_restoreKeys",
+          "AMediaDrm_removeKeys", "AMediaDrm_queryKeyStatus", "AMediaDrm_getProvisionRequest",
+          "AMediaDrm_provideProvisionResponse", "AMediaDrm_getSecureStops",
+          "AMediaDrm_releaseSecureStops", "AMediaDrm_getPropertyString",
+          "AMediaDrm_getPropertyByteArray", "AMediaDrm_setPropertyString",
+          "AMediaDrm_setPropertyByteArray", "AMediaDrm_encrypt", "AMediaDrm_decrypt",
+          "AMediaDrm_sign", "AMediaDrm_verify"}) {
+        registry.Add(name, [](HleCall& call) { call.Return(Status(AMEDIA_ERROR_INVALID_OBJECT)); });
+    }
+
+    registry.Add("AMediaCodecCryptoInfo_new", [](HleCall& call) {
+        const auto count = static_cast<std::int32_t>(call.Arg(0));
+        std::uint8_t key[16];
+        std::uint8_t iv[16];
+        if (count < 0 || count > 65536 || !call.CopyIn(call.Arg(1), key, sizeof(key)) ||
+            !call.CopyIn(call.Arg(2), iv, sizeof(iv))) {
+            call.Return(0);
+            return;
+        }
+        // The size arrays are size_t: 32 bits each in the guest.
+        std::vector<std::uint32_t> clear32(static_cast<std::size_t>(count));
+        std::vector<std::uint32_t> encrypted32(static_cast<std::size_t>(count));
+        const std::size_t bytes = clear32.size() * sizeof(std::uint32_t);
+        if (count > 0 && (!call.CopyIn(call.Arg(4), clear32.data(), bytes) ||
+                          !call.CopyIn(call.Arg(5), encrypted32.data(), bytes))) {
+            call.Return(0);
+            return;
+        }
+        std::vector<std::size_t> clear(clear32.begin(), clear32.end());
+        std::vector<std::size_t> encrypted(encrypted32.begin(), encrypted32.end());
+        AMediaCodecCryptoInfo* host =
+            AMediaCodecCryptoInfo_new(count, key, iv, static_cast<cryptoinfo_mode_t>(call.Arg(3)),
+                                      clear.data(), encrypted.data());
+        if (host == nullptr) {
+            call.Return(0);
+            return;
+        }
+        auto info = std::make_shared<CryptoInfo>();
+        info->host = host;
+        call.Return(Insert(g_crypto_infos, std::move(info)));
+    });
+    registry.Add("AMediaCodecCryptoInfo_delete", [](HleCall& call) {
+        const auto info = Remove(g_crypto_infos, call.Arg(0));
+        call.Return(Status(info != nullptr ? AMediaCodecCryptoInfo_delete(info->host)
+                                           : AMEDIA_ERROR_INVALID_OBJECT));
+    });
+    registry.Add("AMediaCodecCryptoInfo_setPattern", [](HleCall& call) {
+        const auto info = Find(g_crypto_infos, call.Arg(0));
+        cryptoinfo_pattern_t pattern{};
+        if (info != nullptr && call.CopyIn(call.Arg(1), &pattern, sizeof(pattern))) {
+            AMediaCodecCryptoInfo_setPattern(info->host, &pattern);
+        }
+    });
 }
 
 // ---- image reader ------------------------------------------------------------

@@ -1,4 +1,5 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState.
+// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat.
 #include <jni.h>
 
 #include <android/log.h>
@@ -226,13 +227,20 @@ Java_dev_armbat_GuestNatives_activity(JNIEnv* env, jobject self, jobject activit
     static std::once_flag window_flags;
     std::call_once(window_flags, [env, self] {
         jclass natives = env->GetObjectClass(self);
-        jmethodID method = env->GetStaticMethodID(natives, "setWindowFlags",
-                                                  "(Ljava/lang/Object;II)V");
-        if (method == nullptr) {
+        jmethodID flags = env->GetStaticMethodID(natives, "setWindowFlags",
+                                                 "(Ljava/lang/Object;II)V");
+        if (flags == nullptr) {
             env->ExceptionClear();
             ARMBAT_LOG_WARN("Armbat", "GuestNatives.setWindowFlags not found");
-        } else {
-            armbat::SetWindowFlagsMethod(env->NewGlobalRef(natives), method);
+        }
+        jmethodID format = env->GetStaticMethodID(natives, "setWindowFormat",
+                                                  "(Ljava/lang/Object;I)V");
+        if (format == nullptr) {
+            env->ExceptionClear();
+            ARMBAT_LOG_WARN("Armbat", "GuestNatives.setWindowFormat not found");
+        }
+        if (flags != nullptr || format != nullptr) {
+            armbat::SetWindowFlagsMethod(env->NewGlobalRef(natives), flags, format);
         }
         env->DeleteLocalRef(natives);
     });

@@ -10,7 +10,8 @@
 # (src/runtime/lent_context.cpp), the libcamera2ndk shim with its forwarders
 # (src/hle/guest_camera.cpp) and the platform forwarders of
 # src/hle/guest_platform.cpp (configuration, choreographer, trace, CPU window
-# locking, frame rate), linked against libandroid and libcamera2ndk.
+# locking, frame rate), linked against libandroid and libcamera2ndk, and the
+# newer-libc library (guest/compat.c).
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -295,6 +296,21 @@ armbat_embed_binary("${_guest_props_so}" "${_guest_props_header}" guest_props kP
 
 add_custom_target(guest_props DEPENDS "${_guest_props_header}")
 add_dependencies(armbat_core guest_props)
+
+# --- Throwback32 newer libc ----------------------------------------------------
+# The guest libc is Android 7's; this global library adds the libc calls newer
+# libraries import (getentropy, getrandom, fdsan, nl_langinfo, SysV IPC...),
+# done as bionic does them (runtime/guest/compat.c).
+set(_guest_compat_so "${_guest_lib_dir}/libthrowback32_compat.so")
+armbat_guest_module("${_guest_compat_so}" "libthrowback32_compat.so"
+    "${PROJECT_SOURCE_DIR}/runtime/guest/compat.c"
+    "${CMAKE_C_COMPILER}" "${_guest_net_flags}")
+
+set(_guest_compat_header "${CMAKE_BINARY_DIR}/generated/guest_compat.h")
+armbat_embed_binary("${_guest_compat_so}" "${_guest_compat_header}" guest_compat kCompat)
+
+add_custom_target(guest_compat DEPENDS "${_guest_compat_header}")
+add_dependencies(armbat_core guest_compat)
 
 # --- Throwback32 fast-call shims -----------------------------------------------
 # Global libraries opened before the application's, like the resolver above:

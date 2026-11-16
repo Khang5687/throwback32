@@ -1,3 +1,4 @@
+// Modified for Throwback32: GuestInputQueue::HasEvents (AInputQueue_hasEvents).
 #include "armbat/guest_input.h"
 
 #include <fcntl.h>
@@ -43,6 +44,11 @@ bool GuestInputQueue::Pop(InputEvent* event) {
         Drain();
     }
     return true;
+}
+
+bool GuestInputQueue::HasEvents() {
+    const std::lock_guard lock(mutex_);
+    return !pending_.empty();
 }
 
 int GuestInputQueue::Attach() {

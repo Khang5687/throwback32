@@ -1,3 +1,4 @@
+// Modified for Throwback32: android_getaddrinfofornetwork (libandroid, API 23) checks the network handle as libandroid does and answers through the same host lookup; the HLE libandroid entry calls it.
 // The guest's own libc cannot answer a name lookup on this platform: bionic
 // forwards getaddrinfo() to netd over a socket, and a container has no netd.
 // This library is mapped into the global symbol group before the application,
@@ -10,6 +11,8 @@
 
 #include <netdb.h>
 #include <netinet/in.h>
+#include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -211,6 +214,20 @@ int android_getaddrinfofornetcontext(const char* node, const char* service,
                                      struct addrinfo** result) {
     (void)context;
     return armbat_getaddrinfo(node, service, hints, result);
+}
+
+// libandroid's android_getaddrinfofornetwork, here so the list it returns is
+// built, and freed, by this library. A network handle is 0 ("unspecified") or
+// the netid in the high word over 0xcafed00d; anything else is EINVAL, as in
+// libandroid. The lookup itself goes out through the host's resolver like every
+// other one here, so it uses the host's network choice, not this handle's.
+int android_getaddrinfofornetwork(uint64_t network, const char* node, const char* service,
+                                  const struct addrinfo* hints, struct addrinfo** result) {
+    if (network != 0 && (uint32_t)(network & 0xffffffffu) != 0xcafed00du) {
+        errno = EINVAL;
+        return EAI_SYSTEM;
+    }
+    return android_getaddrinfofornet(node, service, hints, (unsigned)(network >> 32), 0, result);
 }
 
 void freeaddrinfo(struct addrinfo* list) {

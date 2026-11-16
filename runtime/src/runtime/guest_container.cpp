@@ -21,7 +21,10 @@
 // contexts instead of 24 (Firefox's JNA calls come from dozens of threads);
 // libthrowback32_props.so goes into the global group before the application,
 // so its property calls get the host's values; a context given back has the
-// borrower's thread data cleared (ClearLentThreadData) before the next one.
+// borrower's thread data cleared (ClearLentThreadData) before the next one;
+// libthrowback32_compat.so (the libc calls newer than the guest's Android 7
+// libc) goes into the global group the same way; libarmbat_net.so's
+// android_getaddrinfofornetwork is handed to the HLE libandroid entry.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1846,6 +1849,7 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         ARMBAT_LOG_WARN("Armbat", "network: resolver loaded but getaddrinfo is not exported");
     } else {
         ARMBAT_LOG_INFO("Armbat", "network: guest DNS resolver loaded and exported");
+        SetGuestNetworkLookup(impl_->bionic->Dlsym(net_handle, "android_getaddrinfofornetwork"));
     }
 
     // The guest libc's property calls answer "" when /property_contexts is
@@ -1857,6 +1861,16 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
                         impl_->bionic->LastError().c_str());
     } else {
         ARMBAT_LOG_INFO("Armbat", "properties: host property library loaded");
+    }
+
+    // The guest libc is Android 7's. Libraries built for newer releases import
+    // libc calls it lacks (getentropy, nl_langinfo, fdsan...); a strong one
+    // stops the library loading. This global library has them, as bionic does.
+    if (impl_->bionic->Dlopen("/system/lib/libthrowback32_compat.so", 2 /*RTLD_NOW*/) == 0) {
+        ARMBAT_LOG_WARN("Armbat", "libc: libthrowback32_compat.so not loaded: %s",
+                        impl_->bionic->LastError().c_str());
+    } else {
+        ARMBAT_LOG_INFO("Armbat", "libc: newer-libc library loaded");
     }
 
     // Throwback32 fast calls: global shims for memcpy & co. ("mem": long calls

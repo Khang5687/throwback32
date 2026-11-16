@@ -251,6 +251,7 @@ NEWER_OBJECTS = {
 NEWER_FUNCTIONS = {
     "libandroid": [
         # API 26
+        "ASensorManager_getInstanceForPackage",
         "ASharedMemory_create",
         "ASharedMemory_getSize",
         "ASharedMemory_setProt",

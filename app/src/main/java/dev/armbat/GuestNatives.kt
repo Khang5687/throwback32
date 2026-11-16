@@ -1,4 +1,4 @@
-// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch; setWindowFlags() serves ANativeActivity_setWindowFlags.
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat.
 package dev.armbat
 
 import android.app.Activity
@@ -129,6 +129,17 @@ internal object GuestNatives {
     fun setWindowFlags(activity: Any, flags: Int, mask: Int) {
         val target = activity as? Activity ?: return
         target.runOnUiThread { target.window?.setFlags(flags, mask) }
+    }
+
+    /**
+     * ANativeActivity_setWindowFormat, called from the guest's thread: what
+     * android.app.NativeActivity does with it, Window.setFormat(format) on the
+     * UI thread. A non-activity object is ignored.
+     */
+    @JvmStatic
+    fun setWindowFormat(activity: Any, format: Int) {
+        val target = activity as? Activity ?: return
+        target.runOnUiThread { target.window?.setFormat(format) }
     }
 
     /** Forwards one android.app.Activity lifecycle step to the archive. */

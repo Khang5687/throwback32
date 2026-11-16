@@ -1,4 +1,4 @@
-// Modified for Throwback32: InputEvent carries the MotionEvent button state.
+// Modified for Throwback32: InputEvent carries the MotionEvent button state; HasEvents answers AInputQueue_hasEvents.
 #pragma once
 
 #include <cstdint>
@@ -70,6 +70,9 @@ public:
 
     // Guest side: the next event, or false when none is waiting.
     bool Pop(InputEvent* event);
+
+    // Guest side: whether an event is waiting, without taking it.
+    bool HasEvents();
 
     // The guest's looper source. Attach returns the read end of the pipe, or
     // -1 when descriptors are unavailable; Detach closes both ends.

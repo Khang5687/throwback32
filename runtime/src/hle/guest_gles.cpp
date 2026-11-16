@@ -1,4 +1,5 @@
 // Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest, and an incomplete draw framebuffer is described; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; ES 3.0-3.2 indexed, indirect and base-vertex draws, integer attribute pointers, glReadnPixels, glReadBuffer and sync-object labels are served, the plain rest through guest_gles3.cpp; GL_MAJOR/MINOR, the GLSL version and GL_NUM_EXTENSIONS/glGetStringi agree with the ES 3.0 version string and the filtered extension list; entry points missing from libGLESv2.so come from eglGetProcAddress; unresolved GL names get a stub that raises GL_INVALID_OPERATION; the "gles2" debug switch makes the version answers ES 2.0. With a buffer bound to GL_PIXEL_UNPACK_BUFFER or GL_PIXEL_PACK_BUFFER, the pointer of a texture upload or glReadPixels is an offset into that buffer and goes to the driver unchanged (WebRender streams its glyph cache this way).
+// Also: GL_OES_mapbuffer (glMapBufferOES, glUnmapBufferOES, glGetBufferPointervOES) is served through the same guest shadow as glMapBufferRange.
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -382,6 +383,35 @@ unsigned int BoundBuffer(unsigned int target) {
         get(query, &bound);
     }
     return static_cast<unsigned int>(bound);
+}
+
+using UnmapFunction = unsigned char (*)(unsigned int);
+
+// Hands the guest a shadow of a host buffer mapping (`size` bytes at `host`)
+// and records it for flush and unmap. With `keep` the shadow starts as a copy,
+// so the bytes the guest does not write go back unchanged. 0, with the host
+// mapping undone, when the guest has no memory for it.
+std::uint32_t ShadowMapping(HleCall& call, GlesState& state, unsigned int target,
+                            std::uint8_t* host, std::uint32_t size, unsigned int access, bool keep,
+                            UnmapFunction unmap, const char* name) {
+    const std::uint32_t guest = AllocateGuestAnonymous(size);
+    std::byte* shadow = guest != 0 ? call.Mapped(guest, size) : nullptr;
+    if (shadow == nullptr) {
+        unmap(target);
+        ReleaseGuestAnonymous(guest, size);
+        static std::atomic<int> reported{0};
+        if (reported.fetch_add(1) < 8) {
+            ARMBAT_LOG_WARN("Armbat", "gles: %s of %u bytes: no guest memory", name, size);
+        }
+        return 0;
+    }
+    if (keep) {
+        std::memcpy(shadow, host, size);
+    }
+    const unsigned int buffer = BoundBuffer(target);
+    const std::lock_guard lock(state.mutex);
+    state.mappings[buffer] = GlesState::Mapping{host, guest, size, access};
+    return guest;
 }
 
 // With a buffer bound to GL_PIXEL_UNPACK_BUFFER (uploads) or GL_PIXEL_PACK_BUFFER
@@ -3487,27 +3517,52 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             call.Return(0);
             return;
         }
-        const auto size = static_cast<std::uint32_t>(length);
-        const std::uint32_t guest = AllocateGuestAnonymous(size);
-        std::byte* shadow = guest != 0 ? call.Mapped(guest, size) : nullptr;
-        if (shadow == nullptr) {
-            unmap(target);
-            ReleaseGuestAnonymous(guest, size);
-            static std::atomic<int> reported{0};
-            if (reported.fetch_add(1) < 8) {
-                ARMBAT_LOG_WARN("Armbat", "gles: glMapBufferRange of %u bytes: no guest memory",
-                                size);
+        call.Return(ShadowMapping(call, *state, target, host, static_cast<std::uint32_t>(length),
+                                  access, keep, unmap, "glMapBufferRange"));
+    });
+    // Throwback32: GL_OES_mapbuffer maps the whole buffer, write-only, and the
+    // bytes the guest does not write keep their contents. In an ES 2/3 context
+    // that is glMapBufferRange of the whole buffer with read access added (so
+    // the shadow starts as a copy). An ES 1 context has only the OES call: its
+    // mapping is copied in as the driver left it, which is the buffer's memory.
+    registry.Add("glMapBufferOES", [state](HleCall& call) {
+        static const auto map_range =
+            Gl<void* (*)(unsigned int, std::ptrdiff_t, std::ptrdiff_t, unsigned int)>(
+                "glMapBufferRange");
+        static const auto unmap = Gl<unsigned char (*)(unsigned int)>("glUnmapBuffer");
+        static const auto map_oes = Gl1<void* (*)(unsigned int, unsigned int)>("glMapBufferOES");
+        static const auto unmap_oes = Gl1<unsigned char (*)(unsigned int)>("glUnmapBufferOES");
+        static const auto get_parameter =
+            Gl<void (*)(unsigned int, unsigned int, int*)>("glGetBufferParameteriv");
+        constexpr unsigned int kWriteOnly = 0x88B9;  // GL_WRITE_ONLY_OES
+        constexpr unsigned int kBufferSize = 0x8764;  // GL_BUFFER_SIZE
+        const unsigned int target = call.Arg(0);
+        const unsigned int access = call.Arg(1);
+        const bool es1 = CurrentClientVersion() == 1;
+        int size = 0;
+        if (get_parameter != nullptr) {
+            get_parameter(target, kBufferSize, &size);
+        }
+        std::uint8_t* host = nullptr;
+        if (es1) {
+            if (map_oes != nullptr && unmap_oes != nullptr) {
+                // A bad target or access gets the driver's own error.
+                host = static_cast<std::uint8_t*>(map_oes(target, access));
+            }
+        } else if (map_range != nullptr && unmap != nullptr) {
+            host = access == kWriteOnly && size > 0
+                       ? static_cast<std::uint8_t*>(map_range(target, 0, size, kMapRead | kMapWrite))
+                       : static_cast<std::uint8_t*>(map_range(target, 0, size, 0));
+        }
+        if (host == nullptr || size <= 0) {
+            if (host != nullptr) {
+                (es1 ? unmap_oes : unmap)(target);
             }
             call.Return(0);
             return;
         }
-        if (keep) {
-            std::memcpy(shadow, host, size);
-        }
-        const unsigned int buffer = BoundBuffer(target);
-        const std::lock_guard lock(state->mutex);
-        state->mappings[buffer] = GlesState::Mapping{host, guest, size, access};
-        call.Return(guest);
+        call.Return(ShadowMapping(call, *state, target, host, static_cast<std::uint32_t>(size),
+                                  kMapWrite, true, es1 ? unmap_oes : unmap, "glMapBufferOES"));
     });
     registry.Add("glFlushMappedBufferRange", [state](HleCall& call) {
         static const auto function =
@@ -3538,8 +3593,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(target, offset, length);
     });
-    registry.Add("glUnmapBuffer", [state](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glUnmapBuffer");
+    // glUnmapBufferOES is the same call; an ES 1 context unmaps with the OES
+    // call, the only one it has.
+    for (const char* name : {"glUnmapBuffer", "glUnmapBufferOES"}) {
+    registry.Add(name, [state](HleCall& call) {
+        static const auto unmap = Gl<unsigned char (*)(unsigned int)>("glUnmapBuffer");
+        static const auto unmap_oes = Gl1<unsigned char (*)(unsigned int)>("glUnmapBufferOES");
+        const auto function = CurrentClientVersion() == 1 ? unmap_oes : unmap;
         if (function == nullptr) {
             call.Return(0);
             return;
@@ -3570,7 +3630,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         call.Return(result);
     });
-    registry.Add("glGetBufferPointerv", [state](HleCall& call) {
+    }
+    for (const char* name : {"glGetBufferPointerv", "glGetBufferPointervOES"}) {
+    registry.Add(name, [state](HleCall& call) {
         constexpr unsigned int kBufferMapPointer = 0x88BD;
         if (call.Arg(1) != kBufferMapPointer) {
             return;
@@ -3586,6 +3648,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         call.CopyOut(call.Arg(2), &value, sizeof(value));
     });
+    }
 
     // Names: queries and transform feedback objects, generated and deleted
     // into a guest array like buffers.

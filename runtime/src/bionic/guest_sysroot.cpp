@@ -1,4 +1,4 @@
-// Modified for Throwback32: serves the fast-call shims, the system-property library, the AAudio shim and the libGLESv3, libmediandk and libcamera2ndk shims; serves the libvulkan shim only while the Vulkan bridge is on.
+// Modified for Throwback32: serves the fast-call shims, the system-property library, the newer-libc library (libthrowback32_compat.so), the AAudio shim and the libGLESv3, libmediandk and libcamera2ndk shims; serves the libvulkan shim only while the Vulkan bridge is on.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -16,6 +16,7 @@
 #include "armbat/log.h"
 
 #include "guest_boot.h"
+#include "guest_compat.h"
 #include "guest_fastmath.h"
 #include "guest_fastmem.h"
 #include "guest_net.h"
@@ -93,6 +94,10 @@ const Image kImages[] = {
     // __system_property_read_callback) for the application's property calls.
     {"libthrowback32_props.so", "/system/lib/libthrowback32_props.so", guest_props::kPropsImage,
      guest_props::kPropsSize},
+    // Throwback32 newer libc: the libc calls newer than the guest's Android 7
+    // libc (getentropy, fdsan, nl_langinfo, SysV IPC...), as bionic does them.
+    {"libthrowback32_compat.so", "/system/lib/libthrowback32_compat.so",
+     guest_compat::kCompatImage, guest_compat::kCompatSize},
 };
 
 bool FileSize(const std::string& path, std::uint32_t* size) {

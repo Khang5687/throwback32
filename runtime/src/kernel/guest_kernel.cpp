@@ -1,4 +1,5 @@
 ﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees.
+// Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -37,6 +38,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/sysinfo.h>
@@ -239,6 +241,8 @@ enum SyscallNumber : std::uint32_t {
     kSysPipe2 = 359,
     kSysPrlimit64 = 369,
     kSysGetrandom = 384,
+    kSysCopyFileRange = 391,
+    kSysCloseRange = 436,
     // A crash dumper's child waits for its tracees and the crashed thread waits
     // for the child (see guest_ptrace.h).
     kSysWait4 = 114,
@@ -2476,6 +2480,33 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return 0;
 
     case kSysPrctl:
+        // A guest thread runs on its own host thread, so its name is that
+        // thread's name, as on a device (pthread_setname_np/getname_np use
+        // these two on the calling thread). Other options keep their old answer.
+        if (args[0] == PR_SET_NAME) {
+            char name[16] = {};
+            for (std::uint32_t i = 0; i + 1 < sizeof(name); ++i) {
+                if (!arena_.IsMapped(args[1] + i, 1)) {
+                    return -EFAULT;
+                }
+                name[i] = static_cast<char>(*arena_.Ptr(args[1] + i));
+                if (name[i] == '\0') {
+                    break;
+                }
+            }
+            return ::prctl(PR_SET_NAME, name) < 0 ? -errno : 0;
+        }
+        if (args[0] == PR_GET_NAME) {
+            char name[16] = {};
+            if (!arena_.IsMapped(args[1], sizeof(name))) {
+                return -EFAULT;
+            }
+            if (::prctl(PR_GET_NAME, name) < 0) {
+                return -errno;
+            }
+            std::memcpy(arena_.Ptr(args[1]), name, sizeof(name));
+            return 0;
+        }
         return 0;
 
     case kSysUname: {
@@ -3423,6 +3454,70 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         const ssize_t result = ::getrandom(arena_.Ptr(buffer), length, args[2] & 0x7u);
         return result < 0 ? -errno : ClampSize(result);
+    }
+
+    // close_range closes the guest's own descriptors in the range, each the way
+    // close() does. CLOSE_RANGE_UNSHARE needs a descriptor table of the
+    // caller's own, which threads of one container do not have: refused, and
+    // callers then close one by one.
+    case kSysCloseRange: {
+        constexpr std::uint32_t kCloexec = 4;  // CLOSE_RANGE_CLOEXEC
+        const std::uint32_t first = args[0];
+        const std::uint32_t last = args[1];
+        const std::uint32_t flags = args[2];
+        if (first > last || (flags & ~kCloexec) != 0) {
+            return -EINVAL;  // includes CLOSE_RANGE_UNSHARE (2)
+        }
+        std::vector<int> owned;
+        {
+            const std::lock_guard lock(fds_mutex_);
+            for (int fd : guest_fds_) {
+                if (static_cast<std::uint32_t>(fd) >= first &&
+                    static_cast<std::uint32_t>(fd) <= last) {
+                    owned.push_back(fd);
+                }
+            }
+        }
+        for (int fd : owned) {
+            if ((flags & kCloexec) != 0) {
+                ::fcntl(fd, F_SETFD, ::fcntl(fd, F_GETFD) | FD_CLOEXEC);
+            } else {
+                const std::uint32_t close_args[6] = {static_cast<std::uint32_t>(fd), 0, 0, 0, 0, 0};
+                Dispatch(kSysClose, close_args);
+            }
+        }
+        return 0;
+    }
+
+    // copy_file_range on the guest's descriptors (one host descriptor space);
+    // the optional 64-bit offsets are read from and written back to the guest.
+    case kSysCopyFileRange: {
+        loff_t offsets[2] = {0, 0};
+        loff_t* pointers[2] = {nullptr, nullptr};
+        const std::uint32_t guest_offsets[2] = {args[1], args[3]};
+        for (int i = 0; i < 2; ++i) {
+            if (guest_offsets[i] == 0) {
+                continue;
+            }
+            if (!arena_.IsMapped(guest_offsets[i], sizeof(loff_t))) {
+                return -EFAULT;
+            }
+            std::memcpy(&offsets[i], arena_.Ptr(guest_offsets[i]), sizeof(loff_t));
+            pointers[i] = &offsets[i];
+        }
+        const long result =
+            ::syscall(__NR_copy_file_range, static_cast<int>(args[0]), pointers[0],
+                      static_cast<int>(args[2]), pointers[1], static_cast<size_t>(args[4]),
+                      static_cast<unsigned>(args[5]));
+        if (result < 0) {
+            return -errno;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (pointers[i] != nullptr) {
+                std::memcpy(arena_.Ptr(guest_offsets[i]), &offsets[i], sizeof(loff_t));
+            }
+        }
+        return ClampSize(result);
     }
 
     case kSysMadvise:

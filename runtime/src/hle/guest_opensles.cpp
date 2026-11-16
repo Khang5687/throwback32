@@ -1,4 +1,5 @@
 // Modified for Throwback32: the host player opens in the guest player's own play state (was always playing), so buffers an engine queues before it plays are not consumed, and no queue callback runs, until it does; the host queue holds as many buffers as the guest's buffer-queue locator asks for (at least 2, at most 32), so a stopped player can be primed in full.
+// Also: slQueryNumSupportedEngineInterfaces and slQuerySupportedEngineInterfaces answer the engine's own QueryNumSupportedInterfaces list (empty).
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 #include <android/log.h>
@@ -1108,6 +1109,24 @@ void RegisterOpenslesFunctions(HleRegistry& registry) {
     g_registry = &registry;
 
     registry.Add("slCreateEngine", SlCreateEngine);
+    // Throwback32: the global forms of the engine's interface queries. They
+    // answer what the engine's own QueryNumSupportedInterfaces answers: an
+    // empty list (an interface ID is a shim object the container cannot name
+    // from here), so every index is out of range.
+    registry.Add("slQueryNumSupportedEngineInterfaces", [](HleCall& call) {
+        if (call.Arg(0) == 0) {
+            call.Return(kSlParameterInvalid);
+            return;
+        }
+        WriteU32(call, call.Arg(0), 0);
+        call.Return(kSlSuccess);
+    });
+    registry.Add("slQuerySupportedEngineInterfaces", [](HleCall& call) {
+        if (call.Arg(1) != 0) {
+            WriteU32(call, call.Arg(1), 0);
+        }
+        call.Return(kSlParameterInvalid);
+    });
 
     // A slot the interface has but the container does not model. Success is the
     // honest answer for a setter and the only safe one for a method whose
