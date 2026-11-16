@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -128,6 +128,26 @@ final class GuestPackageManager extends PackageManager {
             }
         }
         return false;
+    }
+
+    /**
+     * The platform's service matches without the absent packages: the
+     * container refuses to bind them, so a guest must not find them first.
+     * Unibill binds only when the query finds one billing service, and
+     * waits forever for a connection the refused bind never makes.
+     */
+    private static java.util.List<android.content.pm.ResolveInfo> withoutAbsentServices(
+            java.util.List<android.content.pm.ResolveInfo> found) {
+        if (found == null) {
+            return null;
+        }
+        java.util.List<android.content.pm.ResolveInfo> answer = new java.util.ArrayList<>(found.size());
+        for (android.content.pm.ResolveInfo info : found) {
+            if (info.serviceInfo == null || !isAbsentPackage(info.serviceInfo.packageName)) {
+                answer.add(info);
+            }
+        }
+        return answer;
     }
 
     private android.content.pm.ActivityInfo explicitArchiveActivity(android.content.Intent intent,
@@ -838,13 +858,24 @@ final class GuestPackageManager extends PackageManager {
     }
 
     /**
-     * The device's Vulkan driver is 64-bit and the guest has no 32-bit one (the
-     * container's linker refuses platform libraries it does not carry), so a
-     * guest must not be told Vulkan exists: an engine that picks its renderer
-     * from these features would choose Vulkan and find no loader.
+     * The device's Vulkan driver is 64-bit and the guest has no 32-bit one. The
+     * container's Vulkan bridge (runtime/src/hle/guest_vulkan.cpp) is still
+     * incomplete, so it is served only when the debug.armbat.vulkan switch is
+     * on; otherwise the guest must not be told Vulkan exists: an engine that
+     * picks its renderer from these features would choose Vulkan and find no
+     * loader.
      */
     private static boolean isVulkanFeature(String name) {
-        return name != null && name.startsWith("android.hardware.vulkan.");
+        return name != null && name.startsWith("android.hardware.vulkan.") && !VulkanBridge.ON;
+    }
+
+    /** Read once, like the native side's VulkanBridgeEnabled(). */
+    private static final class VulkanBridge {
+        static final boolean ON = isOn(ArmbatLog.switchValue("debug.armbat.vulkan"));
+
+        private static boolean isOn(String value) {
+            return value != null && !value.isEmpty() && value.charAt(0) != '0';
+        }
     }
 
     @Override
@@ -951,7 +982,7 @@ final class GuestPackageManager extends PackageManager {
             answer.add(resolved);
             return answer;
         }
-        return base.queryIntentServices(arg0, arg1);
+        return withoutAbsentServices(base.queryIntentServices(arg0, arg1));
     }
 
     @Override
@@ -988,7 +1019,9 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.ResolveInfo resolveService(android.content.Intent arg0, int arg1) {
-        return base.resolveService(arg0, arg1);
+        android.content.pm.ResolveInfo found = base.resolveService(arg0, arg1);
+        return found != null && found.serviceInfo != null && isAbsentPackage(found.serviceInfo.packageName)
+                ? null : found;
     }
 
     @Override

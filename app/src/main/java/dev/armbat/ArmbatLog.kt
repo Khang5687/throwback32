@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there, with the captures of the last earlier processes; each start records how the previous process ended; a slot process logs to its own <slotN>.log and skips the previous-exit line.
+// Modified for Throwback32: debug builds log to the app's external files dir and also keep this process's logcat there, with the captures of the last earlier processes; each start records how the previous process ended; a slot process logs to its own <slotN>.log and skips the previous-exit line; switch() reads the same switch files as the native LogSwitch (Java calls it switchValue, `switch` being a Java keyword).
 package dev.armbat
 
 import android.content.Context
@@ -43,6 +43,9 @@ object ArmbatLog {
     /** Whether the native writer accepted the directory and owns the file. */
     private var native = false
 
+    /** The directory the log is written to, once [init] has run. */
+    private var logDirectory: File? = null
+
     /**
      * Starts the native logger. Called from [ArmbatApp] before any activity, so
      * a launch is in the file from its first line.
@@ -61,6 +64,7 @@ object ArmbatLog {
         installed = true
         this.context = context.applicationContext
         val directory = directory(context)
+        logDirectory = directory
         if (BuildConfig.DEBUG) {
             captureLogcat(directory)
         }
@@ -178,6 +182,19 @@ object ArmbatLog {
             }
         }
         return candidates.last()
+    }
+
+    /**
+     * A debugging switch, read like the native `LogSwitch`: the file
+     * `<log directory>/switches/<name>` (adb can push it, no root), its first
+     * word, or "1" when it is empty; null when there is no such file.
+     */
+    @JvmStatic
+    @JvmName("switchValue")
+    fun switch(name: String): String? {
+        val file = File(logDirectory ?: return null, "switches/$name")
+        val text = runCatching { file.readText() }.getOrNull() ?: return null
+        return text.trim().split(Regex("\\s+")).first().ifEmpty { "1" }
     }
 
     /**

@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key.
 package dev.armbat
 
 import android.content.Context
@@ -129,6 +129,10 @@ object GuestDex {
         "getExternalStorageDirectory",
         "getExternalStoragePublicDirectory",
     )
+
+    // Only while the `debug.armbat.javalog` switch names tags ([GuestLog]).
+    private const val LOG_CLASS = "Landroid/util/Log;"
+    private const val GUEST_LOG = "Ldev/armbat/GuestLog;"
 
     // A VideoView call is an instance call: the helper takes the view first,
     // which is the receiver register already, so only the opcode changes.
@@ -263,7 +267,7 @@ object GuestDex {
                         "showDialog",
                         "Landroid/app/",
                         TOAST_CLASS,
-                    ),
+                    ) + listOfNotNull(LOG_CLASS.takeIf { GuestLog.tags.isNotEmpty() }),
             )
         ) {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
@@ -460,6 +464,7 @@ object GuestDex {
             append(data.absolutePath).append('|')
             append(obb.absolutePath).append('|')
             append(cpuInfo).append('|')
+            append(GuestLog.tags.sorted().joinToString(",")).append('|')
             append(hostApk.length()).append('|')
             append(hostApk.lastModified()).append('|')
             for (entry in entries) {
@@ -636,6 +641,8 @@ object GuestDex {
      * Environment: the shared storage root is the real device's, so paths the
      *   archive builds from it name no package; [GuestEnvironment] answers
      *   with the guest's tree instead.
+     * Log.isLoggable, only while [GuestLog]'s switch is on: a guest SDK's
+     *   debug lines are gated on a system property the guest cannot set.
      *
      * VideoView: the platform opens `android.resource://<package>/...`
      *   through the device's package manager, where a guest is not installed;
@@ -753,6 +760,8 @@ object GuestDex {
                 GUEST_PROCESS.takeIf { reference.name == "exit" }
             APPLICATION_CLASS ->
                 GUEST_PROCESS.takeIf { reference.name == "getProcessName" && reference.parameterTypes.isEmpty() }
+            LOG_CLASS ->
+                GUEST_LOG.takeIf { reference.name == "isLoggable" && GuestLog.tags.isNotEmpty() }
             else -> null
         } ?: return null
         val target = ImmutableMethodReference(

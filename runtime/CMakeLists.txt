@@ -3,7 +3,9 @@
 # hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
 # mapshared.c), the AAudio shim, the libGLESv3 and libmediandk shims, the dex
 # native-signature reader, the ES 3.x core GL forwarders and the NdkMedia
-# forwarders (linked against the platform's libmediandk).
+# forwarders (linked against the platform's libmediandk), the Vulkan bridge
+# (generated thunks, the libvulkan shim, the 32-bit layout check) and the
+# tb32-vkclear guest test.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -23,6 +25,7 @@ add_library(armbat_core STATIC
     src/hle/guest_mediandk.cpp
     src/hle/guest_input.cpp
     src/hle/guest_gles.cpp
+    src/hle/guest_vulkan.cpp
     src/hle/guest_gles3.cpp
     src/kernel/guest_kernel.cpp
     src/kernel/guest_signal.cpp
@@ -392,6 +395,21 @@ add_custom_command(
     VERBATIM
 )
 list(APPEND _shim_outputs "${_aaudio_shim}")
+# libvulkan: the Vulkan bridge (src/hle/guest_vulkan.cpp). The API-35 stub
+# carries the 1.3 core entry points the platform loader exports.
+set(_vulkan_shim "${_shim_work}/lib/libvulkan.so")
+file(GLOB _vulkan_stub
+    "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/35/libvulkan.so")
+add_custom_command(
+    OUTPUT "${_vulkan_shim}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            --ndk "${ANDROID_NDK}" --out "${_shim_work}" --api 35 libvulkan
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py" ${_vulkan_stub}
+    COMMENT "Building the guest Vulkan shim library"
+    VERBATIM
+)
+list(APPEND _shim_outputs "${_vulkan_shim}")
 add_custom_target(guest_shims DEPENDS ${_shim_outputs})
 
 # One embedded image per shim, so the runtime carries them inside the JNI
@@ -407,6 +425,7 @@ set(_shim_embeds
     "libmediandk:libmediandk:kMediandk"
     "libOpenSLES:libopensles:kOpensles"
     "libaaudio:libaaudio:kAaudio"
+    "libvulkan:libvulkan:kVulkan"
 )
 set(_shim_header_list "")
 foreach(_entry IN LISTS _shim_embeds)
@@ -420,6 +439,35 @@ foreach(_entry IN LISTS _shim_embeds)
 endforeach()
 add_custom_target(guest_shim_headers DEPENDS ${_shim_header_list})
 add_dependencies(armbat_core guest_shim_headers)
+
+# --- Vulkan bridge thunks (Throwback32) ---------------------------------------
+# tools/gen_vulkan_thunks.py reads the Khronos registry and writes the 32-to-64
+# bit thunks guest_vulkan.cpp includes, plus a C file of static asserts that
+# pins every converted structure's guest size and offsets. Compiling that file
+# for ARMv7 proves the generator's layout model matches the guest compiler's.
+set(_vk_registry "${PROJECT_SOURCE_DIR}/third_party/registry/vk.xml")
+set(_vk_thunks "${CMAKE_BINARY_DIR}/generated/vulkan_thunks.inc")
+set(_vk_layout "${CMAKE_BINARY_DIR}/generated/vulkan_layout_check.c")
+set(_vk_layout_obj "${CMAKE_BINARY_DIR}/generated/vulkan_layout_check.o")
+add_custom_command(
+    OUTPUT "${_vk_thunks}" "${_vk_layout}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_vulkan_thunks.py"
+            --registry "${_vk_registry}" --host "${_vk_thunks}" --check "${_vk_layout}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_vulkan_thunks.py" "${_vk_registry}"
+    COMMENT "Generating the Vulkan bridge thunks"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${_vk_layout_obj}"
+    COMMAND "${CMAKE_C_COMPILER}" ${ARMBAT_GUEST_ARCH_FLAGS} -c "${_vk_layout}"
+            -o "${_vk_layout_obj}"
+    DEPENDS "${_vk_layout}"
+    COMMENT "Checking the Vulkan bridge's 32-bit structure layouts"
+    VERBATIM
+)
+add_custom_target(vulkan_thunks DEPENDS "${_vk_thunks}" "${_vk_layout_obj}")
+add_dependencies(armbat_core vulkan_thunks)
+set_source_files_properties(src/hle/guest_vulkan.cpp PROPERTIES OBJECT_DEPENDS "${_vk_thunks}")
 
 # --- Guest worker stub -------------------------------------------------------
 # Platform threads (ART) cannot hold an ARM frame: their registers, stack and
@@ -665,3 +713,24 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
     list(APPEND _tb32_bench_outputs "${_tb32_apk}" "${_tb32_exe}")
 endforeach()
 add_custom_target(tb32_bench_guests ALL DEPENDS ${_tb32_bench_outputs})
+
+# tb32-vkclear (tests/vulkan/tb32vk.c): the Vulkan bridge's end-to-end test.
+# One library: its main() runs headless under throwback32-run, and its
+# ANativeActivity_onCreate adds a swapchain when the library is packaged as a
+# NativeActivity app (tools/make_native_activity_apk.py). There is no arm32
+# executable: the reference is any 64-bit Vulkan app on the same phone.
+set(_tb32_vk_so "${_guest_lib_dir}/libtb32_vkclear.so")
+set(_tb32_vk_apk "${_tb32_bench_dir}/tb32-vkclear.apk")
+armbat_guest_module("${_tb32_vk_so}" "libtb32_vkclear.so"
+    "${PROJECT_SOURCE_DIR}/tests/vulkan/tb32vk.c" "${CMAKE_C_COMPILER}"
+    "${ARMBAT_GUEST_LINKED_FLAGS};-ldl;-llog;-landroid")
+add_custom_command(
+    OUTPUT "${_tb32_vk_apk}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_vk_so}" --name "libtb32_vkclear.so" --output "${_tb32_vk_apk}"
+    DEPENDS "${_tb32_vk_so}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-vkclear.apk"
+    VERBATIM
+)
+add_custom_target(tb32_vulkan_guests ALL DEPENDS "${_tb32_vk_apk}")

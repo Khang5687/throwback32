@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler refuses the archive's jobs (GuestJobScheduler) where the platform's threw at their uninstalled job service.; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler refuses the archive's jobs (GuestJobScheduler) where the platform's threw at their uninstalled job service.; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first.
 package dev.armbat
 
 import android.app.Activity
@@ -1303,14 +1303,22 @@ class GuestLauncher(private val host: Activity) {
         val session = Session(prepared, context, application, screen, virtualWidth, virtualHeight)
         this.session = session
         stage(LaunchStage.ACTIVITY)
+        // Dev hook: `-e dev.armbat.activity <class>` starts one of the
+        // archive's other activities first, as `am start -n` reaches any
+        // exported activity of an installed application (RetroArch's
+        // RetroActivityFuture takes its core and content as extras).
+        val first = extras?.getString(DEV_ACTIVITY_EXTRA) ?: prepared.name
+        if (first != prepared.name) {
+            ArmbatLog.i(TAG, "dev launch: first activity $first")
+        }
         request(
             Action.Start(
-                prepared.name,
+                first,
                 // The intent names the archive, so an application that reads
                 // the component it was started with sees the package its
                 // PackageManager knows, not the container's.
-                Intent().setClassName(prepared.packageName, prepared.name)
-                    .apply { extras?.let { putExtras(it) } },
+                Intent().setClassName(prepared.packageName, first)
+                    .apply { extras?.let { putExtras(it) }; removeExtra(DEV_ACTIVITY_EXTRA) },
                 -1,
             ),
         )
@@ -2561,6 +2569,7 @@ class GuestLauncher(private val host: Activity) {
     internal companion object {
         const val TAG = "Armbat"
         const val NATIVE_ACTIVITY = "android.app.NativeActivity"
+        const val DEV_ACTIVITY_EXTRA = "dev.armbat.activity"
         const val TELEPHONY_MANAGER = "android.telephony.TelephonyManager"
         const val STUB_LIBRARY = "libguestsdk.so"
         const val GUEST_ABI = "armeabi-v7a"

@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration.
 #include <android/log.h>
 #include <android/sensor.h>
 #include <pthread.h>
@@ -1668,6 +1668,15 @@ void ReleaseGuestAnonymous(std::uint32_t address, std::uint32_t length) {
     }
 }
 
+std::uint32_t MapGuestSharedFd(int fd, std::uint32_t length) {
+    if (g_memory == nullptr || fd < 0 || length == 0) {
+        return 0;
+    }
+    constexpr int kShared = 0x01;  // MAP_SHARED
+    std::int32_t error = 0;
+    return g_memory->Map(0, length, kShared, fd, 0, &error, 3);
+}
+
 void SetGuestApk(GuestApk* apk) { g_apk = apk; }
 
 void SetGuestHeap(GuestHeap* heap) { g_heap = heap; }
@@ -3104,6 +3113,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     }
 
     RegisterGlesFunctions(registry);
+    RegisterVulkanFunctions(registry);
 }
 
 }  // namespace armbat

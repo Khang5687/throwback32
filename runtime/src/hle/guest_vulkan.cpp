@@ -1,0 +1,1784 @@
+// Throwback32 file, GPL-3; see COPYING.
+//
+// Vulkan for 32-bit guests: the guest loads /system/lib/libvulkan.so, a shim
+// whose every export traps into this file; each call is converted to the
+// 64-bit ABI and handed to the device's own 64-bit loader (libvulkan.so in
+// this process). The per-command thunks and struct converters are generated
+// from the Khronos registry (tools/gen_vulkan_thunks.py -> vulkan_thunks.inc);
+// what is written here by hand is what cannot be generated:
+//
+//   * dispatchable handles. VkInstance, VkPhysicalDevice, VkDevice, VkQueue
+//     and VkCommandBuffer are host pointers; the guest gets a 32-bit slot
+//     number instead, and each slot carries the dispatch table to call.
+//     Non-dispatchable handles are 64-bit on both sides and pass through.
+//   * mapped memory. A host pointer from vkMapMemory means nothing to the
+//     guest, which can only reach its own 4 GiB window. Three ways to give it
+//     the same bytes, best first, chosen once per device and logged as
+//     "vulkan: memory maps: <tier>":
+//       placed  VK_EXT_map_memory_placed maps the allocation at an address we
+//               choose inside the window (the approach of Wine's winevulkan).
+//       fd      the allocation is exported as a dma-buf / opaque fd and that
+//               file is mapped MAP_SHARED into the window: one set of pages,
+//               two views (works on drivers without placed maps).
+//       shadow  a copy in the window, written back on flush/unmap/submit and
+//               refreshed on invalidate/wait: correct for well-behaved
+//               applications, slow, and racy for one that polls memory the
+//               GPU writes without waiting.
+//   * the loader's own entry points (vkGet*ProcAddr, enumeration, instance
+//     and device creation), which answer from the bridged subset only: an
+//     extension the bridge cannot convert is never offered.
+//
+// Off by default: VulkanBridgeEnabled() decides whether the shim is served at
+// all, because an application that finds Vulkan picks it over GLES.
+#define VK_NO_PROTOTYPES 1
+#define VK_USE_PLATFORM_ANDROID_KHR 1
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <dlfcn.h>
+#include <unistd.h>
+
+#include "armbat/guest_arena.h"
+#include "armbat/handles.h"
+#include "armbat/hle.h"
+#include "armbat/log.h"
+
+// VK_EXT_map_memory_placed is newer than the NDK's headers (1.3.275).
+#ifndef VK_EXT_map_memory_placed
+#define VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME "VK_EXT_map_memory_placed"
+constexpr VkStructureType kStypeMapPlacedFeatures = static_cast<VkStructureType>(1000272000);
+constexpr VkStructureType kStypeMapPlacedProperties = static_cast<VkStructureType>(1000272001);
+constexpr VkStructureType kStypeMapPlacedInfo = static_cast<VkStructureType>(1000272002);
+constexpr VkFlags kMemoryMapPlacedBit = 0x1;
+constexpr VkFlags kMemoryUnmapReserveBit = 0x1;
+struct VkPhysicalDeviceMapMemoryPlacedFeaturesEXT {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 memoryMapPlaced;
+    VkBool32 memoryMapRangePlaced;
+    VkBool32 memoryUnmapReserve;
+};
+struct VkPhysicalDeviceMapMemoryPlacedPropertiesEXT {
+    VkStructureType sType;
+    void* pNext;
+    VkDeviceSize minPlacedMemoryMapAlignment;
+};
+struct VkMemoryMapPlacedInfoEXT {
+    VkStructureType sType;
+    const void* pNext;
+    void* pPlacedAddress;
+};
+#else
+constexpr VkStructureType kStypeMapPlacedFeatures =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
+constexpr VkStructureType kStypeMapPlacedProperties =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT;
+constexpr VkStructureType kStypeMapPlacedInfo = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT;
+constexpr VkFlags kMemoryMapPlacedBit = VK_MEMORY_MAP_PLACED_BIT_EXT;
+constexpr VkFlags kMemoryUnmapReserveBit = VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
+#endif
+
+namespace armbat {
+namespace {
+
+constexpr const char* kTag = "Armbat";
+// What the guest is told it runs on: the newest version whose structs the
+// generated converters know (the registry the build vendors).
+constexpr std::uint32_t kMaxApi = VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
+
+HleRegistry* g_registry = nullptr;
+
+// ---- small helpers the generated code uses ----------------------------------
+
+template <class T>
+T Ld(const std::byte* p) {
+    T value;
+    std::memcpy(&value, p, sizeof(T));
+    return value;
+}
+
+template <class T>
+void St(std::byte* p, T value) {
+    std::memcpy(p, &value, sizeof(T));
+}
+
+std::uint32_t Clamp32(std::size_t value) {
+    return value > 0xffffffffu ? 0xffffffffu : static_cast<std::uint32_t>(value);
+}
+
+std::uint64_t Arg64(HleCall& call, std::size_t word) {
+    return call.Arg(word) | (static_cast<std::uint64_t>(call.Arg(word + 1)) << 32);
+}
+
+template <class T>
+T FromU64(std::uint64_t value) {
+    if constexpr (std::is_pointer_v<T>) {
+        return reinterpret_cast<T>(static_cast<std::uintptr_t>(value));
+    } else {
+        return static_cast<T>(value);
+    }
+}
+
+void LogOnce(const char* what, std::string_view name) {
+    static std::mutex mutex;
+    static std::unordered_set<std::string> seen;
+    std::string key = std::string(what) + ":" + std::string(name);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (seen.size() > 512 || !seen.insert(key).second) {
+            return;
+        }
+    }
+    ARMBAT_LOG_WARN(kTag, "vulkan: %s %.*s", what, static_cast<int>(name.size()), name.data());
+}
+
+void VkMissing(const char* name, std::uint32_t handle) {
+    (void)handle;
+    LogOnce("call on an unknown handle or without a driver entry:", name);
+}
+
+void VkFault(const char* name) { LogOnce("unreadable guest argument, call refused:", name); }
+
+void VkUnknownSType(VkStructureType type) {
+    LogOnce("pNext struct not bridged, skipped: sType", std::to_string(static_cast<int>(type)));
+}
+
+void* VkGuestWindow(std::uint32_t handle) { return LookupHostHandle(handle); }
+
+// ---- dispatchable handles -----------------------------------------------------
+
+struct InstanceTable;
+struct DeviceTable;
+struct DeviceState;
+struct InstanceState;
+
+enum class Kind : std::uint8_t { kInstance, kPhysicalDevice, kDevice, kQueue, kCommandBuffer };
+
+struct VkObj {
+    void* host = nullptr;
+    Kind kind = Kind::kInstance;
+    std::uint32_t guest = 0;
+    InstanceTable* it = nullptr;
+    DeviceTable* dt = nullptr;
+    InstanceState* inst = nullptr;
+    DeviceState* dev = nullptr;
+    VkCommandPool pool = VK_NULL_HANDLE;
+};
+
+// Guest value of slot i: 16 * (i + 1). Small, aligned, never 0, and a value
+// the guest made up fails the lookup instead of reaching the driver.
+constexpr std::size_t kSlots = 1u << 16;
+std::atomic<VkObj*> g_slots[kSlots];
+std::mutex g_slot_mutex;
+std::vector<std::uint32_t> g_free_slots;
+std::uint32_t g_next_slot = 0;
+std::unordered_map<void*, VkObj*> g_by_host;
+
+std::uint32_t NewObj(VkObj* object) {
+    std::lock_guard<std::mutex> lock(g_slot_mutex);
+    std::uint32_t index;
+    if (!g_free_slots.empty()) {
+        index = g_free_slots.back();
+        g_free_slots.pop_back();
+    } else if (g_next_slot < kSlots) {
+        index = g_next_slot++;
+    } else {
+        ARMBAT_LOG_ERROR(kTag, "vulkan: out of dispatchable handle slots");
+        return 0;
+    }
+    object->guest = 16 * (index + 1);
+    g_slots[index].store(object, std::memory_order_release);
+    g_by_host[object->host] = object;
+    return object->guest;
+}
+
+VkObj* ObjFromGuest(std::uint32_t guest) {
+    if (guest == 0 || (guest & 15) != 0 || guest / 16 > kSlots) {
+        return nullptr;
+    }
+    return g_slots[guest / 16 - 1].load(std::memory_order_acquire);
+}
+
+void DropObj(VkObj* object) {
+    if (object == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_slot_mutex);
+        const std::uint32_t index = object->guest / 16 - 1;
+        if (object->guest != 0 && index < kSlots && g_slots[index].load() == object) {
+            g_slots[index].store(nullptr, std::memory_order_release);
+            g_free_slots.push_back(index);
+        }
+        auto it = g_by_host.find(object->host);
+        if (it != g_by_host.end() && it->second == object) {
+            g_by_host.erase(it);
+        }
+    }
+    delete object;
+}
+
+std::uint32_t GuestOf(const void* host) {
+    if (host == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_slot_mutex);
+    auto it = g_by_host.find(const_cast<void*>(host));
+    return it == g_by_host.end() ? 0 : it->second->guest;
+}
+
+// ---- per-call conversion context ----------------------------------------------
+
+// Host copies of converted structs live until the call returns: one bump
+// arena per thread, reset by each call (thunks never nest).
+class Scratch {
+public:
+    void* Get(std::size_t bytes) {
+        bytes = (bytes + 15) & ~static_cast<std::size_t>(15);
+        if (bytes > kChunk / 4) {
+            big_.push_back(std::make_unique<std::byte[]>(bytes));
+            std::memset(big_.back().get(), 0, bytes);
+            return big_.back().get();
+        }
+        if (chunk_ == chunks_.size() || used_ + bytes > kChunk) {
+            if (chunk_ < chunks_.size() && used_ + bytes > kChunk) {
+                ++chunk_;
+            }
+            if (chunk_ == chunks_.size()) {
+                chunks_.push_back(std::make_unique<std::byte[]>(kChunk));
+            }
+            used_ = 0;
+        }
+        std::byte* p = chunks_[chunk_].get() + used_;
+        used_ += bytes;
+        std::memset(p, 0, bytes);
+        return p;
+    }
+    void Reset() {
+        chunk_ = 0;
+        used_ = 0;
+        big_.clear();
+    }
+
+private:
+    static constexpr std::size_t kChunk = 256 * 1024;
+    std::vector<std::unique_ptr<std::byte[]>> chunks_;
+    std::vector<std::unique_ptr<std::byte[]>> big_;
+    std::size_t chunk_ = 0;
+    std::size_t used_ = 0;
+};
+
+thread_local Scratch t_scratch;
+
+class Cx {
+public:
+    explicit Cx(HleCall& call) : call_(call) { t_scratch.Reset(); }
+
+    bool bad = false;
+    bool loose = false;
+
+    HleCall& Call() { return call_; }
+
+    const std::byte* G(std::uint32_t guest, std::size_t bytes) { return GW(guest, bytes); }
+
+    std::byte* GW(std::uint32_t guest, std::size_t bytes) {
+        if (guest == 0) {
+            return nullptr;
+        }
+        std::byte* p = call_.Mapped(guest, bytes);
+        if (p == nullptr) {
+            Fail();
+        }
+        return p;
+    }
+
+    // A guest buffer the host reads or writes in place (same layout).
+    void* Ptr(std::uint32_t guest, std::size_t bytes) {
+        if (guest == 0) {
+            return nullptr;
+        }
+        if (bytes == 0) {
+            // Nothing will be read through it; any value is legal.
+            return call_.Mapped(guest, 1);
+        }
+        std::byte* p = call_.Mapped(guest, bytes);
+        if (p == nullptr) {
+            Fail();
+        }
+        return p;
+    }
+
+    const char* Str(std::uint32_t guest) {
+        if (guest == 0) {
+            return nullptr;
+        }
+        std::uint64_t length = 0;
+        if (!call_.CStringLength(guest, length)) {
+            Fail();
+            return nullptr;
+        }
+        return reinterpret_cast<const char*>(call_.Mapped(guest, length + 1));
+    }
+
+    const char* const* StrArray(std::uint32_t guest, std::size_t count) {
+        if (guest == 0 || count == 0) {
+            return nullptr;
+        }
+        const std::byte* words = G(guest, 4 * count);
+        if (words == nullptr) {
+            return nullptr;
+        }
+        auto* out = Alloc<const char*>(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            out[i] = Str(Ld<std::uint32_t>(words + 4 * i));
+        }
+        return out;
+    }
+
+    template <class T>
+    T Disp(std::uint32_t guest) {
+        if (guest == 0) {
+            return nullptr;
+        }
+        VkObj* object = ObjFromGuest(guest);
+        if (object == nullptr) {
+            Fail();
+            return nullptr;
+        }
+        return reinterpret_cast<T>(object->host);
+    }
+
+    template <class T>
+    T* DispArray(std::uint32_t guest, std::size_t count) {
+        if (guest == 0 || count == 0) {
+            return nullptr;
+        }
+        const std::byte* words = G(guest, 4 * count);
+        if (words == nullptr) {
+            return nullptr;
+        }
+        T* out = Alloc<T>(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            out[i] = Disp<T>(Ld<std::uint32_t>(words + 4 * i));
+        }
+        return out;
+    }
+
+    std::uint32_t GuestDisp(const void* host) { return GuestOf(host); }
+
+    template <class T>
+    T* StructArray(std::uint32_t guest, std::size_t count, std::uint32_t guest_size,
+                   void (*in)(Cx&, std::uint32_t, T*)) {
+        if (guest == 0 || count == 0) {
+            return nullptr;
+        }
+        if (G(guest, count * guest_size) == nullptr) {
+            return nullptr;
+        }
+        T* out = Alloc<T>(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            in(*this, guest + static_cast<std::uint32_t>(i * guest_size), &out[i]);
+        }
+        return out;
+    }
+
+    std::uint64_t ObjectHandle(VkObjectType type, std::uint64_t value) {
+        switch (type) {
+        case VK_OBJECT_TYPE_INSTANCE:
+        case VK_OBJECT_TYPE_PHYSICAL_DEVICE:
+        case VK_OBJECT_TYPE_DEVICE:
+        case VK_OBJECT_TYPE_QUEUE:
+        case VK_OBJECT_TYPE_COMMAND_BUFFER:
+            return reinterpret_cast<std::uintptr_t>(Disp<void*>(static_cast<std::uint32_t>(value)));
+        default:
+            return value;
+        }
+    }
+
+    VkObj* Obj(std::uint32_t guest) { return ObjFromGuest(guest); }
+
+    template <class T>
+    T* Alloc(std::size_t count) {
+        return static_cast<T*>(t_scratch.Get(sizeof(T) * count));
+    }
+
+    // Bounds the work a cyclic or garbage pNext chain can cause.
+    bool Step() {
+        if (--budget_ > 0) {
+            return true;
+        }
+        Fail();
+        return false;
+    }
+
+private:
+    void Fail() {
+        if (!loose) {
+            bad = true;
+        }
+    }
+
+    HleCall& call_;
+    int budget_ = 4096;
+};
+
+// Members the registry marks noautovalidity may hold garbage when another
+// member says they are ignored; a fault converting one is not the call's.
+class Loose {
+public:
+    explicit Loose(Cx& c) : c_(c), bad_(c.bad), loose_(c.loose) { c_.loose = true; }
+    ~Loose() {
+        c_.bad = bad_;
+        c_.loose = loose_;
+    }
+
+private:
+    Cx& c_;
+    bool bad_;
+    bool loose_;
+};
+
+void VkFixProperties(VkPhysicalDevice, VkPhysicalDeviceProperties* properties) {
+    if (properties != nullptr && properties->apiVersion > kMaxApi) {
+        properties->apiVersion = kMaxApi;
+    }
+}
+
+void VkBeforeQueue(VkObj* object);
+void VkAfterWait(VkObj* object);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#include "vulkan_thunks.inc"
+#pragma clang diagnostic pop
+
+// ---- loader, instance and device state ----------------------------------------
+
+struct Loader {
+    void* library = nullptr;
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+    GlobalTable global;
+};
+
+Loader& HostLoader() {
+    static Loader* loader = [] {
+        auto* l = new Loader;
+        l->library = ::dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (l->library == nullptr) {
+            ARMBAT_LOG_ERROR(kTag, "vulkan: cannot load the host libvulkan.so: %s", ::dlerror());
+            return l;
+        }
+        l->gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            ::dlsym(l->library, "vkGetInstanceProcAddr"));
+        if (l->gipa != nullptr) {
+            LoadGlobalTable(l->gipa, &l->global);
+            l->global.vkEnumerateInstanceVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+                l->gipa(nullptr, "vkEnumerateInstanceVersion"));
+        }
+        return l;
+    }();
+    return *loader;
+}
+
+struct InstanceState {
+    VkInstance host = VK_NULL_HANDLE;
+    InstanceTable it;
+    std::uint32_t api = VK_API_VERSION_1_0;
+    std::vector<VkObj*> physical;
+};
+
+enum class MapTier { kPlaced, kFd, kShadow };
+
+const char* TierName(MapTier tier) {
+    switch (tier) {
+    case MapTier::kPlaced: return "placed";
+    case MapTier::kFd: return "fd";
+    case MapTier::kShadow: return "shadow";
+    }
+    return "?";
+}
+
+struct Mem {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+    bool host_visible = false;
+    bool coherent = false;
+    bool exported = false;
+    MapTier tier = MapTier::kShadow;
+    // The guest window range this allocation owns once mapped.
+    std::uint32_t reserve = 0;
+    std::uint32_t reserve_length = 0;
+    std::uint32_t guest = 0;        // guest address of byte 0
+    void* host = nullptr;           // shadow: the driver's mapping
+    std::unique_ptr<std::byte[]> snapshot;  // shadow, coherent: last synced bytes
+    bool active = false;            // shadow: the guest has it mapped
+};
+
+struct DeviceState {
+    VkDevice host = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    InstanceState* inst = nullptr;
+    DeviceTable dt;
+    VkPhysicalDeviceMemoryProperties memory_properties{};
+    MapTier tier = MapTier::kShadow;
+    VkDeviceSize placed_alignment = 0;
+    VkExternalMemoryHandleTypeFlagBits export_type =
+        static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    bool export_dedicated_only = false;
+    bool alias_checked = false;
+    bool alias_ok = false;
+    PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
+    PFN_vkMapMemory2KHR map2 = nullptr;
+    PFN_vkUnmapMemory2KHR unmap2 = nullptr;
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::unique_ptr<Mem>> memories;
+    std::atomic<int> active_shadows{0};
+    std::unordered_map<void*, VkObj*> queues;
+    std::unordered_map<std::uint64_t, std::vector<VkObj*>> pools;
+};
+
+std::uint64_t Key(VkDeviceMemory memory) {
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory));
+}
+
+std::size_t HostPage() {
+    static const std::size_t page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    return page;
+}
+
+std::byte* GuestPtr(std::uint32_t guest) {
+    return reinterpret_cast<std::byte*>(g_registry->Arena().Ptr(guest));
+}
+
+const VkCommandInfo* FindCommand(std::string_view name) {
+    static const auto* table = [] {
+        auto* map = new std::unordered_map<std::string_view, const VkCommandInfo*>;
+        for (const VkCommandInfo& info : kVkCommands) {
+            (*map)[info.name] = &info;
+        }
+        return map;
+    }();
+    auto it = table->find(name);
+    return it == table->end() ? nullptr : it->second;
+}
+
+bool ExtensionBridged(std::string_view name, int level) {
+    for (const VkExtensionInfo& info : kVkExtensions) {
+        if (info.level == level && name == info.name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Writes a Vulkan "count + array" answer: the count alone when the array is
+// null, otherwise as many elements as fit and VK_INCOMPLETE if some did not.
+template <class Write>
+VkResult WriteList(Cx& c, std::uint32_t g_count, std::uint32_t g_items, std::uint32_t total,
+                   std::uint32_t element_size, Write write) {
+    std::byte* count = c.GW(g_count, 4);
+    if (count == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (g_items == 0) {
+        St<std::uint32_t>(count, total);
+        return VK_SUCCESS;
+    }
+    const std::uint32_t room = std::min(Ld<std::uint32_t>(count), total);
+    std::byte* items = c.GW(g_items, static_cast<std::size_t>(room) * element_size);
+    if (room != 0 && items == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for (std::uint32_t i = 0; i < room; ++i) {
+        write(i, items + static_cast<std::size_t>(i) * element_size);
+    }
+    St<std::uint32_t>(count, room);
+    return room < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+void ReturnResult(HleCall& call, VkResult result) {
+    call.Return(static_cast<std::uint32_t>(result));
+}
+
+std::vector<VkExtensionProperties> HostInstanceExtensions() {
+    Loader& loader = HostLoader();
+    std::vector<VkExtensionProperties> list;
+    auto enumerate = loader.global.vkEnumerateInstanceExtensionProperties;
+    std::uint32_t count = 0;
+    if (enumerate == nullptr || enumerate(nullptr, &count, nullptr) < 0) {
+        return list;
+    }
+    list.resize(count);
+    if (enumerate(nullptr, &count, list.data()) < 0) {
+        list.clear();
+    }
+    list.resize(count);
+    return list;
+}
+
+std::vector<VkExtensionProperties> HostDeviceExtensions(InstanceState* inst,
+                                                        VkPhysicalDevice physical) {
+    std::vector<VkExtensionProperties> list;
+    auto enumerate = inst->it.vkEnumerateDeviceExtensionProperties;
+    std::uint32_t count = 0;
+    if (enumerate == nullptr || enumerate(physical, nullptr, &count, nullptr) < 0) {
+        return list;
+    }
+    list.resize(count);
+    if (enumerate(physical, nullptr, &count, list.data()) < 0) {
+        list.clear();
+    }
+    list.resize(count);
+    return list;
+}
+
+bool HasExtension(const std::vector<VkExtensionProperties>& list, std::string_view name) {
+    for (const VkExtensionProperties& e : list) {
+        if (name == e.extensionName) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- global commands ------------------------------------------------------------
+
+void C_vkGetInstanceProcAddr(HleCall& call) {
+    Cx c(call);
+    const std::uint32_t g_instance = call.Arg(vkarg::vkGetInstanceProcAddr_instance);
+    const char* name = c.Str(call.Arg(vkarg::vkGetInstanceProcAddr_pName));
+    if (name == nullptr || g_registry == nullptr) {
+        call.Return(0);
+        return;
+    }
+    const VkCommandInfo* info = FindCommand(name);
+    std::uint32_t answer = 0;
+    if (info != nullptr) {
+        if (info->level == 0 || std::strcmp(name, "vkGetInstanceProcAddr") == 0) {
+            answer = g_registry->Resolve(name);
+        } else if (VkObj* o = ObjFromGuest(g_instance); o != nullptr && o->inst != nullptr) {
+            Loader& loader = HostLoader();
+            if (loader.gipa != nullptr && loader.gipa(o->inst->host, name) != nullptr) {
+                answer = g_registry->Resolve(name);
+            }
+        }
+    }
+    if (answer == 0) {
+        LogOnce("vkGetInstanceProcAddr: not offered:", name);
+    }
+    call.Return(answer);
+}
+
+void C_vkGetDeviceProcAddr(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkGetDeviceProcAddr_device));
+    const char* name = c.Str(call.Arg(vkarg::vkGetDeviceProcAddr_pName));
+    if (name == nullptr || o == nullptr || o->dt == nullptr || g_registry == nullptr) {
+        call.Return(0);
+        return;
+    }
+    std::uint32_t answer = 0;
+    const VkCommandInfo* info = FindCommand(name);
+    if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) {
+        answer = g_registry->Resolve(name);
+    } else if (info != nullptr && info->level == 2 && DeviceTableEntry(o->dt, name) != nullptr) {
+        answer = g_registry->Resolve(name);
+    }
+    if (answer == 0) {
+        LogOnce("vkGetDeviceProcAddr: not offered:", name);
+    }
+    call.Return(answer);
+}
+
+void C_vkEnumerateInstanceVersion(HleCall& call) {
+    Cx c(call);
+    std::byte* out = c.GW(call.Arg(vkarg::vkEnumerateInstanceVersion_pApiVersion), 4);
+    if (out == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    Loader& loader = HostLoader();
+    std::uint32_t version = VK_API_VERSION_1_0;
+    if (loader.global.vkEnumerateInstanceVersion != nullptr) {
+        loader.global.vkEnumerateInstanceVersion(&version);
+    }
+    St<std::uint32_t>(out, std::min(version, kMaxApi));
+    ReturnResult(call, VK_SUCCESS);
+}
+
+void C_vkEnumerateInstanceExtensionProperties(HleCall& call) {
+    Cx c(call);
+    if (call.Arg(vkarg::vkEnumerateInstanceExtensionProperties_pLayerName) != 0) {
+        ReturnResult(call, VK_ERROR_LAYER_NOT_PRESENT);
+        return;
+    }
+    std::vector<VkExtensionProperties> offered;
+    for (const VkExtensionProperties& e : HostInstanceExtensions()) {
+        if (ExtensionBridged(e.extensionName, 1)) {
+            offered.push_back(e);
+        }
+    }
+    ReturnResult(call, WriteList(c, call.Arg(vkarg::vkEnumerateInstanceExtensionProperties_pPropertyCount),
+                                 call.Arg(vkarg::vkEnumerateInstanceExtensionProperties_pProperties),
+                                 static_cast<std::uint32_t>(offered.size()),
+                                 sizeof(VkExtensionProperties),
+                                 [&](std::uint32_t i, std::byte* p) {
+                                     std::memcpy(p, &offered[i], sizeof(VkExtensionProperties));
+                                 }));
+}
+
+void C_vkEnumerateInstanceLayerProperties(HleCall& call) {
+    Cx c(call);
+    ReturnResult(call, WriteList(c, call.Arg(vkarg::vkEnumerateInstanceLayerProperties_pPropertyCount),
+                                 call.Arg(vkarg::vkEnumerateInstanceLayerProperties_pProperties), 0,
+                                 sizeof(VkLayerProperties), [](std::uint32_t, std::byte*) {}));
+}
+
+void C_vkEnumerateDeviceLayerProperties(HleCall& call) {
+    Cx c(call);
+    ReturnResult(call, WriteList(c, call.Arg(vkarg::vkEnumerateDeviceLayerProperties_pPropertyCount),
+                                 call.Arg(vkarg::vkEnumerateDeviceLayerProperties_pProperties), 0,
+                                 sizeof(VkLayerProperties), [](std::uint32_t, std::byte*) {}));
+}
+
+void C_vkEnumerateDeviceExtensionProperties(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkEnumerateDeviceExtensionProperties_physicalDevice));
+    if (o == nullptr || o->kind != Kind::kPhysicalDevice) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    if (call.Arg(vkarg::vkEnumerateDeviceExtensionProperties_pLayerName) != 0) {
+        ReturnResult(call, VK_ERROR_LAYER_NOT_PRESENT);
+        return;
+    }
+    std::vector<VkExtensionProperties> offered;
+    for (const VkExtensionProperties& e :
+         HostDeviceExtensions(o->inst, reinterpret_cast<VkPhysicalDevice>(o->host))) {
+        if (ExtensionBridged(e.extensionName, 2)) {
+            offered.push_back(e);
+        }
+    }
+    ReturnResult(call, WriteList(c, call.Arg(vkarg::vkEnumerateDeviceExtensionProperties_pPropertyCount),
+                                 call.Arg(vkarg::vkEnumerateDeviceExtensionProperties_pProperties),
+                                 static_cast<std::uint32_t>(offered.size()),
+                                 sizeof(VkExtensionProperties),
+                                 [&](std::uint32_t i, std::byte* p) {
+                                     std::memcpy(p, &offered[i], sizeof(VkExtensionProperties));
+                                 }));
+}
+
+// ---- instance -------------------------------------------------------------------
+
+void C_vkCreateInstance(HleCall& call) {
+    Cx c(call);
+    Loader& loader = HostLoader();
+    if (loader.global.vkCreateInstance == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    VkInstanceCreateInfo* info = c.StructArray<VkInstanceCreateInfo>(
+        call.Arg(vkarg::vkCreateInstance_pCreateInfo), 1, kGs_VkInstanceCreateInfo,
+        In_VkInstanceCreateInfo);
+    std::byte* out = c.GW(call.Arg(vkarg::vkCreateInstance_pInstance), 4);
+    if (c.bad || info == nullptr || out == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    if (info->enabledLayerCount != 0) {
+        ARMBAT_LOG_WARN(kTag, "vulkan: vkCreateInstance asked for %u layer(s); none are offered",
+                        info->enabledLayerCount);
+        ReturnResult(call, VK_ERROR_LAYER_NOT_PRESENT);
+        return;
+    }
+    std::string names;
+    for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+        const char* name = info->ppEnabledExtensionNames[i];
+        if (name == nullptr || !ExtensionBridged(name, 1)) {
+            ARMBAT_LOG_WARN(kTag, "vulkan: vkCreateInstance: extension %s is not bridged",
+                            name != nullptr ? name : "(null)");
+            ReturnResult(call, VK_ERROR_EXTENSION_NOT_PRESENT);
+            return;
+        }
+        names += std::string(names.empty() ? "" : " ") + name;
+    }
+    // The bridge's own memory paths use 1.1 instance calls
+    // (vkGetPhysicalDeviceExternalBufferProperties, ...Features2): ask for at
+    // least 1.1 when the host has it. What the guest sees stays its own.
+    std::uint32_t host_version = VK_API_VERSION_1_0;
+    if (loader.global.vkEnumerateInstanceVersion != nullptr) {
+        loader.global.vkEnumerateInstanceVersion(&host_version);
+    }
+    VkApplicationInfo app{};
+    if (info->pApplicationInfo != nullptr) {
+        app = *info->pApplicationInfo;
+    } else {
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    }
+    std::uint32_t wanted = std::max<std::uint32_t>(app.apiVersion, VK_API_VERSION_1_0);
+    if (host_version >= VK_API_VERSION_1_1) {
+        wanted = std::max<std::uint32_t>(wanted, VK_API_VERSION_1_1);
+    }
+    app.apiVersion = std::min(wanted, kMaxApi);
+    info->pApplicationInfo = &app;
+
+    VkInstance instance = VK_NULL_HANDLE;
+    const VkResult result = loader.global.vkCreateInstance(info, nullptr, &instance);
+    ARMBAT_LOG_INFO(kTag, "vulkan: vkCreateInstance api %u.%u (host loader %u.%u.%u) extensions [%s]: %d",
+                    VK_API_VERSION_MAJOR(app.apiVersion), VK_API_VERSION_MINOR(app.apiVersion),
+                    VK_API_VERSION_MAJOR(host_version), VK_API_VERSION_MINOR(host_version),
+                    VK_API_VERSION_PATCH(host_version), names.c_str(), static_cast<int>(result));
+    if (result != VK_SUCCESS) {
+        ReturnResult(call, result);
+        return;
+    }
+    auto* state = new InstanceState;
+    state->host = instance;
+    state->api = app.apiVersion;
+    LoadInstanceTable(loader.gipa, instance, &state->it);
+    auto* object = new VkObj;
+    object->host = instance;
+    object->kind = Kind::kInstance;
+    object->it = &state->it;
+    object->inst = state;
+    const std::uint32_t guest = NewObj(object);
+    // Physical devices get their guest handles now, so a struct that returns
+    // one (VkPhysicalDeviceGroupProperties) always finds it.
+    std::uint32_t count = 0;
+    if (state->it.vkEnumeratePhysicalDevices != nullptr &&
+        state->it.vkEnumeratePhysicalDevices(instance, &count, nullptr) >= 0) {
+        std::vector<VkPhysicalDevice> devices(count);
+        state->it.vkEnumeratePhysicalDevices(instance, &count, devices.data());
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto* pd = new VkObj;
+            pd->host = devices[i];
+            pd->kind = Kind::kPhysicalDevice;
+            pd->it = &state->it;
+            pd->inst = state;
+            NewObj(pd);
+            state->physical.push_back(pd);
+        }
+    }
+    St<std::uint32_t>(out, guest);
+    ReturnResult(call, VK_SUCCESS);
+}
+
+void C_vkDestroyInstance(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkDestroyInstance_instance));
+    if (o == nullptr || o->kind != Kind::kInstance) {
+        return;
+    }
+    InstanceState* state = o->inst;
+    if (state->it.vkDestroyInstance != nullptr) {
+        state->it.vkDestroyInstance(state->host, nullptr);
+    }
+    for (VkObj* pd : state->physical) {
+        DropObj(pd);
+    }
+    DropObj(o);
+    delete state;
+}
+
+void C_vkEnumeratePhysicalDevices(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkEnumeratePhysicalDevices_instance));
+    if (o == nullptr || o->kind != Kind::kInstance) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    const auto& list = o->inst->physical;
+    ReturnResult(call, WriteList(c, call.Arg(vkarg::vkEnumeratePhysicalDevices_pPhysicalDeviceCount),
+                                 call.Arg(vkarg::vkEnumeratePhysicalDevices_pPhysicalDevices),
+                                 static_cast<std::uint32_t>(list.size()), 4,
+                                 [&](std::uint32_t i, std::byte* p) {
+                                     St<std::uint32_t>(p, list[i]->guest);
+                                 }));
+}
+
+// ---- device -----------------------------------------------------------------------
+
+MapTier ForcedTier(MapTier best) {
+    std::string value;
+    if (const char* env = std::getenv("THROWBACK32_VK_MAP")) {
+        value = env;
+    } else {
+        value = LogSwitch("debug.armbat.vkmap");
+    }
+    if (value == "shadow") {
+        return MapTier::kShadow;
+    }
+    if (value == "fd" && best == MapTier::kPlaced) {
+        return MapTier::kFd;
+    }
+    return best;
+}
+
+// Chooses how this device's memory reaches the guest window, and adds the
+// extensions and features that needs. Never fails: shadow always works.
+void ChooseTier(DeviceState* dev, const std::vector<VkExtensionProperties>& host_ext,
+                std::vector<const char*>* extensions, VkPhysicalDeviceMapMemoryPlacedFeaturesEXT* placed,
+                bool* chain_placed, std::string* why) {
+    InstanceTable& it = dev->inst->it;
+    const bool has_features2 = it.vkGetPhysicalDeviceFeatures2 != nullptr &&
+                               it.vkGetPhysicalDeviceProperties2 != nullptr;
+    auto add = [extensions](const char* name) {
+        for (const char* existing : *extensions) {
+            if (std::strcmp(existing, name) == 0) {
+                return;
+            }
+        }
+        extensions->push_back(name);
+    };
+    MapTier best = MapTier::kShadow;
+    if (has_features2 && HasExtension(host_ext, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+        HasExtension(host_ext, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME)) {
+        VkPhysicalDeviceMapMemoryPlacedFeaturesEXT features{};
+        features.sType = kStypeMapPlacedFeatures;
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features, {}};
+        it.vkGetPhysicalDeviceFeatures2(dev->physical, &f2);
+        VkPhysicalDeviceMapMemoryPlacedPropertiesEXT props{};
+        props.sType = kStypeMapPlacedProperties;
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &props, {}};
+        it.vkGetPhysicalDeviceProperties2(dev->physical, &p2);
+        if (features.memoryMapPlaced && features.memoryUnmapReserve) {
+            best = MapTier::kPlaced;
+            dev->placed_alignment = props.minPlacedMemoryMapAlignment;
+        } else {
+            *why += "placed extension without memoryMapPlaced+memoryUnmapReserve; ";
+        }
+    } else {
+        *why += "no VK_EXT_map_memory_placed; ";
+    }
+    if (best == MapTier::kShadow && it.vkGetPhysicalDeviceExternalBufferProperties != nullptr &&
+        HasExtension(host_ext, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) {
+        const bool dma_buf = HasExtension(host_ext, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        for (const auto type : {VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT}) {
+            if (type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT && !dma_buf) {
+                continue;
+            }
+            VkPhysicalDeviceExternalBufferInfo query{};
+            query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+            query.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+            query.handleType = type;
+            VkExternalBufferProperties answer{};
+            answer.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+            it.vkGetPhysicalDeviceExternalBufferProperties(dev->physical, &query, &answer);
+            const VkExternalMemoryFeatureFlags flags =
+                answer.externalMemoryProperties.externalMemoryFeatures;
+            if ((flags & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0) {
+                best = MapTier::kFd;
+                dev->export_type = type;
+                dev->export_dedicated_only =
+                    (flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
+                break;
+            }
+        }
+        if (best != MapTier::kFd) {
+            *why += "fd export not offered for buffers; ";
+        }
+    } else if (best == MapTier::kShadow) {
+        *why += "no VK_KHR_external_memory_fd; ";
+    }
+    dev->tier = ForcedTier(best);
+    if (dev->tier != best) {
+        *why += std::string("forced from ") + TierName(best) + "; ";
+    }
+    if (dev->tier == MapTier::kPlaced) {
+        add(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+        add(VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME);
+        placed->sType = kStypeMapPlacedFeatures;
+        placed->memoryMapPlaced = VK_TRUE;
+        placed->memoryUnmapReserve = VK_TRUE;
+        *chain_placed = true;
+    } else if (dev->tier == MapTier::kFd) {
+        if (HasExtension(host_ext, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME)) {
+            add(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        }
+        add(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        if (dev->export_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+            add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        }
+    }
+}
+
+void C_vkCreateDevice(HleCall& call) {
+    Cx c(call);
+    VkObj* po = c.Obj(call.Arg(vkarg::vkCreateDevice_physicalDevice));
+    if (po == nullptr || po->kind != Kind::kPhysicalDevice) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    VkDeviceCreateInfo* info = c.StructArray<VkDeviceCreateInfo>(
+        call.Arg(vkarg::vkCreateDevice_pCreateInfo), 1, kGs_VkDeviceCreateInfo, In_VkDeviceCreateInfo);
+    std::byte* out = c.GW(call.Arg(vkarg::vkCreateDevice_pDevice), 4);
+    if (c.bad || info == nullptr || out == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    InstanceState* inst = po->inst;
+    const auto physical = reinterpret_cast<VkPhysicalDevice>(po->host);
+    std::vector<const char*> extensions;
+    std::string names;
+    for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+        const char* name = info->ppEnabledExtensionNames[i];
+        if (name == nullptr || !ExtensionBridged(name, 2)) {
+            ARMBAT_LOG_WARN(kTag, "vulkan: vkCreateDevice: extension %s is not bridged",
+                            name != nullptr ? name : "(null)");
+            ReturnResult(call, VK_ERROR_EXTENSION_NOT_PRESENT);
+            return;
+        }
+        extensions.push_back(name);
+        names += std::string(names.empty() ? "" : " ") + name;
+    }
+    auto* dev = new DeviceState;
+    dev->physical = physical;
+    dev->inst = inst;
+    const std::vector<VkExtensionProperties> host_ext = HostDeviceExtensions(inst, physical);
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed{};
+    bool chain_placed = false;
+    std::string why;
+    ChooseTier(dev, host_ext, &extensions, &placed, &chain_placed, &why);
+    if (chain_placed) {
+        placed.pNext = const_cast<void*>(info->pNext);
+        info->pNext = &placed;
+    }
+    info->enabledLayerCount = 0;
+    info->ppEnabledLayerNames = nullptr;
+    info->enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
+    info->ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
+
+    VkDevice device = VK_NULL_HANDLE;
+    VkResult result = inst->it.vkCreateDevice(physical, info, nullptr, &device);
+    if (result != VK_SUCCESS && dev->tier != MapTier::kShadow) {
+        // The extra extensions are the bridge's, not the guest's: never let
+        // them cost the guest its device.
+        ARMBAT_LOG_WARN(kTag, "vulkan: vkCreateDevice with the %s memory path failed (%d); retrying "
+                              "with shadow maps", TierName(dev->tier), static_cast<int>(result));
+        extensions.resize(info->enabledExtensionCount);
+        extensions.erase(std::remove_if(extensions.begin(), extensions.end(),
+                                        [](const char* n) {
+                                            return !ExtensionBridged(n, 2);
+                                        }),
+                         extensions.end());
+        if (chain_placed) {
+            info->pNext = placed.pNext;
+        }
+        info->enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
+        info->ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
+        dev->tier = MapTier::kShadow;
+        why += "device creation with it failed; ";
+        result = inst->it.vkCreateDevice(physical, info, nullptr, &device);
+    }
+    VkPhysicalDeviceProperties properties{};
+    inst->it.vkGetPhysicalDeviceProperties(physical, &properties);
+    ARMBAT_LOG_INFO(kTag, "vulkan: vkCreateDevice on %s (api %u.%u.%u, driver 0x%x) extensions [%s]: %d",
+                    properties.deviceName, VK_API_VERSION_MAJOR(properties.apiVersion),
+                    VK_API_VERSION_MINOR(properties.apiVersion),
+                    VK_API_VERSION_PATCH(properties.apiVersion), properties.driverVersion,
+                    names.c_str(), static_cast<int>(result));
+    if (result != VK_SUCCESS) {
+        delete dev;
+        ReturnResult(call, result);
+        return;
+    }
+    dev->host = device;
+    LoadDeviceTable(inst->it.vkGetDeviceProcAddr, device, &dev->dt);
+    inst->it.vkGetPhysicalDeviceMemoryProperties(physical, &dev->memory_properties);
+    if (dev->tier == MapTier::kPlaced) {
+        dev->map2 = reinterpret_cast<PFN_vkMapMemory2KHR>(
+            inst->it.vkGetDeviceProcAddr(device, "vkMapMemory2KHR"));
+        dev->unmap2 = reinterpret_cast<PFN_vkUnmapMemory2KHR>(
+            inst->it.vkGetDeviceProcAddr(device, "vkUnmapMemory2KHR"));
+        if (dev->map2 == nullptr || dev->unmap2 == nullptr) {
+            dev->tier = MapTier::kShadow;
+            why += "vkMapMemory2KHR missing; ";
+        }
+    } else if (dev->tier == MapTier::kFd) {
+        dev->get_memory_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+            inst->it.vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR"));
+        if (dev->get_memory_fd == nullptr) {
+            dev->tier = MapTier::kShadow;
+            why += "vkGetMemoryFdKHR missing; ";
+        }
+    }
+    ARMBAT_LOG_INFO(kTag, "vulkan: memory maps: %s (%s%s%s)", TierName(dev->tier),
+                    why.empty() ? "best available" : why.c_str(),
+                    dev->tier == MapTier::kFd
+                        ? (dev->export_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                               ? " dma-buf"
+                               : " opaque fd")
+                        : "",
+                    dev->export_dedicated_only ? ", dedicated allocations only" : "");
+    auto* object = new VkObj;
+    object->host = device;
+    object->kind = Kind::kDevice;
+    object->dt = &dev->dt;
+    object->inst = inst;
+    object->dev = dev;
+    St<std::uint32_t>(out, NewObj(object));
+    ReturnResult(call, VK_SUCCESS);
+}
+
+void ReleaseMapping(DeviceState* dev, Mem* mem);
+
+void C_vkDestroyDevice(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkDestroyDevice_device));
+    if (o == nullptr || o->kind != Kind::kDevice) {
+        return;
+    }
+    DeviceState* dev = o->dev;
+    {
+        std::lock_guard<std::mutex> lock(dev->mutex);
+        for (auto& [key, mem] : dev->memories) {
+            ReleaseMapping(dev, mem.get());
+        }
+        dev->memories.clear();
+    }
+    if (dev->dt.vkDestroyDevice != nullptr) {
+        dev->dt.vkDestroyDevice(dev->host, nullptr);
+    }
+    for (auto& [host, queue] : dev->queues) {
+        DropObj(queue);
+    }
+    for (auto& [pool, buffers] : dev->pools) {
+        for (VkObj* buffer : buffers) {
+            DropObj(buffer);
+        }
+    }
+    DropObj(o);
+    delete dev;
+}
+
+VkObj* QueueObject(VkObj* device_object, VkQueue queue) {
+    DeviceState* dev = device_object->dev;
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    auto it = dev->queues.find(queue);
+    if (it != dev->queues.end()) {
+        return it->second;
+    }
+    auto* object = new VkObj;
+    object->host = queue;
+    object->kind = Kind::kQueue;
+    object->dt = &dev->dt;
+    object->inst = dev->inst;
+    object->dev = dev;
+    NewObj(object);
+    dev->queues[queue] = object;
+    return object;
+}
+
+void C_vkGetDeviceQueue(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkGetDeviceQueue_device));
+    std::byte* out = c.GW(call.Arg(vkarg::vkGetDeviceQueue_pQueue), 4);
+    if (o == nullptr || o->kind != Kind::kDevice || out == nullptr) {
+        return;
+    }
+    VkQueue queue = VK_NULL_HANDLE;
+    o->dt->vkGetDeviceQueue(o->dev->host, call.Arg(vkarg::vkGetDeviceQueue_queueFamilyIndex),
+                            call.Arg(vkarg::vkGetDeviceQueue_queueIndex), &queue);
+    St<std::uint32_t>(out, queue == VK_NULL_HANDLE ? 0 : QueueObject(o, queue)->guest);
+}
+
+void C_vkGetDeviceQueue2(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkGetDeviceQueue2_device));
+    VkDeviceQueueInfo2* info = c.StructArray<VkDeviceQueueInfo2>(
+        call.Arg(vkarg::vkGetDeviceQueue2_pQueueInfo), 1, kGs_VkDeviceQueueInfo2, In_VkDeviceQueueInfo2);
+    std::byte* out = c.GW(call.Arg(vkarg::vkGetDeviceQueue2_pQueue), 4);
+    if (o == nullptr || o->kind != Kind::kDevice || out == nullptr || info == nullptr || c.bad ||
+        o->dt->vkGetDeviceQueue2 == nullptr) {
+        return;
+    }
+    VkQueue queue = VK_NULL_HANDLE;
+    o->dt->vkGetDeviceQueue2(o->dev->host, info, &queue);
+    St<std::uint32_t>(out, queue == VK_NULL_HANDLE ? 0 : QueueObject(o, queue)->guest);
+}
+
+// ---- command buffers ------------------------------------------------------------
+
+void C_vkAllocateCommandBuffers(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkAllocateCommandBuffers_device));
+    VkCommandBufferAllocateInfo* info = c.StructArray<VkCommandBufferAllocateInfo>(
+        call.Arg(vkarg::vkAllocateCommandBuffers_pAllocateInfo), 1, kGs_VkCommandBufferAllocateInfo,
+        In_VkCommandBufferAllocateInfo);
+    if (o == nullptr || o->kind != Kind::kDevice || info == nullptr || c.bad) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    const std::uint32_t count = info->commandBufferCount;
+    std::byte* out = c.GW(call.Arg(vkarg::vkAllocateCommandBuffers_pCommandBuffers), 4 * count);
+    if (count != 0 && out == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    std::vector<VkCommandBuffer> buffers(count);
+    const VkResult result = o->dt->vkAllocateCommandBuffers(o->dev->host, info, buffers.data());
+    if (result != VK_SUCCESS) {
+        ReturnResult(call, result);
+        return;
+    }
+    DeviceState* dev = o->dev;
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    auto& list = dev->pools[static_cast<std::uint64_t>(
+        reinterpret_cast<std::uintptr_t>(info->commandPool))];
+    for (std::uint32_t i = 0; i < count; ++i) {
+        auto* object = new VkObj;
+        object->host = buffers[i];
+        object->kind = Kind::kCommandBuffer;
+        object->dt = &dev->dt;
+        object->inst = dev->inst;
+        object->dev = dev;
+        object->pool = info->commandPool;
+        St<std::uint32_t>(out + 4 * i, NewObj(object));
+        list.push_back(object);
+    }
+    ReturnResult(call, VK_SUCCESS);
+}
+
+void ForgetCommandBuffer(DeviceState* dev, VkObj* object) {
+    auto it = dev->pools.find(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object->pool)));
+    if (it != dev->pools.end()) {
+        auto& list = it->second;
+        list.erase(std::remove(list.begin(), list.end(), object), list.end());
+    }
+    DropObj(object);
+}
+
+void C_vkFreeCommandBuffers(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkFreeCommandBuffers_device));
+    const auto pool = FromU64<VkCommandPool>(Arg64(call, vkarg::vkFreeCommandBuffers_commandPool));
+    const std::uint32_t count = call.Arg(vkarg::vkFreeCommandBuffers_commandBufferCount);
+    const std::byte* words = c.G(call.Arg(vkarg::vkFreeCommandBuffers_pCommandBuffers), 4 * count);
+    if (o == nullptr || o->kind != Kind::kDevice || (count != 0 && words == nullptr)) {
+        return;
+    }
+    std::vector<VkCommandBuffer> host;
+    std::vector<VkObj*> objects;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        VkObj* buffer = ObjFromGuest(Ld<std::uint32_t>(words + 4 * i));
+        if (buffer != nullptr && buffer->kind == Kind::kCommandBuffer) {
+            host.push_back(reinterpret_cast<VkCommandBuffer>(buffer->host));
+            objects.push_back(buffer);
+        }
+    }
+    o->dt->vkFreeCommandBuffers(o->dev->host, pool, static_cast<std::uint32_t>(host.size()), host.data());
+    std::lock_guard<std::mutex> lock(o->dev->mutex);
+    for (VkObj* buffer : objects) {
+        ForgetCommandBuffer(o->dev, buffer);
+    }
+}
+
+void C_vkDestroyCommandPool(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkDestroyCommandPool_device));
+    const auto pool = FromU64<VkCommandPool>(Arg64(call, vkarg::vkDestroyCommandPool_commandPool));
+    if (o == nullptr || o->kind != Kind::kDevice) {
+        return;
+    }
+    o->dt->vkDestroyCommandPool(o->dev->host, pool, nullptr);
+    std::lock_guard<std::mutex> lock(o->dev->mutex);
+    auto it = o->dev->pools.find(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pool)));
+    if (it != o->dev->pools.end()) {
+        for (VkObj* buffer : it->second) {
+            DropObj(buffer);
+        }
+        o->dev->pools.erase(it);
+    }
+}
+
+// ---- memory ---------------------------------------------------------------------
+
+std::uint64_t PageUp(std::uint64_t value) {
+    const std::uint64_t page = HostPage();
+    return (value + page - 1) / page * page;
+}
+
+bool ChainHas(const void* chain, VkStructureType type) {
+    for (auto* s = static_cast<const VkBaseInStructure*>(chain); s != nullptr; s = s->pNext) {
+        if (s->sType == type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void C_vkAllocateMemory(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkAllocateMemory_device));
+    VkMemoryAllocateInfo* info = c.StructArray<VkMemoryAllocateInfo>(
+        call.Arg(vkarg::vkAllocateMemory_pAllocateInfo), 1, kGs_VkMemoryAllocateInfo,
+        In_VkMemoryAllocateInfo);
+    std::byte* out = c.GW(call.Arg(vkarg::vkAllocateMemory_pMemory), 8);
+    if (o == nullptr || o->kind != Kind::kDevice || info == nullptr || out == nullptr || c.bad) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    DeviceState* dev = o->dev;
+    const auto& types = dev->memory_properties;
+    VkMemoryPropertyFlags flags = 0;
+    if (info->memoryTypeIndex < types.memoryTypeCount) {
+        flags = types.memoryTypes[info->memoryTypeIndex].propertyFlags;
+    }
+    const bool visible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    bool exported = false;
+    VkExportMemoryAllocateInfo export_info{};
+    export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+    if (visible && dev->tier == MapTier::kFd && !(dev->alias_checked && !dev->alias_ok) &&
+        (!dev->export_dedicated_only ||
+         ChainHas(info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO))) {
+        export_info.pNext = info->pNext;
+        export_info.handleTypes = dev->export_type;
+        info->pNext = &export_info;
+        exported = true;
+    }
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkResult result = dev->dt.vkAllocateMemory(dev->host, info, nullptr, &memory);
+    if (result != VK_SUCCESS && exported) {
+        info->pNext = export_info.pNext;
+        exported = false;
+        result = dev->dt.vkAllocateMemory(dev->host, info, nullptr, &memory);
+    }
+    if (result != VK_SUCCESS) {
+        ReturnResult(call, result);
+        return;
+    }
+    auto mem = std::make_unique<Mem>();
+    mem->memory = memory;
+    mem->size = info->allocationSize;
+    mem->host_visible = visible;
+    mem->coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    mem->exported = exported;
+    mem->tier = dev->tier == MapTier::kFd && !exported ? MapTier::kShadow : dev->tier;
+    {
+        std::lock_guard<std::mutex> lock(dev->mutex);
+        dev->memories[Key(memory)] = std::move(mem);
+    }
+    St<std::uint64_t>(out, Key(memory));
+    ReturnResult(call, VK_SUCCESS);
+}
+
+// Called with dev->mutex held. Gives the guest window range back and drops the
+// driver's mapping; the allocation itself stays.
+void ReleaseMapping(DeviceState* dev, Mem* mem) {
+    if (mem->reserve == 0) {
+        return;
+    }
+    switch (mem->tier) {
+    case MapTier::kPlaced: {
+        VkMemoryUnmapInfoKHR unmap{};
+        unmap.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
+        unmap.flags = kMemoryUnmapReserveBit;
+        unmap.memory = mem->memory;
+        dev->unmap2(dev->host, &unmap);
+        break;
+    }
+    case MapTier::kFd:
+        break;
+    case MapTier::kShadow:
+        dev->dt.vkUnmapMemory(dev->host, mem->memory);
+        if (mem->active) {
+            dev->active_shadows.fetch_sub(1, std::memory_order_relaxed);
+        }
+        break;
+    }
+    ReleaseGuestAnonymous(mem->reserve, mem->reserve_length);
+    mem->reserve = 0;
+    mem->reserve_length = 0;
+    mem->guest = 0;
+    mem->host = nullptr;
+    mem->snapshot.reset();
+    mem->active = false;
+}
+
+void C_vkFreeMemory(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkFreeMemory_device));
+    const auto memory = FromU64<VkDeviceMemory>(Arg64(call, vkarg::vkFreeMemory_memory));
+    if (o == nullptr || o->kind != Kind::kDevice || memory == VK_NULL_HANDLE) {
+        return;
+    }
+    DeviceState* dev = o->dev;
+    {
+        std::lock_guard<std::mutex> lock(dev->mutex);
+        auto it = dev->memories.find(Key(memory));
+        if (it != dev->memories.end()) {
+            ReleaseMapping(dev, it->second.get());
+            dev->memories.erase(it);
+        }
+    }
+    dev->dt.vkFreeMemory(dev->host, memory, nullptr);
+}
+
+// Shadow pages: guest copy, last synced copy, driver's copy.
+void Push(Mem* mem, std::uint64_t offset, std::uint64_t length) {
+    length = std::min(length, mem->size - std::min(offset, mem->size));
+    std::memcpy(static_cast<std::byte*>(mem->host) + offset, GuestPtr(mem->guest) + offset, length);
+    if (mem->snapshot) {
+        std::memcpy(mem->snapshot.get() + offset, GuestPtr(mem->guest) + offset, length);
+    }
+}
+
+void Pull(Mem* mem, std::uint64_t offset, std::uint64_t length) {
+    length = std::min(length, mem->size - std::min(offset, mem->size));
+    std::memcpy(GuestPtr(mem->guest) + offset, static_cast<std::byte*>(mem->host) + offset, length);
+    if (mem->snapshot) {
+        std::memcpy(mem->snapshot.get() + offset, GuestPtr(mem->guest) + offset, length);
+    }
+}
+
+// Coherent shadow memory, page by page: what the guest changed since the last
+// sync goes to the driver; otherwise what the GPU changed comes back.
+void SyncCoherent(Mem* mem, bool pull) {
+    constexpr std::uint64_t kPage = 4096;
+    std::byte* guest = GuestPtr(mem->guest);
+    auto* host = static_cast<std::byte*>(mem->host);
+    std::byte* snap = mem->snapshot.get();
+    for (std::uint64_t at = 0; at < mem->size; at += kPage) {
+        const std::size_t n = static_cast<std::size_t>(std::min(kPage, mem->size - at));
+        if (std::memcmp(guest + at, snap + at, n) != 0) {
+            std::memcpy(host + at, guest + at, n);
+            std::memcpy(snap + at, guest + at, n);
+        } else if (pull && std::memcmp(host + at, snap + at, n) != 0) {
+            std::memcpy(guest + at, host + at, n);
+            std::memcpy(snap + at, host + at, n);
+        }
+    }
+}
+
+void SyncShadows(DeviceState* dev, bool pull) {
+    if (dev == nullptr || dev->active_shadows.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    for (auto& [key, mem] : dev->memories) {
+        if (mem->tier == MapTier::kShadow && mem->active && mem->coherent && mem->snapshot) {
+            SyncCoherent(mem.get(), pull);
+        }
+    }
+}
+
+void VkBeforeQueue(VkObj* object) { SyncShadows(object->dev, false); }
+void VkAfterWait(VkObj* object) { SyncShadows(object->dev, true); }
+
+// fd tier, once per device: a byte written through the guest's view has to be
+// read back through the driver's own mapping, or the two are not one memory.
+bool CheckAlias(DeviceState* dev, Mem* mem, std::byte* guest_view) {
+    void* host = nullptr;
+    if (dev->dt.vkMapMemory(dev->host, mem->memory, 0, VK_WHOLE_SIZE, 0, &host) != VK_SUCCESS) {
+        return false;
+    }
+    const std::size_t n = static_cast<std::size_t>(std::min<VkDeviceSize>(mem->size, 64));
+    std::byte saved[64];
+    std::memcpy(saved, guest_view, n);
+    bool ok = true;
+    for (int round = 0; round < 2 && ok; ++round) {
+        for (std::size_t i = 0; i < n; ++i) {
+            guest_view[i] = static_cast<std::byte>(0xa5 ^ (i * 7) ^ (round * 0xff));
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!mem->coherent) {
+            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, mem->memory, 0,
+                                      VK_WHOLE_SIZE};
+            dev->dt.vkInvalidateMappedMemoryRanges(dev->host, 1, &range);
+        }
+        ok = std::memcmp(host, guest_view, n) == 0;
+    }
+    std::memcpy(guest_view, saved, n);
+    dev->dt.vkUnmapMemory(dev->host, mem->memory);
+    return ok;
+}
+
+// Maps the whole allocation into the guest window, once; later maps reuse it.
+// Called with dev->mutex held. Returns false when the memory cannot be mapped.
+bool EstablishMapping(DeviceState* dev, Mem* mem) {
+    if (mem->reserve != 0) {
+        return true;
+    }
+    const std::uint64_t length = PageUp(mem->size);
+    if (length == 0 || length >= 0xc0000000ull) {
+        return false;
+    }
+    if (mem->tier == MapTier::kPlaced) {
+        const std::uint64_t align = std::max<std::uint64_t>(dev->placed_alignment, HostPage());
+        const std::uint64_t reserve_length = length + align;
+        const std::uint32_t reserve = AllocateGuestAnonymous(static_cast<std::uint32_t>(reserve_length));
+        if (reserve != 0) {
+            const std::uint32_t guest = static_cast<std::uint32_t>((reserve + align - 1) / align * align);
+            VkMemoryMapPlacedInfoEXT placed{kStypeMapPlacedInfo, nullptr, GuestPtr(guest)};
+            VkMemoryMapInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &placed, kMemoryMapPlacedBit,
+                                    mem->memory, 0, VK_WHOLE_SIZE};
+            void* where = nullptr;
+            if (dev->map2(dev->host, &info, &where) == VK_SUCCESS && where == GuestPtr(guest)) {
+                mem->reserve = reserve;
+                mem->reserve_length = static_cast<std::uint32_t>(reserve_length);
+                mem->guest = guest;
+                return true;
+            }
+            LogOnce("placed map failed, this allocation uses a shadow:", "vkMapMemory2KHR");
+            ReleaseGuestAnonymous(reserve, static_cast<std::uint32_t>(reserve_length));
+        }
+        mem->tier = MapTier::kShadow;
+    }
+    if (mem->tier == MapTier::kFd) {
+        VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, mem->memory,
+                                 dev->export_type};
+        int fd = -1;
+        std::uint32_t guest = 0;
+        if (dev->get_memory_fd(dev->host, &get, &fd) == VK_SUCCESS && fd >= 0) {
+            guest = MapGuestSharedFd(fd, static_cast<std::uint32_t>(length));
+            ::close(fd);
+        }
+        if (guest != 0 && !dev->alias_checked) {
+            dev->alias_checked = true;
+            dev->alias_ok = CheckAlias(dev, mem, GuestPtr(guest));
+            ARMBAT_LOG_INFO(kTag, "vulkan: fd memory map alias check: %s",
+                            dev->alias_ok ? "one memory" : "two copies; using shadow maps");
+        }
+        if (guest != 0 && dev->alias_ok) {
+            mem->reserve = guest;
+            mem->reserve_length = static_cast<std::uint32_t>(length);
+            mem->guest = guest;
+            return true;
+        }
+        if (guest != 0) {
+            ReleaseGuestAnonymous(guest, static_cast<std::uint32_t>(length));
+        } else {
+            LogOnce("fd map failed, this allocation uses a shadow:", "vkGetMemoryFdKHR/mmap");
+        }
+        mem->tier = MapTier::kShadow;
+    }
+    // Shadow.
+    void* host = nullptr;
+    if (dev->dt.vkMapMemory(dev->host, mem->memory, 0, VK_WHOLE_SIZE, 0, &host) != VK_SUCCESS) {
+        return false;
+    }
+    const std::uint32_t guest = AllocateGuestAnonymous(static_cast<std::uint32_t>(length));
+    if (guest == 0) {
+        dev->dt.vkUnmapMemory(dev->host, mem->memory);
+        return false;
+    }
+    mem->reserve = guest;
+    mem->reserve_length = static_cast<std::uint32_t>(length);
+    mem->guest = guest;
+    mem->host = host;
+    if (mem->coherent) {
+        mem->snapshot = std::make_unique<std::byte[]>(static_cast<std::size_t>(mem->size));
+    }
+    return true;
+}
+
+void C_vkMapMemory(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkMapMemory_device));
+    const auto memory = FromU64<VkDeviceMemory>(Arg64(call, vkarg::vkMapMemory_memory));
+    const std::uint64_t offset = Arg64(call, vkarg::vkMapMemory_offset);
+    std::byte* out = c.GW(call.Arg(vkarg::vkMapMemory_ppData), 4);
+    if (o == nullptr || o->kind != Kind::kDevice || out == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    DeviceState* dev = o->dev;
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    auto it = dev->memories.find(Key(memory));
+    if (it == dev->memories.end() || !it->second->host_visible || offset >= it->second->size) {
+        ReturnResult(call, VK_ERROR_MEMORY_MAP_FAILED);
+        return;
+    }
+    Mem* mem = it->second.get();
+    if (!EstablishMapping(dev, mem)) {
+        ARMBAT_LOG_WARN(kTag, "vulkan: vkMapMemory of %llu bytes failed (window full?)",
+                        static_cast<unsigned long long>(mem->size));
+        ReturnResult(call, VK_ERROR_MEMORY_MAP_FAILED);
+        return;
+    }
+    if (mem->tier == MapTier::kShadow && !mem->active) {
+        Pull(mem, 0, mem->size);
+        mem->active = true;
+        dev->active_shadows.fetch_add(1, std::memory_order_relaxed);
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        ARMBAT_LOG_INFO(kTag, "vulkan: first vkMapMemory: %s, %llu bytes at guest 0x%08x",
+                        TierName(mem->tier), static_cast<unsigned long long>(mem->size), mem->guest);
+    }
+    St<std::uint32_t>(out, mem->guest + static_cast<std::uint32_t>(offset));
+    ReturnResult(call, VK_SUCCESS);
+}
+
+void C_vkUnmapMemory(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkUnmapMemory_device));
+    const auto memory = FromU64<VkDeviceMemory>(Arg64(call, vkarg::vkUnmapMemory_memory));
+    if (o == nullptr || o->kind != Kind::kDevice) {
+        return;
+    }
+    DeviceState* dev = o->dev;
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    auto it = dev->memories.find(Key(memory));
+    if (it == dev->memories.end()) {
+        return;
+    }
+    Mem* mem = it->second.get();
+    // The mapping stays until vkFreeMemory: the guest window range is the
+    // allocation's for its life, and a later map is free.
+    if (mem->tier == MapTier::kShadow && mem->active) {
+        if (mem->coherent) {
+            SyncCoherent(mem, false);
+        }
+        mem->active = false;
+        dev->active_shadows.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+void FlushOrInvalidate(HleCall& call, bool flush) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(0));
+    const std::uint32_t count = call.Arg(1);
+    VkMappedMemoryRange* ranges = c.StructArray<VkMappedMemoryRange>(
+        call.Arg(2), count, kGs_VkMappedMemoryRange, In_VkMappedMemoryRange);
+    if (o == nullptr || o->kind != Kind::kDevice || c.bad) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    DeviceState* dev = o->dev;
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    auto each_shadow = [&](auto&& action) {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto it = dev->memories.find(Key(ranges[i].memory));
+            if (it == dev->memories.end() || it->second->tier != MapTier::kShadow ||
+                it->second->reserve == 0) {
+                continue;
+            }
+            Mem* mem = it->second.get();
+            const std::uint64_t offset = std::min(ranges[i].offset, mem->size);
+            const std::uint64_t length =
+                ranges[i].size == VK_WHOLE_SIZE ? mem->size - offset : ranges[i].size;
+            action(mem, offset, length);
+        }
+    };
+    VkResult result = VK_SUCCESS;
+    if (flush) {
+        each_shadow(Push);
+        if (count != 0) {
+            result = dev->dt.vkFlushMappedMemoryRanges(dev->host, count, ranges);
+        }
+    } else {
+        if (count != 0) {
+            result = dev->dt.vkInvalidateMappedMemoryRanges(dev->host, count, ranges);
+        }
+        each_shadow(Pull);
+    }
+    ReturnResult(call, result);
+}
+
+void C_vkFlushMappedMemoryRanges(HleCall& call) { FlushOrInvalidate(call, true); }
+void C_vkInvalidateMappedMemoryRanges(HleCall& call) { FlushOrInvalidate(call, false); }
+
+static_assert(vkarg::vkFlushMappedMemoryRanges_pMemoryRanges == 2);
+static_assert(vkarg::vkInvalidateMappedMemoryRanges_pMemoryRanges == 2);
+
+struct Custom {
+    const char* name;
+    void (*thunk)(HleCall&);
+};
+
+const Custom kCustom[] = {
+    {"vkGetInstanceProcAddr", C_vkGetInstanceProcAddr},
+    {"vkGetDeviceProcAddr", C_vkGetDeviceProcAddr},
+    {"vkEnumerateInstanceVersion", C_vkEnumerateInstanceVersion},
+    {"vkEnumerateInstanceExtensionProperties", C_vkEnumerateInstanceExtensionProperties},
+    {"vkEnumerateInstanceLayerProperties", C_vkEnumerateInstanceLayerProperties},
+    {"vkEnumerateDeviceExtensionProperties", C_vkEnumerateDeviceExtensionProperties},
+    {"vkEnumerateDeviceLayerProperties", C_vkEnumerateDeviceLayerProperties},
+    {"vkCreateInstance", C_vkCreateInstance},
+    {"vkDestroyInstance", C_vkDestroyInstance},
+    {"vkEnumeratePhysicalDevices", C_vkEnumeratePhysicalDevices},
+    {"vkCreateDevice", C_vkCreateDevice},
+    {"vkDestroyDevice", C_vkDestroyDevice},
+    {"vkGetDeviceQueue", C_vkGetDeviceQueue},
+    {"vkGetDeviceQueue2", C_vkGetDeviceQueue2},
+    {"vkAllocateCommandBuffers", C_vkAllocateCommandBuffers},
+    {"vkFreeCommandBuffers", C_vkFreeCommandBuffers},
+    {"vkDestroyCommandPool", C_vkDestroyCommandPool},
+    {"vkAllocateMemory", C_vkAllocateMemory},
+    {"vkFreeMemory", C_vkFreeMemory},
+    {"vkMapMemory", C_vkMapMemory},
+    {"vkUnmapMemory", C_vkUnmapMemory},
+    {"vkFlushMappedMemoryRanges", C_vkFlushMappedMemoryRanges},
+    {"vkInvalidateMappedMemoryRanges", C_vkInvalidateMappedMemoryRanges},
+};
+
+}  // namespace
+
+bool VulkanBridgeEnabled() {
+    static const bool enabled = [] {
+        std::string value;
+        if (const char* env = std::getenv("THROWBACK32_VULKAN")) {
+            value = env;
+        } else {
+            value = LogSwitch("debug.armbat.vulkan");
+        }
+        const bool on = !value.empty() && value[0] != '0';
+        ARMBAT_LOG_INFO(kTag, "vulkan: bridge %s", on ? "on (libvulkan.so is served)" : "off");
+        return on;
+    }();
+    return enabled;
+}
+
+void RegisterVulkanFunctions(HleRegistry& registry) {
+    g_registry = &registry;
+    for (const VkCommandInfo& info : kVkCommands) {
+        void (*thunk)(HleCall&) = info.thunk;
+        if (thunk == nullptr) {
+            for (const Custom& custom : kCustom) {
+                if (std::strcmp(custom.name, info.name) == 0) {
+                    thunk = custom.thunk;
+                    break;
+                }
+            }
+        }
+        if (thunk == nullptr) {
+            ARMBAT_LOG_ERROR(kTag, "vulkan: %s has no implementation", info.name);
+            continue;
+        }
+        registry.Add(info.name, thunk);
+    }
+    // The platform loader exports the AHardwareBuffer calls of
+    // VK_ANDROID_external_memory_android_hardware_buffer, so the shim does too.
+    // The extension is never offered (guest AHardwareBuffers are not host
+    // ones); a call anyway gets the extension's own refusal.
+    for (const char* name : {"vkGetAndroidHardwareBufferPropertiesANDROID",
+                             "vkGetMemoryAndroidHardwareBufferANDROID"}) {
+        registry.Add(name, [](HleCall& call) {
+            LogOnce("not bridged:", "VK_ANDROID_external_memory_android_hardware_buffer");
+            call.Return(static_cast<std::uint32_t>(VK_ERROR_INVALID_EXTERNAL_HANDLE));
+        });
+    }
+}
+
+}  // namespace armbat

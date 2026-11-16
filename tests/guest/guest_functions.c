@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes).
+﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes); corrects the VADDHN/VSUBHN lane comment.
 // Guest routines compiled as ARMv7 A32 and executed through the JIT.
 //
 // Contract: every exported function ends with SVC #0xFFFFFF after placing its
@@ -83,9 +83,9 @@ GUEST_EXPORT void neon_qaddsub_64(uint64_t* dst, const uint64_t* a, const uint64
     guest_exit(0);
 }
 
-// Narrowing add/sub: the high halves of the double-width sums, eight inputs to
-// four outputs. The fork used to lack these encodings entirely, which halted a
-// Unity worker thread in the middle of its work.
+// Narrowing add/sub (.I16): the high byte of each 16-bit sum, eight inputs to
+// eight bytes (stored through an s16 pointer, four slots). The fork used to lack
+// these encodings entirely, which halted a Unity worker thread mid-work.
 GUEST_EXPORT void neon_addhn_i16(s16* dst, const s16* a, const s16* b, u32 count) {
     for (u32 i = 0; i + 8 <= count; i += 8) {
         vst1_s16(dst + i / 2, vaddhn_s16(vld1q_s16(a + i), vld1q_s16(b + i)));

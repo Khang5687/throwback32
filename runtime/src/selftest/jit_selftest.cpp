@@ -1,4 +1,4 @@
-// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes.
+// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width.
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -231,18 +231,17 @@ SuiteReport RunJitSelftest() {
         }
     }
 
-    // Narrowing add/sub: the operands are read as double-width elements made of
-    // adjacent lane pairs, and the high half of each sum lands in the D result.
+    // Narrowing add/sub (VADDHN/VRADDHN/VSUBHN.I16): each 16-bit lane of a is
+    // added to (or has subtracted) the same lane of b at 16 bits, and the high
+    // byte lands in an 8-bit lane of the D result: eight inputs, eight bytes.
     // Values straddle zero and the rounding midpoint so that a missing shift or
-    // a missing round constant cannot pass.
+    // round constant cannot pass, and neither can a wrong lane width (the fork
+    // once read .I16 as .I32 and .I32 as .I64).
     for (std::uint32_t i = 0; i < kSamples; ++i) {
         src_a[i] = static_cast<std::int16_t>((i % 2) ? 32767 : -32768);
-        src_b[i] = static_cast<std::int16_t>((i % 5) * 9000 - 18000);
+        src_b[i] = static_cast<std::int16_t>((i % 5) * 9000 - 18000 + (i % 3) * 0x80);
     }
-    const auto pack_pair = [](std::int16_t lo, std::int16_t hi) {
-        return (static_cast<std::uint32_t>(static_cast<std::uint16_t>(hi)) << 16) |
-               static_cast<std::uint16_t>(lo);
-    };
+    const auto* dst_bytes = reinterpret_cast<const std::uint8_t*>(dst);
     const struct {
         const char* name;
         std::uint32_t entry;
@@ -257,21 +256,21 @@ SuiteReport RunJitSelftest() {
         std::memset(dst, 0, kSamples * sizeof(std::int16_t));
         machine.Call(narrow.entry, {kBufferC, kBufferA, kBufferB, kSamples});
         bool narrow_ok = true;
-        for (std::uint32_t i = 0; i + 1 < kSamples && narrow_ok; i += 2) {
-            const std::uint32_t wide_n = pack_pair(src_a[i], src_a[i + 1]);
-            const std::uint32_t wide_m = pack_pair(src_b[i], src_b[i + 1]);
-            std::uint32_t sum = narrow.subtract ? wide_n - wide_m : wide_n + wide_m;
+        for (std::uint32_t i = 0; i < kSamples && narrow_ok; ++i) {
+            const auto n = static_cast<std::uint16_t>(src_a[i]);
+            const auto m = static_cast<std::uint16_t>(src_b[i]);
+            std::uint16_t sum = static_cast<std::uint16_t>(narrow.subtract ? n - m : n + m);
             if (narrow.round) {
-                sum += 0x8000u;
+                sum = static_cast<std::uint16_t>(sum + 0x80u);
             }
-            const auto want = static_cast<std::int16_t>(static_cast<std::uint16_t>(sum >> 16));
-            if (dst[i / 2] != want) {
+            const auto want = static_cast<std::uint8_t>(sum >> 8);
+            if (dst_bytes[i] != want) {
                 narrow_ok = false;
-                report.Fail(narrow.name, Format("lane %u: got %d want %d", i / 2, dst[i / 2], want));
+                report.Fail(narrow.name, Format("lane %u: got 0x%02x want 0x%02x", i, dst_bytes[i], want));
             }
         }
         if (narrow_ok) {
-            report.Pass(narrow.name, Format("%u lanes", kSamples / 2));
+            report.Pass(narrow.name, Format("%u lanes", kSamples));
         }
     }
 

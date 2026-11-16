@@ -1,0 +1,35 @@
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+@@ -251,14 +251,15 @@
+ };
+ 
+ bool HighNarrow(TranslatorVisitor& v, bool subtract, NarrowBehavior behavior, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
+-    // .I64 would need a 128-bit adder; the IR tops out at 64-bit lanes and no
+-    // compiler emits this form, so refuse it rather than compute nonsense.
+-    // sz == 0b11 is the architecturally undefined encoding.
+-    if (sz >= 0b10) {
++    // Throwback32: the size field names the narrow result, as in the ARM ARM:
++    // 0b00 .I16 -> 8-bit lanes, 0b01 .I32 -> 16, 0b10 .I64 -> 32. 0b11 is
++    // undefined. (It used to read 0b00 as .I32, so VADDHN.I32/VSUBHN.I32 took
++    // the high half of 64-bit lanes: libjpeg-turbo's NEON IDCT produced noise.)
++    if (sz == 0b11) {
+         return v.DecodeError();
+     }
+ 
+-    const size_t wide_esize = 32U << sz;
++    const size_t wide_esize = 16U << sz;
+     const size_t esize = wide_esize / 2;
+ 
+     const auto d = ToVector(false, Vd, D);
+@@ -271,10 +272,7 @@
+                          : v.ir.VectorAdd(wide_esize, reg_n, reg_m);
+     if (behavior == NarrowBehavior::Round) {
+         const u64 half = u64{1} << (esize - 1);
+-        const IR::U128 round = wide_esize == 32
+-                                   ? v.ir.VectorBroadcast(32, v.ir.Imm32(static_cast<u32>(half)))
+-                                   : v.ir.VectorBroadcast(64, v.ir.Imm64(half));
+-        wide = v.ir.VectorAdd(wide_esize, wide, round);
++        wide = v.ir.VectorAdd(wide_esize, wide, v.ir.VectorBroadcast(wide_esize, v.I(wide_esize, half)));
+     }
+ 
+     const auto shifted = v.ir.VectorLogicalShiftRight(wide_esize, wide, static_cast<u8>(esize));

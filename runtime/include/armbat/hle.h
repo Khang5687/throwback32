@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge.
 #pragma once
 
 #include <cstddef>
@@ -241,6 +241,12 @@ void SetGuestMemory(GuestMemory* memory);
 std::uint32_t AllocateGuestAnonymous(std::uint32_t length);
 void ReleaseGuestAnonymous(std::uint32_t address, std::uint32_t length);
 
+// Throwback32: maps `length` bytes of a shareable descriptor (a dma-buf or an
+// opaque memory fd from the Vulkan driver) shared into the guest's mmap window,
+// so guest stores reach the same pages the GPU sees. 0 when no memory manager
+// is wired or the map fails; release with ReleaseGuestAnonymous.
+std::uint32_t MapGuestSharedFd(int fd, std::uint32_t length);
+
 // The guest kernel owns the descriptors returned by AAsset_openFileDescriptor.
 void SetGuestKernel(GuestKernel* kernel);
 
@@ -252,6 +258,13 @@ void RegisterGlesFunctions(HleRegistry& registry);
 // The ES 3.0-3.2 core calls with plain arguments, forwarded to the driver by
 // their prototypes. RegisterGlesFunctions calls it after its own handlers.
 void RegisterGlesCoreForwarders(HleRegistry& registry);
+
+// Throwback32: the Vulkan bridge. The guest libvulkan.so shim traps into these
+// handlers, which convert 32-bit structures and call the host loader. Off
+// unless the "vulkan" debug switch (debug.armbat.vulkan) or THROWBACK32_VULKAN=1
+// is set; when off the shim is not served and the guest sees no Vulkan.
+bool VulkanBridgeEnabled();
+void RegisterVulkanFunctions(HleRegistry& registry);
 
 // Debug switch "gles2" (a file in the log directory's switches folder): the
 // guest is offered OpenGL ES 2.0 only -- contexts are created as ES 2 and the

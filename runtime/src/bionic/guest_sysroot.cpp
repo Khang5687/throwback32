@@ -1,4 +1,4 @@
-// Modified for Throwback32: serves the fast-call shims, the AAudio shim and the libGLESv3 and libmediandk shims.
+// Modified for Throwback32: serves the fast-call shims, the AAudio shim and the libGLESv3 and libmediandk shims; serves the libvulkan shim only while the Vulkan bridge is on.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -12,6 +12,7 @@
 
 #include <android/log.h>
 
+#include "armbat/hle.h"
 #include "armbat/log.h"
 
 #include "guest_boot.h"
@@ -28,6 +29,7 @@
 #include "shim_liblog.h"
 #include "shim_libmediandk.h"
 #include "shim_libopensles.h"
+#include "shim_libvulkan.h"
 #include "sysroot_libc.h"
 #include "sysroot_libdl.h"
 #include "sysroot_libm.h"
@@ -70,6 +72,8 @@ const Image kImages[] = {
      shims::kMediandkSize},
     {"libOpenSLES.so", "/system/lib/libOpenSLES.so", shims::kOpenslesImage, shims::kOpenslesSize},
     {"libaaudio.so", "/system/lib/libaaudio.so", shims::kAaudioImage, shims::kAaudioSize},
+    // The Vulkan bridge's shim; HostPath hides it unless VulkanBridgeEnabled().
+    {"libvulkan.so", "/system/lib/libvulkan.so", shims::kVulkanImage, shims::kVulkanSize},
     // Not part of the platform image: the container's answer to a name lookup,
     // mapped before the application so its getaddrinfo() is the one that wins.
     {"libarmbat_net.so", "/system/lib/libarmbat_net.so", guest_net::kNetImage,
@@ -183,6 +187,9 @@ std::optional<std::string> GuestSysroot::HostPath(std::string_view guest_path) c
     }
     for (const Image& image : kImages) {
         if (image.guest_path == guest_path) {
+            if (image.data == shims::kVulkanImage && !VulkanBridgeEnabled()) {
+                return std::nullopt;
+            }
             return directory_ + "/" + image.relative_path;
         }
     }
