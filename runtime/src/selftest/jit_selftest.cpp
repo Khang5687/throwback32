@@ -1,4 +1,4 @@
-// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width.
+// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP.
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -110,6 +110,13 @@ SuiteReport RunJitSelftest() {
 
     const std::uint32_t fib30 = machine.Call(GuestSym(generated::sym::fib), {30});
     report.Check("jit.fib30", fib30 == 832040, Format("fib(30)=%u", fib30));
+
+    // Thumb `cmp r0, r1` encoded T2 (0x4508), as clang's -O0 atomics emit it.
+    const std::uint32_t cmp_equal = machine.Call(GuestSym(generated::sym::thumb_cmp_t2_low), {7, 7});
+    const std::uint32_t cmp_differ = machine.Call(GuestSym(generated::sym::thumb_cmp_t2_low), {7, 9});
+    report.Check("jit.thumb_cmp_t2_low", cmp_equal == 1 && cmp_differ == 0,
+                 Format("cmp(7,7)=%u cmp(7,9)=%u, halt=%s", cmp_equal, cmp_differ,
+                        machine.LastHaltReasonName().c_str()));
 
     // --- Scalar memory -------------------------------------------------------
     constexpr std::uint32_t kWords = 16384;

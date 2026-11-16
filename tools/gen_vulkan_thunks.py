@@ -907,6 +907,63 @@ class Generator:
         cmd = self.reg.commands[self.reg.command_alias.get(name, name)]
         return DISPATCHABLE_FIRST.get(cmd["params"][0].type, "global")
 
+    def stype_values(self) -> dict[str, int]:
+        """VkStructureType enumerant -> value, core and extension ones."""
+        root = self.reg.root
+        values: dict[str, int] = {}
+        aliases: dict[str, str] = {}
+        for enums in root.findall("enums"):
+            if enums.get("name") == "VkStructureType":
+                for e in enums.findall("enum"):
+                    if e.get("value") is not None:
+                        values[e.get("name")] = int(e.get("value"), 0)
+                    elif e.get("alias"):
+                        aliases[e.get("name")] = e.get("alias")
+        blocks = [(f, None) for f in root.findall("feature")]
+        blocks += [(x, x.get("number")) for x in root.find("extensions").findall("extension")]
+        for block, number in blocks:
+            for req in block.findall("require"):
+                for e in req.findall("enum"):
+                    if e.get("extends") != "VkStructureType":
+                        continue
+                    name = e.get("name")
+                    if e.get("alias"):
+                        aliases[name] = e.get("alias")
+                    elif e.get("value") is not None:
+                        values[name] = int(e.get("value"), 0)
+                    elif e.get("offset") is not None:
+                        ext = int(e.get("extnumber") or number)
+                        value = 1000000000 + (ext - 1) * 1000 + int(e.get("offset"))
+                        values[name] = -value if e.get("dir") == "-" else value
+        for name, target in aliases.items():
+            if target in values:
+                values.setdefault(name, values[target])
+        return values
+
+    def foreign_structs(self, bridged: set[str]) -> list[tuple[int, str]]:
+        """(sType value, "VkStruct (owner)") for every chainable registry
+        struct the bridge does not convert: what a guest may chain for an
+        extension the bridge does not offer."""
+        root = self.reg.root
+        owner: dict[str, str] = {}
+        blocks = list(root.findall("feature")) + list(root.find("extensions").findall("extension"))
+        for block in blocks:
+            for req in block.findall("require"):
+                for t in req.findall("type"):
+                    owner.setdefault(t.get("name"), block.get("name"))
+        values = self.stype_values()
+        seen_values = {values.get(self.stype(n)) for n in bridged if self.stype(n)}
+        result: dict[int, str] = {}
+        for name, info in sorted(self.reg.structs.items()):
+            enum = self.stype(name)
+            if not enum or name in bridged or enum not in values:
+                continue
+            value = values[enum]
+            if value in seen_values or value in result or value < 0:
+                continue
+            result[value] = f"{name} ({owner.get(name, 'no owner')})"
+        return sorted(result.items())
+
     # ---- files --------------------------------------------------------------
     def host(self) -> str:
         reg = self.reg
@@ -962,6 +1019,15 @@ class Generator:
         out.append("        default: break;")
         out.append("        }")
         out.append("        g = Ld<std::uint32_t>(p + 4);")
+        out.append("    }")
+        out.append("}")
+        out.append("")
+        # Names for the sTypes ChainIn skips, so a log says what was dropped.
+        out.append("static const char* VkStructName(std::uint32_t type) {")
+        out.append("    switch (type) {")
+        for value, label in self.foreign_structs(set(convert)):
+            out.append(f"    case {value}u: return \"{label}\";")
+        out.append("    default: return nullptr;")
         out.append("    }")
         out.append("}")
         out.append("")

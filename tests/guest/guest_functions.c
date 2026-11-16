@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes); corrects the VADDHN/VSUBHN lane comment.
+﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes); corrects the VADDHN/VSUBHN lane comment; adds thumb_cmp_t2_low (Thumb CMP T2 with two low registers).
 // Guest routines compiled as ARMv7 A32 and executed through the JIT.
 //
 // Contract: every exported function ends with SVC #0xFFFFFF after placing its
@@ -36,6 +36,23 @@ GUEST_EXPORT void fib(u32 n) {
         b = next;
     }
     guest_exit(a);
+}
+
+// Thumb `cmp r0, r1` in the T2 encoding (0x4508): two low registers make it
+// UNPREDICTABLE on paper, but clang emits it (libc++'s -O0 atomic loops) and
+// cores run it as a CMP. Returns 1 when a == b.
+static __attribute__((target("thumb"), naked, noinline)) u32 thumb_cmp_t2_low_impl(u32 a, u32 b) {
+    __asm__ volatile(
+        "movs r2, #0\n\t"
+        ".inst.n 0x4508\n\t"
+        "it eq\n\t"
+        "moveq r2, #1\n\t"
+        "mov r0, r2\n\t"
+        "bx lr\n\t");
+}
+
+GUEST_EXPORT void thumb_cmp_t2_low(u32 a, u32 b) {
+    guest_exit(thumb_cmp_t2_low_impl(a, b));
 }
 
 // Scalar word loads; the host deliberately passes unaligned buffers too.

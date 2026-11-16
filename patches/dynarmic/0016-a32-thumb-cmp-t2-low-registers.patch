@@ -1,0 +1,19 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+index 67a94a0e..abe0b957 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+@@ -387,9 +387,11 @@ bool TranslatorVisitor::thumb16_ADD_reg_t2(bool d_n_hi, Reg m, Reg d_n_lo) {
+ // CMP <Rn>, <Rm>
+ bool TranslatorVisitor::thumb16_CMP_reg_t2(bool n_hi, Reg m, Reg n_lo) {
+     const Reg n = n_hi ? (n_lo + 8) : n_lo;
+-    if (n < Reg::R8 && m < Reg::R8) {
+-        return UnpredictableInstruction();
+-    }
++    // Throwback32: two low registers are UNPREDICTABLE here (T1 is the encoding
++    // for them), and ARMv8 constrains that to UNDEFINED, NOP or the CMP as
++    // described; cores do the CMP, and clang emits it: libc++'s atomic
++    // compare-exchange loop at -O0 is `ldrex; cmp r0, r1 (0x4508); bne; strex`.
++    // Refusing it killed the guest with SIGILL.
+     if (n == Reg::PC || m == Reg::PC) {
+         return UnpredictableInstruction();
+     }

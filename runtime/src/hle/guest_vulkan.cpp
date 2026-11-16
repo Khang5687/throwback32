@@ -170,8 +170,22 @@ void VkMissing(const char* name, std::uint32_t handle) {
 
 void VkFault(const char* name) { LogOnce("unreadable guest argument, call refused:", name); }
 
+static const char* VkStructName(std::uint32_t type);  // generated, vulkan_thunks.inc
+
+// A pNext struct the bridge does not convert is left out of the host chain;
+// the guest's copy keeps what the guest put there. For a struct of an
+// extension the bridge does not offer (PPSSPP chains
+// VkPhysicalDeviceExternalMemoryHostPropertiesEXT into every
+// vkGetPhysicalDeviceProperties2) that is what a driver without the extension
+// does, so the log says so instead of reporting a gap.
 void VkUnknownSType(VkStructureType type) {
-    LogOnce("pNext struct not bridged, skipped: sType", std::to_string(static_cast<int>(type)));
+    const auto value = static_cast<std::uint32_t>(type);
+    if (const char* name = VkStructName(value)) {
+        LogOnce("pNext struct of an extension the bridge does not offer, ignored as a driver without it would:",
+                std::string(name) + ", sType " + std::to_string(value));
+    } else {
+        LogOnce("pNext struct of a type the registry does not know, skipped: sType", std::to_string(value));
+    }
 }
 
 void* VkGuestWindow(std::uint32_t handle) { return LookupHostHandle(handle); }
