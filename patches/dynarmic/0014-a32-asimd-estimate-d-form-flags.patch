@@ -1,0 +1,28 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
+index 99ccdaca..b1951ba4 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
+@@ -706,7 +706,11 @@ bool TranslatorVisitor::asimd_VRECPE(bool D, size_t sz, size_t Vd, bool F, bool
+ 
+     const auto d = ToVector(Q, Vd, D);
+     const auto m = ToVector(Q, Vm, M);
+-    const auto reg_m = ir.GetVector(m);
++    // Throwback32: a D-form estimate runs on all four host lanes. The two unused
++    // lanes held 0, and 1/0 set FPSCR.DZC on a guest that divided by nothing;
++    // 1.0 there raises no flag.
++    const auto reg_m = F && !Q ? ir.VectorSetElement(64, ir.GetVector(m), 1, ir.Imm64(0x3F8000003F800000))
++                               : ir.GetVector(m);
+     const auto result = F ? ir.FPVectorRecipEstimate(esize, reg_m, false)
+                           : ir.VectorUnsignedRecipEstimate(reg_m);
+ 
+@@ -728,7 +732,9 @@ bool TranslatorVisitor::asimd_VRSQRTE(bool D, size_t sz, size_t Vd, bool F, bool
+ 
+     const auto d = ToVector(Q, Vd, D);
+     const auto m = ToVector(Q, Vm, M);
+-    const auto reg_m = ir.GetVector(m);
++    // Throwback32: unused D-form lanes get 1.0, as in VRECPE.
++    const auto reg_m = F && !Q ? ir.VectorSetElement(64, ir.GetVector(m), 1, ir.Imm64(0x3F8000003F800000))
++                               : ir.GetVector(m);
+     const auto result = F ? ir.FPVectorRSqrtEstimate(esize, reg_m, false)
+                           : ir.VectorUnsignedRecipSqrtEstimate(reg_m);
+ 

@@ -1,0 +1,133 @@
+diff --git a/src/dynarmic/frontend/A32/decoder/asimd.inc b/src/dynarmic/frontend/A32/decoder/asimd.inc
+index c6581620..b8f25c2d 100644
+--- a/src/dynarmic/frontend/A32/decoder/asimd.inc
++++ b/src/dynarmic/frontend/A32/decoder/asimd.inc
+@@ -66,14 +66,14 @@ INST(asimd_VSUBHN,          "VSUBHN",                   "111100101Dzznnnndddd011
+ INST(asimd_VRSUBHN,         "VRSUBHN",                  "111100111Dzznnnndddd0110N0M0mmmm") // ASIMD
+ INST(asimd_VABDL,           "VABDL",                    "1111001U1Dzznnnndddd0111N0M0mmmm") // ASIMD
+ INST(asimd_VMLAL,           "VMLAL/VMLSL",              "1111001U1Dzznnnndddd10o0N0M0mmmm") // ASIMD
+-//INST(asimd_VQDMLAL,         "VQDMLAL",                  "111100101-----------10-1-0-0----") // ASIMD
++INST(asimd_VQDMLAL,         "VQDMLAL/VQDMLSL",          "111100101Dzznnnndddd10o1N0M0mmmm") // ASIMD
+ INST(asimd_VMULL,           "VMULL",                    "1111001U1Dzznnnndddd11P0N0M0mmmm") // ASIMD
+-//INST(asimd_VQDMULL,         "VQDMULL",                  "111100101-----------1101-0-0----") // ASIMD
++INST(asimd_VQDMULL,         "VQDMULL",                  "111100101Dzznnnndddd1101N0M0mmmm") // ASIMD
+ 
+ // Two registers and a scalar
+ INST(asimd_VMLA_scalar,     "VMLA (scalar)",            "1111001Q1Dzznnnndddd0o0FN1M0mmmm") // ASIMD
+ INST(asimd_VMLAL_scalar,    "VMLAL (scalar)",           "1111001U1dzznnnndddd0o10N1M0mmmm") // ASIMD
+-//INST(asimd_VQDMLAL_scalar,  "VQDMLAL/VQDMLSL (scalar)", "111100101-BB--------0x11-1-0----") // ASIMD
++INST(asimd_VQDMLAL_scalar,  "VQDMLAL/VQDMLSL (scalar)", "111100101Dzznnnndddd0o11N1M0mmmm") // ASIMD
+ INST(asimd_VMUL_scalar,     "VMUL (scalar)",            "1111001Q1Dzznnnndddd100FN1M0mmmm") // ASIMD
+ INST(asimd_VMULL_scalar,    "VMULL (scalar)",           "1111001U1Dzznnnndddd1010N1M0mmmm") // ASIMD
+ INST(asimd_VQDMULL_scalar,  "VQDMULL (scalar)",         "111100101Dzznnnndddd1011N1M0mmmm") // ASIMD
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index af01035b..ea7657b9 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -895,6 +895,8 @@ struct TranslatorVisitor final {
+     bool asimd_VABDL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm);
+     bool asimd_VMLAL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool op, bool N, bool M, size_t Vm);
+     bool asimd_VMULL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool P, bool N, bool M, size_t Vm);
++    bool asimd_VQDMLAL(bool D, size_t sz, size_t Vn, size_t Vd, bool op, bool N, bool M, size_t Vm);
++    bool asimd_VQDMULL(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm);
+     bool asimd_VADDHN(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm);
+     bool asimd_VRADDHN(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm);
+     bool asimd_VSUBHN(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm);
+@@ -903,6 +905,7 @@ struct TranslatorVisitor final {
+     // Advanced SIMD two registers and a scalar
+     bool asimd_VMLA_scalar(bool Q, bool D, size_t sz, size_t Vn, size_t Vd, bool op, bool F, bool N, bool M, size_t Vm);
+     bool asimd_VMLAL_scalar(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool op, bool N, bool M, size_t Vm);
++    bool asimd_VQDMLAL_scalar(bool D, size_t sz, size_t Vn, size_t Vd, bool op, bool N, bool M, size_t Vm);
+     bool asimd_VMUL_scalar(bool Q, bool D, size_t sz, size_t Vn, size_t Vd, bool F, bool N, bool M, size_t Vm);
+     bool asimd_VMULL_scalar(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm);
+     bool asimd_VQDMULL_scalar(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+index 72d5c199..1704d2da 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+@@ -1051,4 +1051,47 @@ bool TranslatorVisitor::asimd_VMULL(bool U, bool D, size_t sz, size_t Vn, size_t
+     return true;
+ }
+ 
++// Throwback32: VQDMLAL/VQDMLSL and VQDMULL (vector). Qd = sat(Qd +/- sat(2 * Dn * Dm))
++// lane by lane, at twice the element size; either saturation sets FPSCR.QC.
++bool TranslatorVisitor::asimd_VQDMLAL(bool D, size_t sz, size_t Vn, size_t Vd, bool op, bool N, bool M, size_t Vm) {
++    if (sz == 0b11) {
++        return DecodeError();
++    }
++
++    if (sz == 0b00 || mcl::bit::get_bit<0>(Vd)) {
++        return UndefinedInstruction();
++    }
++
++    const size_t esize = 8U << sz;
++    const auto d = ToVector(true, Vd, D);
++    const auto m = ToVector(false, Vm, M);
++    const auto n = ToVector(false, Vn, N);
++
++    const auto product = ir.VectorSignedSaturatedDoublingMultiplyLong(esize, ir.GetVector(n), ir.GetVector(m));
++    const auto reg_d = ir.GetVector(d);
++    const auto result = op ? ir.VectorSignedSaturatedSub(esize * 2, reg_d, product)
++                           : ir.VectorSignedSaturatedAdd(esize * 2, reg_d, product);
++
++    ir.SetVector(d, result);
++    return true;
++}
++
++bool TranslatorVisitor::asimd_VQDMULL(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
++    if (sz == 0b11) {
++        return DecodeError();
++    }
++
++    if (sz == 0b00 || mcl::bit::get_bit<0>(Vd)) {
++        return UndefinedInstruction();
++    }
++
++    const size_t esize = 8U << sz;
++    const auto d = ToVector(true, Vd, D);
++    const auto m = ToVector(false, Vm, M);
++    const auto n = ToVector(false, Vn, N);
++
++    ir.SetVector(d, ir.VectorSignedSaturatedDoublingMultiplyLong(esize, ir.GetVector(n), ir.GetVector(m)));
++    return true;
++}
++
+ }  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_scalar.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_scalar.cpp
+index 8d1876a0..aa7c7384 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_scalar.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_scalar.cpp
+@@ -177,6 +177,33 @@ bool TranslatorVisitor::asimd_VQDMULL_scalar(bool D, size_t sz, size_t Vn, size_
+     return true;
+ }
+ 
++// Throwback32: VQDMLAL/VQDMLSL (scalar), as VQDMULL (scalar) followed by a
++// saturating accumulate into Qd.
++bool TranslatorVisitor::asimd_VQDMLAL_scalar(bool D, size_t sz, size_t Vn, size_t Vd, bool op, bool N, bool M, size_t Vm) {
++    if (sz == 0b11) {
++        return DecodeError();
++    }
++
++    if (sz == 0b00 || mcl::bit::get_bit<0>(Vd)) {
++        return UndefinedInstruction();
++    }
++
++    const size_t esize = 8U << sz;
++    const auto d = ToVector(true, Vd, D);
++    const auto n = ToVector(false, Vn, N);
++    const auto [m, index] = GetScalarLocation(esize, M, Vm);
++
++    const auto reg_n = ir.GetVector(n);
++    const auto reg_m = ir.VectorBroadcastElement(esize, ir.GetVector(m), index);
++    const auto product = ir.VectorSignedSaturatedDoublingMultiplyLong(esize, reg_n, reg_m);
++    const auto reg_d = ir.GetVector(d);
++    const auto result = op ? ir.VectorSignedSaturatedSub(esize * 2, reg_d, product)
++                           : ir.VectorSignedSaturatedAdd(esize * 2, reg_d, product);
++
++    ir.SetVector(d, result);
++    return true;
++}
++
+ bool TranslatorVisitor::asimd_VQDMULH_scalar(bool Q, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
+     return ScalarMultiplyDoublingReturnHigh(*this, Q, D, sz, Vn, Vd, N, M, Vm, Rounding::None);
+ }

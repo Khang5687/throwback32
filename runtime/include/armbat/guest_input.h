@@ -1,3 +1,4 @@
+// Modified for Throwback32: InputEvent carries the MotionEvent button state.
 #pragma once
 
 #include <cstdint>
@@ -40,6 +41,7 @@ struct InputEvent {
     std::int32_t device_id = 0;
     std::int32_t action = 0;
     std::int32_t meta_state = 0;
+    std::int32_t button_state = 0;  // AMOTION_EVENT_BUTTON_*: a mouse's buttons
     std::int32_t flags = 0;
     std::int32_t edge_flags = 0;
     std::int32_t key_code = 0;

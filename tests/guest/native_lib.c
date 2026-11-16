@@ -1,3 +1,4 @@
+// Modified for Throwback32: lib_prop_collect, the read_callback sink of the selftest's property check.
 // A real armeabi-v7a shared object: no libc, no imports, only relocations
 // against itself. Loaded by the ELF32 loader and called through the JIT.
 
@@ -66,4 +67,20 @@ int lib_ctor_value(void) {
 
 __attribute__((constructor)) static void lib_init(void) {
     g_counter = 42;
+}
+
+// The __system_property_read_callback sink of the property check: the cookie
+// gets the serial, the name pointer, then the value and its NUL (at most 4095
+// bytes). The volatile store keeps the loop a loop, not a strcpy import.
+void lib_prop_collect(void* cookie, const char* name, const char* value, u32 serial) {
+    u32* words = (u32*)cookie;
+    words[0] = serial;
+    words[1] = (u32)name;
+    volatile char* out = (volatile char*)(words + 2);
+    u32 length = 0;
+    while (length < 4095 && value[length] != '\0') {
+        out[length] = value[length];
+        ++length;
+    }
+    out[length] = '\0';
 }

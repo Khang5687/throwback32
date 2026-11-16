@@ -1,0 +1,36 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
+index 62b9af55..99ccdaca 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
+@@ -695,12 +695,10 @@ bool TranslatorVisitor::asimd_VRECPE(bool D, size_t sz, size_t Vd, bool F, bool
+         return UndefinedInstruction();
+     }
+ 
+-    if (sz == 0b00 || sz == 0b11) {
+-        return UndefinedInstruction();
+-    }
+-
+-    if (!F && sz == 0b01) {
+-        // TODO: Implement 16-bit VectorUnsignedRecipEstimate
++    // Throwback32: ARMv7 defines only size 0b10 (.U32/.F32). Size 0b01 .F16 is
++    // the FP16 extension, which the guest is not told about and the arm64
++    // backend does not emit (it aborted the process instead of raising UNDEF).
++    if (sz != 0b10) {
+         return UndefinedInstruction();
+     }
+ 
+@@ -721,12 +719,8 @@ bool TranslatorVisitor::asimd_VRSQRTE(bool D, size_t sz, size_t Vd, bool F, bool
+         return UndefinedInstruction();
+     }
+ 
+-    if (sz == 0b00 || sz == 0b11) {
+-        return UndefinedInstruction();
+-    }
+-
+-    if (!F && sz == 0b01) {
+-        // TODO: Implement 16-bit VectorUnsignedRecipEstimate
++    // Throwback32: as VRECPE, only size 0b10 is defined.
++    if (sz != 0b10) {
+         return UndefinedInstruction();
+     }
+ 

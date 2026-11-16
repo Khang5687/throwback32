@@ -1,4 +1,4 @@
-// Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread.
+// Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState.
 #include <jni.h>
 
 #include <android/log.h>
@@ -218,9 +218,24 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
 // is a global reference the platform makes before it calls the native entry
 // point, and an archive that forwards its input to the Java side reads it on
 // every touch: Unity's forwardMotionEventToDalvik looks mUnityPlayer up through
-// it and drops the event when the field cannot be reached.
+// it and drops the event when the field cannot be reached. This Java thread
+// also hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags,
+// whose guest thread cannot look an app class up.
 extern "C" JNIEXPORT void JNICALL
-Java_dev_armbat_GuestNatives_activity(JNIEnv* env, jobject /*self*/, jobject activity) {
+Java_dev_armbat_GuestNatives_activity(JNIEnv* env, jobject self, jobject activity) {
+    static std::once_flag window_flags;
+    std::call_once(window_flags, [env, self] {
+        jclass natives = env->GetObjectClass(self);
+        jmethodID method = env->GetStaticMethodID(natives, "setWindowFlags",
+                                                  "(Ljava/lang/Object;II)V");
+        if (method == nullptr) {
+            env->ExceptionClear();
+            ARMBAT_LOG_WARN("Armbat", "GuestNatives.setWindowFlags not found");
+        } else {
+            armbat::SetWindowFlagsMethod(env->NewGlobalRef(natives), method);
+        }
+        env->DeleteLocalRef(natives);
+    });
     const std::lock_guard lock(g_mutex);
     if (g_container == nullptr || !g_container->Started() || activity == nullptr) {
         return;
@@ -316,6 +331,7 @@ struct MotionAccessors {
     jmethodID source = nullptr;
     jmethodID device_id = nullptr;
     jmethodID meta_state = nullptr;
+    jmethodID button_state = nullptr;
     jmethodID flags = nullptr;
     jmethodID edge_flags = nullptr;
     jmethodID down_time = nullptr;
@@ -344,6 +360,7 @@ const MotionAccessors& Accessors(JNIEnv* env, jobject event) {
     accessors.source = env->GetMethodID(type, "getSource", "()I");
     accessors.device_id = env->GetMethodID(type, "getDeviceId", "()I");
     accessors.meta_state = env->GetMethodID(type, "getMetaState", "()I");
+    accessors.button_state = env->GetMethodID(type, "getButtonState", "()I");
     accessors.flags = env->GetMethodID(type, "getFlags", "()I");
     accessors.edge_flags = env->GetMethodID(type, "getEdgeFlags", "()I");
     accessors.down_time = env->GetMethodID(type, "getDownTime", "()J");
@@ -426,6 +443,7 @@ Java_dev_armbat_GuestNatives_touch(JNIEnv* env, jobject /*self*/, jobject event)
     input.source = env->CallIntMethod(event, methods.source);
     input.device_id = env->CallIntMethod(event, methods.device_id);
     input.meta_state = env->CallIntMethod(event, methods.meta_state);
+    input.button_state = env->CallIntMethod(event, methods.button_state);
     input.flags = env->CallIntMethod(event, methods.flags);
     input.edge_flags = env->CallIntMethod(event, methods.edge_flags);
     input.down_time = env->CallLongMethod(event, methods.down_time);

@@ -18,7 +18,10 @@
 // signal for the lender is redirected to that machine; WriteTextFile replaces
 // the file by rename, so a second process of the same container (a guest
 // service slot) never truncates a file the first one is reading; 96 lent
-// contexts instead of 24 (Firefox's JNA calls come from dozens of threads).
+// contexts instead of 24 (Firefox's JNA calls come from dozens of threads);
+// libthrowback32_props.so goes into the global group before the application,
+// so its property calls get the host's values; a context given back has the
+// borrower's thread data cleared (ClearLentThreadData) before the next one.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -70,6 +73,7 @@
 #include "guest_unwind.h"
 #include "guest_attach.h"
 #include "armbat/jni_bridge.h"
+#include "armbat/lent_context.h"
 
 namespace armbat {
 namespace {
@@ -865,12 +869,27 @@ struct GuestContainer::Impl {
     // A platform thread that exits gives its context back. The machine is that
     // thread's alone -- nothing else ever ran on it -- so it is dropped with the
     // JIT code it translated, and the slot returns to the pool for the next Java
-    // thread ART hands a native call to.
+    // thread ART hands a native call to. The thread data the borrower left in
+    // the lender's bionic block (key values, errno, thread_local destructors) is
+    // cleared first: the next borrower starts as a new thread does.
     void ReleaseContext(int index, A32Machine* attached_machine) {
         armbat::UnregisterLiveGuestThread(*attached_machine);
         // A proxy may still be taking a signal on it; it is done with the
         // machine once the gate closes.
         attached_machine->CloseEntryGate();
+        if (index >= 0 && index < context_count) {
+            const auto* contexts = reinterpret_cast<const WorkerContext*>(arena.Ptr(contexts_addr));
+            const std::uint32_t tls = contexts[index].tls;
+            if (ClearLentThreadData(arena, tls)) {
+                ARMBAT_LOG_INFO("Armbat", "contexts: tid=%d gave slot %d back, thread data cleared",
+                                ::gettid(), index);
+            } else {
+                ARMBAT_LOG_WARN("Armbat",
+                                "contexts: slot %d tls=0x%08x is not a bionic thread block; "
+                                "its thread data stays",
+                                index, tls);
+            }
+        }
         const std::uint32_t processor = attached_machine->ProcessorId();
         if (const auto monitor = attached_machine->Settings().exclusive_monitor) {
             monitor->ClearProcessor(processor);
@@ -1827,6 +1846,17 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         ARMBAT_LOG_WARN("Armbat", "network: resolver loaded but getaddrinfo is not exported");
     } else {
         ARMBAT_LOG_INFO("Armbat", "network: guest DNS resolver loaded and exported");
+    }
+
+    // The guest libc's property calls answer "" when /property_contexts is
+    // missing (Android 8+ keeps it elsewhere), and it lacks
+    // __system_property_read_callback (Swappy imports it). This global library
+    // answers them from the host's bionic, before any application library binds.
+    if (impl_->bionic->Dlopen("/system/lib/libthrowback32_props.so", 2 /*RTLD_NOW*/) == 0) {
+        ARMBAT_LOG_WARN("Armbat", "properties: libthrowback32_props.so not loaded: %s",
+                        impl_->bionic->LastError().c_str());
+    } else {
+        ARMBAT_LOG_INFO("Armbat", "properties: host property library loaded");
     }
 
     // Throwback32 fast calls: global shims for memcpy & co. ("mem": long calls

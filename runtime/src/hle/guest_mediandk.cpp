@@ -26,8 +26,17 @@
 // ANativeWindow_fromSurface; the host window behind it is looked up. No crypto
 // object is ever handed out (AMediaCrypto_new answers null, as on a device
 // without the scheme), so protected content is not decoded.
+//
+// AImageReader and AImage (camera feeds, CPU reads of a surface) are the
+// platform's too. A reader's window is a host window handle, as any other
+// window the guest holds. An image plane is host memory, so getPlaneData
+// copies the plane into a guest shadow owned by the image and freed with it.
+// The image listener runs the guest's callback on the platform's callback
+// thread through the JNI bridge.
 
 #include <android/native_window.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaCrypto.h>
 #include <media/NdkMediaError.h>
@@ -47,6 +56,7 @@
 #include "armbat/guest_arena.h"
 #include "armbat/handles.h"
 #include "armbat/hle.h"
+#include "armbat/jni_bridge.h"
 #include "armbat/log.h"
 
 namespace armbat {
@@ -809,6 +819,263 @@ void RegisterCrypto(HleRegistry& registry) {
     registry.Add("AMediaCrypto_delete", [](HleCall&) {});
 }
 
+// ---- image reader ------------------------------------------------------------
+
+struct ImageReader {
+    AImageReader* host = nullptr;
+    std::uint32_t window = 0;  // host handle of the reader's window, made once
+    std::uint32_t listener_context = 0;
+    std::uint32_t listener_callback = 0;
+};
+
+struct Image {
+    AImage* host = nullptr;
+    std::mutex mutex;
+    std::unordered_map<int, Shadow> planes;
+};
+
+std::unordered_map<std::uint32_t, std::shared_ptr<ImageReader>> g_readers;
+std::unordered_map<std::uint32_t, std::shared_ptr<Image>> g_images;
+
+// The host listener's context is the guest handle, not the object, so a call
+// that races AImageReader_delete finds nothing instead of freed memory.
+void OnImageAvailable(void* context, AImageReader* /*host*/) {
+    const auto handle = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(context));
+    const auto reader = Find(g_readers, handle);
+    std::uint32_t callback = 0;
+    std::uint32_t guest_context = 0;
+    if (reader != nullptr) {
+        const std::lock_guard lock(g_mutex);
+        callback = reader->listener_callback;
+        guest_context = reader->listener_context;
+    }
+    if (callback == 0) {
+        return;
+    }
+    JniBridge* bridge = CurrentJniBridge();
+    std::uint32_t ignored = 0;
+    if ((bridge == nullptr || !bridge->CallGuest(callback, {guest_context, handle}, &ignored)) &&
+        LogAllowed("image-listener", kLogBudget)) {
+        ARMBAT_LOG_WARN("Armbat", "media: image listener 0x%08x could not run", callback);
+    }
+}
+
+// (object, int32_t* out) getters.
+template <typename Object, typename Host>
+void AddInt32Getter(HleRegistry& registry, const char* name,
+                    std::unordered_map<std::uint32_t, std::shared_ptr<Object>>& table,
+                    media_status_t (*get)(const Host*, int32_t*)) {
+    registry.Add(name, [&table, get](HleCall& call) {
+        const auto object = Find(table, call.Arg(0));
+        if (object == nullptr || call.Arg(1) == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        std::int32_t value = 0;
+        const media_status_t status = get(object->host, &value);
+        if (status == AMEDIA_OK) {
+            call.CopyOut(call.Arg(1), &value, sizeof(value));
+        }
+        call.Return(Status(status));
+    });
+}
+
+void RegisterImageReader(HleRegistry& registry) {
+    // (width, height, format, maxImages, AImageReader** out)
+    registry.Add("AImageReader_new", [](HleCall& call) {
+        const std::uint32_t out = call.Arg(4);
+        if (out == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        AImageReader* host = nullptr;
+        const media_status_t status =
+            AImageReader_new(static_cast<int32_t>(call.Arg(0)), static_cast<int32_t>(call.Arg(1)),
+                             static_cast<int32_t>(call.Arg(2)), static_cast<int32_t>(call.Arg(3)),
+                             &host);
+        std::uint32_t handle = 0;
+        if (status == AMEDIA_OK && host != nullptr) {
+            auto reader = std::make_shared<ImageReader>();
+            reader->host = host;
+            handle = Insert(g_readers, std::move(reader));
+        } else {
+            LogFailure("AImageReader_new", status);
+        }
+        call.CopyOut(out, &handle, sizeof(handle));
+        call.Return(Status(status));
+    });
+    registry.Add("AImageReader_delete", [](HleCall& call) {
+        const auto reader = Remove(g_readers, call.Arg(0));
+        if (reader != nullptr) {
+            AImageReader_delete(reader->host);
+        }
+    });
+    registry.Add("AImageReader_getWindow", [](HleCall& call) {
+        const auto reader = Find(g_readers, call.Arg(0));
+        if (reader == nullptr || call.Arg(1) == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        ANativeWindow* window = nullptr;
+        const media_status_t status = AImageReader_getWindow(reader->host, &window);
+        std::uint32_t handle = 0;
+        if (status == AMEDIA_OK && window != nullptr) {
+            const std::lock_guard lock(g_mutex);
+            if (reader->window == 0) {
+                reader->window = RegisterHostHandle(window);
+            }
+            handle = reader->window;
+        }
+        call.CopyOut(call.Arg(1), &handle, sizeof(handle));
+        call.Return(Status(status));
+    });
+    // (reader, AImageReader_ImageListener* {context, onImageAvailable}); null clears.
+    registry.Add("AImageReader_setImageListener", [](HleCall& call) {
+        const std::uint32_t handle = call.Arg(0);
+        const auto reader = Find(g_readers, handle);
+        if (reader == nullptr) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        std::uint32_t guest[2] = {};
+        const bool set = call.Arg(1) != 0 && call.CopyIn(call.Arg(1), guest, sizeof(guest));
+        {
+            const std::lock_guard lock(g_mutex);
+            reader->listener_context = set ? guest[0] : 0;
+            reader->listener_callback = set ? guest[1] : 0;
+        }
+        AImageReader_ImageListener listener{
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(handle)), OnImageAvailable};
+        call.Return(Status(AImageReader_setImageListener(reader->host, set ? &listener : nullptr)));
+    });
+    const auto acquire = [&registry](const char* name,
+                                     media_status_t (*take)(AImageReader*, AImage**)) {
+        registry.Add(name, [take](HleCall& call) {
+            const auto reader = Find(g_readers, call.Arg(0));
+            if (reader == nullptr || call.Arg(1) == 0) {
+                call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+                return;
+            }
+            AImage* host = nullptr;
+            const media_status_t status = take(reader->host, &host);
+            std::uint32_t handle = 0;
+            if (status == AMEDIA_OK && host != nullptr) {
+                auto image = std::make_shared<Image>();
+                image->host = host;
+                handle = Insert(g_images, std::move(image));
+            }
+            call.CopyOut(call.Arg(1), &handle, sizeof(handle));
+            call.Return(Status(status));
+        });
+    };
+    acquire("AImageReader_acquireNextImage", AImageReader_acquireNextImage);
+    acquire("AImageReader_acquireLatestImage", AImageReader_acquireLatestImage);
+    AddInt32Getter(registry, "AImageReader_getWidth", g_readers, AImageReader_getWidth);
+    AddInt32Getter(registry, "AImageReader_getHeight", g_readers, AImageReader_getHeight);
+    AddInt32Getter(registry, "AImageReader_getFormat", g_readers, AImageReader_getFormat);
+    AddInt32Getter(registry, "AImageReader_getMaxImages", g_readers, AImageReader_getMaxImages);
+
+    registry.Add("AImage_delete", [](HleCall& call) {
+        const auto image = Remove(g_images, call.Arg(0));
+        if (image == nullptr) {
+            return;
+        }
+        AImage_delete(image->host);
+        const std::lock_guard lock(image->mutex);
+        for (auto& [plane, shadow] : image->planes) {
+            if (shadow.address != 0) {
+                ReleaseGuestAnonymous(shadow.address, shadow.size);
+            }
+        }
+        image->planes.clear();
+    });
+    AddInt32Getter(registry, "AImage_getWidth", g_images, AImage_getWidth);
+    AddInt32Getter(registry, "AImage_getHeight", g_images, AImage_getHeight);
+    AddInt32Getter(registry, "AImage_getFormat", g_images, AImage_getFormat);
+    AddInt32Getter(registry, "AImage_getNumberOfPlanes", g_images, AImage_getNumberOfPlanes);
+    registry.Add("AImage_getTimestamp", [](HleCall& call) {
+        const auto image = Find(g_images, call.Arg(0));
+        if (image == nullptr || call.Arg(1) == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        std::int64_t value = 0;
+        const media_status_t status = AImage_getTimestamp(image->host, &value);
+        if (status == AMEDIA_OK) {
+            call.CopyOut(call.Arg(1), &value, sizeof(value));
+        }
+        call.Return(Status(status));
+    });
+    registry.Add("AImage_getCropRect", [](HleCall& call) {
+        const auto image = Find(g_images, call.Arg(0));
+        if (image == nullptr || call.Arg(1) == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        AImageCropRect rect{};
+        const media_status_t status = AImage_getCropRect(image->host, &rect);
+        if (status == AMEDIA_OK) {
+            call.CopyOut(call.Arg(1), &rect, sizeof(rect));  // four int32_t on both sides
+        }
+        call.Return(Status(status));
+    });
+    // (image, planeIdx, int32_t* out)
+    const auto plane_getter = [&registry](const char* name,
+                                          media_status_t (*get)(const AImage*, int, int32_t*)) {
+        registry.Add(name, [get](HleCall& call) {
+            const auto image = Find(g_images, call.Arg(0));
+            if (image == nullptr || call.Arg(2) == 0) {
+                call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+                return;
+            }
+            std::int32_t value = 0;
+            const media_status_t status =
+                get(image->host, static_cast<int>(call.Arg(1)), &value);
+            if (status == AMEDIA_OK) {
+                call.CopyOut(call.Arg(2), &value, sizeof(value));
+            }
+            call.Return(Status(status));
+        });
+    };
+    plane_getter("AImage_getPlanePixelStride", AImage_getPlanePixelStride);
+    plane_getter("AImage_getPlaneRowStride", AImage_getPlaneRowStride);
+    // (image, planeIdx, uint8_t** data, int* dataLength)
+    registry.Add("AImage_getPlaneData", [&registry](HleCall& call) {
+        const auto image = Find(g_images, call.Arg(0));
+        if (image == nullptr || call.Arg(2) == 0 || call.Arg(3) == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        const int plane = static_cast<int>(call.Arg(1));
+        std::uint8_t* data = nullptr;
+        int length = 0;
+        const media_status_t status = AImage_getPlaneData(image->host, plane, &data, &length);
+        if (status != AMEDIA_OK || data == nullptr || length < 0) {
+            call.Return(Status(status != AMEDIA_OK ? status : AMEDIA_ERROR_UNKNOWN));
+            return;
+        }
+        std::uint32_t address = 0;
+        {
+            const std::lock_guard lock(image->mutex);
+            Shadow& shadow = image->planes[plane];
+            if (EnsureShadow(shadow, static_cast<std::size_t>(length))) {
+                std::memcpy(registry.Arena().Ptr(shadow.address), data,
+                            static_cast<std::size_t>(length));
+                address = shadow.address;
+            }
+        }
+        if (address == 0) {
+            LogFailure("AImage_getPlaneData shadow", length);
+            call.Return(Status(AMEDIA_ERROR_UNKNOWN));
+            return;
+        }
+        const std::int32_t guest_length = length;
+        call.CopyOut(call.Arg(2), &address, sizeof(address));
+        call.CopyOut(call.Arg(3), &guest_length, sizeof(guest_length));
+        call.Return(Status(AMEDIA_OK));
+    });
+}
+
 }  // namespace
 
 void RegisterMediandkFunctions(HleRegistry& registry) {
@@ -820,6 +1087,7 @@ void RegisterMediandkFunctions(HleRegistry& registry) {
     RegisterFormat(registry);
     RegisterCodec(registry);
     RegisterCrypto(registry);
+    RegisterImageReader(registry);
 }
 
 }  // namespace armbat

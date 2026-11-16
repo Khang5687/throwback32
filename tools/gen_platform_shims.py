@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3 and libmediandk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings; NEWER_FUNCTIONS adds named calls past API 24 that the HLE registry implements. Every media key of the newest NDK (API 35), with its AOSP string, is exported (NEWER_OBJECTS): a guest that reads the phone's API level reads a newer key's pointer without a check.
+# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3, libmediandk and libcamera2ndk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings; NEWER_FUNCTIONS adds named calls past API 24 that the HLE registry implements. Every media key of the newest NDK (API 35), with its AOSP string, is exported (NEWER_OBJECTS): a guest that reads the phone's API level reads a newer key's pointer without a check.
 """Generates the guest platform shim libraries.
 
 A 32-bit game links against the Android platform libraries (libEGL, libGLESv2,
@@ -64,6 +64,9 @@ DEFAULT_LIBRARIES = [
     "liblog",
     "libmediandk",
     "libOpenSLES",
+    # Godot links it for its camera feeds; without the library its engine
+    # library does not load at all.
+    "libcamera2ndk",
 ]
 
 # On a device /system/lib/libGLESv2.so is the whole GLES driver entry point and
@@ -259,19 +262,35 @@ NEWER_FUNCTIONS = {
         "AHardwareBuffer_unlock",
         "AHardwareBuffer_sendHandleToUnixSocket",
         "AHardwareBuffer_recvHandleFromUnixSocket",
+        "ANativeWindow_setBuffersTransform",
         # API 29
+        "AChoreographer_postFrameCallback64",
+        "AChoreographer_postFrameCallbackDelayed64",
         "ASystemFontIterator_open",
         "ASystemFontIterator_next",
         "ASystemFontIterator_close",
         "AFont_close",
         "AFont_getFontFilePath",
         "android_res_nquery",
+        # API 30
+        "AChoreographer_registerRefreshRateCallback",
+        "AChoreographer_unregisterRefreshRateCallback",
+        "ANativeWindow_setFrameRate",
+        # API 31
+        "ANativeWindow_setFrameRateWithChangeStrategy",
         # API 33
         "APerformanceHint_getManager",
         "APerformanceHint_createSession",
         "APerformanceHint_closeSession",
         "APerformanceHint_updateTargetWorkDuration",
         "APerformanceHint_reportActualWorkDuration",
+        "AChoreographer_postVsyncCallback",
+        "AChoreographerFrameCallbackData_getFrameTimeNanos",
+        "AChoreographerFrameCallbackData_getFrameTimelinesLength",
+        "AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex",
+        "AChoreographerFrameCallbackData_getFrameTimelineVsyncId",
+        "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos",
+        "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos",
     ],
     "libmediandk": [
         # API 29

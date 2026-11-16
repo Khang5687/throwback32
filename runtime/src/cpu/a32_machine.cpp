@@ -1,4 +1,4 @@
-// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT.
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -530,7 +530,9 @@ public:
 
     const std::string& Error() const { return error_; }
     void ClearError() { error_.clear(); }
-    void NoteError(std::string message) { Fail(std::move(message)); }
+    // Outside a run: the Jit is idle, and a halt set now would end its next
+    // run before the first block (the next call returned its first argument).
+    void NoteError(std::string message) { Fail(std::move(message), false); }
 
 private:
     // An access the arena cannot serve is a fault, not a value. The guest's own
@@ -586,7 +588,7 @@ private:
         return buffer;
     }
 
-    void Fail(std::string message) {
+    void Fail(std::string message, bool halt = true) {
         const bool first = error_.empty();
         // The JIT keeps the register file of the running block; r15 is the
         // instruction that faulted, which is the only way to tell where in
@@ -666,7 +668,7 @@ private:
         // the same bad access forever: a load from an unmapped page returns
         // a value, and a store that cannot complete turns an atomic loop
         // into a spin that never reports anything.
-        if (jit_ != nullptr) {
+        if (halt && jit_ != nullptr) {
             jit_->HaltExecution(Dynarmic::HaltReason::UserDefined1);
         }
         // The report is the reason this run is being read at all, and the

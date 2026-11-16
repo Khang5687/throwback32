@@ -1,0 +1,197 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 0504ff8c..9312fc49 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -162,7 +162,13 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+ }
+ 
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
++    u16 installed_coprocessors = 0;
++    for (size_t i = 0; i < conf.coprocessors.size(); ++i) {
++        if (conf.coprocessors[i]) {
++            installed_coprocessors |= static_cast<u16>(1 << i);
++        }
++    }
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors});
+ 
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+diff --git a/src/dynarmic/frontend/A32/translate/a32_translate.h b/src/dynarmic/frontend/A32/translate/a32_translate.h
+index 0f2c3a12..328d3969 100644
+--- a/src/dynarmic/frontend/A32/translate/a32_translate.h
++++ b/src/dynarmic/frontend/A32/translate/a32_translate.h
+@@ -29,6 +29,10 @@ struct TranslationOptions {
+     /// If this is false, we treat the instruction as a NOP.
+     /// If this is true, we emit an ExceptionRaised instruction.
+     bool hook_hint_instructions = true;
++
++    /// Bit n set: coprocessor n is installed. A coprocessor instruction for one
++    /// that is not translates as an undefined instruction, as on hardware.
++    u16 installed_coprocessors = 0xFFFF;
+ };
+ 
+ /**
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index ea7657b9..cedca585 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -42,6 +42,10 @@ struct TranslatorVisitor final {
+     bool DecodeError();
+     bool RaiseException(Exception exception);
+ 
++    bool CoprocessorInstalled(size_t coproc_no) const {
++        return ((options.installed_coprocessors >> coproc_no) & 1) != 0;
++    }
++
+     struct ImmAndCarry {
+         u32 imm32;
+         IR::U1 carry;
+diff --git a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+index 29748a6e..e6569c6b 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+@@ -12,6 +12,9 @@ bool TranslatorVisitor::arm_CDP(Cond cond, size_t opc1, CoprocReg CRn, CoprocReg
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return arm_UDF();
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return arm_UDF();
++    }
+ 
+     const bool two = cond == Cond::NV;
+ 
+@@ -32,6 +35,9 @@ bool TranslatorVisitor::arm_LDC(Cond cond, bool p, bool u, bool d, bool w, Reg n
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return arm_UDF();
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return arm_UDF();
++    }
+ 
+     const bool two = cond == Cond::NV;
+ 
+@@ -57,6 +63,9 @@ bool TranslatorVisitor::arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return arm_UDF();
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return arm_UDF();
++    }
+ 
+     if (t == Reg::PC) {
+         return UnpredictableInstruction();
+@@ -75,6 +84,9 @@ bool TranslatorVisitor::arm_MCRR(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return arm_UDF();
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return arm_UDF();
++    }
+ 
+     if (t == Reg::PC || t2 == Reg::PC) {
+         return UnpredictableInstruction();
+@@ -93,6 +105,9 @@ bool TranslatorVisitor::arm_MRC(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return arm_UDF();
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return arm_UDF();
++    }
+ 
+     const bool two = cond == Cond::NV;
+ 
+@@ -113,6 +128,9 @@ bool TranslatorVisitor::arm_MRRC(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return arm_UDF();
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return arm_UDF();
++    }
+ 
+     if (t == Reg::PC || t2 == Reg::PC || t == t2) {
+         return UnpredictableInstruction();
+@@ -135,6 +153,9 @@ bool TranslatorVisitor::arm_STC(Cond cond, bool p, bool u, bool d, bool w, Reg n
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return arm_UDF();
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return arm_UDF();
++    }
+ 
+     if (!p && !u && !d && !w) {
+         return arm_UDF();
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp
+index 2e383a17..23eedab2 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp
+@@ -11,6 +11,9 @@ bool TranslatorVisitor::thumb32_MCRR(bool two, Reg t2, Reg t, size_t coproc_no,
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return thumb32_UDF();  // cp10/cp11 space the VFP and ASIMD decoders refused
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return thumb32_UDF();
++    }
+     ir.CoprocSendTwoWords(coproc_no, two, opc, CRm, ir.GetRegister(t), ir.GetRegister(t2));
+     return true;
+ }
+@@ -19,6 +22,9 @@ bool TranslatorVisitor::thumb32_MRRC(bool two, Reg t2, Reg t, size_t coproc_no,
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return thumb32_UDF();  // cp10/cp11 space the VFP and ASIMD decoders refused
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return thumb32_UDF();
++    }
+     const auto two_words = ir.CoprocGetTwoWords(coproc_no, two, opc, CRm);
+     ir.SetRegister(t, ir.LeastSignificantWord(two_words));
+     ir.SetRegister(t2, ir.MostSignificantWord(two_words).result);
+@@ -29,6 +35,9 @@ bool TranslatorVisitor::thumb32_STC(bool two, bool p, bool u, bool d, bool w, Re
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return thumb32_UDF();  // cp10/cp11 space the VFP and ASIMD decoders refused
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return thumb32_UDF();
++    }
+     if (!p && !u && !d && !w) {
+         return thumb32_UDF();
+     }
+@@ -51,6 +60,9 @@ bool TranslatorVisitor::thumb32_LDC(bool two, bool p, bool u, bool d, bool w, Re
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return thumb32_UDF();  // cp10/cp11 space the VFP and ASIMD decoders refused
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return thumb32_UDF();
++    }
+     if (!p && !u && !d && !w) {
+         return thumb32_UDF();
+     }
+@@ -73,6 +85,9 @@ bool TranslatorVisitor::thumb32_CDP(bool two, size_t opc1, CoprocReg CRn, Coproc
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return thumb32_UDF();  // cp10/cp11 space the VFP and ASIMD decoders refused
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return thumb32_UDF();
++    }
+     ir.CoprocInternalOperation(coproc_no, two, opc1, CRd, CRn, CRm, opc2);
+     return true;
+ }
+@@ -81,6 +96,9 @@ bool TranslatorVisitor::thumb32_MCR(bool two, size_t opc1, CoprocReg CRn, Reg t,
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return thumb32_UDF();  // cp10/cp11 space the VFP and ASIMD decoders refused
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return thumb32_UDF();
++    }
+     ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
+     return true;
+ }
+@@ -89,6 +107,9 @@ bool TranslatorVisitor::thumb32_MRC(bool two, size_t opc1, CoprocReg CRn, Reg t,
+     if ((coproc_no & 0b1110) == 0b1010) {
+         return thumb32_UDF();  // cp10/cp11 space the VFP and ASIMD decoders refused
+     }
++    if (!CoprocessorInstalled(coproc_no)) {
++        return thumb32_UDF();
++    }
+     const auto word = ir.CoprocGetOneWord(coproc_no, two, opc1, CRn, CRm, opc2);
+     if (t != Reg::PC) {
+         ir.SetRegister(t, word);

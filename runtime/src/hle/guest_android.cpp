@@ -1,8 +1,10 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration; ANativeWindow_getFormat asks the platform; ANativeActivity_setWindowFlags posts Window.setFlags through GuestNatives.setWindowFlags; AConfiguration moved to guest_platform.cpp (the platform's own), which is registered here with the camera calls; AAssetDir_rewind; motion events carry their button state; a guest looper can be pumped on a platform looper (PumpThreadLooperOnHost), so platform callbacks such as choreographer frames run in its pollOnce/pollAll.
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/sensor.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
 
 #include "armbat/log.h"
 #include <dlfcn.h>
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <condition_variable>
@@ -218,6 +221,11 @@ struct Looper {
     // looper the container runs. A platform thread that already loops in Java
     // (the UI thread) has one, and its sources go to it (see HostLooperApi).
     ALooper* host = nullptr;
+    // Throwback32: a platform looper prepared on the polling thread (see
+    // PumpThreadLooperOnHost), with an epoll set of this looper's own sources
+    // registered on it. Null for a looper the platform never needs to reach.
+    ALooper* pump = nullptr;
+    int pump_epoll = -1;
     // One thread waits on the sources and another may attach or detach while it
     // does, so the list is guarded; the wait itself copies it and unlocks.
     std::mutex mutex;
@@ -452,7 +460,7 @@ struct GuestInputEvent {
     std::int32_t repeat_count;
     std::int32_t scan_code;
     std::int32_t pointer_count;
-    std::int32_t reserved;
+    std::int32_t button_state;  // AMotionEvent_getButtonState
     // The platform reports both in nanoseconds since boot; the host event
     // carries milliseconds, so the reader scales them.
     std::int64_t down_time;
@@ -489,25 +497,11 @@ struct InputSlot {
 std::vector<InputSlot> g_input_slots;
 std::mutex g_input_mutex;
 
-// One wait on this thread's looper. ALOOPER_POLL_CALLBACK means "a source ran,
-// the wait is not over": ALooper_pollAll drains those and only then answers.
-std::int32_t PollLooperOnce(HleCall& call, std::int32_t timeout) {
-    Looper* looper = g_thread_looper;
-    if (looper == nullptr) {
-        looper = CreateThreadLooper();
-    }
-    if (looper == nullptr) {
-        call.Return(static_cast<std::uint32_t>(kLooperError));
-        return kLooperError;
-    }
-    // The wait and the dispatch read one copy of the source list, so a source
-    // attached or detached while this thread is asleep cannot shift the index
-    // that names the descriptor which fired.
-    std::vector<LooperSource> sources;
-    {
-        const std::lock_guard lock(looper->mutex);
-        sources = looper->sources;
-    }
+// One wait on the guest's own sources of a looper (its wake pipe and the
+// descriptors added to it). ALOOPER_POLL_CALLBACK means "a source ran, the
+// wait is not over": ALooper_pollAll drains those and only then answers.
+std::int32_t PollGuestSources(HleCall& call, Looper* looper,
+                              const std::vector<LooperSource>& sources, std::int32_t timeout) {
     std::vector<struct pollfd> fds;
     fds.reserve(sources.size() + 1);
     fds.push_back(pollfd{looper->wake_read, POLLIN, 0});
@@ -567,6 +561,146 @@ std::int32_t PollLooperOnce(HleCall& call, std::int32_t timeout) {
     return kLooperTimeout;
 }
 
+// ---- platform pump (Throwback32) ---------------------------------------------
+//
+// The choreographer delivers frames through the platform looper of the thread
+// that asked for it, but a guest thread loops on its guest looper: Swappy's
+// choreographer thread runs ALooper_prepare, AChoreographer_getInstance and
+// then ALooper_pollAll for good. A pumped looper waits on the platform looper
+// instead, with the guest's own sources gathered in one epoll descriptor
+// registered there. The platform runs its callbacks (frames, refresh-rate
+// changes, its own messages) on this thread during the wait, and a ready guest
+// source ends the wait so the guest's poll answers it the usual way.
+
+thread_local bool t_guest_sources_ready = false;
+
+int PumpReadyCallback(int, int, void*) {
+    t_guest_sources_ready = true;
+    return 1;  // keep the source
+}
+
+std::int32_t PollPumped(HleCall& call, Looper& looper, const std::vector<LooperSource>& sources,
+                        std::int32_t timeout) {
+    // The guest's sources change between waits, and a closed descriptor leaves
+    // an epoll set by itself, so every wait rebuilds the set. Only this thread
+    // polls the looper, so the record of what is in the set is per thread.
+    static thread_local std::vector<int> registered;
+    for (const int fd : registered) {
+        ::epoll_ctl(looper.pump_epoll, EPOLL_CTL_DEL, fd, nullptr);
+    }
+    registered.clear();
+    // The same event bits the guest-source poll asks for, so both agree on
+    // what "ready" means.
+    const auto add = [&looper](int fd, std::uint32_t events) {
+        epoll_event event{};
+        event.events = events;
+        event.data.fd = fd;
+        if (::epoll_ctl(looper.pump_epoll, EPOLL_CTL_ADD, fd, &event) == 0) {
+            registered.push_back(fd);
+        }
+    };
+    add(looper.wake_read, EPOLLIN);
+    for (const LooperSource& source : sources) {
+        add(static_cast<int>(source.fd), source.events);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        std::int32_t wait = timeout;
+        if (timeout > 0) {
+            const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count();
+            wait = spent >= timeout ? 0 : static_cast<std::int32_t>(timeout - spent);
+        }
+        t_guest_sources_ready = false;
+        const int result = ALooper_pollOnce(wait, nullptr, nullptr, nullptr);
+        const bool guest_ready = t_guest_sources_ready;
+        t_guest_sources_ready = false;
+        if (guest_ready) {
+            const std::int32_t answer = PollGuestSources(call, &looper, sources, 0);
+            if (answer != kLooperTimeout) {
+                return answer;
+            }
+        }
+        if (result == ALOOPER_POLL_CALLBACK && !guest_ready) {
+            // A platform callback ran on this thread (a frame, a message).
+            call.Return(static_cast<std::uint32_t>(kLooperCallback));
+            return kLooperCallback;
+        }
+        if (result == ALOOPER_POLL_WAKE) {
+            WritePollResult(call, -1, 0, 0);
+            call.Return(static_cast<std::uint32_t>(kLooperWake));
+            return kLooperWake;
+        }
+        if (result == ALOOPER_POLL_TIMEOUT || wait == 0) {
+            call.Return(static_cast<std::uint32_t>(kLooperTimeout));
+            return kLooperTimeout;
+        }
+        if (result != ALOOPER_POLL_CALLBACK) {
+            call.Return(static_cast<std::uint32_t>(kLooperError));
+            return kLooperError;
+        }
+        // Only the guest set fired, and its poll found nothing after all:
+        // the wait goes on.
+    }
+}
+
+// One wait on this thread's looper: the guest's sources, and the platform's
+// callbacks as well once the looper is pumped.
+std::int32_t PollLooperOnce(HleCall& call, std::int32_t timeout) {
+    Looper* looper = g_thread_looper;
+    if (looper == nullptr) {
+        looper = CreateThreadLooper();
+    }
+    if (looper == nullptr) {
+        call.Return(static_cast<std::uint32_t>(kLooperError));
+        return kLooperError;
+    }
+    // The wait and the dispatch read one copy of the source list, so a source
+    // attached or detached while this thread is asleep cannot shift the index
+    // that names the descriptor which fired.
+    std::vector<LooperSource> sources;
+    {
+        const std::lock_guard lock(looper->mutex);
+        sources = looper->sources;
+    }
+    if (looper->pump != nullptr) {
+        return PollPumped(call, *looper, sources, timeout);
+    }
+    return PollGuestSources(call, looper, sources, timeout);
+}
+
+bool PumpCurrentLooper() {
+    Looper* const looper = g_thread_looper;
+    // A platform-backed looper is the platform's already, and its thread loops
+    // in Java.
+    if (looper == nullptr || looper->host != nullptr) {
+        return false;
+    }
+    if (looper->pump != nullptr) {
+        return true;
+    }
+    ALooper* const host = ALooper_prepare(0);
+    if (host == nullptr) {
+        return false;
+    }
+    const int epoll = ::epoll_create1(EPOLL_CLOEXEC);
+    if (epoll < 0) {
+        return false;
+    }
+    if (ALooper_addFd(host, epoll, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, PumpReadyCallback,
+                      nullptr) != 1) {
+        ::close(epoll);
+        return false;
+    }
+    ALooper_acquire(host);
+    looper->pump_epoll = epoll;
+    looper->pump = host;
+    ARMBAT_LOG_INFO("Armbat", "looper: tid %d's guest looper %u now waits on its platform looper",
+                    ::gettid(), looper->handle);
+    return true;
+}
+
 std::uint32_t StoreInputEvent(HleRegistry& registry, const InputEvent& event) {
     const std::lock_guard lock(g_input_mutex);
     InputSlot* slot = nullptr;
@@ -598,6 +732,7 @@ std::uint32_t StoreInputEvent(HleRegistry& registry, const InputEvent& event) {
     header.device_id = event.device_id;
     header.action = event.action;
     header.meta_state = event.meta_state;
+    header.button_state = event.button_state;
     header.flags = event.flags;
     header.edge_flags = event.edge_flags;
     header.key_code = event.key_code;
@@ -1652,7 +1787,14 @@ std::string FilterEglExtensions(const HleRegistry& registry, const char* text) {
     return kept;
 }
 
+// GuestNatives.setWindowFlags(Activity, int, int), handed over by the JNI layer
+// (SetWindowFlagsMethod). The method is stored first, the class publishes it.
+std::atomic<jclass> g_window_flags_class{nullptr};
+std::atomic<jmethodID> g_window_flags_method{nullptr};
+
 }  // namespace
+
+bool PumpThreadLooperOnHost() { return PumpCurrentLooper(); }
 
 std::uint32_t GuestWindowSurfaceCount() {
     return g_window_surfaces.load(std::memory_order_relaxed);
@@ -1682,6 +1824,10 @@ void SetGuestApk(GuestApk* apk) { g_apk = apk; }
 void SetGuestHeap(GuestHeap* heap) { g_heap = heap; }
 void SetGuestMemory(GuestMemory* memory) { g_memory = memory; }
 void SetGuestKernel(GuestKernel* kernel) { g_kernel = kernel; }
+void SetWindowFlagsMethod(void* global_class, void* method) {
+    g_window_flags_method.store(static_cast<jmethodID>(method), std::memory_order_relaxed);
+    g_window_flags_class.store(static_cast<jclass>(global_class), std::memory_order_release);
+}
 
 void RegisterAndroidFunctions(HleRegistry& registry) {
     // ---- AAssetManager ----------------------------------------------------
@@ -2022,20 +2168,13 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         dir.names.clear();
         dir.next = 0;
     });
-
-    // ---- AConfiguration ---------------------------------------------------
-    registry.Add("AConfiguration_new", [&registry](HleCall& call) {
-        call.Return(registry.AllocateData(8));
+    registry.Add("AAssetDir_rewind", [](HleCall& call) {
+        const std::lock_guard asset_lock(g_asset_mutex);
+        const std::size_t index = HandleSlot(call.Arg(0));
+        if (index < g_asset_dirs.size()) {
+            g_asset_dirs[index].next = 0;
+        }
     });
-    registry.Add("AConfiguration_delete", [](HleCall&) {});
-    registry.Add("AConfiguration_fromAssetManager", [](HleCall& call) { call.Return(0); });
-    for (const char* name : {"AConfiguration_getLanguage", "AConfiguration_getCountry"}) {
-        const bool language = std::strcmp(name, "AConfiguration_getLanguage") == 0;
-        registry.Add(name, [language](HleCall& call) {
-            const char* text = language ? "en" : "US";
-            call.CopyOut(call.Arg(1), text, 2);
-        });
-    }
 
     // ---- window and activity ---------------------------------------------
     registry.Add("ANativeWindow_setBuffersGeometry", [](HleCall& call) { call.Return(0); });
@@ -2080,7 +2219,58 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("ANativeWindow_getHeight", [](HleCall& call) {
         call.Return(static_cast<std::uint32_t>(WindowExtent(call.Arg(0), true)));
     });
+    // The window's pixel format, as the platform reports it. A null or unknown
+    // window answers -EINVAL, the platform's error for a failed query.
+    registry.Add("ANativeWindow_getFormat", [](HleCall& call) {
+        using Query = int (*)(void*);
+        static const Query get_format = [] {
+            void* library = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+            return library != nullptr
+                       ? reinterpret_cast<Query>(::dlsym(library, "ANativeWindow_getFormat"))
+                       : nullptr;
+        }();
+        void* window = LookupHostHandle(call.Arg(0));
+        const int format =
+            (window != nullptr && get_format != nullptr) ? get_format(window) : -EINVAL;
+        call.Return(static_cast<std::uint32_t>(format));
+    });
     registry.Add("ANativeActivity_finish", [](HleCall&) { Log("guest requested finish"); });
+    // What android.app.NativeActivity does with it: Window.setFlags(add,
+    // add | remove) on the UI thread, which GuestNatives.setWindowFlags posts.
+    // Keep-screen-on and fullscreen requests arrive here. The activity is
+    // ANativeActivity.clazz (offset 12), the handle the container wrote.
+    registry.Add("ANativeActivity_setWindowFlags", [](HleCall& call) {
+        const std::uint32_t add = call.Arg(1);
+        const std::uint32_t remove = call.Arg(2);
+        JniBridge* bridge = CurrentJniBridge();
+        JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
+        std::uint32_t clazz = 0;
+        jobject activity = nullptr;
+        if (bridge != nullptr && call.Arg(0) != 0 &&
+            call.CopyIn(call.Arg(0) + 12, &clazz, sizeof(clazz)) && clazz != 0) {
+            activity = bridge->ResolveGuestObject(clazz);
+        }
+        const jclass target = g_window_flags_class.load(std::memory_order_acquire);
+        const jmethodID method = g_window_flags_method.load(std::memory_order_relaxed);
+        if (env == nullptr || activity == nullptr || target == nullptr || method == nullptr) {
+            ARMBAT_LOG_WARN("Armbat",
+                            "ANativeActivity_setWindowFlags(add=0x%x, remove=0x%x) dropped: "
+                            "no activity or no Java helper",
+                            add, remove);
+            return;
+        }
+        env->CallStaticVoidMethod(target, method, activity, static_cast<jint>(add),
+                                  static_cast<jint>(add | remove));
+        if (env->ExceptionCheck() != JNI_FALSE) {
+            env->ExceptionClear();
+            ARMBAT_LOG_WARN("Armbat",
+                            "ANativeActivity_setWindowFlags(add=0x%x, remove=0x%x): Java threw",
+                            add, remove);
+            return;
+        }
+        ARMBAT_LOG_INFO("Armbat", "ANativeActivity_setWindowFlags(add=0x%x, remove=0x%x) posted",
+                        add, remove);
+    });
 
     // Audio (OpenSL ES) has its own file: its objects need guest-side vtables,
     // which is a different kind of work from the flat calls above.
@@ -2088,6 +2278,8 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     RegisterAaudioFunctions(registry);
     RegisterMediandkFunctions(registry);
     RegisterSensorFunctions(registry);
+    RegisterCameraFunctions(registry);
+    RegisterPlatformFunctions(registry);
 
     // ---- looper -----------------------------------------------------------
     registry.Add("ALooper_prepare", [](HleCall& call) {
@@ -2358,6 +2550,10 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("AMotionEvent_getFlags", [](HleCall& call) {
         const GuestInputEvent* event = MotionEventAt(call, call.Arg(0));
         call.Return(event != nullptr ? static_cast<std::uint32_t>(event->flags) : 0u);
+    });
+    registry.Add("AMotionEvent_getButtonState", [](HleCall& call) {
+        const GuestInputEvent* event = MotionEventAt(call, call.Arg(0));
+        call.Return(event != nullptr ? static_cast<std::uint32_t>(event->button_state) : 0u);
     });
     registry.Add("AMotionEvent_getEdgeFlags", [](HleCall& call) {
         const GuestInputEvent* event = MotionEventAt(call, call.Arg(0));

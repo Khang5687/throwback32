@@ -1,4 +1,4 @@
-// Modified for Throwback32: a SIGBUS on an address inside the guest arena (a shared file mapping whose file shrank under it) is reported as the guest's fault, in the "guest killed by signal" form, instead of as a container crash.
+// Modified for Throwback32: a SIGBUS on an address inside the guest arena (a shared file mapping whose file shrank under it) is reported as the guest's fault, in the "guest killed by signal" form, instead of as a container crash. The fatal report names the crashing thread's own guest machine (the one running on it, cloned and attached threads included) with its tid, registers and stack words.
 #include "armbat/crash_handler.h"
 
 #include <atomic>
@@ -24,7 +24,15 @@ namespace {
 
 A32Machine* g_machine = nullptr;
 thread_local A32Machine* t_machine = nullptr;
-A32Machine* CurrentMachine() { return t_machine != nullptr ? t_machine : g_machine; }
+// The crashing thread's own machine: the one running guest code on this host
+// thread (set for every thread that runs any, clone()d and attached ones
+// included), else the one this thread registered, else the process's.
+A32Machine* CurrentMachine() {
+    if (A32Machine* running = CurrentGuestMachine(); running != nullptr) {
+        return running;
+    }
+    return t_machine != nullptr ? t_machine : g_machine;
+}
 
 // The guest arena, so a fault address can be told apart from the container's.
 std::atomic<std::uintptr_t> g_arena_base{0};
@@ -77,7 +85,7 @@ void Handler(int signal, siginfo_t* info, void* context) {
     const std::uintptr_t arena_base = g_arena_base.load(std::memory_order_relaxed);
     const std::uint64_t arena_size = g_arena_size.load(std::memory_order_relaxed);
 
-    char buffer[640];
+    char buffer[3072];
     char* end = buffer;
     if (signal == SIGBUS && arena_base != 0 && address >= arena_base &&
         address - arena_base < arena_size) {
@@ -100,6 +108,8 @@ void Handler(int signal, siginfo_t* info, void* context) {
         end = AppendHex(end, address);
     }
     if (A32Machine* machine = CurrentMachine(); machine != nullptr) {
+        end = AppendText(end, "\nguest thread tid=");
+        end = AppendDec(end, static_cast<std::uintptr_t>(::syscall(SYS_gettid)));
         end = AppendText(end, "\nRegs:");
         for (std::size_t i = 0; i < 16; ++i) {
             const std::uint32_t value = machine->Reg(i);
@@ -119,6 +129,27 @@ void Handler(int signal, siginfo_t* info, void* context) {
             if (machine->ReadGuestWord(guest_pc + 4, &second)) {
                 *end++ = ' ';
                 end = AppendHex(end, second);
+            }
+        }
+        // This thread's stack words (return addresses among them): the frame
+        // walk that names them allocates and locks, which a fatal signal
+        // handler must not, so the words go out raw. 16 rows of 8.
+        const std::uint32_t sp = machine->Reg(13);
+        for (std::uint32_t row = 0; row < 16; ++row) {
+            std::uint32_t words[8];
+            bool ok = true;
+            for (std::uint32_t word = 0; word < 8 && ok; ++word) {
+                ok = machine->ReadGuestWord(sp + row * 32 + word * 4, &words[word]);
+            }
+            if (!ok) {
+                break;
+            }
+            end = AppendText(end, "\nguest stack +");
+            end = AppendHex(end, row * 32);
+            end = AppendText(end, ":");
+            for (std::uint32_t value : words) {
+                *end++ = ' ';
+                end = AppendHex(end, value);
             }
         }
     }

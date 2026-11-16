@@ -1,4 +1,4 @@
-// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments.
+// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The contexts.* checks clear a borrower's thread data from a lent context's bionic block. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData.
 #include "armbat/selftest.h"
 
 #include <algorithm>
@@ -9,8 +9,14 @@
 #include <vector>
 #include <fstream>
 #include <iterator>
+#include <chrono>
+#include <thread>
+
+#include <camera/NdkCameraManager.h>
+#include <camera/NdkCameraMetadata.h>
 
 #include <unistd.h>
+#include <sys/system_properties.h>
 
 #include "armbat/a32_machine.h"
 #include "armbat/detail/report.h"
@@ -37,6 +43,8 @@
 #include "guest_lib_real.h"
 #include "guest_lib_stdio.h"
 #include "guest_lib_syscalls.h"
+#include "guest_props.h"
+#include "armbat/lent_context.h"
 
 namespace armbat {
 namespace {
@@ -98,6 +106,9 @@ SuiteReport RunLoaderSelftest() {
     HleRegistry hle(machine, arena, kStubAddr);
     RegisterStandardFunctions(hle);
     RegisterGlesFunctions(hle);
+    RegisterMediandkFunctions(hle);
+    RegisterCameraFunctions(hle);
+    RegisterPlatformFunctions(hle);
 
     // The OES framebuffer object names are resolved by the GLES 1.x dispatch
     // path. Check that both statically imported symbols and eglGetProcAddress-
@@ -146,6 +157,22 @@ SuiteReport RunLoaderSelftest() {
     }
 
     hle.Add("__armbat_probe_missing", [](HleCall& call) { call.Return(0); });
+    // Throwback32: a guest-callable probe the choreographer check posts as its
+    // frame callback; it records what the platform's frame handed the guest.
+    struct FrameProbe {
+        std::uint32_t hits = 0;
+        std::uint64_t nanos = 0;
+        std::uint32_t data = 0;
+        int tid = 0;
+    };
+    FrameProbe frame_probe;
+    hle.Add("__armbat_probe_frame", [&frame_probe](HleCall& call) {
+        ++frame_probe.hits;
+        frame_probe.nanos = call.Arg(0) | (static_cast<std::uint64_t>(call.Arg(1)) << 32);
+        frame_probe.data = call.Arg(2);
+        frame_probe.tid = ::gettid();
+        call.Return(0);
+    });
 
     GuestPthread pthread(hle);
     std::uint32_t thread_pointer = 0;
@@ -1022,6 +1049,182 @@ SuiteReport RunLoaderSelftest() {
         }
     }
 
+    // --- System properties (runtime/guest/props.c) ----------------------------
+    // The global library answers a guest's property calls from the host's
+    // bionic through one private trap; the ABI properties name the guest's
+    // 32-bit CPU, as the Java Build fields do.
+    {
+        std::string props_error;
+        auto props = loader.Load(guest_props::kPropsImage, guest_props::kPropsSize,
+                                 kLibBase + 0x00B00000, &props_error);
+        if (!props) {
+            report.Fail("props.load", props_error);
+        } else {
+            constexpr std::uint32_t kAnswerSize = 8 + 4096;
+            const std::uint32_t name_addr = heap.Allocate(256);
+            const std::uint32_t answer_addr = heap.Allocate(kAnswerSize);
+            const auto guest_text = [&](std::uint32_t address) {
+                return std::string(reinterpret_cast<const char*>(arena.Ptr(address)));
+            };
+            const auto put_name = [&](const std::string& name) {
+                std::memcpy(arena.Ptr(name_addr), name.c_str(), name.size() + 1);
+            };
+            const auto guest_get = [&](const std::string& name) {
+                put_name(name);
+                std::memset(arena.Ptr(answer_addr), 0x55, kAnswerSize);
+                call_in(*props, "__system_property_get", {name_addr, answer_addr});
+                return guest_text(answer_addr);
+            };
+            const auto host_get = [](const char* name) {
+                char value[PROP_VALUE_MAX] = {};
+                __system_property_get(name, value);
+                return std::string(value);
+            };
+
+            const std::string sdk = guest_get("ro.build.version.sdk");
+            const std::string host_sdk = host_get("ro.build.version.sdk");
+            report.Check("props.get", !sdk.empty() && sdk == host_sdk,
+                         detail::Format("ro.build.version.sdk: guest \"%s\", host \"%s\"",
+                                        sdk.c_str(), host_sdk.c_str()));
+
+            put_name("tb32.selftest.no_such_property");
+            const std::uint32_t absent = call_in(*props, "__system_property_find", {name_addr});
+            report.Check("props.find_absent", absent == 0,
+                         detail::Format("find of a missing name gave 0x%08x", absent));
+
+            // read_callback on the longest read-only property (ro.* never
+            // changes): long values (92 bytes and more) only come this way.
+            std::pair<std::string, std::string> longest;
+            __system_property_foreach(
+                [](const prop_info* info, void* cookie) {
+                    __system_property_read_callback(
+                        info,
+                        [](void* best, const char* name, const char* value, std::uint32_t) {
+                            auto* pick = static_cast<std::pair<std::string, std::string>*>(best);
+                            if (std::strncmp(name, "ro.", 3) == 0 &&
+                                std::strlen(value) > pick->second.size()) {
+                                *pick = {name, value};
+                            }
+                        },
+                        cookie);
+                },
+                &longest);
+            if (longest.first.empty()) {
+                report.Fail("props.read_callback", "the host lists no ro.* property");
+            } else {
+                put_name(longest.first);
+                const std::uint32_t info = call_in(*props, "__system_property_find", {name_addr});
+                const std::uint32_t again = call_in(*props, "__system_property_find", {name_addr});
+                report.Check("props.find_stable", info != 0 && info == again,
+                             detail::Format("%s: 0x%08x then 0x%08x", longest.first.c_str(),
+                                            info, again));
+                const std::uint32_t sink = loader.Sym(*lib, "lib_prop_collect");
+                std::memset(arena.Ptr(answer_addr), 0, kAnswerSize);
+                if (info != 0 && sink != 0) {
+                    call_in(*props, "__system_property_read_callback", {info, sink, answer_addr});
+                }
+                std::uint32_t name_ptr = 0;
+                std::memcpy(&name_ptr, arena.Ptr(answer_addr + 4), sizeof(name_ptr));
+                const std::string value = guest_text(answer_addr + 8);
+                const std::string name = name_ptr != 0 ? guest_text(name_ptr) : std::string();
+                report.Check("props.read_callback",
+                             name == longest.first && value == longest.second,
+                             detail::Format("%s (%zu bytes): guest gave \"%s\" (%zu bytes) "
+                                            "under \"%s\"",
+                                            longest.first.c_str(), longest.second.size(),
+                                            value.c_str(), value.size(), name.c_str()));
+            }
+
+            struct Pin {
+                const char* name;
+                const char* value;
+            };
+            static constexpr Pin kAbiPins[] = {
+                {"ro.product.cpu.abi", "armeabi-v7a"},
+                {"ro.product.cpu.abilist", "armeabi-v7a,armeabi"},
+                {"ro.product.cpu.abilist32", "armeabi-v7a,armeabi"},
+                {"ro.product.cpu.abilist64", ""},
+            };
+            bool abi_ok = true;
+            std::string abi_detail;
+            for (const Pin& pin : kAbiPins) {
+                const std::string value = guest_get(pin.name);
+                abi_ok = abi_ok && value == pin.value;
+                abi_detail += detail::Format("%s%s=\"%s\"", abi_detail.empty() ? "" : ", ",
+                                             pin.name, value.c_str());
+            }
+            report.Check("props.abi", abi_ok, abi_detail);
+            heap.Release(answer_addr);
+            heap.Release(name_addr);
+        }
+    }
+
+    // --- Lent contexts (runtime/src/runtime/lent_context.cpp) -----------------
+    // A context a platform thread gives back goes to the next one with the
+    // borrower's thread data cleared. The block is laid out the way the pinned
+    // Android 7 libc reads it: pthread_getspecific finds key k's sequence at
+    // thread + 0x74 + 8k and its value 4 bytes later (k up to 0x8c), __errno
+    // answers tls + 8, __cxa_thread_atexit_impl links at thread + 0x4c, and the
+    // thread pointer is thread + 0x50.
+    {
+        constexpr std::uint32_t kBlock = 1756;  // sizeof(pthread_internal_t)
+        const std::uint32_t storage = heap.Allocate(kBlock + 8);
+        const std::uint32_t thread = (storage + 7) & ~7u;
+        const std::uint32_t tls = thread + 0x50;
+        const auto put = [&](std::uint32_t address, std::uint32_t value) {
+            std::memcpy(arena.Ptr(address), &value, sizeof(value));
+        };
+        const auto get = [&](std::uint32_t address) {
+            std::uint32_t value = 0;
+            std::memcpy(&value, arena.Ptr(address), sizeof(value));
+            return value;
+        };
+        // The lender as bionic made it...
+        std::memset(arena.Ptr(thread), 0, kBlock);
+        put(thread + 8, 4242);       // tid
+        put(tls + 0, tls);           // self slot
+        put(tls + 4, thread);        // thread slot
+        put(tls + 20, 0x5eed0000);   // stack guard slot
+        // ...and what a borrower left in it.
+        put(tls + 8, 11);                         // errno
+        put(tls + 24, thread + 1244);             // dlerror slot
+        put(thread + 0x4c, 0x00123400);           // thread_local destructors
+        put(thread + 44, 0x00123500);             // cleanup stack
+        put(thread + 0x74, 3);                    // key 0: sequence, value
+        put(thread + 0x78, 0x0000abc0);
+        put(thread + 0x74 + 8 * 0x8c, 5);         // key 140, the last
+        put(thread + 0x78 + 8 * 0x8c, 0x0000def0);
+        std::memcpy(arena.Ptr(thread + 1244), "dlopen failed", 14);
+
+        const bool cleared = ClearLentThreadData(arena, tls);
+        bool keys_clear = true;
+        for (std::uint32_t key = 0; key <= 0x8c; ++key) {
+            keys_clear = keys_clear && get(thread + 0x74 + 8 * key) == 0 &&
+                         get(thread + 0x78 + 8 * key) == 0;
+        }
+        report.Check("contexts.clear_thread_data",
+                     cleared && keys_clear && get(tls + 8) == 0 && get(tls + 24) == 0 &&
+                         get(thread + 0x4c) == 0 && get(thread + 44) == 0 &&
+                         get(thread + 1244) == 0,
+                     detail::Format("cleared=%d keys=%d errno=%u dlerror=0x%08x "
+                                    "dtors=0x%08x cleanup=0x%08x",
+                                    cleared ? 1 : 0, keys_clear ? 1 : 0, get(tls + 8),
+                                    get(tls + 24), get(thread + 0x4c), get(thread + 44)));
+        report.Check("contexts.keep_identity",
+                     get(tls) == tls && get(tls + 4) == thread &&
+                         get(tls + 20) == 0x5eed0000 && get(thread + 8) == 4242,
+                     detail::Format("self=0x%08x thread=0x%08x guard=0x%08x tid=%u", get(tls),
+                                    get(tls + 4), get(tls + 20), get(thread + 8)));
+
+        // A block whose thread slot does not point back is not bionic's.
+        put(tls + 4, thread + 4);
+        put(tls + 8, 11);
+        const bool refused = !ClearLentThreadData(arena, tls) && get(tls + 8) == 11;
+        report.Check("contexts.refuse_unknown_block", refused,
+                     detail::Format("errno word %u after a refused clear", get(tls + 8)));
+        heap.Release(storage);
+    }
+
     // --- libc++ diagnostics -------------------------------------------------
     //
     // Set ARMBAT_LIBCXX_TRACE=1 to load libc++ on its own and report where an
@@ -1368,6 +1571,200 @@ SuiteReport RunLoaderSelftest() {
 
         std::remove(apk_path.c_str());
         std::remove(lib_path.c_str());
+    }
+
+    // --- libcamera2ndk and AImageReader forwarders (Throwback32) -------------
+    {
+        SetGuestMemory(&kernel.Memory());
+        const auto hle_call = [&](const char* name, std::initializer_list<std::uint32_t> args) {
+            const std::uint32_t value = machine.CallFunction(hle.Resolve(name), args);
+            if (!machine.LastError().empty()) {
+                report.Fail(std::string("hlecall.") + name, machine.LastError());
+            }
+            return value;
+        };
+        const std::uint32_t cells = hle.AllocateData(64);
+        const auto cell = [&](std::uint32_t index) { return cells + 4 * index; };
+        const auto read32 = [&](std::uint32_t address) {
+            std::uint32_t value = 0;
+            std::memcpy(&value, arena.Ptr(address), sizeof(value));
+            return value;
+        };
+
+        // camera.id_list: the guest's list is the platform's list.
+        ACameraManager* host_manager = ACameraManager_create();
+        ACameraIdList* host_list = nullptr;
+        const camera_status_t host_status =
+            ACameraManager_getCameraIdList(host_manager, &host_list);
+        std::vector<std::string> host_ids;
+        if (host_status == ACAMERA_OK && host_list != nullptr) {
+            for (int index = 0; index < host_list->numCameras; ++index) {
+                host_ids.emplace_back(host_list->cameraIds[index]);
+            }
+        }
+        const std::uint32_t manager = hle_call("ACameraManager_create", {});
+        const auto guest_status = static_cast<std::int32_t>(
+            hle_call("ACameraManager_getCameraIdList", {manager, cell(0)}));
+        const std::uint32_t guest_list = read32(cell(0));
+        std::vector<std::string> guest_ids;
+        if (guest_status == ACAMERA_OK && guest_list != 0) {
+            const std::uint32_t count = read32(guest_list);
+            const std::uint32_t pointers = read32(guest_list + 4);
+            for (std::uint32_t index = 0; index < count && index < 64; ++index) {
+                guest_ids.emplace_back(
+                    reinterpret_cast<const char*>(arena.Ptr(read32(pointers + 4 * index))));
+            }
+        }
+        std::string joined;
+        for (const std::string& id : guest_ids) {
+            joined += (joined.empty() ? "" : ",") + id;
+        }
+        report.Check("camera.id_list",
+                     manager != 0 && guest_status == host_status && guest_ids == host_ids,
+                     detail::Format("guest status %d, host status %d, guest ids [%s], %zu host ids",
+                                    guest_status, static_cast<int>(host_status), joined.c_str(),
+                                    host_ids.size()));
+
+        // camera.characteristics: the first camera's lens facing, both ways.
+        if (!guest_ids.empty()) {
+            const std::uint32_t id_pointer = read32(read32(guest_list + 4));
+            const auto status = static_cast<std::int32_t>(hle_call(
+                "ACameraManager_getCameraCharacteristics", {manager, id_pointer, cell(1)}));
+            const std::uint32_t metadata = read32(cell(1));
+            const auto entry_status = static_cast<std::int32_t>(hle_call(
+                "ACameraMetadata_getConstEntry", {metadata, ACAMERA_LENS_FACING, cell(2)}));
+            // Guest entry: tag, type, count, data at cell(2)..cell(5).
+            const std::uint32_t guest_count = read32(cell(4));
+            const std::uint32_t guest_data = read32(cell(5));
+            const std::uint8_t guest_facing =
+                guest_data != 0 ? *reinterpret_cast<const std::uint8_t*>(arena.Ptr(guest_data))
+                                : 0xFF;
+            ACameraMetadata* host_metadata = nullptr;
+            ACameraMetadata_const_entry host_entry{};
+            std::uint8_t host_facing = 0xEE;
+            if (ACameraManager_getCameraCharacteristics(host_manager, host_ids[0].c_str(),
+                                                        &host_metadata) == ACAMERA_OK &&
+                ACameraMetadata_getConstEntry(host_metadata, ACAMERA_LENS_FACING,
+                                              &host_entry) == ACAMERA_OK &&
+                host_entry.count > 0) {
+                host_facing = host_entry.data.u8[0];
+            }
+            if (host_metadata != nullptr) {
+                ACameraMetadata_free(host_metadata);
+            }
+            report.Check("camera.characteristics",
+                         status == ACAMERA_OK && entry_status == ACAMERA_OK && guest_count == 1 &&
+                             guest_facing == host_facing,
+                         detail::Format("camera %s: status %d, entry %d, facing guest %u host %u",
+                                        guest_ids[0].c_str(), status, entry_status, guest_facing,
+                                        host_facing));
+            hle_call("ACameraMetadata_free", {metadata});
+        }
+        if (guest_list != 0) {
+            hle_call("ACameraManager_deleteCameraIdList", {guest_list});
+        }
+        hle_call("ACameraManager_delete", {manager});
+        if (host_list != nullptr) {
+            ACameraManager_deleteCameraIdList(host_list);
+        }
+        ACameraManager_delete(host_manager);
+
+        // imagereader.cpu_roundtrip: a 64x32 RGBA frame drawn through
+        // ANativeWindow_lock reaches AImage_getPlaneData intact.
+        constexpr std::uint32_t kWidth = 64;
+        constexpr std::uint32_t kHeight = 32;
+        std::string step = "new";
+        bool same = false;
+        const auto reader_status = static_cast<std::int32_t>(
+            hle_call("AImageReader_new", {kWidth, kHeight, 1 /* RGBA_8888 */, 2, cell(0)}));
+        const std::uint32_t reader = read32(cell(0));
+        if (reader_status == 0 && reader != 0 &&
+            (step = "getWindow", hle_call("AImageReader_getWindow", {reader, cell(1)}) == 0)) {
+            const std::uint32_t window = read32(cell(1));
+            const std::uint32_t buffer = hle.AllocateData(44);
+            step = "lock";
+            if (hle_call("ANativeWindow_lock", {window, buffer, 0}) == 0) {
+                const std::uint32_t stride = read32(buffer + 8);
+                const std::uint32_t bits = read32(buffer + 16);
+                for (std::uint32_t y = 0; y < kHeight; ++y) {
+                    for (std::uint32_t x = 0; x < kWidth; ++x) {
+                        const std::uint32_t pixel = 0xFF000000u | (y << 8) | x | 0x00A50000u;
+                        std::memcpy(arena.Ptr(bits + 4 * (y * stride + x)), &pixel, 4);
+                    }
+                }
+                step = "unlockAndPost";
+                if (hle_call("ANativeWindow_unlockAndPost", {window}) == 0) {
+                    step = "acquireNextImage";
+                    std::int32_t acquired = -1;
+                    for (int attempt = 0; attempt < 100 && acquired != 0; ++attempt) {
+                        acquired = static_cast<std::int32_t>(
+                            hle_call("AImageReader_acquireNextImage", {reader, cell(2)}));
+                        if (acquired != 0) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                    }
+                    const std::uint32_t image = read32(cell(2));
+                    if (acquired == 0 && image != 0) {
+                        step = "getPlaneData";
+                        hle_call("AImage_getPlaneRowStride", {image, 0, cell(3)});
+                        if (hle_call("AImage_getPlaneData", {image, 0, cell(4), cell(5)}) == 0) {
+                            const std::uint32_t row_stride = read32(cell(3));
+                            const std::uint32_t data = read32(cell(4));
+                            same = data != 0;
+                            for (std::uint32_t y = 0; y < kHeight && same; ++y) {
+                                for (std::uint32_t x = 0; x < kWidth && same; ++x) {
+                                    const std::uint32_t expected =
+                                        0xFF000000u | (y << 8) | x | 0x00A50000u;
+                                    same = read32(data + y * row_stride + 4 * x) == expected;
+                                }
+                            }
+                            step = same ? "compared" : "pixels differ";
+                        }
+                        hle_call("AImage_delete", {image});
+                    } else {
+                        step = detail::Format("acquireNextImage %d", acquired);
+                    }
+                }
+            }
+            hle.ReleaseData(buffer);
+        }
+        if (reader != 0) {
+            hle_call("AImageReader_delete", {reader});
+        }
+        report.Check("imagereader.cpu_roundtrip", same,
+                     detail::Format("%ux%u RGBA through lock/unlockAndPost: %s (new %d)", kWidth,
+                                    kHeight, step.c_str(), reader_status));
+
+        // choreographer.frame_on_guest_looper: a thread with a guest looper
+        // gets a choreographer, and its frame arrives inside the guest's own
+        // ALooper_pollOnce, on this thread (Swappy's choreographer thread).
+        {
+            const std::uint32_t looper = hle_call("ALooper_prepare", {0});
+            const std::uint32_t choreographer = hle_call("AChoreographer_getInstance", {});
+            std::string outcome = "no frame posted";
+            if (looper != 0 && choreographer != 0) {
+                hle_call("AChoreographer_postFrameCallback64",
+                         {choreographer, hle.Resolve("__armbat_probe_frame"), 0x5EEDu});
+                std::int32_t last = 0;
+                int polls = 0;
+                for (; polls < 50 && frame_probe.hits == 0; ++polls) {
+                    last = static_cast<std::int32_t>(hle_call("ALooper_pollOnce", {100, 0, 0, 0}));
+                }
+                outcome = detail::Format(
+                    "%u frame(s) after %d polls (last %d), data 0x%x, frame time %llu ns, %s thread",
+                    frame_probe.hits, polls, last, frame_probe.data,
+                    static_cast<unsigned long long>(frame_probe.nanos),
+                    frame_probe.tid == ::gettid() ? "same" : "another");
+            }
+            report.Check("choreographer.frame_on_guest_looper",
+                         looper != 0 && choreographer != 0 && frame_probe.hits == 1 &&
+                             frame_probe.data == 0x5EEDu && frame_probe.nanos != 0 &&
+                             frame_probe.tid == ::gettid(),
+                         detail::Format("looper %u, choreographer %u: %s", looper, choreographer,
+                                        outcome.c_str()));
+        }
+        hle.ReleaseData(cells);
+        SetGuestMemory(nullptr);
     }
 
     // --- Negative cases -----------------------------------------------------

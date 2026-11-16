@@ -1,4 +1,4 @@
-// Modified for Throwback32: raise, exit and _exit log who called them (raise also flushes, since it reaches the host process); getauxval(AT_HWCAP2) answers kGuestHwcap2.
+// Modified for Throwback32: raise, exit and _exit log who called them (raise also flushes, since it reaches the host process); getauxval(AT_HWCAP2) answers kGuestHwcap2; liblog's __android_log_buf_write, __android_log_buf_print, __android_log_assert (logs, then stops the calling thread) and __android_log_is_loggable(_len).
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -1161,6 +1161,69 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         LogWriteAndroid(static_cast<int>(call.Arg(1)), tag.empty() ? "guest" : tag.c_str(),
                         "%s", text.c_str());
         call.Return(static_cast<std::uint32_t>(text.size()));
+    });
+    // __android_log_buf_write(buffer, priority, tag, text): the line goes to
+    // the main log whatever buffer the guest names, as its other lines do.
+    registry.Add("__android_log_buf_write", [](HleCall& call) {
+        std::string tag, text;
+        call.ReadCString(call.Arg(2), tag, 256);
+        call.ReadCString(call.Arg(3), text, 8192);
+        LogWriteAndroid(static_cast<int>(call.Arg(1)), tag.empty() ? "guest" : tag.c_str(), "%s",
+                        text.c_str());
+        call.Return(static_cast<std::uint32_t>(text.size()));
+    });
+    // __android_log_buf_print(buffer, priority, tag, format, ...)
+    registry.Add("__android_log_buf_print", [](HleCall& call) {
+        std::string tag, format;
+        call.ReadCString(call.Arg(2), tag, 256);
+        call.ReadCString(call.Arg(3), format, 4096);
+        const std::string text = FormatGuest(call, format, 4);
+        LogWriteAndroid(static_cast<int>(call.Arg(1)), tag.empty() ? "guest" : tag.c_str(), "%s",
+                        text.c_str());
+        call.Return(static_cast<std::uint32_t>(text.size()));
+    });
+    // __android_log_assert(condition, tag, format, ...): liblog writes the
+    // message at FATAL and aborts. Here the abort stops the calling thread, as
+    // the container's abort() does, with the place recorded for the report.
+    registry.Add("__android_log_assert", [](HleCall& call) {
+        std::string condition, tag, format, text;
+        call.ReadCString(call.Arg(1), tag, 256);
+        if (call.Arg(2) != 0 && call.ReadCString(call.Arg(2), format, 4096)) {
+            text = FormatGuest(call, format, 3);
+        } else if (call.Arg(0) != 0 && call.ReadCString(call.Arg(0), condition, 4096)) {
+            text = "Assertion failed: " + condition;  // liblog's wording without a format
+        } else {
+            text = "Unspecified assertion failed";
+        }
+        LogWriteAndroid(ANDROID_LOG_FATAL, tag.empty() ? "guest" : tag.c_str(), "%s",
+                        text.c_str());
+        NoteGuestAbort(call.Machine().Reg(14));
+        ARMBAT_LOG_ERROR("Armbat", "guest __android_log_assert from %s stops its thread: %s",
+                         armbat::DescribeGuestAddress(call.Machine().Reg(14)).c_str(),
+                         text.c_str());
+        call.Machine().Stop();
+    });
+    // Whether a line of this priority and tag would be kept: the host's liblog
+    // reads the same log.tag.* properties the guest's would.
+    registry.Add("__android_log_is_loggable", [](HleCall& call) {
+        std::string tag;
+        call.ReadCString(call.Arg(1), tag, 256);
+        call.Return(static_cast<std::uint32_t>(__android_log_is_loggable(
+            static_cast<int>(call.Arg(0)), call.Arg(1) != 0 ? tag.c_str() : nullptr,
+            static_cast<int>(call.Arg(2)))));
+    });
+    registry.Add("__android_log_is_loggable_len", [](HleCall& call) {
+        std::string tag;
+        const std::size_t length = std::min<std::size_t>(call.Arg(2), 256);
+        if (call.Arg(1) != 0 && length != 0) {
+            tag.resize(length);
+            if (!call.CopyIn(call.Arg(1), tag.data(), length)) {
+                tag.clear();
+            }
+        }
+        call.Return(static_cast<std::uint32_t>(__android_log_is_loggable_len(
+            static_cast<int>(call.Arg(0)), tag.empty() ? nullptr : tag.data(), tag.size(),
+            static_cast<int>(call.Arg(3)))));
     });
     registry.Add("__google_potentially_blocking_region_begin", [](HleCall&) {});
     registry.Add("__google_potentially_blocking_region_end", [](HleCall&) {});

@@ -1,0 +1,16 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+index a4e37f74..0a6ba8fe 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+@@ -998,7 +998,10 @@ bool TranslatorVisitor::vfp_VCVT_from_fixed(Cond cond, bool D, bool U, size_t Vd
+     }
+ 
+     const auto d = ToExtReg(sz, Vd, D);
+-    const auto rounding_mode = FP::RoundingMode::ToNearest_TieEven;
++    // Throwback32: fixed-to-float rounds as FPSCR.RMode says (the ARM ARM's
++    // FixedToFP with fpscr_controlled); only the float-to-fixed direction
++    // always rounds towards zero.
++    const auto rounding_mode = ir.current_location.FPSCR().RMode();
+     const auto reg_d = ir.GetExtendedRegister(d);
+     const auto source = ir.LeastSignificant(size, reg_d);
+ 

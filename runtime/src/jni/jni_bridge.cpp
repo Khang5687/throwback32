@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -1667,7 +1667,10 @@ struct JniBridge::Impl {
                                        reinterpret_cast<const jchar*>(arena.Ptr(call.Arg(1))),
                                        length)));
         });
-        add(JNI_IDX(GetStringChars), [this](HleCall& call) {
+        // GetStringCritical is GetStringChars without the right to call JNI in
+        // between; a copy honours both, and ART hands out a copy for a
+        // compressed string too, so the guest is told *isCopy = JNI_TRUE.
+        const auto get_string_chars = [this](HleCall& call) {
             JNIEnv* env = HostEnv();
             const jstring text = static_cast<jstring>(Resolve(call.Arg(1)));
             if (text == nullptr) {
@@ -1691,9 +1694,19 @@ struct JniBridge::Impl {
                 call.CopyOut(call.Arg(2), &is_copy, 1);
             }
             call.Return(block);
-        });
-        add(JNI_IDX(ReleaseStringChars), [this](HleCall& call) {
+        };
+        const auto release_string_chars = [this](HleCall& call) {
             imports.ReleaseData(call.Arg(2));
+        };
+        add(JNI_IDX(GetStringChars), get_string_chars);
+        add(JNI_IDX(ReleaseStringChars), release_string_chars);
+        add(JNI_IDX(GetStringCritical), get_string_chars);
+        add(JNI_IDX(ReleaseStringCritical), release_string_chars);
+        // ART does not define classes from bytes either: it logs and answers
+        // null without an exception (jni_internal.cc DefineClass).
+        add(JNI_IDX(DefineClass), [](HleCall& call) {
+            ARMBAT_LOG_WARN("Armbat", "jni: JNI DefineClass is not supported");
+            call.Return(0);
         });
         add(JNI_IDX(GetStringRegion), [this](HleCall& call) {
             JNIEnv* env = HostEnv();

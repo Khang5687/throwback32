@@ -1,4 +1,4 @@
-# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic.
+# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series is recognised as such.
 cmake_minimum_required(VERSION 3.22)
 project(armbat LANGUAGES C CXX ASM)
 
@@ -37,10 +37,43 @@ set(Boost_NO_SYSTEM_PATHS ON CACHE BOOL "" FORCE)
 # to the submodule's working tree here, so a clean checkout builds the patched
 # JIT. A patch that applies in reverse is already in; one that applies neither
 # way stops the configure rather than building an unpatched JIT.
+#
+# Later patches may edit lines next to an earlier one, and then the earlier
+# patch no longer applies in reverse on the finished tree. So first build the
+# fully patched tree in a scratch index (pinned commit + every patch, in order)
+# and stop here when the working tree already equals it.
 find_package(Git REQUIRED)
 file(GLOB _tb32_dynarmic_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic/*.patch")
 list(SORT _tb32_dynarmic_patches)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_tb32_dynarmic_patches})
+set(_tb32_dynarmic_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic")
+set(_tb32_index "${CMAKE_CURRENT_BINARY_DIR}/tb32-dynarmic-series.index")
+file(REMOVE "${_tb32_index}")
+set(ENV{GIT_INDEX_FILE} "${_tb32_index}")
+execute_process(COMMAND "${GIT_EXECUTABLE}" read-tree HEAD
+    WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok OUTPUT_QUIET ERROR_QUIET)
+foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
+    if(_tb32_series_ok EQUAL 0)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --cached "${_tb32_patch}"
+            WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok OUTPUT_QUIET ERROR_QUIET)
+    endif()
+endforeach()
+if(_tb32_series_ok EQUAL 0)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" write-tree
+        WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok
+        OUTPUT_VARIABLE _tb32_series_tree OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+endif()
+unset(ENV{GIT_INDEX_FILE})
+file(REMOVE "${_tb32_index}")
+set(_tb32_series_in_tree 1)
+if(_tb32_series_ok EQUAL 0)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --quiet "${_tb32_series_tree}" -- .
+        WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_in_tree OUTPUT_QUIET ERROR_QUIET)
+endif()
+if(_tb32_series_in_tree EQUAL 0)
+    set(_tb32_dynarmic_patches "")
+    message(STATUS "Dynarmic already holds the whole patch series")
+endif()
 foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
     get_filename_component(_tb32_patch_name "${_tb32_patch}" NAME)
     execute_process(

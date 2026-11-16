@@ -5,7 +5,12 @@
 # native-signature reader, the ES 3.x core GL forwarders and the NdkMedia
 # forwarders (linked against the platform's libmediandk), the Vulkan bridge
 # (generated thunks, the libvulkan shim, the 32-bit layout check, the shadow
-# page tracker) and the tb32-vkclear guest test.
+# page tracker), the tb32-vkclear guest test, the system-property library
+# (guest/props.c), the lent-context thread-data clearing
+# (src/runtime/lent_context.cpp), the libcamera2ndk shim with its forwarders
+# (src/hle/guest_camera.cpp) and the platform forwarders of
+# src/hle/guest_platform.cpp (configuration, choreographer, trace, CPU window
+# locking, frame rate), linked against libandroid and libcamera2ndk.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -23,6 +28,8 @@ add_library(armbat_core STATIC
     src/hle/guest_opensles.cpp
     src/hle/guest_aaudio.cpp
     src/hle/guest_mediandk.cpp
+    src/hle/guest_camera.cpp
+    src/hle/guest_platform.cpp
     src/hle/guest_input.cpp
     src/hle/guest_gles.cpp
     src/hle/guest_vulkan.cpp
@@ -45,6 +52,7 @@ add_library(armbat_core STATIC
     src/runtime/log.cpp
     src/runtime/symbolizer.cpp
     src/runtime/guest_container.cpp
+    src/runtime/lent_context.cpp
 )
 
 # Gradle passes the APK's versionName/versionCode so the number has one owner;
@@ -58,7 +66,8 @@ target_include_directories(armbat_core PUBLIC include "${CMAKE_BINARY_DIR}/gener
 # Dynarmic's headers are part of our own public headers; z/log/OpenSLES are
 # implementation details and must not leak into every consumer.
 target_link_libraries(armbat_core PUBLIC dynarmic)
-target_link_libraries(armbat_core PRIVATE z log OpenSLES mediandk armbat_warnings)
+target_link_libraries(armbat_core PRIVATE z log OpenSLES mediandk android camera2ndk
+    armbat_warnings)
 target_compile_features(armbat_core PUBLIC cxx_std_20)
 # The container is linked into one image whose only dynamic entry points are the
 # JNI functions, so dead code and the symbol table can be trimmed at link time.
@@ -271,6 +280,22 @@ armbat_embed_binary("${_guest_net_so}" "${_guest_net_header}" guest_net kNet)
 add_custom_target(guest_net DEPENDS "${_guest_net_header}")
 add_dependencies(armbat_core guest_net)
 
+# --- Throwback32 system properties ----------------------------------------------
+# The guest libc's property calls answer "" when /property_contexts is missing
+# (Android 8+ keeps it elsewhere) and it has no __system_property_read_callback;
+# this global library answers both from the host's bionic (runtime/guest/
+# props.c, one private trap).
+set(_guest_props_so "${_guest_lib_dir}/libthrowback32_props.so")
+armbat_guest_module("${_guest_props_so}" "libthrowback32_props.so"
+    "${PROJECT_SOURCE_DIR}/runtime/guest/props.c"
+    "${CMAKE_C_COMPILER}" "${_guest_net_flags}")
+
+set(_guest_props_header "${CMAKE_BINARY_DIR}/generated/guest_props.h")
+armbat_embed_binary("${_guest_props_so}" "${_guest_props_header}" guest_props kProps)
+
+add_custom_target(guest_props DEPENDS "${_guest_props_header}")
+add_dependencies(armbat_core guest_props)
+
 # --- Throwback32 fast-call shims -----------------------------------------------
 # Global libraries opened before the application's, like the resolver above:
 # libthrowback32_mem.so takes memcpy/memmove/memset/memcmp/strlen and traps long
@@ -361,7 +386,7 @@ add_custom_target(guest_sysroot DEPENDS ${_sysroot_header_list} "${_boot_header}
 set(_shim_work "${CMAKE_BINARY_DIR}/shims")
 set(_shim_libraries
     libEGL libGLESv1_CM libGLESv2 libGLESv3 libandroid libjnigraphics liblog libmediandk
-    libOpenSLES)
+    libOpenSLES libcamera2ndk)
 set(_shim_outputs "")
 # The generator reads the NDK stubs; a re-installed NDK has to rebuild the shims.
 set(_shim_stub_deps "")
@@ -427,6 +452,7 @@ set(_shim_embeds
     "libOpenSLES:libopensles:kOpensles"
     "libaaudio:libaaudio:kAaudio"
     "libvulkan:libvulkan:kVulkan"
+    "libcamera2ndk:libcamera2ndk:kCamera2ndk"
 )
 set(_shim_header_list "")
 foreach(_entry IN LISTS _shim_embeds)

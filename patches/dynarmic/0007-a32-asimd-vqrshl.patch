@@ -1,0 +1,65 @@
+diff --git a/src/dynarmic/frontend/A32/decoder/asimd.inc b/src/dynarmic/frontend/A32/decoder/asimd.inc
+index 9dd1f245..c6581620 100644
+--- a/src/dynarmic/frontend/A32/decoder/asimd.inc
++++ b/src/dynarmic/frontend/A32/decoder/asimd.inc
+@@ -17,7 +17,7 @@ INST(asimd_VCGE_reg,        "VCGE (register)",          "1111001U0Dzznnnndddd001
+ INST(asimd_VSHL_reg,        "VSHL (register)",          "1111001U0Dzznnnndddd0100NQM0mmmm") // ASIMD
+ INST(asimd_VQSHL_reg,       "VQSHL (register)",         "1111001U0Dzznnnndddd0100NQM1mmmm") // ASIMD
+ INST(asimd_VRSHL,           "VRSHL",                    "1111001U0Dzznnnndddd0101NQM0mmmm") // ASIMD
+-//INST(asimd_VQRSHL,          "VQRSHL",                   "1111001U0-CC--------0101---1----") // ASIMD
++INST(asimd_VQRSHL,          "VQRSHL",                   "1111001U0Dzznnnndddd0101NQM1mmmm") // ASIMD
+ INST(asimd_VMAX,            "VMAX/VMIN (integer)",      "1111001U0Dzznnnnmmmm0110NQMommmm") // ASIMD
+ INST(asimd_VABD,            "VABD",                     "1111001U0Dzznnnndddd0111NQM0mmmm") // ASIMD
+ INST(asimd_VABA,            "VABA",                     "1111001U0Dzznnnndddd0111NQM1mmmm") // ASIMD
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index 554d233f..af01035b 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -853,6 +853,7 @@ struct TranslatorVisitor final {
+     bool asimd_VSHL_reg(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool asimd_VQSHL_reg(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool asimd_VRSHL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
++    bool asimd_VQRSHL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool asimd_VMAX(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, bool op, size_t Vm);
+     bool asimd_VTST(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool asimd_VCEQ_reg(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+index 8bfd85d6..72d5c199 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+@@ -548,6 +548,35 @@ bool TranslatorVisitor::asimd_VRSHL(bool U, bool D, size_t sz, size_t Vn, size_t
+     return true;
+ }
+ 
++// Throwback32: VQRSHL. Each lane shifts by the signed low byte of the matching
++// Vn lane. A negative amount is a rounding right shift, which cannot saturate:
++// that is VRSHL. A zero or positive amount is a saturating left shift, where
++// rounding adds nothing: that is VQSHL, which also sets FPSCR.QC. A lane mask
++// from the sign of the shift picks between the two.
++bool TranslatorVisitor::asimd_VQRSHL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm) {
++    if (Q && (mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vn) || mcl::bit::get_bit<0>(Vm))) {
++        return UndefinedInstruction();
++    }
++
++    const size_t esize = 8U << sz;
++    const auto d = ToVector(Q, Vd, D);
++    const auto m = ToVector(Q, Vm, M);
++    const auto n = ToVector(Q, Vn, N);
++
++    const auto reg_m = ir.GetVector(m);
++    const auto reg_n = ir.GetVector(n);
++    const auto rounded = U ? ir.VectorRoundingShiftLeftUnsigned(esize, reg_m, reg_n)
++                           : ir.VectorRoundingShiftLeftSigned(esize, reg_m, reg_n);
++    const auto saturated = U ? ir.VectorUnsignedSaturatedShiftLeft(esize, reg_m, reg_n)
++                             : ir.VectorSignedSaturatedShiftLeft(esize, reg_m, reg_n);
++    const auto low_byte_on_top = esize == 8 ? reg_n : ir.VectorLogicalShiftLeft(esize, reg_n, static_cast<u8>(esize - 8));
++    const auto right = ir.VectorArithmeticShiftRight(esize, low_byte_on_top, static_cast<u8>(esize - 1));
++    const auto result = ir.VectorEor(saturated, ir.VectorAnd(ir.VectorEor(saturated, rounded), right));
++
++    ir.SetVector(d, result);
++    return true;
++}
++
+ bool TranslatorVisitor::asimd_VMAX(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, bool op, size_t Vm) {
+     if (sz == 0b11) {
+         return UndefinedInstruction();

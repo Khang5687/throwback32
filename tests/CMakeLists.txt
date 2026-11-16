@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds throwback32-run and the native speed tests.
+# Modified for Throwback32: adds throwback32-run, the native speed tests and the A32 difftest harness.
 # The binaries below are cross-compiled for the device and run over adb (see
 # README), so they are deliberately not registered with ctest: a host-side
 # `ctest` could only ever report "exec format error".
@@ -18,6 +18,14 @@ target_compile_features(armbat-apk PRIVATE cxx_std_20)
 add_executable(throwback32-run run_tool.cpp)
 target_link_libraries(throwback32-run PRIVATE armbat_core armbat_warnings)
 target_compile_features(throwback32-run PRIVATE cxx_std_20)
+
+# Throwback32: the JIT half of the A32/T32 differential tester
+# (tests/difftest/difftest.py). Static, so qemu-aarch64 runs it on the build
+# host next to the reference CPU.
+add_executable(tb32-a32-difftest difftest/a32_difftest.cpp)
+target_link_libraries(tb32-a32-difftest PRIVATE dynarmic)
+target_link_options(tb32-a32-difftest PRIVATE -static)
+target_compile_features(tb32-a32-difftest PRIVATE cxx_std_20)
 
 # --- Speed tests (Throwback32) -------------------------------------------------
 # Native arm64 builds of the ZettaBridge 38620dc `bench` and `fpmicro` and of

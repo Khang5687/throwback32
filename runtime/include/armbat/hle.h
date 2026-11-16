@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge; SetWindowFlagsMethod for ANativeActivity_setWindowFlags; the camera and platform (configuration, choreographer, trace, window lock) forwarders; PumpThreadLooperOnHost for platform callbacks on a guest looper.
 #pragma once
 
 #include <cstddef>
@@ -250,6 +250,12 @@ std::uint32_t MapGuestSharedFd(int fd, std::uint32_t length);
 // The guest kernel owns the descriptors returned by AAsset_openFileDescriptor.
 void SetGuestKernel(GuestKernel* kernel);
 
+// ANativeActivity_setWindowFlags posts Window.setFlags to the UI thread through
+// the static GuestNatives.setWindowFlags(Object, int, int). A guest thread
+// cannot look an app class up, so the JNI layer hands over a global reference
+// to the class (a jclass) and the method (a jmethodID) from a Java thread.
+void SetWindowFlagsMethod(void* global_class, void* method);
+
 void RegisterAndroidFunctions(HleRegistry& registry);
 
 // GLES 2.0 entry points, reached through eglGetProcAddress.
@@ -310,6 +316,24 @@ void StopAaudioStreams();
 // Throwback32: NdkMedia extractor, codec and format, forwarded to the
 // platform's libmediandk (guest_mediandk.cpp).
 void RegisterMediandkFunctions(HleRegistry& registry);
+
+// Throwback32: libcamera2ndk (guest_camera.cpp). The manager, camera list,
+// characteristics and output containers are the platform's; opening a camera
+// is refused with ACAMERA_ERROR_CAMERA_DISABLED, so no device, session or
+// request ever exists in the guest.
+void RegisterCameraFunctions(HleRegistry& registry);
+
+// Throwback32: libandroid calls forwarded to the platform (guest_platform.cpp):
+// AConfiguration, AChoreographer (frame, vsync and refresh-rate callbacks),
+// ATrace, ANativeWindow_lock/unlockAndPost, setFrameRate and setBuffersTransform.
+void RegisterPlatformFunctions(HleRegistry& registry);
+
+// Throwback32 (guest_android.cpp): the calling thread's guest looper also
+// waits on a platform looper prepared on this thread, so a callback the
+// platform posts there (the choreographer's frames) runs on this thread inside
+// the guest's own ALooper_pollOnce / pollAll, as it does on a device. False
+// when the thread has no guest looper or the platform looper is unavailable.
+bool PumpThreadLooperOnHost();
 
 // libm, the rest of libc that platform libraries call, and liblog. The bionic
 // path needs this for liblog alone: its shim traps __android_log_print by name,

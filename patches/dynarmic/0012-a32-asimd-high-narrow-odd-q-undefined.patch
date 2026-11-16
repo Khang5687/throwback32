@@ -1,0 +1,17 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+index fab40edc..a9aa8ac4 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+@@ -259,6 +259,12 @@ bool HighNarrow(TranslatorVisitor& v, bool subtract, NarrowBehavior behavior, bo
+         return v.DecodeError();
+     }
+ 
++    // Throwback32: Vn and Vm name Q registers, so an odd number is undefined
++    // (ARM ARM: if Vn<0> == '1' || Vm<0> == '1' then UNDEFINED).
++    if (mcl::bit::get_bit<0>(Vn) || mcl::bit::get_bit<0>(Vm)) {
++        return v.UndefinedInstruction();
++    }
++
+     const size_t wide_esize = 16U << sz;
+     const size_t esize = wide_esize / 2;
+ 

@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk.
+﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -42,6 +42,7 @@
 #include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
+#include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -83,6 +84,67 @@ constexpr std::uint32_t kArmbatBootReady = kArmNrBase + 0x100;
 // has none. The guest's libarmbat_net.so carries the question out through this
 // trap and receives the addresses packed by the host's resolver.
 constexpr std::uint32_t kArmbatResolve = kArmNrBase + 0x101;
+// A system property for the guest's libthrowback32_props.so (runtime/guest/
+// props.c): r0 the name, r1/r2 the answer buffer (the serial, then the value and
+// its NUL), r3 0 for the value __system_property_get gives, 1 for the whole value
+// read_callback gives. Answers the value's length, or -ENOENT.
+constexpr std::uint32_t kArmbatProperty = kArmNrBase + 0x102;
+
+// The guest runs on a 32-bit ARM CPU, so its ABI properties name that CPU, as
+// the Java side's Build fields do (GuestLauncher.presentGuestAbi): native code
+// must not choose arm64 paths. Every other property is the host's own.
+struct GuestAbiProperty {
+    const char* name;
+    const char* value;
+};
+constexpr GuestAbiProperty kGuestAbiProperties[] = {
+    {"ro.product.cpu.abi", "armeabi-v7a"},
+    {"ro.product.cpu.abilist", "armeabi-v7a,armeabi"},
+    {"ro.product.cpu.abilist32", "armeabi-v7a,armeabi"},
+    {"ro.product.cpu.abilist64", ""},
+};
+
+// The property as this process reads it; false when the host has none.
+bool HostProperty(const std::string& name, bool full, std::string* value,
+                  std::uint32_t* serial) {
+    const prop_info* info = __system_property_find(name.c_str());
+    *serial = info != nullptr ? __system_property_serial(info) : 0;
+    for (const GuestAbiProperty& abi : kGuestAbiProperties) {
+        if (name == abi.name) {
+            static std::once_flag logged;
+            std::call_once(logged, [] {
+                ARMBAT_LOG_INFO("Armbat",
+                                "properties: ro.product.cpu.abi, abilist, abilist32 and "
+                                "abilist64 answer armeabi-v7a (the Build override), not the "
+                                "host's");
+            });
+            *value = abi.value;
+            return true;
+        }
+    }
+    if (info == nullptr) {
+        return false;
+    }
+    if (full) {
+        struct Read {
+            std::string* value;
+            std::uint32_t* serial;
+        } read{value, serial};
+        __system_property_read_callback(
+            info,
+            [](void* cookie, const char*, const char* text, std::uint32_t text_serial) {
+                auto* answer = static_cast<Read*>(cookie);
+                *answer->value = text;
+                *answer->serial = text_serial;
+            },
+            &read);
+    } else {
+        char buffer[PROP_VALUE_MAX] = {};
+        __system_property_get(name.c_str(), buffer);
+        *value = buffer;
+    }
+    return true;
+}
 
 // ARM uses the asm-generic syscall table, so these numbers are stable.
 enum SyscallNumber : std::uint32_t {
@@ -1495,6 +1557,27 @@ std::int32_t GuestKernel::DispatchPrivate(std::uint32_t number, const std::uint3
         }
         std::memcpy(arena_.Ptr(args[1]), packed.data(), packed.size());
         return static_cast<std::int32_t>(packed.size());
+    }
+    case kArmbatProperty: {
+        std::string name;
+        if (!ReadString(args[0], name) || name.empty()) {
+            return -EINVAL;
+        }
+        constexpr std::uint32_t kHeader = sizeof(std::uint32_t) + 1;  // serial and the NUL
+        if (args[2] < kHeader || !arena_.IsMapped(args[1], args[2])) {
+            return -EFAULT;
+        }
+        std::string value;
+        std::uint32_t serial = 0;
+        if (!HostProperty(name, args[3] == 1, &value, &serial)) {
+            return -ENOENT;
+        }
+        if (value.size() > args[2] - kHeader) {
+            value.resize(args[2] - kHeader);
+        }
+        std::memcpy(arena_.Ptr(args[1]), &serial, sizeof(serial));
+        std::memcpy(arena_.Ptr(args[1] + sizeof(serial)), value.c_str(), value.size() + 1);
+        return static_cast<std::int32_t>(value.size());
     }
     default:
         last_unimplemented_ = number;

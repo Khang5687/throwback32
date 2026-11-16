@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes); corrects the VADDHN/VSUBHN lane comment; adds thumb_cmp_t2_low (Thumb CMP T2 with two low registers).
+﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes), neon_pinned (single ASIMD encodings pinned to reference results) and coproc_absent (an MRC for a coprocessor the machine does not install); corrects the VADDHN/VSUBHN lane comment; adds thumb_cmp_t2_low (Thumb CMP T2 with two low registers).
 // Guest routines compiled as ARMv7 A32 and executed through the JIT.
 //
 // Contract: every exported function ends with SVC #0xFFFFFF after placing its
@@ -120,6 +120,36 @@ GUEST_EXPORT void neon_raddhn_i16(s16* dst, const s16* a, const s16* b, u32 coun
 GUEST_EXPORT void neon_subhn_i16(s16* dst, const s16* a, const s16* b, u32 count) {
     for (u32 i = 0; i + 8 <= count; i += 8) {
         vst1_s16(dst + i / 2, vsubhn_s16(vld1q_s16(a + i), vld1q_s16(b + i)));
+    }
+    guest_exit(0);
+}
+
+// One ASIMD instruction, as a raw word so the assembler's architecture level
+// does not matter (VMULL.P64 is a crypto-extension encoding). In: q0 =
+// io[0..15], q1 = io[16..31], q2 = io[32..47], FPSCR = 0. Out: q2 in
+// io[32..47], FPSCR in io[48..51]. The selftest holds the words' meaning and
+// the reference results, in the same order as the cases here.
+#define NEON_PIN(word)                                                              \
+    __asm__ volatile("mov r1, #0\n\tvmsr fpscr, r1\n\t"                             \
+                     "vld1.8 {d0-d3}, [%0]\n\t"                                     \
+                     "add r1, %0, #32\n\tvld1.8 {d4-d5}, [r1]\n\t"                  \
+                     ".inst " #word "\n\t"                                          \
+                     "vst1.8 {d4-d5}, [r1]\n\tvmrs r2, fpscr\n\tstr r2, [%0, #48]" \
+                     : : "r"(io) : "r1", "r2", "d0", "d1", "d2", "d3", "d4", "d5", "memory")
+
+GUEST_EXPORT void neon_pinned(unsigned char* io, u32 op) {
+    switch (op) {
+    case 0: NEON_PIN(0xf2124550); break;  // vqrshl.s16 q2, q0, q1
+    case 1: NEON_PIN(0xf3024550); break;  // vqrshl.u8 q2, q0, q1
+    case 2: NEON_PIN(0xf2324550); break;  // vqrshl.s64 q2, q0, q1
+    case 3: NEON_PIN(0xf2904d02); break;  // vqdmull.s16 q2, d0, d2
+    case 4: NEON_PIN(0xf2a04902); break;  // vqdmlal.s32 q2, d0, d2
+    case 5: NEON_PIN(0xf290474a); break;  // vqdmlsl.s16 q2, d0, d2[1]
+    case 6: NEON_PIN(0xf2a04e02); break;  // vmull.p64 q2, d0, d2
+    case 7: NEON_PIN(0xf2804e02); break;  // vmull.p8 q2, d0, d2
+    case 8: NEON_PIN(0xf2004f52); break;  // vrecps.f32 q2, q0, q1
+    case 9: NEON_PIN(0xf2204f52); break;  // vrsqrts.f32 q2, q0, q1
+    default: break;
     }
     guest_exit(0);
 }
@@ -251,4 +281,16 @@ GUEST_EXPORT void fpscr_clear_after_saturation(const s16* a, const s16* b) {
     u32 fpscr;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
     guest_exit(fpscr);
+}
+
+// MRC p7, 0, r0, c1, c0, 0. Coprocessor 7 is not installed, so the CPU must
+// refuse the word as an undefined instruction (SIGILL for the guest) instead of
+// stopping the emulator. Exits with 1 only if the word ran.
+GUEST_EXPORT void coproc_absent(void) {
+#if defined(__thumb__)
+    __asm__ volatile(".inst.w 0xee110710" : : : "r0", "memory");
+#else
+    __asm__ volatile(".inst 0xee110710" : : : "r0", "memory");
+#endif
+    guest_exit(1);
 }

@@ -1,4 +1,4 @@
-// Modified for Throwback32: serves the fast-call shims, the AAudio shim and the libGLESv3 and libmediandk shims; serves the libvulkan shim only while the Vulkan bridge is on.
+// Modified for Throwback32: serves the fast-call shims, the system-property library, the AAudio shim and the libGLESv3, libmediandk and libcamera2ndk shims; serves the libvulkan shim only while the Vulkan bridge is on.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -19,8 +19,10 @@
 #include "guest_fastmath.h"
 #include "guest_fastmem.h"
 #include "guest_net.h"
+#include "guest_props.h"
 #include "shim_libaaudio.h"
 #include "shim_libandroid.h"
+#include "shim_libcamera2ndk.h"
 #include "shim_libegl.h"
 #include "shim_libglesv1.h"
 #include "shim_libglesv2.h"
@@ -72,6 +74,8 @@ const Image kImages[] = {
      shims::kMediandkSize},
     {"libOpenSLES.so", "/system/lib/libOpenSLES.so", shims::kOpenslesImage, shims::kOpenslesSize},
     {"libaaudio.so", "/system/lib/libaaudio.so", shims::kAaudioImage, shims::kAaudioSize},
+    {"libcamera2ndk.so", "/system/lib/libcamera2ndk.so", shims::kCamera2ndkImage,
+     shims::kCamera2ndkSize},
     // The Vulkan bridge's shim; HostPath hides it unless VulkanBridgeEnabled().
     {"libvulkan.so", "/system/lib/libvulkan.so", shims::kVulkanImage, shims::kVulkanSize},
     // Not part of the platform image: the container's answer to a name lookup,
@@ -85,6 +89,10 @@ const Image kImages[] = {
      guest_fastmem::kFastSize},
     {"libthrowback32_math.so", "/system/lib/libthrowback32_math.so",
      guest_fastmath::kFastImage, guest_fastmath::kFastSize},
+    // Throwback32 system properties: the host's values (and
+    // __system_property_read_callback) for the application's property calls.
+    {"libthrowback32_props.so", "/system/lib/libthrowback32_props.so", guest_props::kPropsImage,
+     guest_props::kPropsSize},
 };
 
 bool FileSize(const std::string& path, std::uint32_t* size) {
