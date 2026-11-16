@@ -5,7 +5,7 @@
 # in the lower half: no taps, so the "Save me" box (it spends keys and offers
 # the key shop) is never pressed. After the first crash the game may stay on
 # its score screen; fps and memory still count, the dry run shows it.
-#   SWITCHES=debug.armbat.vulkan PHONE_LOCK=... soak.sh <apk-dir>/subwaysurfers-3.71.20-32only/com.kiloo.subwaysurf-32only.apk com.kiloo.subwaysurf 60 soak/com.kiloo.subwaysurf.taps
+#   SWITCHES=debug.armbat.vulkan PHONE_LOCK=... soak.sh <apk-dir>/com.kiloo.subwaysurf-32only.apk com.kiloo.subwaysurf 60 soak/com.kiloo.subwaysurf.taps
 at 76 swipe 0.245 0.564 0.5 0.564
 at 80 screen 0.5 0.652
 at 90 screen 0.5 0.595

@@ -2,13 +2,17 @@
 # soak.sh tap file: Apple Flinger 1.5.8 (libGDX, 2D). Free software: no shop,
 # no ads. Its Java side swaps the buffers, so fps comes from SurfaceFlinger's
 # frame times (the sf_fps column), not the app-log counter.
-# "alone" is from the app sweep's menu screenshot; the sling pull and the
-# "next" spot are first guesses for the dry run to correct. Kept away from
-# the bottom row (Twitter/Facebook/Pinterest open a browser) and the
+# "alone" is from the app sweep's menu screenshot. Level 1 (0.247 0.43) is
+# from the dry run's end shot: the level chooser's only open box, top left of
+# two rows of nine. The sling pull and the "next" spot are still guesses.
+# The level 1 tap every 30 s brings a run back from the chooser (after a won
+# or lost level); in a level it lands on the sky and does nothing. Kept away
+# from the bottom row (Twitter/Facebook/Pinterest open a browser) and the
 # top-right corner (quit).
 #   PHONE_LOCK=... soak.sh <apk-dir>/com.gitlab.ardash.appleflinger.android com.gitlab.ardash.appleflinger.android 60 soak/com.gitlab.ardash.appleflinger.android.taps
 at 30 screen 0.295 0.374
-at 36 screen 0.3 0.4
+at 36 screen 0.247 0.43
 wait 45
 every 8 swipe 0.25 0.6 0.12 0.72
 every 20+10 screen 0.5 0.55
+every 30+15 screen 0.247 0.43

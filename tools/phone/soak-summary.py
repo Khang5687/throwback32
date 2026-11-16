@@ -84,7 +84,21 @@ def main():
     fds = [num(r["fds"]) for r in rows]
     warm = [i for i, m in enumerate(mins) if m is not None and m >= 5]
     pss_slope = slope_per_hour([mins[i] for i in warm], [pss[i] for i in warm])
+    pss_slope_all = slope_per_hour(mins, pss)
     rss_slope = slope_per_hour([mins[i] for i in warm], [rss[i] for i in warm])
+    # Start minutes: minute 1 and every minute that began before the first
+    # timed tap (loading, title screen). The rest is the steady part.
+    tapwait = num(meta.get("tapwait")) or 0
+    start_min = [i for i, m in enumerate(mins) if m is not None and (m == 1 or (m - 1) * 60 < tapwait)]
+    steady = [fps[i] for i in range(len(rows)) if i not in start_min and fps[i] is not None]
+    # One entry per event: a minute's note joins its events with "; ".
+    events = [(r["minute"], e) for r in rows for e in (r.get("note") or "").split("; ") if e]
+    ads_closed = [(m, e) for m, e in events if e.startswith("ad closed")]
+    ads_seen = [(m, e) for m, e in events if e.startswith("not the game in front")]
+    ads_stuck = [(m, e) for m, e in events if e.startswith("still in front after")]
+    stores = [(m, e) for m, e in events if e.startswith("left ") and e.endswith(" with BACK")]
+    unknown = [(m, e) for m, e in events if e.startswith("unknown guest activity")]
+    ad_minutes = [r["minute"] for r in rows if (r.get("guest_activity") or "").startswith("ad:")]
 
     pids_seen = []
     for r in rows:
@@ -118,7 +132,10 @@ def main():
     verdict = []
     verdict.append("same process the whole run" if same_pid else "process changed or died (see pid changes)")
     verdict.append(f"{crash_total} crash lines")
-    if fvals:
+    if steady:
+        verdict.append(f"steady fps {fmt(statistics.mean(steady))} avg, {fmt(statistics.median(steady))} median "
+                       f"(first 10 min {fmt(f_first)}, last 10 {fmt(f_last)})")
+    elif fvals:
         verdict.append(f"fps {fmt(f_first)} in the first 10 min, {fmt(f_last)} in the last 10")
     else:
         verdict.append("no fps samples")
@@ -131,7 +148,7 @@ def main():
     w(f"- End: {meta.get('end_reason', '?')}")
     w(f"- Started {meta.get('start', '?')}, ended {meta.get('end', '?')} (phone clock)")
     w(f"- APK: `{meta.get('apk', '?')}`")
-    w(f"- Tap file: `{meta.get('tapfile') or 'none'}`; taps done {taps_ok}, refused {taps_no} (refused = our app not in front, or not found)")
+    w(f"- Tap file: `{meta.get('tapfile') or 'none'}`; taps done {taps_ok}, refused {taps_no} (refused = our app not in front, an ad in front, or not found)")
     if meta.get("switches"):
         w(f"- Switches: {meta['switches']}")
     if meta.get("launch_extras"):
@@ -152,10 +169,26 @@ def main():
     w(f"## fps ({fps_src})")
     w("")
     if fvals:
-        w(f"avg {fmt(statistics.mean(fvals))}, median {fmt(statistics.median(fvals))}, "
+        w(f"All minutes: avg {fmt(statistics.mean(fvals))}, median {fmt(statistics.median(fvals))}, "
           f"p10 {fmt(fvals[len(fvals) // 10])}, lowest minute {fmt(fvals[0])}; {len(fvals)} of {len(rows)} minutes had a value.")
+        sv = sorted(steady)
+        if sv:
+            w(f"Steady (after the start minutes): avg {fmt(statistics.mean(sv))}, median {fmt(statistics.median(sv))}, "
+              f"p10 {fmt(sv[len(sv) // 10])}, lowest minute {fmt(sv[0])}.")
+        w("Start minutes (minute 1 and minutes before the first timed tap at "
+          f"{int(tapwait)} s): " + (", ".join(f"{rows[i]['minute']}: {fmt(fps[i])}" for i in start_min) or "none") + ".")
+        w("Every frame the game shows counts: menus, loading and death screens too.")
+        if ad_minutes:
+            w(f"Minutes that ended with an ad in front: {', '.join(ad_minutes)}.")
     else:
         w("No fps value in any minute.")
+    w("")
+    w("## Ads and other screens")
+    w("")
+    w(f"- Ad, web or store activities seen: {len(ads_seen)}; closed with BACK: {len(ads_closed)}; still up after 6 BACK: {len(ads_stuck)}.")
+    w(f"- Play Store or a browser left with BACK: {len(stores)}. Unknown guest activities (only noted): {len(unknown)}.")
+    for m, e in [x for x in events if x in ads_seen + ads_closed + ads_stuck + stores + unknown][:20]:
+        w(f"  - minute {m}: {e[:200]}")
     w("")
     w("## Over time (10-minute blocks)")
     w("")
@@ -176,7 +209,7 @@ def main():
         return next((v for v in vals if v is not None), None)
     def last_val(vals):
         return next((v for v in reversed(vals) if v is not None), None)
-    w(f"- PSS: {fmt(first_val(pss))} MB at the first sample, {fmt(last_val(pss))} MB at the last, peak {fmt(max((v for v in pss if v is not None), default=None))} MB; slope {fmt(pss_slope)} MB/hour (least squares, minutes 5 on).")
+    w(f"- PSS: {fmt(first_val(pss))} MB at the first sample, {fmt(last_val(pss))} MB at the last, peak {fmt(max((v for v in pss if v is not None), default=None))} MB; slope {fmt(pss_slope)} MB/hour (least squares, minutes 5 on), {fmt(pss_slope_all)} MB/hour over all minutes.")
     w(f"- RSS: {fmt(first_val(rss))} -> {fmt(last_val(rss))} MB; slope {fmt(rss_slope)} MB/hour.")
     w(f"- Threads {fmt(first_val(thr), 0)} -> {fmt(last_val(thr), 0)}; open fds {fmt(first_val(fds), 0)} -> {fmt(last_val(fds), 0)}.")
     w("")
@@ -197,9 +230,10 @@ def main():
         w("```")
         L.extend(tango)
         w("```")
-        bad = [t for t in tango if "tango_maps=0" not in t or "lib32_maps=0" not in t]
+        counts = [t for t in tango if "tango_maps=" in t]
+        bad = [t for t in counts if "tango_maps=0" not in t or "lib32_maps=0" not in t]
         w("Every process: no Tango mapping and no 32-bit platform library." if not bad else
-          f"{len(bad)} line(s) show a Tango or 32-bit platform library mapping: look at them.")
+          f"{len(bad)} process line(s) show a Tango or 32-bit platform library mapping: the `map:` lines name them.")
     else:
         w("No tango.txt (the run ended before the check).")
     w("")
