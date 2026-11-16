@@ -357,7 +357,10 @@ battery() {
 # goes to sf-layers.txt. Empty when no layer has frames.
 sf_fps() {
     local layers layer f best=""
-    layers=$(A shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -F "$PKG")
+    # Newer SurfaceFlinger lists "RequestedLayerState{<name> parentId=.. z=..}";
+    # --latency wants the bare <name>.
+    layers=$(A shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -F "$PKG" |
+        sed -E 's/^RequestedLayerState\{//; s/( (parentId|relativeParentId|z)=[^ ]*)*\}$//')
     [ -n "$layers" ] || return 0
     [ -s "$OUT/sf-layers.txt" ] || printf '%s\n' "$layers" > "$OUT/sf-layers.txt"
     while IFS= read -r layer; do
