@@ -119,6 +119,14 @@ public:
     void MemoryWrite32(std::uint32_t a, std::uint32_t v) override { Write(a, v); }
     void MemoryWrite64(std::uint32_t a, std::uint64_t v) override { Write(a, v); }
 
+    // STREX, as A32Machine does it: the monitor has checked the reservation;
+    // the store happens only if memory still holds the value LDREX saw. Without
+    // these the base class fails every STREX.
+    bool MemoryWriteExclusive8(std::uint32_t a, std::uint8_t v, std::uint8_t e) override { return WriteExclusive(a, v, e); }
+    bool MemoryWriteExclusive16(std::uint32_t a, std::uint16_t v, std::uint16_t e) override { return WriteExclusive(a, v, e); }
+    bool MemoryWriteExclusive32(std::uint32_t a, std::uint32_t v, std::uint32_t e) override { return WriteExclusive(a, v, e); }
+    bool MemoryWriteExclusive64(std::uint32_t a, std::uint64_t v, std::uint64_t e) override { return WriteExclusive(a, v, e); }
+
     void InterpreterFallback(std::uint32_t pc, std::size_t) override {
         Stop(kInterpreterFallback, pc);
     }
@@ -181,6 +189,21 @@ private:
             return;
         }
         std::memcpy(base_ + a, &value, sizeof(T));
+    }
+
+    template <typename T>
+    bool WriteExclusive(std::uint32_t a, T value, T expected) {
+        if (!InData(a, sizeof(T))) {
+            Fault(a);
+            return false;
+        }
+        T now;
+        std::memcpy(&now, base_ + a, sizeof(T));
+        if (now != expected) {
+            return false;
+        }
+        std::memcpy(base_ + a, &value, sizeof(T));
+        return true;
     }
 
     void Fault(std::uint32_t a) {

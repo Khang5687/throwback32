@@ -1,4 +1,4 @@
-# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series is recognised as such.
+# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such.
 cmake_minimum_required(VERSION 3.22)
 project(armbat LANGUAGES C CXX ASM)
 
@@ -39,9 +39,11 @@ set(Boost_NO_SYSTEM_PATHS ON CACHE BOOL "" FORCE)
 # way stops the configure rather than building an unpatched JIT.
 #
 # Later patches may edit lines next to an earlier one, and then the earlier
-# patch no longer applies in reverse on the finished tree. So first build the
-# fully patched tree in a scratch index (pinned commit + every patch, in order)
-# and stop here when the working tree already equals it.
+# patch no longer applies in reverse on the finished tree. So first build every
+# prefix of the series in a scratch index (pinned commit + the patches up to
+# each one, in order). A working tree equal to one of those trees gets only the
+# patches after it: nothing when it holds the whole series, the new ones when a
+# checkout configured before gained patches.
 find_package(Git REQUIRED)
 file(GLOB _tb32_dynarmic_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic/*.patch")
 list(SORT _tb32_dynarmic_patches)
@@ -50,6 +52,7 @@ set(_tb32_dynarmic_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic")
 set(_tb32_index "${CMAKE_CURRENT_BINARY_DIR}/tb32-dynarmic-series.index")
 file(REMOVE "${_tb32_index}")
 set(ENV{GIT_INDEX_FILE} "${_tb32_index}")
+set(_tb32_prefix_trees "")
 execute_process(COMMAND "${GIT_EXECUTABLE}" read-tree HEAD
     WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok OUTPUT_QUIET ERROR_QUIET)
 foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
@@ -57,22 +60,40 @@ foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
         execute_process(COMMAND "${GIT_EXECUTABLE}" apply --cached "${_tb32_patch}"
             WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok OUTPUT_QUIET ERROR_QUIET)
     endif()
+    if(_tb32_series_ok EQUAL 0)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" write-tree
+            WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok
+            OUTPUT_VARIABLE _tb32_series_tree OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    endif()
+    if(_tb32_series_ok EQUAL 0)
+        list(APPEND _tb32_prefix_trees "${_tb32_series_tree}")
+    endif()
 endforeach()
-if(_tb32_series_ok EQUAL 0)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" write-tree
-        WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok
-        OUTPUT_VARIABLE _tb32_series_tree OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-endif()
 unset(ENV{GIT_INDEX_FILE})
 file(REMOVE "${_tb32_index}")
-set(_tb32_series_in_tree 1)
-if(_tb32_series_ok EQUAL 0)
+# The longest prefix the working tree equals; -1 for none.
+list(LENGTH _tb32_prefix_trees _tb32_i)
+math(EXPR _tb32_i "${_tb32_i} - 1")
+set(_tb32_held -1)
+while(_tb32_i GREATER_EQUAL 0 AND _tb32_held LESS 0)
+    list(GET _tb32_prefix_trees ${_tb32_i} _tb32_series_tree)
     execute_process(COMMAND "${GIT_EXECUTABLE}" diff --quiet "${_tb32_series_tree}" -- .
-        WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_in_tree OUTPUT_QUIET ERROR_QUIET)
-endif()
-if(_tb32_series_in_tree EQUAL 0)
-    set(_tb32_dynarmic_patches "")
-    message(STATUS "Dynarmic already holds the whole patch series")
+        WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_differs OUTPUT_QUIET ERROR_QUIET)
+    if(_tb32_differs EQUAL 0)
+        set(_tb32_held ${_tb32_i})
+    endif()
+    math(EXPR _tb32_i "${_tb32_i} - 1")
+endwhile()
+if(_tb32_held GREATER_EQUAL 0)
+    math(EXPR _tb32_i "${_tb32_held} + 1")
+    list(LENGTH _tb32_dynarmic_patches _tb32_n)
+    if(_tb32_i LESS _tb32_n)
+        list(SUBLIST _tb32_dynarmic_patches ${_tb32_i} -1 _tb32_dynarmic_patches)
+        message(STATUS "Dynarmic holds the first ${_tb32_i} patches of the series")
+    else()
+        set(_tb32_dynarmic_patches "")
+        message(STATUS "Dynarmic already holds the whole patch series")
+    endif()
 endif()
 foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
     get_filename_component(_tb32_patch_name "${_tb32_patch}" NAME)

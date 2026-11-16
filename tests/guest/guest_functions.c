@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes), neon_pinned (single ASIMD encodings pinned to reference results) and coproc_absent (an MRC for a coprocessor the machine does not install); corrects the VADDHN/VSUBHN lane comment; adds thumb_cmp_t2_low (Thumb CMP T2 with two low registers).
+﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes), neon_pinned (single ASIMD encodings pinned to reference results) and coproc_absent (an MRC for a coprocessor the machine does not install); corrects the VADDHN/VSUBHN lane comment; adds thumb_cmp_t2_low (Thumb CMP T2 with two low registers); adds unpriv_ldst (the A32 LDRT/STRT family) plus system_cps and system_stm_usr (CPS and STM with user registers, in User mode); adds packed_sat_qc (UQADD8 leaves FPSCR.QC alone) and thumb_mrs_apsr (MRS in Thumb state).
 // Guest routines compiled as ARMv7 A32 and executed through the JIT.
 //
 // Contract: every exported function ends with SVC #0xFFFFFF after placing its
@@ -293,4 +293,70 @@ GUEST_EXPORT void coproc_absent(void) {
     __asm__ volatile(".inst 0xee110710" : : : "r0", "memory");
 #endif
     guest_exit(1);
+}
+
+// The A32 unprivileged loads and stores. In User mode each is the plain
+// post-indexed access; the JIT used to refuse them as undefined. Walks buf
+// with every form below and returns what it loaded, mixed with where the base
+// register ended (0 when every writeback happened).
+static __attribute__((target("arm"), noinline)) u32 unpriv_ldst_impl(u32* buf) {
+    u32 p = (u32)buf;
+    u32 a, b, c, d;
+    const u32 k = 2;
+    __asm__ volatile(
+        "ldrt %[a], [%[p]], #4\n\t"           // a = buf[0]; p = byte 4
+        "ldrbt %[b], [%[p]], #2\n\t"          // b = byte 4; p = byte 6
+        "ldrsht %[c], [%[p]], #2\n\t"         // c = signed halfword at byte 6; p = byte 8
+        "strt %[a], [%[p]], #4\n\t"           // buf[2] = a; p = byte 12
+        "strbt %[b], [%[p]], #-12\n\t"        // byte 12 = b; p = byte 0
+        "ldrt %[d], [%[p]], %[k], lsl #2\n\t" // d = buf[0]; p = byte 8
+        : [p] "+r"(p), [a] "=&r"(a), [b] "=&r"(b), [c] "=&r"(c), [d] "=&r"(d)
+        : [k] "r"(k)
+        : "memory");
+    return a ^ (b << 8) ^ c ^ (d >> 4) ^ buf[2] ^ buf[3] ^ (p - (u32)buf - 8);
+}
+
+GUEST_EXPORT void unpriv_ldst(u32* buf) {
+    guest_exit(unpriv_ldst_impl(buf));
+}
+
+// CPS #0x13 does nothing in User mode, so this exits with 1.
+GUEST_EXPORT void system_cps(void) {
+    __asm__ volatile(".inst 0xf1020013" : : : "memory");
+    guest_exit(1);
+}
+
+// STMIA r0, {r1}^ (user registers) is UNPREDICTABLE in User mode: the guest
+// must get SIGILL; it used to abort the emulator. Exits with 1 only if it ran.
+GUEST_EXPORT void system_stm_usr(void) {
+    __asm__ volatile(".inst 0xe8c00002" : : : "memory");
+    guest_exit(1);
+}
+
+// UQADD8 saturates two of its four lanes and must leave FPSCR.QC clear: the
+// host's saturating instruction set QC (Dynarmic patch 0019). out[0] = sum,
+// out[1] = FPSCR afterwards; exits with the QC bit.
+GUEST_EXPORT void packed_sat_qc(u32* out, u32 a, u32 b) {
+    u32 sum, fpscr;
+    __asm__ volatile("mov r3, #0\n\tvmsr fpscr, r3\n\t"
+                     "uqadd8 %0, %2, %3\n\t"
+                     "vmrs %1, fpscr"
+                     : "=&r"(sum), "=&r"(fpscr)
+                     : "r"(a), "r"(b)
+                     : "r3", "memory");
+    out[0] = sum;
+    out[1] = fpscr;
+    guest_exit((fpscr >> 27) & 1);
+}
+
+// MRS APSR in Thumb state: the execution state bits (IT, J, T) read as zero
+// (Dynarmic patch 0020); the T bit used to read as 1.
+static __attribute__((target("thumb"), noinline)) u32 thumb_mrs_apsr_impl(void) {
+    u32 value;
+    __asm__ volatile("mrs %0, apsr" : "=r"(value));
+    return value;
+}
+
+GUEST_EXPORT void thumb_mrs_apsr(void) {
+    guest_exit(thumb_mrs_apsr_impl() & 0x0700FC20u);
 }

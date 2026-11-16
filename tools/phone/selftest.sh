@@ -4,6 +4,7 @@
 # phone is plugged into; talks to the phone only through adb.
 #
 #   selftest.sh <app-debug.apk> <t32selftest.apk> [outdir]   install, import, launch, report
+#                                     (outdir default: ./selftest-<date>-<time>)
 #   selftest.sh --undo                                       remove everything this script made
 #
 # Env: SERIAL (default <serial>), TIMEOUT seconds to wait for "T32TEST DONE"

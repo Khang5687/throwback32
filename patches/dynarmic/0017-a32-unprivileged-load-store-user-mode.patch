@@ -1,0 +1,330 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/load_store.cpp b/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
+index 7ef8b7e89007de19f166287492bf7a27933b4b2f..35d5a84b129250b586b97d2d5107587654f92f32 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
+@@ -10,44 +10,142 @@
+ 
+ namespace Dynarmic::A32 {
+ 
+-bool TranslatorVisitor::arm_LDRBT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// Throwback32: the unprivileged (T) loads and stores. They used to be undefined
++// here, but guest code runs in User mode, where an unprivileged access is an
++// ordinary one: each is the post-indexed form of the plain instruction (P=0,
++// W=0 there), after its own UNPREDICTABLE register rules.
++
++// LDRBT <Rt>, [<Rn>], #+/-<imm>
++bool TranslatorVisitor::arm_LDRBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) {
++    if (t == Reg::PC || n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRB_imm(cond, false, U, false, n, t, imm12);
++}
++
++// LDRBT <Rt>, [<Rn>], +/-<Rm>{, <shift>}
++bool TranslatorVisitor::arm_LDRBT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) {
++    if (t == Reg::PC || n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRB_reg(cond, false, U, false, n, t, imm5, shift, m);
++}
++
++// LDRHT <Rt>, [<Rn>], #+/-<imm>
++bool TranslatorVisitor::arm_LDRHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
++    if (t == Reg::PC || n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRH_imm(cond, false, U, false, n, t, imm8a, imm8b);
++}
++
++// LDRHT <Rt>, [PC], #+/-<imm>: its own row so LDRH (literal) does not take it.
++bool TranslatorVisitor::arm_LDRHT_pc() {
++    return UnpredictableInstruction();
+ }
+ 
+-bool TranslatorVisitor::arm_LDRHT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// LDRHT <Rt>, [<Rn>], +/-<Rm>
++bool TranslatorVisitor::arm_LDRHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) {
++    if (t == Reg::PC || n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRH_reg(cond, false, U, false, n, t, m);
+ }
+ 
+-bool TranslatorVisitor::arm_LDRSBT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// LDRSBT <Rt>, [<Rn>], #+/-<imm>
++bool TranslatorVisitor::arm_LDRSBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
++    if (t == Reg::PC || n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRSB_imm(cond, false, U, false, n, t, imm8a, imm8b);
+ }
+ 
+-bool TranslatorVisitor::arm_LDRSHT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// LDRSBT <Rt>, [<Rn>], +/-<Rm>
++bool TranslatorVisitor::arm_LDRSBT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) {
++    if (t == Reg::PC || n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRSB_reg(cond, false, U, false, n, t, m);
+ }
+ 
+-bool TranslatorVisitor::arm_LDRT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// LDRSHT <Rt>, [<Rn>], #+/-<imm>
++bool TranslatorVisitor::arm_LDRSHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
++    if (t == Reg::PC || n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRSH_imm(cond, false, U, false, n, t, imm8a, imm8b);
+ }
+ 
+-bool TranslatorVisitor::arm_STRBT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// LDRSHT <Rt>, [<Rn>], +/-<Rm>
++bool TranslatorVisitor::arm_LDRSHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) {
++    if (t == Reg::PC || n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDRSH_reg(cond, false, U, false, n, t, m);
+ }
+ 
+-bool TranslatorVisitor::arm_STRHT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// LDRT <Rt>, [<Rn>], #+/-<imm>
++bool TranslatorVisitor::arm_LDRT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) {
++    if (t == Reg::PC || n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDR_imm(cond, false, U, false, n, t, imm12);
+ }
+ 
+-bool TranslatorVisitor::arm_STRT() {
+-    // System instructions unimplemented
+-    return UndefinedInstruction();
++// LDRT <Rt>, [<Rn>], +/-<Rm>{, <shift>}
++bool TranslatorVisitor::arm_LDRT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) {
++    if (t == Reg::PC || n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_LDR_reg(cond, false, U, false, n, t, imm5, shift, m);
++}
++
++// STRBT <Rt>, [<Rn>], #+/-<imm>
++bool TranslatorVisitor::arm_STRBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) {
++    if (t == Reg::PC || n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_STRB_imm(cond, false, U, false, n, t, imm12);
++}
++
++// STRBT <Rt>, [<Rn>], +/-<Rm>{, <shift>}
++bool TranslatorVisitor::arm_STRBT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) {
++    if (t == Reg::PC || n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_STRB_reg(cond, false, U, false, n, t, imm5, shift, m);
++}
++
++// STRHT <Rt>, [<Rn>], #+/-<imm>
++bool TranslatorVisitor::arm_STRHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
++    if (t == Reg::PC || n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_STRH_imm(cond, false, U, false, n, t, imm8a, imm8b);
++}
++
++// STRHT <Rt>, [<Rn>], +/-<Rm>
++bool TranslatorVisitor::arm_STRHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) {
++    if (t == Reg::PC || n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_STRH_reg(cond, false, U, false, n, t, m);
++}
++
++// STRT <Rt>, [<Rn>], #+/-<imm> (Rt may be PC)
++bool TranslatorVisitor::arm_STRT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) {
++    if (n == Reg::PC || n == t) {
++        return UnpredictableInstruction();
++    }
++    return arm_STR_imm(cond, false, U, false, n, t, imm12);
++}
++
++// STRT <Rt>, [<Rn>], +/-<Rm>{, <shift>} (Rt may be PC)
++bool TranslatorVisitor::arm_STRT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) {
++    if (n == Reg::PC || n == t || m == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    return arm_STR_reg(cond, false, U, false, n, t, imm5, shift, m);
+ }
+ 
+ static IR::U32 GetAddress(A32::IREmitter& ir, bool P, bool U, bool W, Reg n, IR::U32 offset) {
+diff --git a/src/dynarmic/frontend/A32/decoder/arm.inc b/src/dynarmic/frontend/A32/decoder/arm.inc
+index 90995c4c05ac72a90437d6fd9250b1e279a463fc..4751b3ec7f002d62dc8c3c8e65df37627005688a 100644
+--- a/src/dynarmic/frontend/A32/decoder/arm.inc
++++ b/src/dynarmic/frontend/A32/decoder/arm.inc
+@@ -132,23 +132,23 @@ INST(arm_LDAEXH,        "LDAEXH",              "cccc00011111nnnndddd111010011111
+ INST(arm_LDREXH,        "LDREXH",              "cccc00011111nnnndddd111110011111") // v6K
+ 
+ // Load/Store instructions
+-INST(arm_LDRBT,         "LDRBT (A1)",          "----0100-111--------------------") // v1
+-INST(arm_LDRBT,         "LDRBT (A2)",          "----0110-111---------------0----") // v1
+-INST(arm_LDRHT,         "LDRHT (A1)",          "----0000-111------------1011----") // v6T2
+-INST(arm_LDRHT,         "LDRHT (A1)",          "----0000-1111111--------1011----") // v6T2
+-INST(arm_LDRHT,         "LDRHT (A2)",          "----0000-011--------00001011----") // v6T2
+-INST(arm_LDRSBT,        "LDRSBT (A1)",         "----0000-111------------1101----") // v6T2
+-INST(arm_LDRSBT,        "LDRSBT (A2)",         "----0000-011--------00001101----") // v6T2
+-INST(arm_LDRSHT,        "LDRSHT (A1)",         "----0000-111------------1111----") // v6T2
+-INST(arm_LDRSHT,        "LDRSHT (A2)",         "----0000-011--------00001111----") // v6T2
+-INST(arm_LDRT,          "LDRT (A1)",           "----0100-011--------------------") // v1
+-INST(arm_LDRT,          "LDRT (A2)",           "----0110-011---------------0----") // v1
+-INST(arm_STRBT,         "STRBT (A1)",          "----0100-110--------------------") // v1
+-INST(arm_STRBT,         "STRBT (A2)",          "----0110-110---------------0----") // v1
+-INST(arm_STRHT,         "STRHT (A1)",          "----0000-110------------1011----") // v6T2
+-INST(arm_STRHT,         "STRHT (A2)",          "----0000-010--------00001011----") // v6T2
+-INST(arm_STRT,          "STRT (A1)",           "----0100-010--------------------") // v1
+-INST(arm_STRT,          "STRT (A2)",           "----0110-010---------------0----") // v1
++INST(arm_LDRBT_imm,     "LDRBT (A1)",          "cccc0100u111nnnnttttvvvvvvvvvvvv") // v1
++INST(arm_LDRBT_reg,     "LDRBT (A2)",          "cccc0110u111nnnnttttvvvvvrr0mmmm") // v1
++INST(arm_LDRHT_imm,     "LDRHT (A1)",          "cccc0000u111nnnnttttvvvv1011vvvv") // v6T2
++INST(arm_LDRHT_pc,      "LDRHT (A1)",          "----0000-1111111--------1011----") // v6T2
++INST(arm_LDRHT_reg,     "LDRHT (A2)",          "cccc0000u011nnnntttt00001011mmmm") // v6T2
++INST(arm_LDRSBT_imm,    "LDRSBT (A1)",         "cccc0000u111nnnnttttvvvv1101vvvv") // v6T2
++INST(arm_LDRSBT_reg,    "LDRSBT (A2)",         "cccc0000u011nnnntttt00001101mmmm") // v6T2
++INST(arm_LDRSHT_imm,    "LDRSHT (A1)",         "cccc0000u111nnnnttttvvvv1111vvvv") // v6T2
++INST(arm_LDRSHT_reg,    "LDRSHT (A2)",         "cccc0000u011nnnntttt00001111mmmm") // v6T2
++INST(arm_LDRT_imm,      "LDRT (A1)",           "cccc0100u011nnnnttttvvvvvvvvvvvv") // v1
++INST(arm_LDRT_reg,      "LDRT (A2)",           "cccc0110u011nnnnttttvvvvvrr0mmmm") // v1
++INST(arm_STRBT_imm,     "STRBT (A1)",          "cccc0100u110nnnnttttvvvvvvvvvvvv") // v1
++INST(arm_STRBT_reg,     "STRBT (A2)",          "cccc0110u110nnnnttttvvvvvrr0mmmm") // v1
++INST(arm_STRHT_imm,     "STRHT (A1)",          "cccc0000u110nnnnttttvvvv1011vvvv") // v6T2
++INST(arm_STRHT_reg,     "STRHT (A2)",          "cccc0000u010nnnntttt00001011mmmm") // v6T2
++INST(arm_STRT_imm,      "STRT (A1)",           "cccc0100u010nnnnttttvvvvvvvvvvvv") // v1
++INST(arm_STRT_reg,      "STRT (A2)",           "cccc0110u010nnnnttttvvvvvrr0mmmm") // v1
+ INST(arm_LDR_lit,       "LDR (lit)",           "cccc0101u0011111ttttvvvvvvvvvvvv") // v1
+ INST(arm_LDR_imm,       "LDR (imm)",           "cccc010pu0w1nnnnttttvvvvvvvvvvvv") // v1
+ INST(arm_LDR_reg,       "LDR (reg)",           "cccc011pu0w1nnnnttttvvvvvrr0mmmm") // v1
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index cedca58542f3b8671dcec931cee78d47d759df34..2dce29012e5db0b796f61101fb1664a30efc1f1f 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -208,14 +208,23 @@ struct TranslatorVisitor final {
+     bool arm_YIELD();
+ 
+     // Load/Store
+-    bool arm_LDRBT();
+-    bool arm_LDRHT();
+-    bool arm_LDRSBT();
+-    bool arm_LDRSHT();
+-    bool arm_LDRT();
+-    bool arm_STRBT();
+-    bool arm_STRHT();
+-    bool arm_STRT();
++    bool arm_LDRBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12);
++    bool arm_LDRBT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m);
++    bool arm_LDRHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b);
++    bool arm_LDRHT_pc();
++    bool arm_LDRHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m);
++    bool arm_LDRSBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b);
++    bool arm_LDRSBT_reg(Cond cond, bool U, Reg n, Reg t, Reg m);
++    bool arm_LDRSHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b);
++    bool arm_LDRSHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m);
++    bool arm_LDRT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12);
++    bool arm_LDRT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m);
++    bool arm_STRBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12);
++    bool arm_STRBT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m);
++    bool arm_STRHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b);
++    bool arm_STRHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m);
++    bool arm_STRT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12);
++    bool arm_STRT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m);
+     bool arm_LDR_lit(Cond cond, bool U, Reg t, Imm<12> imm12);
+     bool arm_LDR_imm(Cond cond, bool P, bool U, bool W, Reg n, Reg d, Imm<12> imm12);
+     bool arm_LDR_reg(Cond cond, bool P, bool U, bool W, Reg n, Reg d, Imm<5> imm5, ShiftType shift, Reg m);
+diff --git a/src/dynarmic/frontend/A32/disassembler/disassembler_arm.cpp b/src/dynarmic/frontend/A32/disassembler/disassembler_arm.cpp
+index ff0c48a1ce87203f04c1adb67c68e28ad643a95a..5959980dd334a90179969b7d45a53a97a831c3f5 100644
+--- a/src/dynarmic/frontend/A32/disassembler/disassembler_arm.cpp
++++ b/src/dynarmic/frontend/A32/disassembler/disassembler_arm.cpp
+@@ -547,7 +547,30 @@ public:
+                                ShiftStr(shift, imm5), W ? " (err: W == 1!!!)" : "");
+         }
+     }
+-    std::string arm_LDRBT() { return "ice"; }
++    // Throwback32: the unprivileged (T) forms carry their fields now.
++    static std::string TImm(const char* op, Cond cond, bool U, Reg n, Reg t, u32 imm) {
++        return fmt::format("{}{} {}, [{}], #{}{}", op, CondToString(cond), t, n, U ? '+' : '-', imm);
++    }
++    static std::string TReg(const char* op, Cond cond, bool U, Reg n, Reg t, Reg m, const std::string& shift) {
++        return fmt::format("{}{} {}, [{}], {}{}{}", op, CondToString(cond), t, n, U ? '+' : '-', m, shift);
++    }
++    std::string arm_LDRBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) { return TImm("ldrbt", cond, U, n, t, imm12.ZeroExtend()); }
++    std::string arm_LDRBT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) { return TReg("ldrbt", cond, U, n, t, m, ShiftStr(shift, imm5)); }
++    std::string arm_LDRHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) { return TImm("ldrht", cond, U, n, t, concatenate(imm8a, imm8b).ZeroExtend()); }
++    std::string arm_LDRHT_pc() { return "ldrht <unpredictable>"; }
++    std::string arm_LDRHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) { return TReg("ldrht", cond, U, n, t, m, ""); }
++    std::string arm_LDRSBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) { return TImm("ldrsbt", cond, U, n, t, concatenate(imm8a, imm8b).ZeroExtend()); }
++    std::string arm_LDRSBT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) { return TReg("ldrsbt", cond, U, n, t, m, ""); }
++    std::string arm_LDRSHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) { return TImm("ldrsht", cond, U, n, t, concatenate(imm8a, imm8b).ZeroExtend()); }
++    std::string arm_LDRSHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) { return TReg("ldrsht", cond, U, n, t, m, ""); }
++    std::string arm_LDRT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) { return TImm("ldrt", cond, U, n, t, imm12.ZeroExtend()); }
++    std::string arm_LDRT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) { return TReg("ldrt", cond, U, n, t, m, ShiftStr(shift, imm5)); }
++    std::string arm_STRBT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) { return TImm("strbt", cond, U, n, t, imm12.ZeroExtend()); }
++    std::string arm_STRBT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) { return TReg("strbt", cond, U, n, t, m, ShiftStr(shift, imm5)); }
++    std::string arm_STRHT_imm(Cond cond, bool U, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) { return TImm("strht", cond, U, n, t, concatenate(imm8a, imm8b).ZeroExtend()); }
++    std::string arm_STRHT_reg(Cond cond, bool U, Reg n, Reg t, Reg m) { return TReg("strht", cond, U, n, t, m, ""); }
++    std::string arm_STRT_imm(Cond cond, bool U, Reg n, Reg t, Imm<12> imm12) { return TImm("strt", cond, U, n, t, imm12.ZeroExtend()); }
++    std::string arm_STRT_reg(Cond cond, bool U, Reg n, Reg t, Imm<5> imm5, ShiftType shift, Reg m) { return TReg("strt", cond, U, n, t, m, ShiftStr(shift, imm5)); }
+     std::string arm_LDRD_lit(Cond cond, bool U, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
+         const bool P = true;
+         const bool W = false;
+@@ -610,7 +633,6 @@ public:
+                                W ? " (err: W == 1!!!)" : "");
+         }
+     }
+-    std::string arm_LDRHT() { return "ice"; }
+     std::string arm_LDRSB_lit(Cond cond, bool U, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
+         const bool P = true;
+         const bool W = false;
+@@ -643,7 +665,6 @@ public:
+                                W ? " (err: W == 1!!!)" : "");
+         }
+     }
+-    std::string arm_LDRSBT() { return "ice"; }
+     std::string arm_LDRSH_lit(Cond cond, bool U, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
+         const bool P = true;
+         const bool W = false;
+@@ -676,8 +697,6 @@ public:
+                                W ? " (err: W == 1!!!)" : "");
+         }
+     }
+-    std::string arm_LDRSHT() { return "ice"; }
+-    std::string arm_LDRT() { return "ice"; }
+     std::string arm_STR_imm(Cond cond, bool P, bool U, bool W, Reg n, Reg t, Imm<12> imm12) {
+         const u32 imm12_value = imm12.ZeroExtend();
+         const char sign = U ? '+' : '-';
+@@ -732,7 +751,6 @@ public:
+                                ShiftStr(shift, imm5), W ? " (err: W == 1!!!)" : "");
+         }
+     }
+-    std::string arm_STRBT() { return "ice"; }
+     std::string arm_STRD_imm(Cond cond, bool P, bool U, bool W, Reg n, Reg t, Imm<4> imm8a, Imm<4> imm8b) {
+         const u32 imm32 = concatenate(imm8a, imm8b).ZeroExtend();
+         const char sign = U ? '+' : '-';
+@@ -787,8 +805,6 @@ public:
+                                W ? " (err: W == 1!!!)" : "");
+         }
+     }
+-    std::string arm_STRHT() { return "ice"; }
+-    std::string arm_STRT() { return "ice"; }
+ 
+     // Load/Store multiple instructions
+     std::string arm_LDM(Cond cond, bool W, Reg n, RegList list) {

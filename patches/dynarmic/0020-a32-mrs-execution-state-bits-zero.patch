@@ -1,0 +1,30 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp b/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp
+index 822cf1606346f4a4a9838f5191057cad75ed08b5..37ee54d7d89d908f73a58f613df10e858140dbe6 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp
+@@ -27,7 +27,9 @@ bool TranslatorVisitor::arm_MRS(Cond cond, Reg d) {
+         return true;
+     }
+ 
+-    ir.SetRegister(d, ir.GetCpsr());
++    // Throwback32: the execution state bits (IT, J, T) read as zero (ARM ARM
++    // B9.3.8: the CPSR ANDed with 0xF8FF03DF).
++    ir.SetRegister(d, ir.And(ir.GetCpsr(), ir.Imm32(0xF8FF03DF)));
+     return true;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb32_control.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb32_control.cpp
+index aa039373010e4eb5301c44a8854fc63d1980040c..9df66983bd9be8ec9336d262d539428491ee6096 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb32_control.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb32_control.cpp
+@@ -119,7 +119,9 @@ bool TranslatorVisitor::thumb32_MRS_reg(bool read_spsr, Reg d) {
+         return UndefinedInstruction();
+     }
+ 
+-    ir.SetRegister(d, ir.GetCpsr());
++    // Throwback32: the execution state bits (IT, J, T) read as zero (ARM ARM
++    // B9.3.8: the CPSR ANDed with 0xF8FF03DF). Thumb code saw T set.
++    ir.SetRegister(d, ir.And(ir.GetCpsr(), ir.Imm32(0xF8FF03DF)));
+     return true;
+ }
+ 

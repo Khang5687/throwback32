@@ -1,0 +1,72 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/load_store.cpp b/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
+index 35d5a84b129250b586b97d2d5107587654f92f32..7f88f54d68b3417c670800d94e83ea4c8a7c6294 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
+@@ -963,12 +963,15 @@ bool TranslatorVisitor::arm_LDMIB(Cond cond, bool W, Reg n, RegList list) {
+     return LDMHelper(ir, W, n, list, start_address, writeback_address);
+ }
+ 
++// Throwback32: the user-register and exception-return forms are UNPREDICTABLE
++// in User mode, where guest code runs (cores and QEMU take them as undefined).
++// InterpretThisInstruction aborted the whole process in the backend instead.
+ bool TranslatorVisitor::arm_LDM_usr() {
+-    return InterpretThisInstruction();
++    return UnpredictableInstruction();
+ }
+ 
+ bool TranslatorVisitor::arm_LDM_eret() {
+-    return InterpretThisInstruction();
++    return UnpredictableInstruction();
+ }
+ 
+ static bool STMHelper(A32::IREmitter& ir, bool W, Reg n, RegList list, IR::U32 start_address, IR::U32 writeback_address) {
+@@ -1048,8 +1051,9 @@ bool TranslatorVisitor::arm_STMIB(Cond cond, bool W, Reg n, RegList list) {
+     return STMHelper(ir, W, n, list, start_address, writeback_address);
+ }
+ 
++// Throwback32: UNPREDICTABLE in User mode; see arm_LDM_usr.
+ bool TranslatorVisitor::arm_STM_usr() {
+-    return InterpretThisInstruction();
++    return UnpredictableInstruction();
+ }
+ 
+ }  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp b/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp
+index 60110df89189702c251fc6d86641fb3feea11900..822cf1606346f4a4a9838f5191057cad75ed08b5 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/status_register_access.cpp
+@@ -11,8 +11,10 @@ namespace Dynarmic::A32 {
+ 
+ // CPS<effect> <iflags>{, #<mode>}
+ // CPS #<mode>
++// Throwback32: guest code runs in User mode, where CPS has no effect (as the
++// Thumb form already does here). InterpretThisInstruction aborted the process.
+ bool TranslatorVisitor::arm_CPS() {
+-    return InterpretThisInstruction();
++    return true;
+ }
+ 
+ // MRS<c> <Rd>, <spec_reg>
+@@ -103,8 +105,10 @@ bool TranslatorVisitor::arm_MSR_reg(Cond cond, unsigned mask, Reg n) {
+ }
+ 
+ // RFE{<amode>} <Rn>{!}
++// Throwback32: UNPREDICTABLE in User mode (cores and QEMU take it as
++// undefined); InterpretThisInstruction aborted the process.
+ bool TranslatorVisitor::arm_RFE() {
+-    return InterpretThisInstruction();
++    return UnpredictableInstruction();
+ }
+ 
+ // SETEND <endian_specifier>
+@@ -114,8 +118,9 @@ bool TranslatorVisitor::arm_SETEND(bool E) {
+ }
+ 
+ // SRS{<amode>} SP{!}, #<mode>
++// Throwback32: UNPREDICTABLE in User mode, as RFE.
+ bool TranslatorVisitor::arm_SRS() {
+-    return InterpretThisInstruction();
++    return UnpredictableInstruction();
+ }
+ 
+ }  // namespace Dynarmic::A32

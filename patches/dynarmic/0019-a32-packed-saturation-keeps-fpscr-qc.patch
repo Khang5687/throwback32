@@ -1,0 +1,27 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_packed.cpp b/src/dynarmic/backend/arm64/emit_arm64_packed.cpp
+index b9f13ac6f2624eff04cb9561243a50ebeeaf04fc..d5c7a1356ed70787643f2b6763073e4812a93e17 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_packed.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_packed.cpp
+@@ -32,7 +32,7 @@ static void EmitPackedOp(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* ins
+ }
+ 
+ template<typename EmitFn>
+-static void EmitSaturatedPackedOp(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
++static void EmitSaturatedPackedOp(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+     auto Vresult = ctx.reg_alloc.WriteD(inst);
+@@ -41,7 +41,13 @@ static void EmitSaturatedPackedOp(oaknut::CodeGenerator&, EmitContext& ctx, IR::
+     RegAlloc::Realize(Vresult, Va, Vb);
+     ctx.fpsr.Spill();
+ 
++    // Throwback32: the host FPSR holds the guest's FPSCR flags for the whole run (see
++    // FpsrManager::Spill), and the host's UQADD/SQSUB/... set FPSR.QC when they
++    // saturate. The A32 parallel saturating instructions (QADD8, UQSUB16, ...)
++    // never touch FPSCR.QC, so keep the host FPSR as it was.
++    code.MRS(Xscratch0, oaknut::SystemReg::FPSR);
+     emit(Vresult, Va, Vb);
++    code.MSR(oaknut::SystemReg::FPSR, Xscratch0);
+ }
+ 
+ template<>

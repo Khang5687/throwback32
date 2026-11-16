@@ -1,5 +1,5 @@
 # Throwback32 file, GPL-3; see COPYING.
-"""Differential tester for the A32/T32 Advanced SIMD and VFP instructions.
+"""Differential tester for A32/T32 code: integer, Thumb, VFP and Advanced SIMD.
 
 Each case is a short instruction sequence plus a random CPU state. It runs on
 two CPUs:
@@ -21,6 +21,16 @@ T32 cases are the same instructions in their Thumb-2 encodings.
   python3 difftest.py run --count 20000 --seed 1 --out /tmp/dt
   python3 difftest.py show /tmp/dt 1234      # one case, both end states
 
+What real code uses: `hist` counts the instructions of the 32-bit libraries in
+APKs by the Dynarmic decoder row that takes them (A32, Thumb16, Thumb32, VFP,
+ASIMD), and `run --set corpus` draws cases by those counts (--weight-power),
+half from real words with a few operand bits flipped, half with random operand
+bits, under random conditions, flags and FPSCR modes. `--set it` runs IT
+blocks of 1-4 such Thumb instructions, `--set excl` exclusive-monitor
+sequences (LDREX/STREX/CLREX of every size), `--set wide` all three:
+
+  python3 difftest.py hist top50/apks --each --out /tmp/hist.json
+  python3 difftest.py run --set wide --hist /tmp/hist.json --count 200000 --out /tmp/w
 The harness takes --ship to run Advanced SIMD float ops under the guest FPSCR
 (the shipping A32Machine default). That mode trades exact denormal and NaN
 results for speed by design, so its runs pin FPSCR to the standard value
@@ -37,6 +47,7 @@ the 32-bit libraries of given APKs or ELF files (real compiler output):
 
 import argparse
 import collections
+import itertools
 import json
 import multiprocessing
 import os
@@ -179,6 +190,411 @@ def classify(word, patterns):
     return best[0]["id"] if best else None
 
 
+# ---- every A32 decoder table: what real code uses ------------------------------
+#
+# `hist` names each instruction of the 32-bit libraries in given APKs by the
+# Dynarmic decoder row that takes it (A32, Thumb16, Thumb32, VFP, ASIMD), and
+# counts them; `run --set corpus|it|excl|wide` then draws cases by those counts.
+
+TABLE_RE = re.compile(r'^\s*(//)?\s*INST\((\w+),\s*"([^"]*)",\s*"([01A-Za-z\-]{16}(?:[01A-Za-z\-]{16})?)"\)')
+TABLE_NAMES = ("arm", "thumb16", "thumb32", "asimd", "vfp")
+_TABLES = None
+
+
+def load_tables():
+    """Every INST() row of the five tables, each in the order its decoder tries
+    them: arm and asimd most fixed bits first, the rest file order; vfp split
+    into unconditional and conditional rows. Commented-out rows (instructions
+    Dynarmic lacks) come after the live ones, as "missing:<id>". A name used
+    twice in one table (two encodings) gets "#2"."""
+    global _TABLES
+    if _TABLES is not None:
+        return _TABLES
+    tables, by_key = {}, {}
+    for t in TABLE_NAMES:
+        live, missing, seen = [], [], collections.Counter()
+        with open(os.path.join(DECODER, t + ".inc")) as f:
+            for line in f:
+                m = TABLE_RE.match(line)
+                if not m:
+                    continue
+                commented, ident, title, bits = m.groups()
+                mask = value = 0
+                for i, ch in enumerate(bits):
+                    if ch in "01":
+                        mask |= 1 << (len(bits) - 1 - i)
+                        value |= (ch == "1") << (len(bits) - 1 - i)
+                uid = ("missing:" if commented else "") + ident
+                seen[uid] += 1
+                if seen[uid] > 1:
+                    uid += "#%d" % seen[uid]
+                p = {"id": uid, "title": title, "mask": mask, "value": value, "width": len(bits),
+                     "cond": bits.startswith("cccc"), "table": t,
+                     "memory": bool(re.search(r"LD|ST|PUSH|POP|PL[DI]|SWP|TBB|TBH|RFE|SRS", title + ident))}
+                (missing if commented else live).append(p)
+                by_key[uid] = p
+        if t in ("arm", "asimd"):
+            live.sort(key=lambda p: -bin(p["mask"]).count("1"))
+        tables[t] = live + missing
+    tables["vfp-uncond"] = [p for p in tables["vfp"] if p["mask"] & 0xF0000000 == 0xF0000000]
+    tables["vfp-cond"] = [p for p in tables["vfp"] if p["mask"] & 0xF0000000 != 0xF0000000]
+    _TABLES = (tables, by_key)
+    return _TABLES
+
+
+def _a32_key(w):
+    return ((w >> 20) & 0xFF) << 4 | (w >> 4) & 0xF | (0x1000 if w >> 28 == 0xF else 0)
+
+
+def _t32_key(w):
+    return (w >> 20) & 0xFFF
+
+
+_BUCKETS = {}
+
+
+def _buckets(name, rows, keyfn, nkeys):
+    """Candidate rows per key (bits a decoder row may fix), in table order."""
+    if name not in _BUCKETS:
+        keyed = [(keyfn(p["mask"]), keyfn(p["value"]), p) for p in rows]
+        _BUCKETS[name] = [[p for km, kv, p in keyed if k & km == kv] for k in range(nkeys)]
+    return _BUCKETS[name]
+
+
+def asimd_from_thumb(w):
+    """Dynarmic's ConvertASIMDInstruction: a T32 ASIMD word in A32 form, or None."""
+    if w & 0xEF000000 == 0xEF000000:
+        return 0xF2000000 | ((w >> 28) & 1) << 24 | (w & 0x00FFFFFF)
+    if w & 0xFF000000 == 0xF9000000:
+        return 0xF4000000 | (w & 0x00FFFFFF)
+    return None
+
+
+def a32_form(isa, row, w):
+    """The word in the form `row` matches: T32 VFP/ASIMD words become A32."""
+    if isa == "T32" and row["table"] == "asimd":
+        return asimd_from_thumb(w)
+    if isa == "T32" and row["table"] == "vfp" and w >> 28 == 0xE:
+        return w  # cond 1110: the A32 form is the same word
+    return w
+
+
+def classify_any(isa, w):
+    """The decoder row that takes word w ("A32", "T16" halfword, "T32"), as
+    Dynarmic tries the tables: A32 vfp, asimd, arm; T32 vfp, asimd (converted),
+    thumb32 for the coprocessor/ASIMD space, else thumb32. None: no row."""
+    tables, _ = load_tables()
+    def first(rows, word):
+        for p in rows:
+            if word & p["mask"] == p["value"]:
+                return p
+        return None
+    if isa == "T16":
+        return first(_buckets("t16", tables["thumb16"], lambda v: (v >> 8) & 0xFF, 256)[(w >> 8) & 0xFF], w)
+    if isa == "A32":
+        k = _a32_key(w)
+        vfp = tables["vfp-uncond"] if w >> 28 == 0xF else tables["vfp-cond"]
+        return (first(_buckets("a32-vfp-u" if w >> 28 == 0xF else "a32-vfp-c", vfp, _a32_key, 0x2000)[k], w)
+                or first(_buckets("a32-asimd", tables["asimd"], _a32_key, 0x2000)[k], w)
+                or first(_buckets("a32-arm", tables["arm"], _a32_key, 0x2000)[k], w))
+    k = _t32_key(w)
+    if w & 0xEC000000 == 0xEC000000 or w & 0xFF100000 == 0xF9000000:
+        vfp = tables["vfp-uncond"] if w >> 28 == 0xF else tables["vfp-cond"]
+        p = first(_buckets("t32-vfp-u" if w >> 28 == 0xF else "t32-vfp-c", vfp, _t32_key, 0x1000)[k], w)
+        if p:
+            return p
+        a = asimd_from_thumb(w)
+        if a is not None:
+            p = first(_buckets("a32-asimd", tables["asimd"], _a32_key, 0x2000)[_a32_key(a)], a)
+            if p:
+                return p
+    return first(_buckets("t32", tables["thumb32"], _t32_key, 0x1000)[k], w)
+
+
+# Rows `run` does not draw from the histogram: branches leave the case (immediate
+# ones always do), exception and wait instructions stop it on one CPU only,
+# SETEND switches data to big-endian, and coprocessors other than cp10/11
+# depend on the harness (cp15 is not installed there; `--set coproc` covers the
+# rest). IT has its own generator (`--set it`). CPS, RFE and SRS stay in: User
+# mode makes them a NOP or a trap (Dynarmic patch 0018).
+EXCLUDE_RE = re.compile(r"^(?:missing:)?(?:arm|thumb16|thumb32)_(?:B|BL|B_t1|B_t2|B_cond|BL_imm|BLX_imm|BLX_reg|BX|BXJ|"
+                        r"CBZ_CBNZ|TBB|TBH|SVC|BKPT|UDF|IT|WFE|WFI|SETEND|CDP|LDC|STC|MCR|MCRR|MRC|"
+                        r"MRRC)(?:#\d+)?$")
+
+
+def hist_worker(args):
+    """Instruction counts of one library: {class key: [count, sample words]}."""
+    path, member = args
+    import zipfile
+    if member:
+        with zipfile.ZipFile(path) as z:
+            data = z.read(member)
+    else:
+        with open(path, "rb") as f:
+            data = f.read()
+    try:
+        counts, ranges, how = elf_code_words(data, count=True, whole=True)
+    except (struct.error, IndexError, ValueError) as e:  # packed or damaged
+        return "%s %s: unreadable ELF (%s)" % (os.path.basename(path), member or "", str(e)[:60]), {}
+    del data
+    import zlib
+    rng = random.Random(zlib.crc32(("%s %s" % (path, member)).encode()))
+    classes = {}
+    for (isa, w), n in counts.items():
+        row = classify_any(isa, w)
+        key = "%s:%s" % (isa, row["id"] if row else "none")
+        c = classes.setdefault(key, [0, 0, []])
+        c[0] += n
+        c[1] += 1
+        # a reservoir of distinct words, in the form the row matches
+        form = a32_form(isa, row, w) if row else w
+        if len(c[2]) < 48:
+            c[2].append(form)
+        elif rng.randrange(c[1]) < 48:
+            c[2][rng.randrange(48)] = form
+    return "%s %s: %d ranges by %s, %d instructions" % (
+        os.path.basename(path), member or "", ranges, how, sum(counts.values())), classes
+
+
+def lib_members(path):
+    """(path, member or None, sha1, size) of each 32-bit ARM library in an APK,
+    a split-APK folder or an ELF file."""
+    import hashlib
+    import zipfile
+    files = sorted(os.path.join(path, n) for n in os.listdir(path)) if os.path.isdir(path) else [path]
+    out = []
+    for file in files:
+        if zipfile.is_zipfile(file):
+            with zipfile.ZipFile(file) as z:
+                for name in z.namelist():
+                    if re.match(r"lib/armeabi[^/]*/[^/]+\.so$", name):
+                        data = z.read(name)
+                        out.append((file, name, hashlib.sha1(data).hexdigest(), len(data)))
+        elif os.path.isfile(file):
+            with open(file, "rb") as f:
+                if f.read(4) != b"\x7fELF":
+                    continue
+                f.seek(0)
+                data = f.read()
+            out.append((file, None, hashlib.sha1(data).hexdigest(), len(data)))
+    return out
+
+
+def cmd_hist(args):
+    paths = []
+    for p in args.corpus:
+        paths += sorted(os.path.join(p, n) for n in os.listdir(p)) if args.each and os.path.isdir(p) else [p]
+    with multiprocessing.Pool(args.jobs) as pool:
+        listed = sum(pool.map(lib_members, paths), [])
+        unique = {}
+        for file, member, sha, size in listed:
+            unique.setdefault(sha, (size, file, member))
+        print("%d libraries, %d distinct" % (len(listed), len(unique)), flush=True)
+        # biggest first, so the long ones start early
+        jobs = [(file, member) for _, file, member in sorted(unique.values(), reverse=True)]
+        merged, coverage = {}, []
+        rng = random.Random(args.seed)
+        for line, classes in pool.imap_unordered(hist_worker, jobs):
+            coverage.append(line)
+            for key, (n, distinct, samples) in classes.items():
+                m = merged.setdefault(key, {"count": 0, "distinct": 0, "libs": 0, "samples": []})
+                m["count"] += n
+                m["distinct"] += distinct
+                m["libs"] += 1
+                m["samples"] += samples
+                if len(m["samples"]) > 256:
+                    m["samples"] = rng.sample(m["samples"], 256)
+    _, by_key = load_tables()
+    total = sum(m["count"] for m in merged.values())
+    out = {"total": total, "libraries": len(unique), "coverage": sorted(coverage), "classes": {}}
+    for key, m in sorted(merged.items(), key=lambda kv: -kv[1]["count"]):
+        ident = key.split(":", 1)[1]
+        row = by_key.get(ident)
+        out["classes"][key] = {"count": m["count"], "share": m["count"] / total, "distinct": m["distinct"],
+                               "libs": m["libs"], "title": row["title"] if row else "",
+                               "excluded": bool(EXCLUDE_RE.match(ident)),
+                               "samples": ["%08x" % s for s in m["samples"]]}
+    with open(args.out, "w") as f:
+        json.dump(out, f, indent=1)
+    print("%d instructions in %d classes (%s)" % (total, len(merged), args.out))
+    for key, c in list(out["classes"].items())[:args.top]:
+        print("%7.3f%%  %-40s %s" % (100 * c["share"], key, c["title"]))
+
+
+def load_hist(path, isa, power):
+    """Classes to draw from, with weights count**power."""
+    _, by_key = load_tables()
+    with open(path) as f:
+        hist = json.load(f)
+    rows = []
+    for key, c in hist["classes"].items():
+        cls_isa, ident = key.split(":", 1)
+        if ident == "none" or EXCLUDE_RE.match(ident) or ident not in by_key:
+            continue
+        if isa == "a32" and cls_isa != "A32" or isa == "t32" and cls_isa == "A32":
+            continue
+        rows.append({"key": key, "isa": cls_isa, "row": by_key[ident], "weight": c["count"] ** power,
+                     "samples": [int(s, 16) for s in c["samples"]]})
+    return rows
+
+
+def corpus_word(cls, rng):
+    """A word of this class: a real one with a few operand bits flipped, or the
+    row's fixed bits with random operand bits; in its ISA's encoding."""
+    row = cls["row"]
+    full = (1 << row["width"]) - 1
+    free = ~row["mask"] & full
+    if cls["samples"] and rng.random() < 0.5:
+        w = rng.choice(cls["samples"])
+        bits = [b for b in range(row["width"]) if free >> b & 1]
+        for _ in range(rng.randrange(4) if bits else 0):
+            w ^= 1 << rng.choice(bits)
+    else:
+        w = row["value"] | (rng.getrandbits(row["width"]) & free)
+    if cls["isa"] == "A32" and row["cond"]:
+        cond = w >> 28 if rng.random() < 0.6 and w >> 28 != 0xF else rng.randrange(0xF)
+        w = (w & 0x0FFFFFFF) | cond << 28
+    if cls["isa"] == "T32" and row["table"] in ("asimd", "vfp"):
+        w = to_thumb(w)
+    return w & full
+
+
+def word_bytes(isa, w):
+    if isa == "T16":
+        return struct.pack("<H", w)
+    if isa == "T32":
+        return struct.pack("<HH", w >> 16, w & 0xFFFF)
+    return struct.pack("<I", w)
+
+
+def it_block(thumb, cum, rng):
+    """IT plus 1-4 Thumb instructions (drawn from `thumb` by `cum`) under it:
+    the code, a name, and whether any of them touches memory."""
+    k = rng.randint(1, 4)
+    firstcond = 0xE if rng.random() < 0.1 else rng.randrange(0xE)
+    mask = 1 << (4 - k)
+    for i in range(k - 1):
+        # each later slot: then (bit = firstcond[0]) or else; AL takes no else
+        bit = firstcond & 1 if firstcond == 0xE else rng.getrandbits(1)
+        mask |= bit << (3 - i)
+    code = struct.pack("<H", 0xBF00 | firstcond << 4 | mask)
+    memory = False
+    for _ in range(k):
+        cls = rng.choices(thumb, cum_weights=cum)[0]
+        code += word_bytes(cls["isa"], corpus_word(cls, rng))
+        memory = memory or cls["row"]["memory"]
+    return code, "it%d" % k, memory
+
+
+# Exclusive monitor sequences. Variants whose result the architecture leaves
+# IMPLEMENTATION DEFINED or UNPREDICTABLE are marked so a difference there is
+# not counted as a fault of ours.
+EXCL_VARIANTS = [
+    ("pair", False),          # LDREX; STREX same address: succeeds
+    ("pair-dmb", False),      # LDREX; DMB; STREX
+    ("clrex", False),         # LDREX; CLREX; STREX: fails
+    ("no-ldrex", False),      # STREX alone: fails
+    ("reload", False),        # LDREX a; LDREX b; STREX b: succeeds
+    ("other-addr", True),     # LDREX a; STREX b
+    ("plain-store", True),    # LDREX a; STR a; STREX a
+    ("size-mismatch", True),  # LDREX size x; STREX size y
+]
+
+
+def _excl_words(thumb, size, rt, rt2, rn, rd):
+    """(LDREX, STREX) words for size 1, 2, 4 or 8 (8: rt, rt2 pair)."""
+    if thumb:
+        ld = {1: 0xE8D00F4F, 2: 0xE8D00F5F, 4: 0xE8500F00, 8: 0xE8D0007F}[size] | rn << 16 | rt << 12
+        st = {1: 0xE8C00F40 | rt << 12 | rd, 2: 0xE8C00F50 | rt << 12 | rd, 4: 0xE8400000 | rt << 12 | rd << 8,
+              8: 0xE8C00070 | rt << 12 | rt2 << 8 | rd}[size] | rn << 16
+        if size == 8:
+            ld |= rt2 << 8
+        return ld, st
+    ld = {1: 0xE1D00F9F, 2: 0xE1F00F9F, 4: 0xE1900F9F, 8: 0xE1B00F9F}[size] | rn << 16 | rt << 12
+    st = {1: 0xE1C00F90, 2: 0xE1E00F90, 4: 0xE1800F90, 8: 0xE1A00F90}[size] | rn << 16 | rd << 12 | rt
+    return ld, st
+
+
+def excl_case(rng, thumb, ship):
+    variant, impdef = rng.choice(EXCL_VARIANTS)
+    size = rng.choice([1, 2, 4, 4, 4, 8])
+    size2 = rng.choice([s for s in (1, 2, 4, 8) if s != size]) if variant == "size-mismatch" else size
+    # All distinct, SP, LR and PC kept out. A32 pairs take an even rt and
+    # rt2 = rt + 1; T32 pairs any two.
+    if thumb:
+        rt, rt2, rn, rn2, rd, rs = rng.sample(range(13), 6)
+    else:
+        rt = rng.choice((0, 2, 4, 6, 8, 10))
+        rt2 = rt + 1
+        rn, rn2, rd, rs = rng.sample([r for r in range(13) if r not in (rt, rt2)], 4)
+    case = rand_case(rng, 0, thumb, False, ship)
+    for r, size_r in ((rn, size), (rn2, size2)):
+        addr = DATA_ADDR + 0x100 + rng.randrange(0, 0x1000 // 8) * 8
+        if size_r > 1 and rng.random() < 0.1:
+            addr += rng.randrange(1, size_r)  # unaligned: a core faults
+        case["regs"][r] = addr
+    ld, st = _excl_words(thumb, size, rt, rt2, rn, rd)
+    words = []
+    if variant == "pair":
+        words = [ld, st]
+    elif variant == "pair-dmb":
+        words = [ld, 0xF3BF8F5B if thumb else 0xF57FF05B, st]
+    elif variant == "clrex":
+        words = [ld, 0xF3BF8F2F if thumb else 0xF57FF01F, st]
+    elif variant == "no-ldrex":
+        words = [st]
+    elif variant == "reload":
+        ld2, st2 = _excl_words(thumb, size, rt, rt2, rn2, rd)
+        words = [ld, ld2, st2]
+    elif variant == "other-addr":
+        _, st2 = _excl_words(thumb, size, rt, rt2, rn2, rd)
+        words = [ld, st2]
+    elif variant == "plain-store":
+        store = (0xF8C00000 | rn << 16 | rs << 12) if thumb else (0xE5800000 | rn << 16 | rs << 12)
+        words = [ld, store, st]
+    else:
+        _, st2 = _excl_words(thumb, size2, rt, rt2, rn, rd)
+        words = [ld, st2]
+    code = b"".join(word_bytes("T32" if thumb else "A32", w) for w in words)
+    return case, code, "excl:%s:%d%s" % (variant, size, "/%d" % size2 if size2 != size else ""), impdef
+
+
+def make_wide_cases(args):
+    """Cases for --set corpus, it, excl or wide (all three mixed)."""
+    classes = load_hist(args.hist, args.isa, args.weight_power)
+    cum = list(itertools.accumulate(c["weight"] for c in classes))
+    thumb_classes = [c for c in classes if c["isa"] != "A32"]
+    thumb_cum = list(itertools.accumulate(c["weight"] for c in thumb_classes))
+    rng = random.Random(args.seed)
+    cases, sources = [], []
+    ship = args.config == "ship"
+    for _ in range(args.count):
+        kind = args.set
+        if kind == "wide":
+            kind = rng.choices(["corpus", "it", "excl"], weights=[75, 15, 10])[0]
+        if kind == "it" and args.isa == "a32":
+            kind = "corpus"
+        if kind == "corpus":
+            cls = rng.choices(classes, cum_weights=cum)[0]
+            w = corpus_word(cls, rng)
+            case = rand_case(rng, w, cls["isa"] != "A32", cls["row"]["memory"], ship)
+            case["code"] = word_bytes(cls["isa"], w)
+            name = cls["key"]
+        elif kind == "it":
+            code, name, memory = it_block(thumb_classes, thumb_cum, rng)
+            case = rand_case(rng, struct.unpack_from("<H", code)[0], True, memory, ship)
+            case["code"] = code
+        else:
+            thumb = args.isa == "t32" or (args.isa == "both" and rng.random() < 0.5)
+            case, code, name, impdef = excl_case(rng, thumb, ship)
+            case["code"] = code
+            case["impdef"] = impdef
+            case["word"] = struct.unpack_from("<I", code)[0] if not thumb else 0
+        cases.append(case)
+        sources.append(name)
+    return cases, sources
+
+
 # ---- states ------------------------------------------------------------------
 
 F32_SPECIAL = [0x00000000, 0x80000000, 0x00000001, 0x807FFFFF, 0x007FFFFF, 0x00800000,
@@ -272,6 +688,8 @@ def rand_case(rng, word, thumb, memory, ship):
 
 
 def code_bytes(case):
+    if "code" in case:  # raw bytes: Thumb16 halfwords, IT blocks, sequences
+        return case["code"] + (struct.pack("<H", 0xDF00) if case["thumb"] else struct.pack("<I", 0xEF000000))
     words = case["words"] if "words" in case else [case["word"]]
     out = b""
     for w in words:
@@ -326,6 +744,12 @@ def fnv(data):
 # ---- reference ---------------------------------------------------------------
 
 UC = None
+# The exception the reference took, from its interrupt hook. Without the hook
+# Unicorn reports every exception as UC_ERR_EXCEPTION, so an alignment fault
+# (a data abort) would read as UNDEF.
+REF_EXCEPTION = []
+EXCP_UDEF, EXCP_DATA_ABORT = 1, 4  # QEMU's numbers
+FAULT_DATA_ABORT = 1004  # fault code for an abort that is not an unmapped access
 
 
 def reference_cpu(model):
@@ -335,6 +759,11 @@ def reference_cpu(model):
     uc.ctl_set_cpu_model(getattr(A, model))
     uc.mem_map(CODE_ADDR, CODE_SIZE, unicorn.UC_PROT_ALL)
     uc.mem_map(DATA_ADDR, DATA_SIZE, unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE)
+
+    def on_exception(uc, intno, _):
+        REF_EXCEPTION.append(intno)
+        uc.emu_stop()
+    uc.hook_add(unicorn.UC_HOOK_INTR, on_exception)
     return uc
 
 
@@ -362,6 +791,7 @@ def run_reference(uc, case, want_memory=False):
     end = CODE_ADDR + len(code) - term
     status = ST_END
     fault = 0
+    REF_EXCEPTION.clear()
     try:
         uc.emu_start(CODE_ADDR | (1 if case["thumb"] else 0), end, count=64)
     except unicorn.UcError as e:
@@ -374,6 +804,12 @@ def run_reference(uc, case, want_memory=False):
         else:
             status = ST_OTHER
         fault = e.errno
+    if REF_EXCEPTION:
+        intno = REF_EXCEPTION[0]
+        status = {EXCP_UDEF: ST_UNDEF, EXCP_DATA_ABORT: ST_FAULT}.get(intno, ST_OTHER)
+        fault = FAULT_DATA_ABORT if intno == EXCP_DATA_ABORT else unicorn.UC_ERR_EXCEPTION
+        if status == ST_OTHER:
+            fault = 1000 + intno
     pc = uc.reg_read(A.UC_ARM_REG_PC)
     if status == ST_END and pc != end:
         status = ST_ELSEWHERE
@@ -411,12 +847,11 @@ def unpack_in(raw):
     thumb = bool(flags & 1)
     term = 2 if thumb else 4
     body = code[:-term]
-    if thumb:
-        words = [(struct.unpack_from("<H", body, i)[0] << 16) | struct.unpack_from("<H", body, i + 2)[0]
-                 for i in range(0, len(body), 4)]
+    if thumb:  # halfwords: a body may hold Thumb16 instructions
+        words = list(struct.unpack("<%dH" % (len(body) // 2), body))
     else:
         words = list(struct.unpack("<%dI" % (len(body) // 4), body))
-    return {"words": words, "thumb": thumb, "regs": list(v[19:35]), "cpsr": v[35],
+    return {"words": words, "code": body, "thumb": thumb, "regs": list(v[19:35]), "cpsr": v[35],
             "fpscr": v[36], "ext": list(v[37:101]), "seed": v[102]}
 
 
@@ -511,6 +946,8 @@ CATEGORY_NOTES = {
     "flags": "only FPSCR cumulative exception flags (IOC..IDC) differ",
     "unpredictable": "ours stops on an UNPREDICTABLE encoding; a CPU runs it or faults its own way",
     "cond-fail-undef": "an undefined encoding whose condition fails: trap or NOP is IMPLEMENTATION DEFINED",
+    "alignment": "the reference takes an alignment fault (LDRD, LDM, LDREX, VLDR...); ours does the access",
+    "impdef": "an exclusive-monitor sequence the architecture leaves IMPLEMENTATION DEFINED",
     "same-sigill": "undefined vs unpredictable vs decode error: the guest gets SIGILL either way",
     "v8-only": "a v7 core refuses it: not part of armeabi-v7a",
 }
@@ -521,7 +958,12 @@ def category(case, ref, ours, diffs, v8):
         return "abort"
     if v8:
         return "v8-only"
+    if case.get("impdef"):
+        return "impdef"
     if ref["status"] != ours["status"]:
+        if (ref["status"] == ST_FAULT and ours["status"] == ST_END
+                and ref["fault"] == FAULT_DATA_ABORT):
+            return "alignment"
         if ref["status"] in SIGILL_STATUSES and ours["status"] in SIGILL_STATUSES:
             return "same-sigill"
         word = case["words"][0] if "words" in case else case["word"]
@@ -588,9 +1030,12 @@ def execute(blob, count, args, flags):
     return refs, v7_status, ours
 
 
-# One line per fixed mismatch class: (patch, what, A32 word). Each word also runs
-# as T32, on --states random states per ISA. Legal neighbours sit beside the
-# words a fix made UNDEF, so a fix that refuses too much fails here as well.
+# One line per fixed mismatch class: (patch, what, A32 word[, options]). Each
+# word also runs as T32 unless options say "a32"; with "t32" the word is a T32
+# word (first halfword high) and runs only as T32. "memory" points the base
+# registers into the data window. --states random states per ISA. Legal
+# neighbours sit beside the words a fix made UNDEF, so a fix that refuses too
+# much fails here as well.
 REGRESS = [
     ("0006", "MCRR p10 outside the VMOV space: UNDEF, no abort", 0xEC410A00),
     ("0006", "MRRC p11 outside the VMOV space: UNDEF, no abort", 0xEC510B00),
@@ -630,6 +1075,32 @@ REGRESS = [
     ("0015", "MCRR p9 (no coprocessor 9): UNDEF, no abort", 0xEC410923),
     ("0015", "MRRC p14 (no coprocessor 14): UNDEF, no abort", 0xEC532E59),
     ("0015", "VMOV s0, r0 (cp10, legal neighbour)", 0xEE000A10),
+    ("0017", "LDRT r3, [r2], #4", 0xE4B23004, "a32 memory"),
+    ("0017", "LDRBT lr, [r2], #2", 0xE4F2E002, "a32 memory"),
+    ("0017", "LDRHT r1, [r2], #2", 0xE0F210B2, "a32 memory"),
+    ("0017", "LDRHT r1, [r2], r3", 0xE0B210B3, "a32 memory"),
+    ("0017", "LDRSBT r1, [r2], #2", 0xE0F210D2, "a32 memory"),
+    ("0017", "LDRSHT r1, [r2], #2", 0xE0F210F2, "a32 memory"),
+    ("0017", "LDRT r4, [r2], r12, lsl #2", 0xE6B2410C, "a32 memory"),
+    ("0017", "STRT r3, [r2], #4", 0xE4A23004, "a32 memory"),
+    ("0017", "STRBT lr, [r2], #-12", 0xE462E00C, "a32 memory"),
+    ("0017", "STRHT r1, [r2], #2", 0xE0E210B2, "a32 memory"),
+    ("0017", "LDR r3, [r2], #4 (legal neighbour)", 0xE4923004, "a32 memory"),
+    ("0018", "STMIA r0, {r1}^ (user registers): trap, no abort", 0xE8C00002, "a32 memory"),
+    ("0018", "LDMIA r0, {r1}^ (user registers): trap, no abort", 0xE8D00002, "a32 memory"),
+    ("0018", "LDMIA r0, {r1, pc}^ (exception return): trap, no abort", 0xE8D08002, "a32 memory"),
+    ("0018", "CPS #0x13: no effect in User mode, no abort", 0xF1020013, "a32"),
+    ("0018", "RFEIA r0: trap, no abort", 0xF8900A00, "a32 memory"),
+    ("0018", "SRSDB sp!, #0x13: trap, no abort", 0xF96D0513, "a32"),
+    ("0018", "LDMIA r0, {r1} (legal neighbour)", 0xE8900002, "a32 memory"),
+    ("0019", "UQADD8 r0, r1, r2: FPSCR.QC untouched", 0xE6610F92, "a32"),
+    ("0019", "UQSUB16 r0, r1, r2: FPSCR.QC untouched", 0xE6610F72, "a32"),
+    ("0019", "QADD8 r0, r1, r2: FPSCR.QC untouched", 0xE6210F92, "a32"),
+    ("0019", "UQADD8 r0, r1, r2: FPSCR.QC untouched", 0xFA81F052, "t32"),
+    ("0019", "UQSUB16 r0, r1, r2: FPSCR.QC untouched", 0xFAD1F052, "t32"),
+    ("0019", "VQADD.U8 d0, d1, d2 (still sets QC, neighbour)", 0xF3010012),
+    ("0020", "MRS r6, APSR: execution state bits read as zero", 0xE10F6000, "a32"),
+    ("0020", "MRS r6, APSR: T bit reads as zero", 0xF3EF8600, "t32"),
 ]
 FAULT_CATEGORIES = ("abort", "value", "status", "flags")
 
@@ -637,11 +1108,12 @@ FAULT_CATEGORIES = ("abort", "value", "status", "flags")
 def cmd_regress(args):
     rng = random.Random(args.seed)
     cases, rows = [], []
-    for patch, what, word in REGRESS:
-        for thumb in (False, True):
-            w = to_thumb(word) if thumb else word
+    for patch, what, word, *options in REGRESS:
+        options = options[0].split() if options else []
+        for thumb in (False,) if "a32" in options else (True,) if "t32" in options else (False, True):
+            w = word if "t32" in options else to_thumb(word) if thumb else word
             for _ in range(args.states):
-                cases.append(rand_case(rng, w, thumb, False, args.config == "ship"))
+                cases.append(rand_case(rng, w, thumb, "memory" in options, args.config == "ship"))
                 rows.append((patch, what, word, thumb))
     blob = b"".join(pack_case(c) for c in cases)
     flags = (["--ship"] if args.config == "ship" else []) + (["--no-fastmem"] if args.no_fastmem else [])
@@ -665,8 +1137,12 @@ def cmd_regress(args):
 
 
 def cmd_run(args):
-    patterns = load_patterns()
-    cases, sources = make_cases(args, patterns)
+    if args.set in ("corpus", "it", "excl", "wide"):
+        if not args.hist:
+            sys.exit("--set %s needs --hist (from the hist command)" % args.set)
+        cases, sources = make_wide_cases(args)
+    else:
+        cases, sources = make_cases(args, load_patterns())
     os.makedirs(args.out, exist_ok=True)
     blob = b"".join(pack_case(c) for c in cases)
     with open(os.path.join(args.out, "cases.bin"), "wb") as f:
@@ -705,7 +1181,8 @@ def cmd_run(args):
         "classes": [
             {"category": k[0], "source": k[1], "isa": k[2], "diff": k[3], "count": v["count"],
              "examples": v["examples"],
-             "words": ["%08x" % (cases[j]["words"][0] if "words" in cases[j] else cases[j]["word"])
+             "words": [cases[j]["code"].hex() if "code" in cases[j] else
+                       "%08x" % (cases[j]["words"][0] if "words" in cases[j] else cases[j]["word"])
                        for j in v["examples"]]}
             for k, v in sorted(classes.items(), key=lambda kv: (list(CATEGORY_NOTES).index(kv[0][0]),
                                                                   -kv[1]["count"]))
@@ -756,7 +1233,7 @@ def cmd_show(args):
     ref = run_reference(reference_cpu(run_args["model"]), case, want_memory=True)
     print("case #%d  %s  %s  words %s" % (args.index, meta["sources"][args.index],
                                           "T32" if case["thumb"] else "A32",
-                                          " ".join("%08x" % w for w in case["words"])))
+                                          case["code"].hex()))
     print("in : fpscr %08x cpsr %08x" % (case["fpscr"], case["cpsr"]))
     print("     r: " + " ".join("%08x" % r for r in case["regs"][:15]))
     print("status ref %s ours %s (fault %s / %s exc %d)" % (
@@ -798,11 +1275,12 @@ def cmd_show(args):
 # QEMU is not a real core: a "ref runs it" row is evidence, and a word seen in
 # shipped libraries is the stronger half of it.
 
-def elf_code_words(data):
+def elf_code_words(data, count=False, whole=False):
     """(thumb, word, address) for each instruction in function ranges of a
-    32-bit ARM ELF, plus the number of ranges and how they were found."""
+    32-bit ARM ELF, plus the number of ranges and how they were found. With
+    count: a Counter of ("A32" | "T16" | "T32", word) instead of the list."""
     if data[:4] != b"\x7fELF" or data[4] != 1 or struct.unpack_from("<H", data, 18)[0] != 40:
-        return [], 0, "not arm32"
+        return (collections.Counter() if count else []), 0, "not arm32"
     shoff, = struct.unpack_from("<I", data, 0x20)
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x2E)
     sections = []
@@ -854,6 +1332,25 @@ def elf_code_words(data):
             if typ == 2 and size and shndx and value not in seen:
                 seen.add(value)
                 ranges.append((value & ~1, (value & ~1) + size, bool(value & 1)))
+    if whole and how == "FUNC symbols":
+        # A stripped library names a few exported functions only. Take every
+        # code section but the PLT whole, in the mode most of its functions
+        # use (literal pools come along as noise).
+        how = "whole sections"
+        sized = []
+        for s in code:
+            if strtab(shstrndx, s["name"]) == ".plt":
+                continue
+            modes = [t for v, e, t in ranges if s["addr"] <= v < s["addr"] + s["size"]]
+            if modes:
+                thumb = 2 * sum(modes) >= len(modes)
+            else:
+                body = data[s["off"]:s["off"] + s["size"]]
+                thumb = body.count(b"\x70\x47") > 4 * body.count(b"\x1e\xff\x2f\xe1")
+            sized.append((s["addr"], s["addr"] + s["size"], thumb))
+        ranges = sized
+    if count:
+        return count_code(ranges, read), len(ranges), how
     out = []
     for start, end, thumb in ranges:
         body = read(start, end - start)
@@ -875,6 +1372,33 @@ def elf_code_words(data):
                 out.append((False, struct.unpack_from("<I", body, i)[0], start + i))
                 i += 4
     return out, len(ranges), how
+
+
+def count_code(ranges, read):
+    """Counter of (isa, word) over code ranges; a T16 word is its halfword."""
+    import array
+    counts = collections.Counter()
+    for start, end, thumb in ranges:
+        body = read(start, end - start)
+        if not thumb:
+            a = array.array("I")
+            a.frombytes(body[:len(body) // 4 * 4])
+            counts.update(("A32", w) for w in a)
+            continue
+        h = array.array("H")
+        h.frombytes(body[:len(body) // 2 * 2])
+        i, n = 0, len(h)
+        while i < n:
+            hw = h[i]
+            if hw >> 11 in (0x1D, 0x1E, 0x1F):
+                if i + 1 >= n:
+                    break
+                counts[("T32", hw << 16 | h[i + 1])] += 1
+                i += 2
+            else:
+                counts[("T16", hw)] += 1
+                i += 1
+    return counts
 
 
 def corpus_libraries(paths):
@@ -1014,7 +1538,12 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--count", type=int, default=20000)
     run.add_argument("--seed", type=int, default=1)
-    run.add_argument("--set", choices=["patterns", "space", "both", "coproc"], default="both")
+    run.add_argument("--set", choices=["patterns", "space", "both", "coproc", "corpus", "it", "excl", "wide"],
+                     default="both", help="corpus/it/excl/wide draw from --hist: real instructions, IT blocks, "
+                                          "exclusive-monitor sequences, or all three (75/15/10)")
+    run.add_argument("--hist", help="class counts from the hist command")
+    run.add_argument("--weight-power", type=float, default=0.5,
+                     help="a class is drawn with weight count**power (1: as often as in the libraries)")
     run.add_argument("--isa", choices=["a32", "t32", "both"], default="both")
     run.add_argument("--config", choices=["strict", "ship"], default="strict")
     run.add_argument("--no-fastmem", action="store_true")
@@ -1038,6 +1567,13 @@ def main():
     regress.add_argument("--model", default="UC_CPU_ARM_MAX")
     regress.add_argument("--v7-model", default="UC_CPU_ARM_CORTEX_A15")
     regress.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    hist = sub.add_parser("hist", help="count the instruction classes of the 32-bit libraries in APKs")
+    hist.add_argument("corpus", nargs="+", help="APKs, split-APK folders, ELF files, or folders of them (--each)")
+    hist.add_argument("--each", action="store_true", help="each argument is a folder of APK folders")
+    hist.add_argument("--seed", type=int, default=1)
+    hist.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    hist.add_argument("--top", type=int, default=40)
+    hist.add_argument("--out", required=True, help="JSON: counts and sample words per class")
     unpred = sub.add_parser("unpred", help="encodings ours refuses that the reference runs (thumb16, regs, APK corpus)")
     unpred.add_argument("--thumb16", action="store_true", help="every 16-bit Thumb halfword")
     unpred.add_argument("--regs", action="store_true", help="data processing with SP/PC in each register field")
@@ -1052,7 +1588,8 @@ def main():
     unpred.add_argument("--top", type=int, default=80)
     unpred.add_argument("--out", required=True, help="JSON report")
     args = ap.parse_args()
-    {"run": cmd_run, "show": cmd_show, "regress": cmd_regress, "unpred": cmd_unpred}[args.cmd](args)
+    {"run": cmd_run, "show": cmd_show, "regress": cmd_regress, "unpred": cmd_unpred,
+     "hist": cmd_hist}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones.
+// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones; checks the A32 unprivileged loads/stores and the CPS / STM-user-registers forms in User mode; checks that UQADD8 leaves FPSCR.QC alone and that MRS in Thumb state reads T as zero.
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -131,6 +131,59 @@ SuiteReport RunJitSelftest() {
                         after_coproc));
     // The trap's error is the expected one; jit.error at the end is for others.
     machine.ClearError();
+
+    // LDRT, LDRBT, LDRSHT, STRT, STRBT and a register-offset LDRT (Dynarmic
+    // patch 0017): in User mode each is the plain post-indexed access. They
+    // used to be undefined instructions.
+    {
+        auto* buf = reinterpret_cast<std::uint32_t*>(arena.Ptr(kBufferA));
+        buf[0] = 0x11223344u;
+        buf[1] = 0x8899AABBu;
+        buf[2] = 0;
+        buf[3] = 0xCCDDEEFFu;
+        const std::uint32_t a = 0x11223344u;  // ldrt from buf[0], stored to buf[2] by strt
+        const std::uint32_t b = 0xBBu;        // ldrbt from byte 4, stored to byte 12 by strbt
+        const std::uint32_t c = 0xFFFF8899u;  // ldrsht from byte 6
+        const std::uint32_t want = a ^ (b << 8) ^ c ^ (a >> 4) ^ a ^ 0xCCDDEEBBu;
+        const std::uint32_t got = machine.Call(GuestSym(generated::sym::unpriv_ldst), {kBufferA});
+        report.Check("jit.unpriv_ldst", got == want && buf[2] == a && buf[3] == 0xCCDDEEBBu,
+                     Format("got=0x%08x want=0x%08x buf[2]=0x%08x buf[3]=0x%08x error=\"%s\"", got, want,
+                            buf[2], buf[3], machine.LastError().c_str()));
+    }
+    // CPS in User mode does nothing; STM with user registers is UNPREDICTABLE
+    // there and must trap (exception 1) like any undefined word, not abort
+    // the emulator as it did (Dynarmic patch 0018).
+    {
+        const std::uint32_t cps = machine.Call(GuestSym(generated::sym::system_cps), {});
+        const std::string cps_error = machine.LastError();
+        machine.ClearError();
+        const std::uint32_t stm = machine.Call(GuestSym(generated::sym::system_stm_usr), {});
+        const std::string stm_error = machine.LastError();
+        machine.ClearError();
+        const std::uint32_t after = machine.Call(GuestSym(generated::sym::add), {4, 5});
+        report.Check("jit.system_forms",
+                     cps == 1 && cps_error.empty() && stm != 1 &&
+                         stm_error.find("guest exception 1 ") != std::string::npos && after == 9,
+                     Format("cps=%u (\"%s\") stm=%u error=\"%s\" add(4,5) after=%u", cps, cps_error.c_str(), stm,
+                            stm_error.c_str(), after));
+    }
+    // UQADD8 saturating two lanes leaves FPSCR.QC clear (Dynarmic patch 0019:
+    // the host's UQADD set it through the shared FPSR).
+    {
+        auto* out = reinterpret_cast<std::uint32_t*>(arena.Ptr(kBufferA));
+        out[0] = out[1] = 0;
+        const std::uint32_t qc = machine.Call(GuestSym(generated::sym::packed_sat_qc), {kBufferA, 0xF0102030u, 0x20F01000u});
+        report.Check("jit.packed_sat_qc", qc == 0 && out[0] == 0xFFFF3030u && (out[1] & (1u << 27)) == 0,
+                     Format("qc=%u sum=0x%08x fpscr=0x%08x error=\"%s\"", qc, out[0], out[1],
+                            machine.LastError().c_str()));
+    }
+    // MRS APSR in Thumb state reads the execution state bits (IT, J, T) as
+    // zero (Dynarmic patch 0020); T used to read as 1.
+    {
+        const std::uint32_t bits = machine.Call(GuestSym(generated::sym::thumb_mrs_apsr), {});
+        report.Check("jit.thumb_mrs_apsr", bits == 0,
+                     Format("execution state bits=0x%08x error=\"%s\"", bits, machine.LastError().c_str()));
+    }
 
     // --- Scalar memory -------------------------------------------------------
     constexpr std::uint32_t kWords = 16384;
