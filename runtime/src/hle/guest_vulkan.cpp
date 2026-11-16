@@ -12,18 +12,31 @@
 //     number instead, and each slot carries the dispatch table to call.
 //     Non-dispatchable handles are 64-bit on both sides and pass through.
 //   * mapped memory. A host pointer from vkMapMemory means nothing to the
-//     guest, which can only reach its own 4 GiB window. Three ways to give it
-//     the same bytes, best first, chosen once per device and logged as
+//     guest, which can only reach its own 4 GiB window. Four ways to give it
+//     the same bytes, chosen once per device and logged as
 //     "vulkan: memory maps: <tier>":
 //       placed  VK_EXT_map_memory_placed maps the allocation at an address we
 //               choose inside the window (the approach of Wine's winevulkan).
+//       host    (opt-in for now: THROWBACK32_VK_MAP=host) the allocation is
+//               made of guest window pages, imported with
+//               VK_EXT_external_memory_host: works for allocations that are
+//               not dedicated, which drivers refuse to export as fds.
 //       fd      the allocation is exported as a dma-buf / opaque fd and that
 //               file is mapped MAP_SHARED into the window: one set of pages,
-//               two views (works on drivers without placed maps).
+//               two views (works on drivers without placed maps). Only for
+//               a dedicated allocation of a buffer the bridge created for
+//               export: the driver may only bind exported memory to
+//               resources created for its handle type.
 //       shadow  a copy in the window, written back on flush/unmap/submit and
 //               refreshed on invalidate/wait: correct for well-behaved
-//               applications, slow, and racy for one that polls memory the
-//               GPU writes without waiting.
+//               applications, and racy for one that polls memory the GPU
+//               writes without waiting. Coherent shadows are tracked by
+//               page protection (shadow_pages.h): a submit copies out only
+//               the pages the guest wrote, a wait only marks pages stale and
+//               the guest's next touch of one refreshes it
+//               (THROWBACK32_VK_DIRTY=0 or the debug.armbat.vkdirty switch
+//               set to 0 compares every page instead). Its cost is logged
+//               every few seconds ("vulkan: shadow sync ...").
 //   * the loader's own entry points (vkGet*ProcAddr, enumeration, instance
 //     and device creation), which answer from the bridged subset only: an
 //     extension the bridge cannot convert is never offered.
@@ -37,8 +50,10 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -57,6 +72,7 @@
 #include "armbat/handles.h"
 #include "armbat/hle.h"
 #include "armbat/log.h"
+#include "shadow_pages.h"
 
 // VK_EXT_map_memory_placed is newer than the NDK's headers (1.3.275).
 #ifndef VK_EXT_map_memory_placed
@@ -461,6 +477,9 @@ void VkFixProperties(VkPhysicalDevice, VkPhysicalDeviceProperties* properties) {
 
 void VkBeforeQueue(VkObj* object);
 void VkAfterWait(VkObj* object);
+bool VkChainExternalBuffer(VkObj* device, VkBufferCreateInfo* info, VkExternalMemoryBufferCreateInfo* external);
+void VkNoteBuffer(VkObj* device, const VkBuffer* buffer, bool exportable);
+void VkForgetBuffer(VkObj* device, VkBuffer buffer);
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -504,11 +523,12 @@ struct InstanceState {
     std::vector<VkObj*> physical;
 };
 
-enum class MapTier { kPlaced, kFd, kShadow };
+enum class MapTier { kPlaced, kHost, kFd, kShadow };
 
 const char* TierName(MapTier tier) {
     switch (tier) {
     case MapTier::kPlaced: return "placed";
+    case MapTier::kHost: return "host";
     case MapTier::kFd: return "fd";
     case MapTier::kShadow: return "shadow";
     }
@@ -522,12 +542,14 @@ struct Mem {
     bool coherent = false;
     bool exported = false;
     MapTier tier = MapTier::kShadow;
-    // The guest window range this allocation owns once mapped.
+    // The guest window range this allocation owns once mapped (host tier:
+    // from allocation, since the pages are the allocation).
     std::uint32_t reserve = 0;
     std::uint32_t reserve_length = 0;
     std::uint32_t guest = 0;        // guest address of byte 0
     void* host = nullptr;           // shadow: the driver's mapping
-    std::unique_ptr<std::byte[]> snapshot;  // shadow, coherent: last synced bytes
+    std::unique_ptr<std::byte[]> snapshot;  // shadow, coherent, untracked: last synced bytes
+    int track = -1;                 // shadow, coherent: shadow_pages slot, -1 none
     bool active = false;            // shadow: the guest has it mapped
 };
 
@@ -541,15 +563,36 @@ struct DeviceState {
     VkDeviceSize placed_alignment = 0;
     VkExternalMemoryHandleTypeFlagBits export_type =
         static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
-    bool export_dedicated_only = false;
     bool alias_checked = false;
     bool alias_ok = false;
+    // VK_EXT_external_memory_host: enabled on the device whenever the driver
+    // has it, so the probe can answer even when another tier is in use.
+    bool host_import = false;
+    VkDeviceSize host_import_alignment = 0;
     PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_properties = nullptr;
     PFN_vkMapMemory2KHR map2 = nullptr;
     PFN_vkUnmapMemory2KHR unmap2 = nullptr;
     std::mutex mutex;
     std::unordered_map<std::uint64_t, std::unique_ptr<Mem>> memories;
     std::atomic<int> active_shadows{0};
+    // fd tier: buffers created for export (VkExternalMemoryBufferCreateInfo
+    // with export_type), and which (flags, usage) the driver can export.
+    // Only a dedicated allocation of one of these buffers is exported.
+    std::unordered_set<std::uint64_t> export_buffers;
+    std::unordered_map<std::uint64_t, bool> export_usage;
+    // Shadow sync cost since the last "vulkan: shadow sync" line; under mutex.
+    struct ShadowStats {
+        std::uint64_t submits = 0;
+        std::uint64_t waits = 0;
+        std::uint64_t maps = 0;          // maps that copied the whole allocation in
+        std::uint64_t compared = 0;      // guest bytes checked against the snapshot
+        std::uint64_t driver_read = 0;   // driver-mapping bytes checked after waits
+        std::uint64_t pushed = 0;        // bytes copied guest -> driver
+        std::uint64_t pulled = 0;        // bytes copied driver -> guest
+        std::uint64_t ns = 0;
+        std::chrono::steady_clock::time_point since{};
+    } shadow_stats;
     std::unordered_map<void*, VkObj*> queues;
     std::unordered_map<std::uint64_t, std::vector<VkObj*>> pools;
 };
@@ -915,7 +958,7 @@ void C_vkEnumeratePhysicalDevices(HleCall& call) {
 
 // ---- device -----------------------------------------------------------------------
 
-MapTier ForcedTier(MapTier best) {
+MapTier ForcedTier(MapTier best, bool host_ok) {
     std::string value;
     if (const char* env = std::getenv("THROWBACK32_VK_MAP")) {
         value = env;
@@ -924,6 +967,9 @@ MapTier ForcedTier(MapTier best) {
     }
     if (value == "shadow") {
         return MapTier::kShadow;
+    }
+    if (value == "host" && host_ok) {
+        return MapTier::kHost;
     }
     if (value == "fd" && best == MapTier::kPlaced) {
         return MapTier::kFd;
@@ -986,21 +1032,47 @@ void ChooseTier(DeviceState* dev, const std::vector<VkExtensionProperties>& host
             it.vkGetPhysicalDeviceExternalBufferProperties(dev->physical, &query, &answer);
             const VkExternalMemoryFeatureFlags flags =
                 answer.externalMemoryProperties.externalMemoryFeatures;
-            if ((flags & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0) {
+            // Dedicated-only export (Adreno's opaque fd) would need every
+            // buffer created for export, and the driver then demands a
+            // dedicated allocation for each: see VkChainExternalBuffer.
+            if ((flags & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0 &&
+                (flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) == 0) {
                 best = MapTier::kFd;
                 dev->export_type = type;
-                dev->export_dedicated_only =
-                    (flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
                 break;
+            }
+            if ((flags & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0) {
+                *why += type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                            ? "dma-buf export is dedicated-only; "
+                            : "opaque fd export is dedicated-only; ";
             }
         }
         if (best != MapTier::kFd) {
-            *why += "fd export not offered for buffers; ";
+            *why += "no fd export for pooled buffers; ";
         }
     } else if (best == MapTier::kShadow) {
         *why += "no VK_KHR_external_memory_fd; ";
     }
-    dev->tier = ForcedTier(best);
+    // Host pointer import: the driver uses guest window pages as the memory.
+    // Enabled whenever offered so the device probe can report it; the tier
+    // only on request (THROWBACK32_VK_MAP=host) until a phone run proves it.
+    if (has_features2 && HasExtension(host_ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &props, {}};
+        it.vkGetPhysicalDeviceProperties2(dev->physical, &p2);
+        dev->host_import = props.minImportedHostPointerAlignment != 0 &&
+                           std::has_single_bit(props.minImportedHostPointerAlignment);
+        dev->host_import_alignment =
+            std::max<VkDeviceSize>(props.minImportedHostPointerAlignment, HostPage());
+    }
+    if (dev->host_import) {
+        if (HasExtension(host_ext, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME)) {
+            add(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        }
+        add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+    dev->tier = ForcedTier(best, dev->host_import);
     if (dev->tier != best) {
         *why += std::string("forced from ") + TierName(best) + "; ";
     }
@@ -1020,6 +1092,81 @@ void ChooseTier(DeviceState* dev, const std::vector<VkExtensionProperties>& host
             add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         }
     }
+}
+
+// One line per device: which ways exist to put driver memory and guest window
+// pages together, so a log answers "can this driver avoid shadow maps for
+// allocations that are not dedicated?". Buffer handle types: E exportable,
+// I importable, D dedicated only; "host pointer" is the memory types a page of
+// the guest window can be imported as.
+void LogImportOptions(DeviceState* dev, const std::vector<VkExtensionProperties>& host_ext) {
+    InstanceTable& it = dev->inst->it;
+    std::string line;
+    if (it.vkGetPhysicalDeviceExternalBufferProperties != nullptr) {
+        const struct {
+            VkExternalMemoryHandleTypeFlagBits type;
+            const char* name;
+            const char* extension;
+        } kinds[] = {
+            {VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, "opaque-fd", VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME},
+            {VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, "dma-buf", VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME},
+            {VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, "host-allocation",
+             VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME},
+            {VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID, "ahb",
+             VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME},
+        };
+        for (const auto& kind : kinds) {
+            line += kind.name;
+            if (!HasExtension(host_ext, kind.extension)) {
+                line += " -; ";
+                continue;
+            }
+            VkPhysicalDeviceExternalBufferInfo query{};
+            query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+            query.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            query.handleType = kind.type;
+            VkExternalBufferProperties answer{};
+            answer.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+            it.vkGetPhysicalDeviceExternalBufferProperties(dev->physical, &query, &answer);
+            const VkExternalMemoryFeatureFlags flags = answer.externalMemoryProperties.externalMemoryFeatures;
+            line += ' ';
+            line += (flags & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0 ? 'E' : '.';
+            line += (flags & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0 ? 'I' : '.';
+            line += (flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0 ? 'D' : '.';
+            line += "; ";
+        }
+    }
+    line += "host pointer ";
+    if (!dev->host_import) {
+        line += "-";
+    } else {
+        const auto length = static_cast<std::uint32_t>(dev->host_import_alignment * 2);
+        const std::uint32_t reserve = AllocateGuestAnonymous(length);
+        if (reserve == 0) {
+            line += "? (no window space)";
+        } else {
+            const std::uint64_t align = dev->host_import_alignment;
+            const auto guest = static_cast<std::uint32_t>((reserve + align - 1) / align * align);
+            VkMemoryHostPointerPropertiesEXT props{};
+            props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+            const VkResult result = dev->host_pointer_properties(
+                dev->host, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, GuestPtr(guest), &props);
+            char text[96];
+            std::snprintf(text, sizeof text, "types 0x%x (result %d, alignment %llu)", props.memoryTypeBits,
+                          static_cast<int>(result), static_cast<unsigned long long>(align));
+            line += text;
+            ReleaseGuestAnonymous(reserve, length);
+        }
+    }
+    std::string types;
+    for (std::uint32_t i = 0; i < dev->memory_properties.memoryTypeCount; ++i) {
+        char text[32];
+        std::snprintf(text, sizeof text, "%s%u:0x%x", types.empty() ? "" : " ", i,
+                      dev->memory_properties.memoryTypes[i].propertyFlags);
+        types += text;
+    }
+    ARMBAT_LOG_INFO(kTag, "vulkan: memory import options: %s; memory types [%s]", line.c_str(), types.c_str());
 }
 
 void C_vkCreateDevice(HleCall& call) {
@@ -1070,7 +1217,7 @@ void C_vkCreateDevice(HleCall& call) {
 
     VkDevice device = VK_NULL_HANDLE;
     VkResult result = inst->it.vkCreateDevice(physical, info, nullptr, &device);
-    if (result != VK_SUCCESS && dev->tier != MapTier::kShadow) {
+    if (result != VK_SUCCESS && (dev->tier != MapTier::kShadow || dev->host_import)) {
         // The extra extensions are the bridge's, not the guest's: never let
         // them cost the guest its device.
         ARMBAT_LOG_WARN(kTag, "vulkan: vkCreateDevice with the %s memory path failed (%d); retrying "
@@ -1087,6 +1234,7 @@ void C_vkCreateDevice(HleCall& call) {
         info->enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
         info->ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
         dev->tier = MapTier::kShadow;
+        dev->host_import = false;
         why += "device creation with it failed; ";
         result = inst->it.vkCreateDevice(physical, info, nullptr, &device);
     }
@@ -1122,14 +1270,23 @@ void C_vkCreateDevice(HleCall& call) {
             why += "vkGetMemoryFdKHR missing; ";
         }
     }
-    ARMBAT_LOG_INFO(kTag, "vulkan: memory maps: %s (%s%s%s)", TierName(dev->tier),
+    if (dev->host_import) {
+        dev->host_pointer_properties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+            inst->it.vkGetDeviceProcAddr(device, "vkGetMemoryHostPointerPropertiesEXT"));
+        dev->host_import = dev->host_pointer_properties != nullptr;
+    }
+    if (dev->tier == MapTier::kHost && !dev->host_import) {
+        dev->tier = MapTier::kShadow;
+        why += "vkGetMemoryHostPointerPropertiesEXT missing; ";
+    }
+    LogImportOptions(dev, host_ext);
+    ARMBAT_LOG_INFO(kTag, "vulkan: memory maps: %s (%s%s)", TierName(dev->tier),
                     why.empty() ? "best available" : why.c_str(),
                     dev->tier == MapTier::kFd
                         ? (dev->export_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
                                ? " dma-buf"
                                : " opaque fd")
-                        : "",
-                    dev->export_dedicated_only ? ", dedicated allocations only" : "");
+                        : "");
     auto* object = new VkObj;
     object->host = device;
     object->kind = Kind::kDevice;
@@ -1149,15 +1306,25 @@ void C_vkDestroyDevice(HleCall& call) {
         return;
     }
     DeviceState* dev = o->dev;
+    // Host tier pages are the driver's memory: they go back to the window only
+    // once the device (and every allocation still in it) is gone.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> host_pages;
     {
         std::lock_guard<std::mutex> lock(dev->mutex);
         for (auto& [key, mem] : dev->memories) {
-            ReleaseMapping(dev, mem.get());
+            if (mem->tier == MapTier::kHost) {
+                host_pages.emplace_back(mem->reserve, mem->reserve_length);
+            } else {
+                ReleaseMapping(dev, mem.get());
+            }
         }
         dev->memories.clear();
     }
     if (dev->dt.vkDestroyDevice != nullptr) {
         dev->dt.vkDestroyDevice(dev->host, nullptr);
+    }
+    for (const auto& [reserve, length] : host_pages) {
+        ReleaseGuestAnonymous(reserve, length);
     }
     for (auto& [host, queue] : dev->queues) {
         DropObj(queue);
@@ -1327,6 +1494,78 @@ bool ChainHas(const void* chain, VkStructureType type) {
     return false;
 }
 
+std::uint64_t BufferKey(VkBuffer buffer) {
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(buffer));
+}
+
+// fd tier: whether this allocation may be exported. Exported memory may only
+// be bound to a resource created for the handle type
+// (VUID-vkBindBufferMemory-memory-02726); Adreno 830 dereferences a null
+// pointer inside vkAllocateMemory when a dedicated buffer was not (run 90).
+// So only a dedicated allocation of a buffer VkChainExternalBuffer created
+// for export qualifies, and nothing the guest already exports or imports.
+bool ExportableDedicated(DeviceState* dev, const void* chain) {
+    const VkMemoryDedicatedAllocateInfo* dedicated = nullptr;
+    for (auto* s = static_cast<const VkBaseInStructure*>(chain); s != nullptr; s = s->pNext) {
+        switch (s->sType) {
+        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+            dedicated = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(s);
+            break;
+        case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
+        case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
+        case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
+        case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
+            return false;
+        default:
+            break;
+        }
+    }
+    if (dedicated == nullptr || dedicated->image != VK_NULL_HANDLE || dedicated->buffer == VK_NULL_HANDLE) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    return dev->export_buffers.count(BufferKey(dedicated->buffer)) != 0;
+}
+
+// Host tier: makes the allocation out of fresh guest window pages, aligned as
+// the driver asks, by chaining an import of them into *info. Returns the guest
+// address (0: not possible, *info untouched); *reserve/*reserve_length are the
+// window range to give back once the driver has freed the memory.
+std::uint32_t PrepareHostImport(DeviceState* dev, VkMemoryAllocateInfo* info,
+                                VkImportMemoryHostPointerInfoEXT* import_info, std::uint32_t* reserve,
+                                std::uint32_t* reserve_length) {
+    const std::uint64_t align = dev->host_import_alignment;
+    const std::uint64_t length = (info->allocationSize + align - 1) / align * align;
+    if (length == 0 || length + align >= 0xc0000000ull || info->memoryTypeIndex >= 32) {
+        return 0;
+    }
+    const auto total = static_cast<std::uint32_t>(length + align);
+    const std::uint32_t base = AllocateGuestAnonymous(total);
+    if (base == 0) {
+        return 0;
+    }
+    const auto guest = static_cast<std::uint32_t>((base + align - 1) / align * align);
+    VkMemoryHostPointerPropertiesEXT props{};
+    props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    if (dev->host_pointer_properties(dev->host, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                     GuestPtr(guest), &props) != VK_SUCCESS ||
+        (props.memoryTypeBits & (1u << info->memoryTypeIndex)) == 0) {
+        LogOnce("host import refused for this memory type, this allocation uses a shadow:",
+                "vkGetMemoryHostPointerPropertiesEXT");
+        ReleaseGuestAnonymous(base, total);
+        return 0;
+    }
+    import_info->sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    import_info->pNext = info->pNext;
+    import_info->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    import_info->pHostPointer = GuestPtr(guest);
+    info->pNext = import_info;
+    info->allocationSize = length;
+    *reserve = base;
+    *reserve_length = total;
+    return guest;
+}
+
 void C_vkAllocateMemory(HleCall& call) {
     Cx c(call);
     VkObj* o = c.Obj(call.Arg(vkarg::vkAllocateMemory_device));
@@ -1349,15 +1588,38 @@ void C_vkAllocateMemory(HleCall& call) {
     VkExportMemoryAllocateInfo export_info{};
     export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
     if (visible && dev->tier == MapTier::kFd && !(dev->alias_checked && !dev->alias_ok) &&
-        (!dev->export_dedicated_only ||
-         ChainHas(info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO))) {
+        ExportableDedicated(dev, info->pNext)) {
         export_info.pNext = info->pNext;
         export_info.handleTypes = dev->export_type;
         info->pNext = &export_info;
         exported = true;
     }
+    const VkDeviceSize asked = info->allocationSize;
+    const void* guest_chain = info->pNext;
+    VkImportMemoryHostPointerInfoEXT import_info{};
+    std::uint32_t host_reserve = 0;
+    std::uint32_t host_reserve_length = 0;
+    std::uint32_t host_guest = 0;
+    // A dedicated allocation must be exactly its resource's size, which the
+    // import's alignment can break, and images are never created for import:
+    // those keep a shadow.
+    if (visible && dev->tier == MapTier::kHost && !exported &&
+        !ChainHas(guest_chain, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) &&
+        !ChainHas(guest_chain, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) &&
+        !ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) &&
+        !ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT)) {
+        host_guest = PrepareHostImport(dev, info, &import_info, &host_reserve, &host_reserve_length);
+    }
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkResult result = dev->dt.vkAllocateMemory(dev->host, info, nullptr, &memory);
+    if (result != VK_SUCCESS && host_guest != 0) {
+        LogOnce("host import failed, this allocation uses a shadow:", "vkAllocateMemory");
+        info->pNext = guest_chain;
+        info->allocationSize = asked;
+        ReleaseGuestAnonymous(host_reserve, host_reserve_length);
+        host_guest = 0;
+        result = dev->dt.vkAllocateMemory(dev->host, info, nullptr, &memory);
+    }
     if (result != VK_SUCCESS && exported) {
         info->pNext = export_info.pNext;
         exported = false;
@@ -1369,11 +1631,20 @@ void C_vkAllocateMemory(HleCall& call) {
     }
     auto mem = std::make_unique<Mem>();
     mem->memory = memory;
-    mem->size = info->allocationSize;
+    mem->size = asked;
     mem->host_visible = visible;
     mem->coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     mem->exported = exported;
-    mem->tier = dev->tier == MapTier::kFd && !exported ? MapTier::kShadow : dev->tier;
+    if (host_guest != 0) {
+        mem->tier = MapTier::kHost;
+        mem->reserve = host_reserve;
+        mem->reserve_length = host_reserve_length;
+        mem->guest = host_guest;
+    } else if ((dev->tier == MapTier::kFd && !exported) || dev->tier == MapTier::kHost) {
+        mem->tier = MapTier::kShadow;
+    } else {
+        mem->tier = dev->tier;
+    }
     {
         std::lock_guard<std::mutex> lock(dev->mutex);
         dev->memories[Key(memory)] = std::move(mem);
@@ -1383,9 +1654,10 @@ void C_vkAllocateMemory(HleCall& call) {
 }
 
 // Called with dev->mutex held. Gives the guest window range back and drops the
-// driver's mapping; the allocation itself stays.
+// driver's mapping; the allocation itself stays. Host tier pages are the
+// allocation, so they stay until the driver has freed it.
 void ReleaseMapping(DeviceState* dev, Mem* mem) {
-    if (mem->reserve == 0) {
+    if (mem->reserve == 0 || mem->tier == MapTier::kHost) {
         return;
     }
     switch (mem->tier) {
@@ -1397,9 +1669,12 @@ void ReleaseMapping(DeviceState* dev, Mem* mem) {
         dev->unmap2(dev->host, &unmap);
         break;
     }
+    case MapTier::kHost:
     case MapTier::kFd:
         break;
     case MapTier::kShadow:
+        shadow_pages::Untrack(mem->track);
+        mem->track = -1;
         dev->dt.vkUnmapMemory(dev->host, mem->memory);
         if (mem->active) {
             dev->active_shadows.fetch_sub(1, std::memory_order_relaxed);
@@ -1423,50 +1698,131 @@ void C_vkFreeMemory(HleCall& call) {
         return;
     }
     DeviceState* dev = o->dev;
+    std::uint32_t host_reserve = 0;
+    std::uint32_t host_reserve_length = 0;
     {
         std::lock_guard<std::mutex> lock(dev->mutex);
         auto it = dev->memories.find(Key(memory));
         if (it != dev->memories.end()) {
+            if (it->second->tier == MapTier::kHost) {
+                host_reserve = it->second->reserve;
+                host_reserve_length = it->second->reserve_length;
+            }
             ReleaseMapping(dev, it->second.get());
             dev->memories.erase(it);
         }
     }
     dev->dt.vkFreeMemory(dev->host, memory, nullptr);
+    if (host_reserve != 0) {
+        ReleaseGuestAnonymous(host_reserve, host_reserve_length);
+    }
 }
 
-// Shadow pages: guest copy, last synced copy, driver's copy.
-void Push(Mem* mem, std::uint64_t offset, std::uint64_t length) {
+// Shadow pages: guest copy, last synced copy, driver's copy. Push and Pull
+// return the bytes they copied.
+std::uint64_t Push(Mem* mem, std::uint64_t offset, std::uint64_t length) {
     length = std::min(length, mem->size - std::min(offset, mem->size));
     std::memcpy(static_cast<std::byte*>(mem->host) + offset, GuestPtr(mem->guest) + offset, length);
     if (mem->snapshot) {
         std::memcpy(mem->snapshot.get() + offset, GuestPtr(mem->guest) + offset, length);
     }
+    return length;
 }
 
-void Pull(Mem* mem, std::uint64_t offset, std::uint64_t length) {
+std::uint64_t Pull(Mem* mem, std::uint64_t offset, std::uint64_t length) {
     length = std::min(length, mem->size - std::min(offset, mem->size));
     std::memcpy(GuestPtr(mem->guest) + offset, static_cast<std::byte*>(mem->host) + offset, length);
     if (mem->snapshot) {
         std::memcpy(mem->snapshot.get() + offset, GuestPtr(mem->guest) + offset, length);
     }
+    return length;
 }
 
-// Coherent shadow memory, page by page: what the guest changed since the last
-// sync goes to the driver; otherwise what the GPU changed comes back.
-void SyncCoherent(Mem* mem, bool pull) {
+// Coherent shadow memory without page tracking, page by page: what the guest
+// changed since the last sync goes to the driver; otherwise what the GPU
+// changed comes back.
+void SyncCoherent(Mem* mem, bool pull, DeviceState::ShadowStats* stats) {
     constexpr std::uint64_t kPage = 4096;
     std::byte* guest = GuestPtr(mem->guest);
     auto* host = static_cast<std::byte*>(mem->host);
     std::byte* snap = mem->snapshot.get();
     for (std::uint64_t at = 0; at < mem->size; at += kPage) {
         const std::size_t n = static_cast<std::size_t>(std::min(kPage, mem->size - at));
+        stats->compared += n;
         if (std::memcmp(guest + at, snap + at, n) != 0) {
             std::memcpy(host + at, guest + at, n);
             std::memcpy(snap + at, guest + at, n);
-        } else if (pull && std::memcmp(host + at, snap + at, n) != 0) {
-            std::memcpy(guest + at, host + at, n);
-            std::memcpy(snap + at, host + at, n);
+            stats->pushed += n;
+        } else if (pull) {
+            stats->driver_read += n;
+            if (std::memcmp(host + at, snap + at, n) != 0) {
+                std::memcpy(guest + at, host + at, n);
+                std::memcpy(snap + at, host + at, n);
+                stats->pulled += n;
+            }
         }
+    }
+}
+
+// Coherent shadows are tracked by page protection unless the
+// debug.armbat.vkdirty switch (THROWBACK32_VK_DIRTY) is 0.
+bool DirtyTracking() {
+    static const bool on = [] {
+        std::string value;
+        if (const char* env = std::getenv("THROWBACK32_VK_DIRTY")) {
+            value = env;
+        } else {
+            value = LogSwitch("debug.armbat.vkdirty");
+        }
+        return value.empty() || value[0] != '0';
+    }();
+    return on;
+}
+
+// Called with dev->mutex held: one "vulkan: shadow sync" line every 5 s while
+// shadows are in use, so a log shows what the slow path costs. Tracked pages
+// are counted where they fault, on whatever thread touched them.
+void ReportShadowStats(DeviceState* dev, std::chrono::steady_clock::time_point now) {
+    auto& s = dev->shadow_stats;
+    if (s.since == std::chrono::steady_clock::time_point{}) {
+        s.since = now;
+        shadow_pages::TakeCounters();
+        return;
+    }
+    const double seconds = std::chrono::duration<double>(now - s.since).count();
+    if (seconds < 5.0) {
+        return;
+    }
+    const shadow_pages::Counters faults = shadow_pages::TakeCounters();
+    const double ns = static_cast<double>(s.ns + faults.fault_ns);
+    constexpr double kMiB = 1024.0 * 1024.0;
+    ARMBAT_LOG_INFO(kTag,
+                    "vulkan: shadow sync, last %.1f s: %llu submits, %llu waits, %llu full-copy maps; "
+                    "%.1f MiB compared, %.1f MiB of driver memory read, %.1f MiB pushed, %.1f MiB "
+                    "pulled; %llu write faults, %llu stale-page reads; %.1f ms in syncs and faults "
+                    "(%.1f%% of the time); page tracking %s",
+                    seconds, static_cast<unsigned long long>(s.submits),
+                    static_cast<unsigned long long>(s.waits), static_cast<unsigned long long>(s.maps),
+                    s.compared / kMiB, s.driver_read / kMiB, s.pushed / kMiB,
+                    (s.pulled + faults.pulled) / kMiB, static_cast<unsigned long long>(faults.write_faults),
+                    static_cast<unsigned long long>(faults.stale_reads), ns / 1e6, ns / 1e7 / seconds,
+                    DirtyTracking() ? "on" : "off");
+    s = DeviceState::ShadowStats{};
+    s.since = now;
+}
+
+// Called with dev->mutex held. Submit (pull false): what the guest wrote goes
+// to the driver. Wait (pull true): what the GPU may have written comes back,
+// at once for an untracked shadow, on the guest's next touch for a tracked one.
+void SyncShadow(Mem* mem, bool pull, DeviceState::ShadowStats* stats) {
+    if (mem->track >= 0) {
+        if (pull) {
+            shadow_pages::Expire(mem->track);
+        } else {
+            stats->pushed += shadow_pages::Push(mem->track);
+        }
+    } else if (mem->snapshot) {
+        SyncCoherent(mem, pull, stats);
     }
 }
 
@@ -1475,15 +1831,97 @@ void SyncShadows(DeviceState* dev, bool pull) {
         return;
     }
     std::lock_guard<std::mutex> lock(dev->mutex);
+    const auto start = std::chrono::steady_clock::now();
+    auto& stats = dev->shadow_stats;
     for (auto& [key, mem] : dev->memories) {
-        if (mem->tier == MapTier::kShadow && mem->active && mem->coherent && mem->snapshot) {
-            SyncCoherent(mem.get(), pull);
+        if (mem->tier == MapTier::kShadow && mem->active && mem->coherent) {
+            SyncShadow(mem.get(), pull, &stats);
         }
     }
+    const auto end = std::chrono::steady_clock::now();
+    (pull ? stats.waits : stats.submits) += 1;
+    stats.ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    ReportShadowStats(dev, end);
 }
 
 void VkBeforeQueue(VkObj* object) { SyncShadows(object->dev, false); }
 void VkAfterWait(VkObj* object) { SyncShadows(object->dev, true); }
+
+// A buffer may only be bound to imported or exported memory if it was created
+// for that handle type (VUID-vkBindBufferMemory-memory-02985 and -02726).
+// Host tier: any buffer may end up in a host-tier allocation, so every one is
+// created for host allocations. fd tier: a buffer is created for export_type
+// when the driver can export its (flags, usage) without requiring a dedicated
+// allocation; VkNoteBuffer records it, and only a dedicated allocation of such
+// a buffer is exported. Where export is dedicated-only (Adreno), creating
+// every buffer for export would make the driver demand a dedicated
+// allocation for each (VkMemoryDedicatedRequirements), which changes how the
+// application allocates: those buffers stay plain and their memory is a
+// shadow. Returns whether the buffer is being created for export_type.
+bool VkChainExternalBuffer(VkObj* device, VkBufferCreateInfo* info, VkExternalMemoryBufferCreateInfo* external) {
+    DeviceState* dev = device->dev;
+    if (dev == nullptr || info == nullptr ||
+        ChainHas(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)) {
+        return false;
+    }
+    if (dev->tier == MapTier::kHost) {
+        external->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        external->pNext = info->pNext;
+        external->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        info->pNext = external;
+        return false;
+    }
+    if (dev->tier != MapTier::kFd || (dev->alias_checked && !dev->alias_ok) ||
+        (info->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0) {
+        return false;
+    }
+    const std::uint64_t key = (static_cast<std::uint64_t>(info->flags) << 32) | info->usage;
+    bool exportable = false;
+    {
+        std::lock_guard<std::mutex> lock(dev->mutex);
+        auto it = dev->export_usage.find(key);
+        if (it != dev->export_usage.end()) {
+            exportable = it->second;
+        } else {
+            VkPhysicalDeviceExternalBufferInfo query{};
+            query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+            query.flags = info->flags;
+            query.usage = info->usage;
+            query.handleType = dev->export_type;
+            VkExternalBufferProperties answer{};
+            answer.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+            dev->inst->it.vkGetPhysicalDeviceExternalBufferProperties(dev->physical, &query, &answer);
+            const VkExternalMemoryFeatureFlags features = answer.externalMemoryProperties.externalMemoryFeatures;
+            exportable = (features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0 &&
+                         (features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) == 0;
+            dev->export_usage.emplace(key, exportable);
+        }
+    }
+    if (!exportable) {
+        return false;
+    }
+    external->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    external->pNext = info->pNext;
+    external->handleTypes = dev->export_type;
+    info->pNext = external;
+    return true;
+}
+
+void VkNoteBuffer(VkObj* device, const VkBuffer* buffer, bool exportable) {
+    if (!exportable || buffer == nullptr || *buffer == VK_NULL_HANDLE || device->dev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(device->dev->mutex);
+    device->dev->export_buffers.insert(BufferKey(*buffer));
+}
+
+void VkForgetBuffer(VkObj* device, VkBuffer buffer) {
+    if (buffer == VK_NULL_HANDLE || device->dev == nullptr || device->dev->tier != MapTier::kFd) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(device->dev->mutex);
+    device->dev->export_buffers.erase(BufferKey(buffer));
+}
 
 // fd tier, once per device: a byte written through the guest's view has to be
 // read back through the driver's own mapping, or the two are not one memory.
@@ -1587,7 +2025,16 @@ bool EstablishMapping(DeviceState* dev, Mem* mem) {
     mem->guest = guest;
     mem->host = host;
     if (mem->coherent) {
-        mem->snapshot = std::make_unique<std::byte[]>(static_cast<std::size_t>(mem->size));
+        if (DirtyTracking()) {
+            mem->track = shadow_pages::Track(GuestPtr(guest), static_cast<std::byte*>(host),
+                                             static_cast<std::size_t>(mem->size));
+            if (mem->track < 0) {
+                LogOnce("page tracking not possible, this allocation compares pages:", "shadow_pages::Track");
+            }
+        }
+        if (mem->track < 0) {
+            mem->snapshot = std::make_unique<std::byte[]>(static_cast<std::size_t>(mem->size));
+        }
     }
     return true;
 }
@@ -1617,9 +2064,20 @@ void C_vkMapMemory(HleCall& call) {
         return;
     }
     if (mem->tier == MapTier::kShadow && !mem->active) {
-        Pull(mem, 0, mem->size);
+        if (mem->track >= 0) {
+            // The GPU may have written it since the last unmap: every page
+            // the guest has not changed is refreshed on its next touch.
+            shadow_pages::Expire(mem->track);
+        } else {
+            // Every untracked shadow map that was not already active copies
+            // the whole allocation in: a guest that maps and unmaps per use
+            // pays it each time.
+            dev->shadow_stats.pulled += Pull(mem, 0, mem->size);
+            dev->shadow_stats.maps += 1;
+        }
         mem->active = true;
         dev->active_shadows.fetch_add(1, std::memory_order_relaxed);
+        ReportShadowStats(dev, std::chrono::steady_clock::now());
     }
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
@@ -1648,7 +2106,7 @@ void C_vkUnmapMemory(HleCall& call) {
     // allocation's for its life, and a later map is free.
     if (mem->tier == MapTier::kShadow && mem->active) {
         if (mem->coherent) {
-            SyncCoherent(mem, false);
+            SyncShadow(mem, false, &dev->shadow_stats);
         }
         mem->active = false;
         dev->active_shadows.fetch_sub(1, std::memory_order_relaxed);
@@ -1683,7 +2141,10 @@ void FlushOrInvalidate(HleCall& call, bool flush) {
     };
     VkResult result = VK_SUCCESS;
     if (flush) {
-        each_shadow(Push);
+        each_shadow([dev](Mem* mem, std::uint64_t offset, std::uint64_t length) {
+            dev->shadow_stats.pushed +=
+                mem->track >= 0 ? shadow_pages::Push(mem->track) : Push(mem, offset, length);
+        });
         if (count != 0) {
             result = dev->dt.vkFlushMappedMemoryRanges(dev->host, count, ranges);
         }
@@ -1691,7 +2152,13 @@ void FlushOrInvalidate(HleCall& call, bool flush) {
         if (count != 0) {
             result = dev->dt.vkInvalidateMappedMemoryRanges(dev->host, count, ranges);
         }
-        each_shadow(Pull);
+        each_shadow([dev](Mem* mem, std::uint64_t offset, std::uint64_t length) {
+            if (mem->track >= 0) {
+                shadow_pages::Expire(mem->track);
+            } else {
+                dev->shadow_stats.pulled += Pull(mem, offset, length);
+            }
+        });
     }
     ReturnResult(call, result);
 }

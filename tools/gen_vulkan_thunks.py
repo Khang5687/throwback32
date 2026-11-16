@@ -119,6 +119,14 @@ POST_HOOKS = {
     "vkGetPhysicalDeviceProperties": "VkFixProperties(physicalDevice, pProperties);",
     "vkGetPhysicalDeviceProperties2": "VkFixProperties(physicalDevice, &pProperties->properties);",
     "vkGetPhysicalDeviceProperties2KHR": "VkFixProperties(physicalDevice, &pProperties->properties);",
+    "vkCreateBuffer": "VkNoteBuffer(o, r >= 0 ? pBuffer : nullptr, vk_exportable);",
+}
+# Calls before which the bridge adjusts what the guest asked (the statement may
+# declare locals that must outlive the call).
+PRE_HOOKS = {
+    "vkCreateBuffer": "VkExternalMemoryBufferCreateInfo vk_external{}; "
+                      "const bool vk_exportable = VkChainExternalBuffer(o, pCreateInfo, &vk_external);",
+    "vkDestroyBuffer": "VkForgetBuffer(o, buffer);",
 }
 # Shadow-mapped memory (the slow map tier) is pushed before work reaches a queue
 # and pulled after the guest waits for it.
@@ -869,6 +877,8 @@ class Generator:
         lines.append(f"    if (c.bad) {{ VkFault(\"{name}\"); {fail} return; }}")
         if name in BEFORE_QUEUE:
             lines.append("    VkBeforeQueue(o);")
+        if name in PRE_HOOKS:
+            lines.append(f"    {PRE_HOOKS[name]}")
         call_expr = f"o->{table}->{name}({args})"
         if ret == "void":
             lines.append(f"    {call_expr};")

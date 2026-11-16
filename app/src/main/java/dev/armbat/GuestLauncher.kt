@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler refuses the archive's jobs (GuestJobScheduler) where the platform's threw at their uninstalled job service.; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler refuses the archive's jobs (GuestJobScheduler) where the platform's threw at their uninstalled job service.; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's.
 package dev.armbat
 
 import android.app.Activity
@@ -1664,6 +1664,7 @@ class GuestLauncher(private val host: Activity) {
             throw error
         }
         ArmbatLog.i(TAG, "lifecycle: onCreate returned")
+        followRequestedOrientation(session, hosted)
         // A WebView built in onCreate has its first page requested but not yet
         // loaded: what is added to it now is there before that page's scripts.
         GuestWebView.prepare(window.decorView)
@@ -1685,6 +1686,7 @@ class GuestLauncher(private val host: Activity) {
         lifecycle(hosted.activity, "onResume")
         hosted.resumed = true
         ArmbatLog.i(TAG, "lifecycle: onResume returned")
+        session?.let { followRequestedOrientation(it, hosted) }
         GuestWebView.prepare(hosted.window.decorView)
         // The platform reports the focus of the window to the activity right
         // after the resume, and an archive may drive its whole engine from
@@ -2200,8 +2202,54 @@ class GuestLauncher(private val host: Activity) {
         host.window.decorView.post { rotate(copy) }
     }
 
-    /** Gives the guest the canvas of the window's new shape (see above). */
-    private fun rotate(config: Configuration) {
+    /**
+     * An activity that asks for its orientation from code before its window is
+     * shown -- PPSSPP calls setRequestedOrientation from onCreate and onResume
+     * -- is shown by the platform already turned: the request is applied before
+     * the window's first layout. Here the request reaches the platform through
+     * the shared token and the phone turns a moment later, after the guest has
+     * measured its views and sized its surface for the old shape. An engine that
+     * measures its view once per surface change keeps the stale size: PPSSPP
+     * then laid its menus out for a portrait screen on a landscape surface,
+     * stretched past the right edge, and mapped touches to the wrong places. So
+     * the canvas takes the requested shape at once; the platform's own
+     * configuration change follows and finds the canvas already turned. Only an
+     * explicit landscape or portrait request counts: one that follows the
+     * sensor keeps the shape the phone is held in.
+     */
+    private fun followRequestedOrientation(session: Session, fresh: Hosted) {
+        val requested = runCatching { host.requestedOrientation }.getOrNull() ?: return
+        val landscape = when (requested) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE,
+            -> true
+
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT,
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+            ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT,
+            -> false
+
+            else -> return
+        }
+        if (landscape == session.virtualWidth > session.virtualHeight) {
+            return
+        }
+        ArmbatLog.i(TAG, "guest ${fresh.info.name} requested orientation $requested before its window was shown")
+        val config = Configuration(host.resources.configuration)
+        config.orientation =
+            if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        rotate(config, fresh)
+    }
+
+    /**
+     * Gives the guest the canvas of the window's new shape (see above). `fresh`
+     * is an activity still starting: its canvas changes, but it is not told of a
+     * change, as the platform shows it in the new shape from the start.
+     */
+    private fun rotate(config: Configuration, fresh: Hosted? = null) {
         val session = session ?: return
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (landscape == session.virtualWidth > session.virtualHeight) {
@@ -2241,7 +2289,10 @@ class GuestLauncher(private val host: Activity) {
         // only for an activity that never asked to be kept.
         for (entry in session.stack) {
             entry.frame.resize(width, height)
-            runCatching { entry.activity.onConfigurationChanged(config) }
+            if (entry === fresh) {
+                continue
+            }
+            runCatching { entry.activity.onConfigurationChanged(updated) }
                 .onFailure { ArmbatLog.w(TAG, "guest configuration ${entry.info.name}: $it") }
         }
     }

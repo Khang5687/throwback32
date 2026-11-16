@@ -4,8 +4,8 @@
 # mapshared.c), the AAudio shim, the libGLESv3 and libmediandk shims, the dex
 # native-signature reader, the ES 3.x core GL forwarders and the NdkMedia
 # forwarders (linked against the platform's libmediandk), the Vulkan bridge
-# (generated thunks, the libvulkan shim, the 32-bit layout check) and the
-# tb32-vkclear guest test.
+# (generated thunks, the libvulkan shim, the 32-bit layout check, the shadow
+# page tracker) and the tb32-vkclear guest test.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -26,6 +26,7 @@ add_library(armbat_core STATIC
     src/hle/guest_input.cpp
     src/hle/guest_gles.cpp
     src/hle/guest_vulkan.cpp
+    src/hle/shadow_pages.cpp
     src/hle/guest_gles3.cpp
     src/kernel/guest_kernel.cpp
     src/kernel/guest_signal.cpp
