@@ -12,7 +12,10 @@
 //                             template, specialization and push constants)
 //                             checked pixel by pixel, and a timed streaming
 //                             bench of mapped memory (non-dedicated and
-//                             dedicated allocations).
+//                             dedicated allocations), and an AHardwareBuffer
+//                             imported as an image's memory, cleared by the
+//                             GPU, read back through its CPU lock and
+//                             exported again.
 //   ANativeActivity_onCreate  the same checks, then a swapchain on the
 //                             activity's window cleared and presented for 300
 //                             frames.
@@ -26,6 +29,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
@@ -123,6 +127,7 @@ struct Ctx {
     VkCommandBuffer cmd;
     VkFence fence;
     int swapchain_ext;
+    int ahb_ext;  // VK_ANDROID_external_memory_android_hardware_buffer enabled
 };
 
 static int has_extension(const VkExtensionProperties* list, uint32_t count, const char* name) {
@@ -235,7 +240,12 @@ static int open_vulkan(struct Ctx* c, int windowed) {
     extensions = calloc(count ? count : 1, sizeof *extensions);
     vkEnumerateDeviceExtensionProperties(c->physical, NULL, &count, extensions);
     c->swapchain_ext = has_extension(extensions, count, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    say("VK device extensions offered: %u (swapchain %s)", count, c->swapchain_ext ? "yes" : "no");
+    c->ahb_ext = c->api >= VK_API_VERSION_1_1 && properties.apiVersion >= VK_API_VERSION_1_1 &&
+                 has_extension(extensions, count,
+                               VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) &&
+                 has_extension(extensions, count, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    say("VK device extensions offered: %u (swapchain %s, ahb %s)", count,
+        c->swapchain_ext ? "yes" : "no", c->ahb_ext ? "yes" : "no");
     free(extensions);
     if (windowed && !check(c->swapchain_ext, "device offers VK_KHR_swapchain")) {
         return 0;
@@ -246,11 +256,19 @@ static int open_vulkan(struct Ctx* c, int windowed) {
     queue.queueFamilyIndex = c->family;
     queue.queueCount = 1;
     queue.pQueuePriorities = &priority;
-    const char* device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const char* device_extensions[3];
+    uint32_t enabled = 0;
+    if (windowed) {
+        device_extensions[enabled++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    }
+    if (c->ahb_ext) {
+        device_extensions[enabled++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
+        device_extensions[enabled++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+    }
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &queue;
-    dci.enabledExtensionCount = windowed ? 1 : 0;
+    dci.enabledExtensionCount = enabled;
     dci.ppEnabledExtensionNames = device_extensions;
     if (!vk_ok(vkCreateDevice(c->physical, &dci, NULL, &c->device), "vkCreateDevice")) {
         return 0;
@@ -1544,6 +1562,178 @@ static void run_allocator(void) {
     check(t.strays == 0, "allocator frees only its own blocks");
 }
 
+// --- AHardwareBuffer through Vulkan ---------------------------------------------
+// VK_ANDROID_external_memory_android_hardware_buffer: a buffer from
+// AHardwareBuffer_allocate is queried, imported as an image's memory, cleared
+// by the GPU and read back through AHardwareBuffer_lock; exporting the memory
+// must give the same buffer back.
+typedef int (*AhbAllocate)(const AHardwareBuffer_Desc*, AHardwareBuffer**);
+typedef void (*AhbRelease)(AHardwareBuffer*);
+typedef void (*AhbDescribe)(const AHardwareBuffer*, AHardwareBuffer_Desc*);
+typedef int (*AhbLock)(AHardwareBuffer*, uint64_t, int32_t, const ARect*, void**);
+typedef int (*AhbUnlock)(AHardwareBuffer*, int32_t*);
+
+static void run_ahb(struct Ctx* c) {
+    if (!check(c->ahb_ext, "device offers VK_ANDROID_external_memory_android_hardware_buffer")) {
+        return;
+    }
+    void* android = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    const AhbAllocate allocate = android ? (AhbAllocate)dlsym(android, "AHardwareBuffer_allocate") : NULL;
+    const AhbRelease release = android ? (AhbRelease)dlsym(android, "AHardwareBuffer_release") : NULL;
+    const AhbDescribe describe = android ? (AhbDescribe)dlsym(android, "AHardwareBuffer_describe") : NULL;
+    const AhbLock lock = android ? (AhbLock)dlsym(android, "AHardwareBuffer_lock") : NULL;
+    const AhbUnlock unlock = android ? (AhbUnlock)dlsym(android, "AHardwareBuffer_unlock") : NULL;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_properties =
+        (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(
+            c->device, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    PFN_vkGetMemoryAndroidHardwareBufferANDROID get_buffer =
+        (PFN_vkGetMemoryAndroidHardwareBufferANDROID)vkGetDeviceProcAddr(
+            c->device, "vkGetMemoryAndroidHardwareBufferANDROID");
+    if (!check(allocate && release && describe && lock && unlock && get_properties && get_buffer,
+               "ahb entry points")) {
+        return;
+    }
+
+    const uint32_t size = 64;
+    AHardwareBuffer_Desc desc = {0};
+    desc.width = size;
+    desc.height = size;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+    AHardwareBuffer* buffer = NULL;
+    if (!check(allocate(&desc, &buffer) == 0 && buffer != NULL, "ahb allocate")) {
+        return;
+    }
+
+    VkAndroidHardwareBufferFormatPropertiesANDROID format = {
+        VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
+    VkAndroidHardwareBufferPropertiesANDROID properties = {
+        VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, &format};
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    if (!vk_ok(get_properties(c->device, buffer, &properties), "vkGetAndroidHardwareBufferPropertiesANDROID")) {
+        goto out;
+    }
+    say("VK ahb allocationSize %llu memoryTypeBits 0x%x format %d", (unsigned long long)properties.allocationSize,
+        properties.memoryTypeBits, (int)format.format);
+    if (!check(properties.allocationSize > 0 && properties.memoryTypeBits != 0 &&
+                   format.format == VK_FORMAT_R8G8B8A8_UNORM,
+               "ahb properties")) {
+        goto out;
+    }
+
+    VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent.width = size;
+    ici.extent.height = size;
+    ici.extent.depth = 1;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!vk_ok(vkCreateImage(c->device, &ici, NULL, &image), "ahb vkCreateImage")) {
+        goto out;
+    }
+    VkMemoryDedicatedAllocateInfo dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    dedicated.image = image;
+    VkImportAndroidHardwareBufferInfoANDROID import = {
+        VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &dedicated};
+    import.buffer = buffer;
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import};
+    mai.allocationSize = properties.allocationSize;
+    mai.memoryTypeIndex = (uint32_t)__builtin_ctz(properties.memoryTypeBits);
+    if (!vk_ok(vkAllocateMemory(c->device, &mai, NULL, &memory), "ahb import vkAllocateMemory") ||
+        !vk_ok(vkBindImageMemory(c->device, image, memory, 0), "ahb vkBindImageMemory")) {
+        goto out;
+    }
+    check(1, "ahb import");
+
+    begin(c);
+    image_barrier(c->cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkClearColorValue color = {{0.2f, 0.4f, 0.6f, 1.0f}};
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(c->cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    // Hand the image to the buffer's other users (the CPU lock below).
+    VkImageMemoryBarrier release_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    release_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    release_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    release_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    release_barrier.srcQueueFamilyIndex = c->family;
+    release_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    release_barrier.image = image;
+    release_barrier.subresourceRange = range;
+    vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                         NULL, 0, NULL, 1, &release_barrier);
+    if (!submit_and_wait(c, "ahb clear")) {
+        goto out;
+    }
+    AHardwareBuffer_Desc seen;
+    describe(buffer, &seen);
+    void* pixels = NULL;
+    if (check(lock(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pixels) == 0 && pixels != NULL,
+              "ahb lock after GPU clear")) {
+        const uint8_t want[4] = {51, 102, 153, 255};
+        int bad = 0;
+        for (uint32_t y = 0; y < size; y += size - 1) {
+            for (uint32_t x = 0; x < size; x += size - 1) {
+                const uint8_t* p = (const uint8_t*)pixels + ((size_t)y * seen.stride + x) * 4;
+                for (int k = 0; k < 4; ++k) {
+                    bad |= abs((int)p[k] - (int)want[k]) > 1;
+                }
+            }
+        }
+        const uint8_t* p0 = (const uint8_t*)pixels;
+        say("VK ahb pixel 0,0 = %u %u %u %u", p0[0], p0[1], p0[2], p0[3]);
+        unlock(buffer, NULL);
+        check(!bad, "ahb GPU clear seen by the CPU");
+    }
+
+    VkMemoryGetAndroidHardwareBufferInfoANDROID get = {
+        VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
+    get.memory = memory;
+    AHardwareBuffer* exported = NULL;
+    if (vk_ok(get_buffer(c->device, &get, &exported), "vkGetMemoryAndroidHardwareBufferANDROID")) {
+        check(exported == buffer, "ahb export gives the imported buffer");
+        if (exported != NULL) {
+            release(exported);
+        }
+    }
+
+    // A handle no AHardwareBuffer call gave out: the import must be refused
+    // before it reaches the driver.
+    VkImportAndroidHardwareBufferInfoANDROID bogus = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
+    bogus.buffer = (AHardwareBuffer*)(uintptr_t)0x7ff0;
+    VkMemoryAllocateInfo bogus_mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &bogus};
+    bogus_mai.allocationSize = properties.allocationSize;
+    bogus_mai.memoryTypeIndex = mai.memoryTypeIndex;
+    VkDeviceMemory bogus_memory = VK_NULL_HANDLE;
+    const VkResult bogus_result = vkAllocateMemory(c->device, &bogus_mai, NULL, &bogus_memory);
+    if (bogus_result == VK_SUCCESS) {
+        vkFreeMemory(c->device, bogus_memory, NULL);
+    }
+    say("VK ahb unknown handle import: VkResult %d", (int)bogus_result);
+    check(bogus_result == VK_ERROR_INVALID_EXTERNAL_HANDLE, "ahb import of an unknown handle refused");
+
+out:
+    if (image != VK_NULL_HANDLE) {
+        vkDestroyImage(c->device, image, NULL);
+    }
+    if (memory != VK_NULL_HANDLE) {
+        vkFreeMemory(c->device, memory, NULL);
+    }
+    release(buffer);
+}
+
 static void run_all(ANativeWindow* window) {
     struct Ctx c;
     memset(&c, 0, sizeof c);
@@ -1552,6 +1742,7 @@ static void run_all(ANativeWindow* window) {
     if (open_vulkan(&c, window != NULL)) {
         run_offscreen(&c);
         run_draw(&c);
+        run_ahb(&c);
         run_bench(&c, 0);
         if (c.api >= VK_API_VERSION_1_1) {
             run_bench(&c, 1);

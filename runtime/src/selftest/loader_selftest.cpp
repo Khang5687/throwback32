@@ -1,4 +1,5 @@
 // Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The contexts.* checks clear a borrower's thread data from a lent context's bionic block. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData. gles.reachable_names resolves every GLES/EGL name a guest can reach in a registry built as the container builds it; that registry's data area lies inside the arena, which is 160 MiB for it.
+// Also: hardwarebuffer.cpu_roundtrip writes an AHardwareBuffer through the guest's lock, reads it on the platform, and back; hardwarebuffer.egl_image makes an EGLImage of it through eglGetNativeClientBufferANDROID and reads its pixels through a texture.
 #include "armbat/selftest.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 
 #include <camera/NdkCameraManager.h>
 #include <camera/NdkCameraMetadata.h>
+#include <android/hardware_buffer.h>
 
 #include <unistd.h>
 #include <sys/system_properties.h>
@@ -28,6 +30,7 @@
 #include "armbat/guest_kernel.h"
 #include "armbat/guest_libc.h"
 #include "armbat/hle.h"
+#include "armbat/hardware_buffer.h"
 #include "armbat/guest_pthread.h"
 #include "armbat/guest_stdio.h"
 #include "guest_lib.h"
@@ -1796,6 +1799,230 @@ SuiteReport RunLoaderSelftest() {
                              frame_probe.tid == ::gettid(),
                          detail::Format("looper %u, choreographer %u: %s", looper, choreographer,
                                         outcome.c_str()));
+        }
+
+        // hardwarebuffer.cpu_roundtrip: a 64x32 RGBA buffer the guest
+        // allocates is the platform's. The guest's lock writes a pattern the
+        // platform reads; the platform writes another the guest's lock and
+        // lockPlanes read back.
+        // hardwarebuffer.egl_image: the same buffer becomes an EGLImage
+        // (eglGetNativeClientBufferANDROID, then EGL_NATIVE_BUFFER_ANDROID) that
+        // a texture shows, read back through a framebuffer.
+        {
+            constexpr std::uint32_t kWidth = 64;
+            constexpr std::uint32_t kHeight = 32;
+            constexpr std::uint32_t kCpuRead = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+            constexpr std::uint32_t kCpuWrite = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+            const auto first_pattern = [](std::uint32_t x, std::uint32_t y) {
+                return 0xFF000000u | (y << 8) | x | 0x005A0000u;
+            };
+            const auto second_pattern = [](std::uint32_t x, std::uint32_t y) {
+                return 0xFF000000u | (x << 8) | y | 0x00C30000u;
+            };
+            const std::uint32_t data = hle.AllocateData(256);
+            const auto slot = [&](std::uint32_t index) { return data + 4 * index; };
+            AHardwareBuffer_Desc desc{};
+            desc.width = kWidth;
+            desc.height = kHeight;
+            desc.layers = 1;
+            desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+            desc.usage = kCpuRead | kCpuWrite | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                         AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+            std::memcpy(arena.Ptr(slot(0)), &desc, sizeof(desc));  // slots 0..9
+            std::string step = "allocate";
+            bool cpu_ok = false;
+            const auto allocated =
+                static_cast<std::int32_t>(hle_call("AHardwareBuffer_allocate", {slot(0), slot(10)}));
+            const std::uint32_t buffer = allocated == 0 ? read32(slot(10)) : 0;
+            AHardwareBuffer* host = HostHardwareBuffer(buffer);
+            std::uint32_t stride = 0;
+            std::uint32_t shadow = 0;
+            if (buffer != 0 && host != nullptr) {
+                step = "describe";
+                hle_call("AHardwareBuffer_describe", {buffer, slot(12)});  // slots 12..21
+                AHardwareBuffer_Desc seen{};
+                std::memcpy(&seen, arena.Ptr(slot(12)), sizeof(seen));
+                stride = seen.stride;
+                if (seen.width == kWidth && seen.height == kHeight &&
+                    seen.format == desc.format && stride >= kWidth) {
+                    step = "guest write lock";
+                    // (buffer, pad, usage low, usage high, fence, rect, out)
+                    if (hle_call("AHardwareBuffer_lock",
+                                 {buffer, 0, kCpuWrite, 0, 0xFFFFFFFFu, 0, slot(22)}) == 0) {
+                        shadow = read32(slot(22));
+                        for (std::uint32_t y = 0; y < kHeight; ++y) {
+                            for (std::uint32_t x = 0; x < kWidth; ++x) {
+                                const std::uint32_t pixel = first_pattern(x, y);
+                                std::memcpy(arena.Ptr(shadow + 4 * (y * stride + x)), &pixel, 4);
+                            }
+                        }
+                        step = "guest unlock";
+                        if (hle_call("AHardwareBuffer_unlock", {buffer, 0}) == 0) {
+                            step = "platform read";
+                            void* pixels = nullptr;
+                            bool same = AHardwareBuffer_lock(host, kCpuRead | kCpuWrite, -1,
+                                                             nullptr, &pixels) == 0;
+                            for (std::uint32_t y = 0; y < kHeight && same; ++y) {
+                                for (std::uint32_t x = 0; x < kWidth && same; ++x) {
+                                    auto* cell_pixel =
+                                        static_cast<std::uint32_t*>(pixels) + y * stride + x;
+                                    same = *cell_pixel == first_pattern(x, y);
+                                    *cell_pixel = second_pattern(x, y);
+                                }
+                            }
+                            if (pixels != nullptr) {
+                                AHardwareBuffer_unlock(host, nullptr);
+                            }
+                            step = same ? "guest read lock" : "platform saw other pixels";
+                            if (same && hle_call("AHardwareBuffer_lock",
+                                                 {buffer, 0, kCpuRead, 0, 0xFFFFFFFFu, 0,
+                                                  slot(22)}) == 0) {
+                                const std::uint32_t again = read32(slot(22));
+                                for (std::uint32_t y = 0; y < kHeight && same; ++y) {
+                                    for (std::uint32_t x = 0; x < kWidth && same; ++x) {
+                                        same = read32(again + 4 * (y * stride + x)) ==
+                                               second_pattern(x, y);
+                                    }
+                                }
+                                hle_call("AHardwareBuffer_unlock", {buffer, slot(23)});
+                                const auto fence = static_cast<std::int32_t>(read32(slot(23)));
+                                if (fence >= 0) {
+                                    ::close(fence);
+                                }
+                                step = !same            ? "guest read other pixels"
+                                       : again != shadow ? "shadow moved"
+                                                         : "lockPlanes";
+                            }
+                            // Planes (slots 24..36): planeCount, then
+                            // (data, pixelStride, rowStride) x 4.
+                            if (step == "lockPlanes" &&
+                                hle_call("AHardwareBuffer_lockPlanes",
+                                         {buffer, 0, kCpuRead, 0, 0xFFFFFFFFu, 0, slot(24)}) == 0) {
+                                const std::uint32_t plane = read32(slot(25));
+                                same = read32(slot(24)) == 1 && read32(slot(26)) == 4 &&
+                                       read32(slot(27)) == 4 * stride && plane != 0 &&
+                                       read32(plane + 4 * (5 * stride + 7)) == second_pattern(7, 5);
+                                hle_call("AHardwareBuffer_unlock", {buffer, 0});
+                                step = same ? "compared" : "planes differ";
+                                cpu_ok = same;
+                            }
+                        }
+                    }
+                } else {
+                    step = detail::Format("described %ux%u format %u stride %u", seen.width,
+                                          seen.height, seen.format, stride);
+                }
+            }
+            report.Check("hardwarebuffer.cpu_roundtrip", cpu_ok,
+                         detail::Format("%ux%u RGBA buffer 0x%x (allocate %d, stride %u): %s",
+                                        kWidth, kHeight, buffer, allocated, stride, step.c_str()));
+
+            // EGL and GL constants, as the guest passes them. Attribute lists
+            // in slots 40..55; config and counts reuse slots 0..3.
+            constexpr std::uint32_t kEglNone = 0x3038;
+            std::string egl_step = cpu_ok ? "eglGetDisplay" : "no buffer";
+            bool image_ok = false;
+            const std::uint32_t pixels = AllocateGuestAnonymous(4 * kWidth * kHeight);
+            if (cpu_ok && pixels != 0) {
+                const std::uint32_t display = hle_call("eglGetDisplay", {0});
+                hle_call("eglInitialize", {display, 0, 0});
+                const std::uint32_t config_attribs[] = {0x3040, 4 /* RENDERABLE_TYPE: ES2 */,
+                                                        0x3033, 1 /* SURFACE_TYPE: PBUFFER */,
+                                                        kEglNone};
+                const std::uint32_t surface_attribs[] = {0x3057, 1, 0x3056, 1, kEglNone};
+                const std::uint32_t context_attribs[] = {0x3098, 2, kEglNone};
+                const std::uint32_t image_attribs[] = {0x30D2 /* IMAGE_PRESERVED */, 1, kEglNone};
+                std::memcpy(arena.Ptr(slot(40)), config_attribs, sizeof(config_attribs));
+                std::memcpy(arena.Ptr(slot(45)), surface_attribs, sizeof(surface_attribs));
+                std::memcpy(arena.Ptr(slot(50)), context_attribs, sizeof(context_attribs));
+                std::memcpy(arena.Ptr(slot(53)), image_attribs, sizeof(image_attribs));
+                egl_step = "eglChooseConfig";
+                std::uint32_t context = 0;
+                std::uint32_t surface = 0;
+                if (display != 0 &&
+                    hle_call("eglChooseConfig", {display, slot(40), slot(0), 1, slot(1)}) != 0 &&
+                    read32(slot(1)) > 0) {
+                    const std::uint32_t config = read32(slot(0));
+                    egl_step = "context";
+                    surface = hle_call("eglCreatePbufferSurface", {display, config, slot(45)});
+                    context = hle_call("eglCreateContext", {display, config, 0, slot(50)});
+                    if (surface != 0 && context != 0 &&
+                        hle_call("eglMakeCurrent", {display, surface, surface, context}) != 0) {
+                        egl_step = "eglGetNativeClientBufferANDROID";
+                        const std::uint32_t client =
+                            hle_call("eglGetNativeClientBufferANDROID", {buffer});
+                        egl_step = "eglCreateImageKHR";
+                        const std::uint32_t image =
+                            client != 0 ? hle_call("eglCreateImageKHR",
+                                                   {display, 0, 0x3140 /* NATIVE_BUFFER */, client,
+                                                    slot(53)})
+                                        : 0;
+                        if (image != 0) {
+                            egl_step = "texture";
+                            hle_call("glGenTextures", {1, slot(2)});
+                            hle_call("glGenFramebuffers", {1, slot(3)});
+                            const std::uint32_t texture = read32(slot(2));
+                            const std::uint32_t framebuffer = read32(slot(3));
+                            hle_call("glBindTexture", {0x0DE1, texture});
+                            hle_call("glEGLImageTargetTexture2DOES", {0x0DE1, image});
+                            hle_call("glBindFramebuffer", {0x8D40, framebuffer});
+                            hle_call("glFramebufferTexture2D",
+                                     {0x8D40, 0x8CE0, 0x0DE1, texture, 0});
+                            const std::uint32_t status =
+                                hle_call("glCheckFramebufferStatus", {0x8D40});
+                            if (status == 0x8CD5) {
+                                hle_call("glReadPixels",
+                                         {0, 0, kWidth, kHeight, 0x1908 /* RGBA */,
+                                          0x1401 /* UNSIGNED_BYTE */, pixels});
+                                // Row 0 of the read is the buffer's first row
+                                // or its last, depending on the driver's origin.
+                                bool down = true;
+                                bool up = true;
+                                for (std::uint32_t y = 0; y < kHeight; ++y) {
+                                    for (std::uint32_t x = 0; x < kWidth; ++x) {
+                                        const std::uint32_t got =
+                                            read32(pixels + 4 * (y * kWidth + x));
+                                        down = down && got == second_pattern(x, y);
+                                        up = up && got == second_pattern(x, kHeight - 1 - y);
+                                    }
+                                }
+                                image_ok = down || up;
+                                egl_step = down ? "compared, rows top-down"
+                                           : up ? "compared, rows bottom-up"
+                                                : detail::Format("pixels differ (0x%08x at 0,0)",
+                                                                 read32(pixels));
+                            } else {
+                                egl_step = detail::Format("framebuffer status 0x%x, GL error 0x%x",
+                                                          status, hle_call("glGetError", {}));
+                            }
+                            hle_call("glBindFramebuffer", {0x8D40, 0});
+                            hle_call("glDeleteFramebuffers", {1, slot(3)});
+                            hle_call("glDeleteTextures", {1, slot(2)});
+                            hle_call("eglDestroyImageKHR", {display, image});
+                        } else {
+                            egl_step = detail::Format("%s: client 0x%x, EGL error 0x%x",
+                                                      egl_step.c_str(), client,
+                                                      hle_call("eglGetError", {}));
+                        }
+                        hle_call("eglMakeCurrent", {display, 0, 0, 0});
+                    }
+                }
+                if (context != 0) {
+                    hle_call("eglDestroyContext", {display, context});
+                }
+                if (surface != 0) {
+                    hle_call("eglDestroySurface", {display, surface});
+                }
+            }
+            if (pixels != 0) {
+                ReleaseGuestAnonymous(pixels, 4 * kWidth * kHeight);
+            }
+            report.Check("hardwarebuffer.egl_image", image_ok,
+                         detail::Format("buffer 0x%x: %s", buffer, egl_step.c_str()));
+            if (buffer != 0) {
+                hle_call("AHardwareBuffer_release", {buffer});
+            }
+            hle.ReleaseData(data);
         }
         hle.ReleaseData(cells);
         SetGuestMemory(nullptr);

@@ -80,6 +80,7 @@
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
 #include "armbat/handles.h"
+#include "armbat/hardware_buffer.h"
 #include "armbat/hle.h"
 #include "armbat/jni_bridge.h"
 #include "armbat/log.h"
@@ -200,6 +201,9 @@ void VkUnknownSType(VkStructureType type) {
 }
 
 void* VkGuestWindow(std::uint32_t handle) { return LookupHostHandle(handle); }
+// A guest AHardwareBuffer* is a handle to the platform's buffer
+// (guest_hardware_buffer.cpp); null for one the guest never got.
+AHardwareBuffer* VkGuestHardwareBuffer(std::uint32_t handle) { return HostHardwareBuffer(handle); }
 
 // ---- dispatchable handles -----------------------------------------------------
 
@@ -1866,6 +1870,15 @@ void C_vkAllocateMemory(HleCall& call) {
         ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
         return;
     }
+    // A guest handle that names no buffer (never handed out, or released)
+    // comes through the chain as null; the driver must not see that.
+    for (auto* s = static_cast<const VkBaseInStructure*>(info->pNext); s != nullptr; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID &&
+            reinterpret_cast<const VkImportAndroidHardwareBufferInfoANDROID*>(s)->buffer == nullptr) {
+            ReturnResult(call, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+            return;
+        }
+    }
     DeviceState* dev = o->dev;
     const auto& types = dev->memory_properties;
     VkMemoryPropertyFlags flags = 0;
@@ -1896,7 +1909,8 @@ void C_vkAllocateMemory(HleCall& call) {
         !ChainHas(guest_chain, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) &&
         !ChainHas(guest_chain, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) &&
         !ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) &&
-        !ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT)) {
+        !ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) &&
+        !ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID)) {
         host_guest = PrepareHostImport(dev, info, &import_info, &host_reserve, &host_reserve_length);
     }
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -2652,6 +2666,56 @@ void C_vkInvalidateMappedMemoryRanges(HleCall& call) { FlushOrInvalidate(call, f
 static_assert(vkarg::vkFlushMappedMemoryRanges_pMemoryRanges == 2);
 static_assert(vkarg::vkInvalidateMappedMemoryRanges_pMemoryRanges == 2);
 
+// ---- VK_ANDROID_external_memory_android_hardware_buffer ---------------------------
+// The guest's AHardwareBuffer* is a handle (VkGuestHardwareBuffer); imports
+// (VkImportAndroidHardwareBufferInfoANDROID) are converted in the chain.
+
+void C_vkGetAndroidHardwareBufferPropertiesANDROID(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkGetAndroidHardwareBufferPropertiesANDROID_device));
+    const std::uint32_t g_props = call.Arg(vkarg::vkGetAndroidHardwareBufferPropertiesANDROID_pProperties);
+    VkAndroidHardwareBufferPropertiesANDROID* props = c.StructArray<VkAndroidHardwareBufferPropertiesANDROID>(
+        g_props, 1, kGs_VkAndroidHardwareBufferPropertiesANDROID, In_VkAndroidHardwareBufferPropertiesANDROID);
+    if (o == nullptr || o->kind != Kind::kDevice || props == nullptr || c.bad ||
+        o->dt->vkGetAndroidHardwareBufferPropertiesANDROID == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    const AHardwareBuffer* buffer =
+        VkGuestHardwareBuffer(call.Arg(vkarg::vkGetAndroidHardwareBufferPropertiesANDROID_buffer));
+    if (buffer == nullptr) {
+        ReturnResult(call, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        return;
+    }
+    const VkResult result = o->dt->vkGetAndroidHardwareBufferPropertiesANDROID(o->dev->host, buffer, props);
+    if (result == VK_SUCCESS) {
+        Out_VkAndroidHardwareBufferPropertiesANDROID(c, props, g_props);
+    }
+    ReturnResult(call, result);
+}
+
+// The driver's buffer comes with a reference the application owns, so the
+// guest gets a handle it releases with AHardwareBuffer_release.
+void C_vkGetMemoryAndroidHardwareBufferANDROID(HleCall& call) {
+    Cx c(call);
+    VkObj* o = c.Obj(call.Arg(vkarg::vkGetMemoryAndroidHardwareBufferANDROID_device));
+    VkMemoryGetAndroidHardwareBufferInfoANDROID* info = c.StructArray<VkMemoryGetAndroidHardwareBufferInfoANDROID>(
+        call.Arg(vkarg::vkGetMemoryAndroidHardwareBufferANDROID_pInfo), 1,
+        kGs_VkMemoryGetAndroidHardwareBufferInfoANDROID, In_VkMemoryGetAndroidHardwareBufferInfoANDROID);
+    std::byte* out = c.GW(call.Arg(vkarg::vkGetMemoryAndroidHardwareBufferANDROID_pBuffer), 4);
+    if (o == nullptr || o->kind != Kind::kDevice || info == nullptr || out == nullptr || c.bad ||
+        o->dt->vkGetMemoryAndroidHardwareBufferANDROID == nullptr) {
+        ReturnResult(call, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    AHardwareBuffer* buffer = nullptr;
+    const VkResult result = o->dt->vkGetMemoryAndroidHardwareBufferANDROID(o->dev->host, info, &buffer);
+    if (result == VK_SUCCESS) {
+        St<std::uint32_t>(out, AdoptHostHardwareBuffer(buffer));
+    }
+    ReturnResult(call, result);
+}
+
 struct Custom {
     const char* name;
     void (*thunk)(HleCall&);
@@ -2681,6 +2745,8 @@ const Custom kCustom[] = {
     {"vkUnmapMemory", C_vkUnmapMemory},
     {"vkFlushMappedMemoryRanges", C_vkFlushMappedMemoryRanges},
     {"vkInvalidateMappedMemoryRanges", C_vkInvalidateMappedMemoryRanges},
+    {"vkGetAndroidHardwareBufferPropertiesANDROID", C_vkGetAndroidHardwareBufferPropertiesANDROID},
+    {"vkGetMemoryAndroidHardwareBufferANDROID", C_vkGetMemoryAndroidHardwareBufferANDROID},
 };
 
 }  // namespace
@@ -2717,17 +2783,6 @@ void RegisterVulkanFunctions(HleRegistry& registry) {
             continue;
         }
         registry.Add(info.name, thunk);
-    }
-    // The platform loader exports the AHardwareBuffer calls of
-    // VK_ANDROID_external_memory_android_hardware_buffer, so the shim does too.
-    // The extension is never offered (guest AHardwareBuffers are not host
-    // ones); a call anyway gets the extension's own refusal.
-    for (const char* name : {"vkGetAndroidHardwareBufferPropertiesANDROID",
-                             "vkGetMemoryAndroidHardwareBufferANDROID"}) {
-        registry.Add(name, [](HleCall& call) {
-            LogOnce("not bridged:", "VK_ANDROID_external_memory_android_hardware_buffer");
-            call.Return(static_cast<std::uint32_t>(VK_ERROR_INVALID_EXTERNAL_HANDLE));
-        });
     }
 }
 

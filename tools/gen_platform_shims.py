@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3, libmediandk and libcamera2ndk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings; NEWER_FUNCTIONS adds named calls past API 24 that the HLE registry implements. Every media key of the newest NDK (API 35), with its AOSP string, is exported (NEWER_OBJECTS): a guest that reads the phone's API level reads a newer key's pointer without a check.
+# Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3, libmediandk and libcamera2ndk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings; NEWER_FUNCTIONS adds named calls past API 24 that the HLE registry implements, and platform exports no NDK stub lists (libaaudio's MMAP policy). Every media key of the newest NDK (API 35), with its AOSP string, is exported (NEWER_OBJECTS): a guest that reads the phone's API level reads a newer key's pointer without a check.
+# Also: the AHardwareBuffer calls of API 29 and 31, AImage_getHardwareBuffer and eglGetNativeClientBufferANDROID join NEWER_FUNCTIONS; the build also makes a libnativewindow shim from the API-33 stub.
 """Generates the guest platform shim libraries.
 
 A 32-bit game links against the Android platform libraries (libEGL, libGLESv2,
@@ -264,6 +265,7 @@ NEWER_FUNCTIONS = {
         "AHardwareBuffer_sendHandleToUnixSocket",
         "AHardwareBuffer_recvHandleFromUnixSocket",
         "ANativeWindow_setBuffersTransform",
+        "ANativeWindow_toSurface",
         # API 29
         "AChoreographer_postFrameCallback64",
         "AChoreographer_postFrameCallbackDelayed64",
@@ -273,12 +275,16 @@ NEWER_FUNCTIONS = {
         "AFont_close",
         "AFont_getFontFilePath",
         "android_res_nquery",
+        "AHardwareBuffer_isSupported",
+        "AHardwareBuffer_lockAndGetInfo",
+        "AHardwareBuffer_lockPlanes",
         # API 30
         "AChoreographer_registerRefreshRateCallback",
         "AChoreographer_unregisterRefreshRateCallback",
         "ANativeWindow_setFrameRate",
         # API 31
         "ANativeWindow_setFrameRateWithChangeStrategy",
+        "AHardwareBuffer_getId",
         # API 33
         "APerformanceHint_getManager",
         "APerformanceHint_createSession",
@@ -294,10 +300,33 @@ NEWER_FUNCTIONS = {
         "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos",
     ],
     "libmediandk": [
+        # API 26
+        "AImage_getHardwareBuffer",
+        "AImageReader_newWithUsage",
+        "AImageReader_setBufferRemovedListener",
+        "AImage_deleteAsync",
+        # API 28
+        "AMediaDataSource_new",
+        "AMediaDataSource_delete",
+        "AMediaDataSource_setUserdata",
+        "AMediaDataSource_setReadAt",
+        "AMediaDataSource_setGetSize",
+        "AMediaDataSource_setClose",
+        "AMediaExtractor_setDataSourceCustom",
         # API 29
         "AMediaDrm_setOnExpirationUpdateListener",
         "AMediaDrm_setOnKeysChangeListener",
         "AMediaDrm_getKeyRequestWithDefaultUrlAndType",
+    ],
+    "libEGL": [
+        # API 26
+        "eglGetNativeClientBufferANDROID",
+    ],
+    # Platform exports since API 26 that no NDK stub lists before API 36 (AOSP
+    # libaaudio.map.txt, android-8.0.0_r1): Qt looks them up by name.
+    "libaaudio": [
+        "AAudio_getMMapPolicy",
+        "AAudio_setMMapPolicy",
     ],
 }
 

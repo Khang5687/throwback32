@@ -1,4 +1,5 @@
 ﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls and their answers.
+// Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -4018,6 +4019,10 @@ jobject JniBridge::ResolveGuestObject(std::uint32_t handle) const { return impl_
 
 std::uint32_t JniBridge::KeepObject(JNIEnv* env, jobject object) {
     return impl_->PersistentHandle(env, object);
+}
+
+std::uint32_t JniBridge::GuestObject(JNIEnv* env, jobject object) {
+    return impl_->Handle(env, object);
 }
 
 bool JniBridge::CallGuest(std::uint32_t entry, const std::vector<std::uint32_t>& args,

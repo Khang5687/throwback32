@@ -1,4 +1,4 @@
-// Modified for Throwback32: ArmbatLog.nativeStart takes the log file's stem (one per process).
+// Modified for Throwback32: ArmbatLog.nativeStart takes the log file's stem (one per process); guest stdout/stderr reach the log one line per record (LineLogSink).
 #include <jni.h>
 
 #include <android/log.h>
@@ -19,12 +19,7 @@ namespace {
 // visible in logcat if we copy it there ourselves.
 void InstallLogSink() {
     static std::once_flag installed;
-    std::call_once(installed, [] {
-        armbat::SetStdioSink([](int fd, std::string_view text) {
-            armbat::LogText(fd == 2 ? armbat::LogLevel::Error : armbat::LogLevel::Info, "Guest",
-                            text);
-        });
-    });
+    std::call_once(installed, [] { armbat::SetStdioSink(armbat::LineLogSink()); });
 }
 
 std::string StringOf(JNIEnv* env, jstring value) {

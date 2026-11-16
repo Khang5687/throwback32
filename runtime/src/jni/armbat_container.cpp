@@ -1,5 +1,5 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
-// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat.
+// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink).
 #include <jni.h>
 
 #include <android/log.h>
@@ -46,12 +46,7 @@ std::atomic<bool> g_first_touch{true};
 // here rather than in the launch path because every guest write goes through it.
 void InstallLogSink() {
     static std::once_flag installed;
-    std::call_once(installed, [] {
-        armbat::SetStdioSink([](int fd, std::string_view text) {
-            armbat::LogText(fd == 2 ? armbat::LogLevel::Error : armbat::LogLevel::Info, "Guest",
-                            text);
-        });
-    });
+    std::call_once(installed, [] { armbat::SetStdioSink(armbat::LineLogSink()); });
 }
 std::string g_archive;
 std::string g_cache;

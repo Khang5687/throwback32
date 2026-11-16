@@ -1,4 +1,5 @@
 // Modified for Throwback32: serves the fast-call shims, the system-property library, the newer-libc library (libthrowback32_compat.so), the AAudio shim and the libGLESv3, libmediandk and libcamera2ndk shims; serves the libvulkan shim only while the Vulkan bridge is on.
+// Also: serves the libnativewindow shim.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -31,6 +32,7 @@
 #include "shim_libjnigraphics.h"
 #include "shim_liblog.h"
 #include "shim_libmediandk.h"
+#include "shim_libnativewindow.h"
 #include "shim_libopensles.h"
 #include "shim_libvulkan.h"
 #include "sysroot_libc.h"
@@ -75,6 +77,8 @@ const Image kImages[] = {
      shims::kMediandkSize},
     {"libOpenSLES.so", "/system/lib/libOpenSLES.so", shims::kOpenslesImage, shims::kOpenslesSize},
     {"libaaudio.so", "/system/lib/libaaudio.so", shims::kAaudioImage, shims::kAaudioSize},
+    {"libnativewindow.so", "/system/lib/libnativewindow.so", shims::kNativewindowImage,
+     shims::kNativewindowSize},
     {"libcamera2ndk.so", "/system/lib/libcamera2ndk.so", shims::kCamera2ndkImage,
      shims::kCamera2ndkSize},
     // The Vulkan bridge's shim; HostPath hides it unless VulkanBridgeEnabled().

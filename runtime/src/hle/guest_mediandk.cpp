@@ -31,19 +31,26 @@
 // platform's too. A reader's window is a host window handle, as any other
 // window the guest holds. An image plane is host memory, so getPlaneData
 // copies the plane into a guest shadow owned by the image and freed with it.
-// The image listener runs the guest's callback on the platform's callback
-// thread through the JNI bridge.
+// The image listener and the buffer-removed listener run the guest's callback
+// on the platform's callback thread through the JNI bridge.
+//
+// A guest AMediaDataSource (API 28) is a platform one whose readAt, getSize and
+// close run the guest's callbacks the same way, on the thread the extractor
+// reads on; readAt fills a guest buffer and the bytes are copied out.
 
 #include <android/native_window.h>
+#include <sys/types.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaCrypto.h>
 #include <media/NdkMediaError.h>
 #include <media/NdkMediaExtractor.h>
+#include <media/NdkMediaDataSource.h>
 #include <media/NdkMediaFormat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +63,7 @@
 
 #include "armbat/guest_arena.h"
 #include "armbat/handles.h"
+#include "armbat/hardware_buffer.h"
 #include "armbat/hle.h"
 #include "armbat/jni_bridge.h"
 #include "armbat/log.h"
@@ -246,6 +254,148 @@ void LogFailure(const char* what, std::int64_t status) {
     }
 }
 
+// ---- data source (API 28) ------------------------------------------------------
+//
+// A guest AMediaDataSource is a platform one whose callbacks are trampolines
+// into the guest's: the platform's user data is the guest handle, so a call
+// that races AMediaDataSource_delete finds nothing. The extractor calls them
+// from whatever thread it reads on (a binder thread, with the extractor out of
+// process), and the JNI bridge runs the guest callback there. readAt fills a
+// guest buffer owned by the source and the bytes are copied out; a read may
+// answer fewer bytes than asked, as the API allows, so one call moves at most
+// kSourceChunk bytes.
+struct DataSource {
+    AMediaDataSource* host = nullptr;
+    // Set from the guest's thread, read on the platform's.
+    std::atomic<std::uint32_t> userdata{0};
+    std::atomic<std::uint32_t> read_at{0};
+    std::atomic<std::uint32_t> get_size{0};
+    std::atomic<std::uint32_t> close{0};
+    std::mutex mutex;  // the read buffer
+    Shadow buffer;
+};
+
+std::unordered_map<std::uint32_t, std::shared_ptr<DataSource>> g_sources;
+constexpr std::size_t kSourceChunk = 1u << 20;
+
+std::shared_ptr<DataSource> SourceFor(void* userdata) {
+    return Find(g_sources, static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(userdata)));
+}
+
+bool RunSourceCallback(std::uint32_t callback, const std::vector<std::uint32_t>& args,
+                       std::uint32_t* result) {
+    JniBridge* bridge = CurrentJniBridge();
+    if (bridge != nullptr && bridge->CallGuest(callback, args, result)) {
+        return true;
+    }
+    if (LogAllowed("media-source-callback", kLogBudget)) {
+        ARMBAT_LOG_WARN("Armbat", "media: data source callback 0x%08x could not run", callback);
+    }
+    return false;
+}
+
+// ssize_t readAt(void* userdata, off64_t offset, void* buffer, size_t size): the
+// offset is r2:r3, the buffer and size the first two stacked words.
+ssize_t SourceReadAt(void* userdata, off64_t offset, void* buffer, size_t size) {
+    const auto source = SourceFor(userdata);
+    const std::uint32_t callback = source != nullptr ? source->read_at.load() : 0;
+    if (callback == 0 || g_registry == nullptr) {
+        return -1;
+    }
+    const std::size_t chunk = std::min(size, kSourceChunk);
+    const std::lock_guard lock(source->mutex);
+    if (chunk != 0 && !EnsureShadow(source->buffer, chunk)) {
+        return -1;
+    }
+    const auto bits = static_cast<std::uint64_t>(offset);
+    std::uint32_t result = 0;
+    if (!RunSourceCallback(callback,
+                           {source->userdata.load(), 0, static_cast<std::uint32_t>(bits),
+                            static_cast<std::uint32_t>(bits >> 32), source->buffer.address,
+                            static_cast<std::uint32_t>(chunk)},
+                           &result)) {
+        return -1;
+    }
+    const auto read = static_cast<std::int32_t>(result);
+    if (read > 0) {
+        const std::size_t moved = std::min(static_cast<std::size_t>(read), chunk);
+        std::memcpy(buffer, g_registry->Arena().Ptr(source->buffer.address), moved);
+        return static_cast<ssize_t>(moved);
+    }
+    return read;
+}
+
+ssize_t SourceGetSize(void* userdata) {
+    const auto source = SourceFor(userdata);
+    const std::uint32_t callback = source != nullptr ? source->get_size.load() : 0;
+    std::uint32_t result = 0;
+    if (callback == 0 || !RunSourceCallback(callback, {source->userdata.load()}, &result)) {
+        return -1;
+    }
+    return static_cast<std::int32_t>(result);
+}
+
+void SourceClose(void* userdata) {
+    const auto source = SourceFor(userdata);
+    const std::uint32_t callback = source != nullptr ? source->close.load() : 0;
+    std::uint32_t ignored = 0;
+    if (callback != 0) {
+        RunSourceCallback(callback, {source->userdata.load()}, &ignored);
+    }
+}
+
+void RegisterDataSource(HleRegistry& registry) {
+    registry.Add("AMediaDataSource_new", [](HleCall& call) {
+        AMediaDataSource* host = AMediaDataSource_new();
+        if (host == nullptr) {
+            call.Return(0);
+            return;
+        }
+        auto source = std::make_shared<DataSource>();
+        source->host = host;
+        const std::uint32_t handle = Insert(g_sources, std::move(source));
+        AMediaDataSource_setUserdata(host, reinterpret_cast<void*>(static_cast<std::uintptr_t>(handle)));
+        call.Return(handle);
+    });
+    registry.Add("AMediaDataSource_delete", [](HleCall& call) {
+        const auto source = Remove(g_sources, call.Arg(0));
+        if (source == nullptr) {
+            return;
+        }
+        AMediaDataSource_delete(source->host);
+        const std::lock_guard lock(source->mutex);
+        if (source->buffer.address != 0) {
+            ReleaseGuestAnonymous(source->buffer.address, source->buffer.size);
+            source->buffer = Shadow{};
+        }
+    });
+    registry.Add("AMediaDataSource_setUserdata", [](HleCall& call) {
+        if (const auto source = Find(g_sources, call.Arg(0))) {
+            source->userdata = call.Arg(1);
+        }
+    });
+    // Each setter hands the platform the trampoline, or null when the guest
+    // clears its callback, so the platform sees exactly what the guest set.
+    registry.Add("AMediaDataSource_setReadAt", [](HleCall& call) {
+        if (const auto source = Find(g_sources, call.Arg(0))) {
+            source->read_at = call.Arg(1);
+            AMediaDataSource_setReadAt(source->host, call.Arg(1) != 0 ? SourceReadAt : nullptr);
+        }
+    });
+    registry.Add("AMediaDataSource_setGetSize", [](HleCall& call) {
+        if (const auto source = Find(g_sources, call.Arg(0))) {
+            source->get_size = call.Arg(1);
+            AMediaDataSource_setGetSize(source->host, call.Arg(1) != 0 ? SourceGetSize : nullptr);
+        }
+    });
+    registry.Add("AMediaDataSource_setClose", [](HleCall& call) {
+        if (const auto source = Find(g_sources, call.Arg(0))) {
+            source->close = call.Arg(1);
+            AMediaDataSource_setClose(source->host, call.Arg(1) != 0 ? SourceClose : nullptr);
+        }
+    });
+}
+
 // ---- extractor ---------------------------------------------------------------
 
 void RegisterExtractor(HleRegistry& registry) {
@@ -299,6 +449,23 @@ void RegisterExtractor(HleRegistry& registry) {
         if (LogAllowed("media-source", kLogBudget)) {
             ARMBAT_LOG_INFO("Armbat", "media: extractor 0x%08x source %s -> %d", call.Arg(0),
                             location.c_str(), static_cast<int>(status));
+        }
+        call.Return(Status(status));
+    });
+    // (extractor, AMediaDataSource*), API 28: the guest's source handle.
+    registry.Add("AMediaExtractor_setDataSourceCustom", [](HleCall& call) {
+        const auto extractor = Find(g_extractors, call.Arg(0));
+        const auto source = Find(g_sources, call.Arg(1));
+        if (extractor == nullptr || source == nullptr) {
+            call.Return(Status(extractor == nullptr ? AMEDIA_ERROR_INVALID_OBJECT
+                                                    : AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        const media_status_t status =
+            AMediaExtractor_setDataSourceCustom(extractor->host, source->host);
+        if (LogAllowed("media-source", kLogBudget)) {
+            ARMBAT_LOG_INFO("Armbat", "media: extractor 0x%08x source custom 0x%08x -> %d",
+                            call.Arg(0), call.Arg(1), static_cast<int>(status));
         }
         call.Return(Status(status));
     });
@@ -899,10 +1066,17 @@ struct ImageReader {
     std::uint32_t window = 0;  // host handle of the reader's window, made once
     std::uint32_t listener_context = 0;
     std::uint32_t listener_callback = 0;
+    std::uint32_t removed_context = 0;   // AImageReader_BufferRemovedListener
+    std::uint32_t removed_callback = 0;
+    // Hardware buffers the guest got through AImage_getHardwareBuffer: the
+    // container holds a platform reference on each until the reader drops the
+    // buffer or is deleted, so the guest's pointer stays the same buffer.
+    std::vector<std::uint32_t> borrowed;
 };
 
 struct Image {
     AImage* host = nullptr;
+    std::uint32_t reader = 0;  // the guest handle of the reader it came from
     std::mutex mutex;
     std::unordered_map<int, Shadow> planes;
 };
@@ -931,6 +1105,65 @@ void OnImageAvailable(void* context, AImageReader* /*host*/) {
         LogAllowed("image-listener", kLogBudget)) {
         ARMBAT_LOG_WARN("Armbat", "media: image listener 0x%08x could not run", callback);
     }
+}
+
+// A buffer the reader dropped (API 26). The guest knows a hardware buffer only
+// as a handle (guest_hardware_buffer.cpp): the one it already has, or one made
+// for the call. The reader no longer holds the buffer, so neither does the
+// container after the call.
+void OnBufferRemoved(void* context, AImageReader* /*host*/, AHardwareBuffer* buffer) {
+    const auto handle = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(context));
+    const auto reader = Find(g_readers, handle);
+    std::uint32_t callback = 0;
+    std::uint32_t guest_context = 0;
+    if (reader != nullptr) {
+        const std::lock_guard lock(g_mutex);
+        callback = reader->removed_callback;
+        guest_context = reader->removed_context;
+    }
+    if (callback == 0) {
+        return;
+    }
+    bool first = false;
+    const std::uint32_t guest_buffer = BorrowHostHardwareBuffer(buffer, &first);
+    JniBridge* bridge = CurrentJniBridge();
+    std::uint32_t ignored = 0;
+    if ((bridge == nullptr ||
+         !bridge->CallGuest(callback, {guest_context, handle, guest_buffer}, &ignored)) &&
+        LogAllowed("buffer-removed-listener", kLogBudget)) {
+        ARMBAT_LOG_WARN("Armbat", "media: buffer-removed listener 0x%08x could not run", callback);
+    }
+    if (reader != nullptr) {
+        const std::lock_guard lock(g_mutex);
+        std::erase(reader->borrowed, guest_buffer);
+    }
+    ReturnBorrowedHardwareBuffer(guest_buffer);
+}
+
+// An image's guest plane shadows go with it.
+void ReleaseImageShadows(Image& image) {
+    const std::lock_guard lock(image.mutex);
+    for (auto& [plane, shadow] : image.planes) {
+        if (shadow.address != 0) {
+            ReleaseGuestAnonymous(shadow.address, shadow.size);
+        }
+    }
+    image.planes.clear();
+}
+
+// AImageReader_new and _newWithUsage: the reader is the platform's.
+void NewReader(HleCall& call, const char* name, media_status_t status, AImageReader* host,
+               std::uint32_t out) {
+    std::uint32_t handle = 0;
+    if (status == AMEDIA_OK && host != nullptr) {
+        auto reader = std::make_shared<ImageReader>();
+        reader->host = host;
+        handle = Insert(g_readers, std::move(reader));
+    } else {
+        LogFailure(name, status);
+    }
+    call.CopyOut(out, &handle, sizeof(handle));
+    call.Return(Status(status));
 }
 
 // (object, int32_t* out) getters.
@@ -966,21 +1199,57 @@ void RegisterImageReader(HleRegistry& registry) {
             AImageReader_new(static_cast<int32_t>(call.Arg(0)), static_cast<int32_t>(call.Arg(1)),
                              static_cast<int32_t>(call.Arg(2)), static_cast<int32_t>(call.Arg(3)),
                              &host);
-        std::uint32_t handle = 0;
-        if (status == AMEDIA_OK && host != nullptr) {
-            auto reader = std::make_shared<ImageReader>();
-            reader->host = host;
-            handle = Insert(g_readers, std::move(reader));
-        } else {
-            LogFailure("AImageReader_new", status);
+        NewReader(call, "AImageReader_new", status, host, out);
+    });
+    // (width, height, format, uint64_t usage, maxImages, AImageReader** out), API
+    // 26. The usage is 8-aligned, so r3 is skipped and it is the first two
+    // stacked words; maxImages and out follow.
+    registry.Add("AImageReader_newWithUsage", [](HleCall& call) {
+        const std::uint32_t out = call.Arg(7);
+        if (out == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
         }
-        call.CopyOut(out, &handle, sizeof(handle));
-        call.Return(Status(status));
+        const auto usage = static_cast<std::uint64_t>(Join64(call.Arg(4), call.Arg(5)));
+        AImageReader* host = nullptr;
+        const media_status_t status = AImageReader_newWithUsage(
+            static_cast<int32_t>(call.Arg(0)), static_cast<int32_t>(call.Arg(1)),
+            static_cast<int32_t>(call.Arg(2)), usage, static_cast<int32_t>(call.Arg(6)), &host);
+        NewReader(call, "AImageReader_newWithUsage", status, host, out);
+    });
+    // (reader, AImageReader_BufferRemovedListener* {context, onBufferRemoved}),
+    // API 26; null clears.
+    registry.Add("AImageReader_setBufferRemovedListener", [](HleCall& call) {
+        const std::uint32_t handle = call.Arg(0);
+        const auto reader = Find(g_readers, handle);
+        if (reader == nullptr) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        std::uint32_t guest[2] = {};
+        const bool set = call.Arg(1) != 0 && call.CopyIn(call.Arg(1), guest, sizeof(guest));
+        {
+            const std::lock_guard lock(g_mutex);
+            reader->removed_context = set ? guest[0] : 0;
+            reader->removed_callback = set ? guest[1] : 0;
+        }
+        AImageReader_BufferRemovedListener listener{
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(handle)), OnBufferRemoved};
+        call.Return(Status(
+            AImageReader_setBufferRemovedListener(reader->host, set ? &listener : nullptr)));
     });
     registry.Add("AImageReader_delete", [](HleCall& call) {
         const auto reader = Remove(g_readers, call.Arg(0));
         if (reader != nullptr) {
             AImageReader_delete(reader->host);
+            std::vector<std::uint32_t> borrowed;
+            {
+                const std::lock_guard lock(g_mutex);
+                borrowed.swap(reader->borrowed);
+            }
+            for (const std::uint32_t buffer : borrowed) {
+                ReturnBorrowedHardwareBuffer(buffer);
+            }
         }
     });
     registry.Add("AImageReader_getWindow", [](HleCall& call) {
@@ -1035,6 +1304,7 @@ void RegisterImageReader(HleRegistry& registry) {
             if (status == AMEDIA_OK && host != nullptr) {
                 auto image = std::make_shared<Image>();
                 image->host = host;
+                image->reader = call.Arg(0);
                 handle = Insert(g_images, std::move(image));
             }
             call.CopyOut(call.Arg(1), &handle, sizeof(handle));
@@ -1054,18 +1324,49 @@ void RegisterImageReader(HleRegistry& registry) {
             return;
         }
         AImage_delete(image->host);
-        const std::lock_guard lock(image->mutex);
-        for (auto& [plane, shadow] : image->planes) {
-            if (shadow.address != 0) {
-                ReleaseGuestAnonymous(shadow.address, shadow.size);
-            }
+        ReleaseImageShadows(*image);
+    });
+    // (image, int releaseFenceFd), API 26. Guest descriptors are host
+    // descriptors; the platform takes the fence and closes it.
+    registry.Add("AImage_deleteAsync", [](HleCall& call) {
+        const auto image = Remove(g_images, call.Arg(0));
+        if (image == nullptr) {
+            return;
         }
-        image->planes.clear();
+        AImage_deleteAsync(image->host, static_cast<int>(call.Arg(1)));
+        ReleaseImageShadows(*image);
     });
     AddInt32Getter(registry, "AImage_getWidth", g_images, AImage_getWidth);
     AddInt32Getter(registry, "AImage_getHeight", g_images, AImage_getHeight);
     AddInt32Getter(registry, "AImage_getFormat", g_images, AImage_getFormat);
     AddInt32Getter(registry, "AImage_getNumberOfPlanes", g_images, AImage_getNumberOfPlanes);
+    // (image, AHardwareBuffer** out), API 26: the image's buffer, valid for
+    // the guest while the reader holds it (see ImageReader::borrowed).
+    registry.Add("AImage_getHardwareBuffer", [](HleCall& call) {
+        const auto image = Find(g_images, call.Arg(0));
+        if (image == nullptr || call.Arg(1) == 0) {
+            call.Return(Status(AMEDIA_ERROR_INVALID_PARAMETER));
+            return;
+        }
+        AHardwareBuffer* host = nullptr;
+        const media_status_t status = AImage_getHardwareBuffer(image->host, &host);
+        std::uint32_t handle = 0;
+        if (status == AMEDIA_OK && host != nullptr) {
+            bool first = false;
+            handle = BorrowHostHardwareBuffer(host, &first);
+            const auto reader = Find(g_readers, image->reader);
+            if (first && reader != nullptr) {
+                const std::lock_guard lock(g_mutex);
+                reader->borrowed.push_back(handle);
+            } else if (first) {
+                ReturnBorrowedHardwareBuffer(handle);  // no reader left to hold it
+            }
+        }
+        if (status == AMEDIA_OK) {
+            call.CopyOut(call.Arg(1), &handle, sizeof(handle));
+        }
+        call.Return(Status(status));
+    });
     registry.Add("AImage_getTimestamp", [](HleCall& call) {
         const auto image = Find(g_images, call.Arg(0));
         if (image == nullptr || call.Arg(1) == 0) {
@@ -1161,6 +1462,7 @@ void RegisterMediandkFunctions(HleRegistry& registry) {
     RegisterCodec(registry);
     RegisterCrypto(registry);
     RegisterImageReader(registry);
+    RegisterDataSource(registry);
 }
 
 }  // namespace armbat

@@ -1,0 +1,8 @@
+# Throwback32 file, GPL-3; see COPYING.
+# soak.sh tap file: RetroArch ra32 with PCSX ReARMed running the PS1 DVD-logo
+# demo (the phone runs' H3 row). The demo plays by itself; a touch could open
+# RetroArch's menu and pause the core, so there are no taps.
+#   D=/data/user/0/dev.armbat.debug/files/t32ra
+#   EXT=/storage/emulated/0/Android/data/dev.armbat.debug/files/armbat
+#   LAUNCH_EXTRAS="-e dev.armbat.activity com.retroarch.browser.retroactivity.RetroActivityFuture -e CONFIGFILE $D/ra-t32.cfg -e DATADIR $D -e SDCARD $EXT -e EXTERNAL $EXT/android/data/com.retroarch.ra32/external/files -e ROM $D/dvd-logo-demo.cue -e LIBRETRO $D/pcsx_rearmed_libretro_android.so" \
+#   PHONE_LOCK=... soak.sh <apk-dir>/RetroArch_ra32.apk com.retroarch.ra32 60 soak/com.retroarch.ra32-ps1.taps

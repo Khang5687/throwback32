@@ -1,5 +1,5 @@
 ﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000; set to 2 it also logs every successful open/openat with its path. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees.
-// Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets.
+// Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -1457,10 +1457,39 @@ void GuestKernel::ForwardLogRecord(const void* data, std::size_t size) {
         return;
     }
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    // A logd record starts with u16 len and u16 hdr_size, followed by a
-    // logger_entry (28 bytes on this platform). The text is everything after
-    // the header; the exact convention differs between liblog versions, so the
-    // header size only narrows the guess and a non-printable guess is discarded.
+    // The writer's record (bionic's libc_logging and liblog's logd writer):
+    // android_log_header_t {u8 log id; u16 tid; u32 sec; u32 nsec}, packed,
+    // then the priority byte, the tag and the message, both NUL-terminated.
+    // The linker's warnings and libc's abort and fdsan messages come this way,
+    // so the line keeps its tag and priority. Events, stats and security
+    // records are binary and are dropped.
+    constexpr std::size_t kWriterHeader = 11;
+    constexpr std::uint8_t kLogIdEvents = 2;
+    constexpr std::uint8_t kLogIdStats = 5;
+    constexpr std::uint8_t kLogIdSecurity = 6;
+    constexpr std::uint8_t kLogIdMax = 7;
+    if (size > kWriterHeader + 2 && bytes[0] <= kLogIdMax) {
+        if (bytes[0] == kLogIdEvents || bytes[0] == kLogIdStats || bytes[0] == kLogIdSecurity) {
+            return;
+        }
+        const std::uint8_t priority = bytes[kWriterHeader];
+        const char* tag = reinterpret_cast<const char*>(bytes + kWriterHeader + 1);
+        const std::size_t room = size - kWriterHeader - 1;
+        const std::size_t tag_length = ::strnlen(tag, room);
+        if (priority >= ANDROID_LOG_VERBOSE && priority <= ANDROID_LOG_FATAL &&
+            tag_length < room) {
+            const char* message = tag + tag_length + 1;
+            const std::size_t message_length = ::strnlen(message, room - tag_length - 1);
+            LogWriteAndroid(priority, tag_length != 0 ? tag : "guest", "%.*s",
+                            static_cast<int>(message_length), message);
+            return;
+        }
+    }
+    // Anything else is guessed. A reader-side record starts with u16 len and
+    // u16 hdr_size, followed by a logger_entry (28 bytes on this platform). The
+    // text is everything after the header; the exact convention differs between
+    // liblog versions, so the header size only narrows the guess and a
+    // non-printable guess is discarded.
     std::uint16_t header = 0;
     std::memcpy(&header, bytes + 2, sizeof(header));
     std::size_t offset = 0;

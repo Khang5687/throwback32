@@ -21,8 +21,8 @@
 //   frame time, exactly what a 32-bit device hands it. A vsync callback's
 //   AChoreographerFrameCallbackData is a per-thread token the
 //   AChoreographerFrameCallbackData_* calls answer from while it runs.
-// - ANativeWindow_setFrameRate(WithChangeStrategy) and setBuffersTransform,
-//   straight through.
+// - ANativeWindow_setFrameRate(WithChangeStrategy), setBuffersTransform,
+//   set/getBuffersDataSpace and tryAllocateBuffers, straight through.
 // - ATrace, straight through.
 // - ANativeWindow_lock / unlockAndPost. The window's buffer is host memory the
 //   guest cannot address, so a lock hands out a guest copy of it (made from
@@ -677,10 +677,16 @@ struct WindowRateApi {
     using SetFrameRate = std::int32_t (*)(ANativeWindow*, float, std::int8_t);
     using SetFrameRateStrategy = std::int32_t (*)(ANativeWindow*, float, std::int8_t, std::int8_t);
     using SetTransform = std::int32_t (*)(ANativeWindow*, std::int32_t);
+    using SetDataSpace = std::int32_t (*)(ANativeWindow*, std::int32_t);
+    using GetDataSpace = std::int32_t (*)(ANativeWindow*);
+    using TryAllocate = void (*)(ANativeWindow*);
 
     SetFrameRate set_frame_rate = nullptr;
     SetFrameRateStrategy set_frame_rate_strategy = nullptr;
     SetTransform set_transform = nullptr;
+    SetDataSpace set_data_space = nullptr;
+    GetDataSpace get_data_space = nullptr;
+    TryAllocate try_allocate = nullptr;
 };
 
 const WindowRateApi& WindowRate() {
@@ -696,6 +702,12 @@ const WindowRateApi& WindowRate() {
             ::dlsym(library, "ANativeWindow_setFrameRateWithChangeStrategy"));
         table.set_transform = reinterpret_cast<WindowRateApi::SetTransform>(
             ::dlsym(library, "ANativeWindow_setBuffersTransform"));
+        table.set_data_space = reinterpret_cast<WindowRateApi::SetDataSpace>(
+            ::dlsym(library, "ANativeWindow_setBuffersDataSpace"));
+        table.get_data_space = reinterpret_cast<WindowRateApi::GetDataSpace>(
+            ::dlsym(library, "ANativeWindow_getBuffersDataSpace"));
+        table.try_allocate = reinterpret_cast<WindowRateApi::TryAllocate>(
+            ::dlsym(library, "ANativeWindow_tryAllocateBuffers"));
         return table;
     }();
     return api;
@@ -728,6 +740,29 @@ void RegisterWindowRate(HleRegistry& registry) {
             window != nullptr && set != nullptr
                 ? set(window, static_cast<std::int32_t>(call.Arg(1)))
                 : -EINVAL));
+    });
+    registry.Add("ANativeWindow_setBuffersDataSpace", [](HleCall& call) {
+        auto* window = static_cast<ANativeWindow*>(LookupHostHandle(call.Arg(0)));
+        const auto set = WindowRate().set_data_space;
+        call.Return(static_cast<std::uint32_t>(
+            window != nullptr && set != nullptr
+                ? set(window, static_cast<std::int32_t>(call.Arg(1)))
+                : -EINVAL));
+    });
+    // A window the container does not know answers -EINVAL, as the platform
+    // does for a null window.
+    registry.Add("ANativeWindow_getBuffersDataSpace", [](HleCall& call) {
+        auto* window = static_cast<ANativeWindow*>(LookupHostHandle(call.Arg(0)));
+        const auto get = WindowRate().get_data_space;
+        call.Return(static_cast<std::uint32_t>(
+            window != nullptr && get != nullptr ? get(window) : -EINVAL));
+    });
+    registry.Add("ANativeWindow_tryAllocateBuffers", [](HleCall& call) {
+        auto* window = static_cast<ANativeWindow*>(LookupHostHandle(call.Arg(0)));
+        const auto allocate = WindowRate().try_allocate;
+        if (window != nullptr && allocate != nullptr) {
+            allocate(window);
+        }
     });
 }
 

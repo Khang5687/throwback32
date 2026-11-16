@@ -1,5 +1,5 @@
 ﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration; ANativeWindow_getFormat asks the platform; ANativeActivity_setWindowFlags posts Window.setFlags through GuestNatives.setWindowFlags; AConfiguration moved to guest_platform.cpp (the platform's own), which is registered here with the camera calls; AAssetDir_rewind; motion events carry their button state; a guest looper can be pumped on a platform looper (PumpThreadLooperOnHost), so platform callbacks such as choreographer frames run in its pollOnce/pollAll; EGL 1.5 and EGL extension calls (generated from egl.xml, platform display/window surface, EGLImage, native client buffer by hand), EGL extension list filtered by egl.xml, attribute lists read pair by pair, eglQueryString cells per display, eglReleaseThread/Wait*/BindAPI/QueryAPI forwarded, eglGetProcAddress null for an extension the driver lacks; a warning when two GL contexts are in use at once or one is made current again after another; the debug.armbat.perf switch logs once a second where the presenting thread's time went; EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are kept out of the guest's extension list.
-// Also: guest looper sources map ALOOPER_EVENT_* bits to poll bits and back; eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, eglDestroyImageKHR, glEGLImageTarget*OES and EGL_NV_system_time are forwarded.
+// Also: guest looper sources map ALOOPER_EVENT_* bits to poll bits and back; eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, eglDestroyImageKHR, glEGLImageTarget*OES and EGL_NV_system_time are forwarded; ANativeWindow_toSurface is forwarded; AHardwareBuffer is the platform's (guest_hardware_buffer.cpp), eglGetNativeClientBufferANDROID takes one, and EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are offered again.
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/sensor.h>
@@ -43,6 +43,7 @@
 #include "armbat/guest_input.h"
 #include "armbat/guest_kernel.h"
 #include "armbat/guest_memory.h"
+#include "armbat/hardware_buffer.h"
 #include "armbat/handles.h"
 #include "armbat/hle.h"
 #include "armbat/jni_bridge.h"
@@ -1921,10 +1922,10 @@ void RegisterSensorFunctions(HleRegistry& registry) {
 // know adds no function and passes through. EGL_KHR_stream* is a family of its
 // own and goes whole; EGL_KHR_lock_surface* hands out a host pointer to the
 // locked pixels through eglQuerySurface, which the guest cannot use.
-// EGL_ANDROID_image_native_buffer names a guest ANativeWindowBuffer (from a
-// guest AHardwareBuffer or gralloc) as an EGLImage source; those are guest
-// structs the driver cannot read, so it goes until AHardwareBuffer is a host
-// buffer. EGL_ANDROID_create_native_client_buffer requires it and goes with it.
+// EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer
+// pass: their client buffers are host buffers behind handles (a guest
+// AHardwareBuffer through eglGetNativeClientBufferANDROID, or
+// eglCreateNativeClientBufferANDROID's own), which eglCreateImageKHR looks up.
 std::string FilterEglExtensions(const HleRegistry& registry, const char* text) {
     std::string kept;
     std::string dropped;
@@ -1945,8 +1946,6 @@ std::string FilterEglExtensions(const HleRegistry& registry, const char* text) {
         bool known = false;
         const bool served = name.rfind("EGL_KHR_stream", 0) != 0 &&
                             name.rfind("EGL_KHR_lock_surface", 0) != 0 &&
-                            name != "EGL_ANDROID_image_native_buffer" &&
-                            name != "EGL_ANDROID_create_native_client_buffer" &&
                             (ExtensionServed(registry, ExtensionApi::kEgl, name, &known) || !known);
         std::string& list = served ? kept : dropped;
         if (!list.empty()) {
@@ -2458,6 +2457,24 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             std::to_string(handle) + " host=" +
             std::to_string(reinterpret_cast<std::uintptr_t>(window)));
         call.Return(handle);
+    });
+    // The way back (API 26): the Surface Java object of a window the guest
+    // holds, such as an AImageReader's, as an object handle of the current call.
+    registry.Add("ANativeWindow_toSurface", [](HleCall& call) {
+        using ToSurface = jobject (*)(JNIEnv*, void*);
+        static const auto to_surface = [] {
+            void* library = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+            return library != nullptr
+                       ? reinterpret_cast<ToSurface>(::dlsym(library, "ANativeWindow_toSurface"))
+                       : nullptr;
+        }();
+        JniBridge* bridge = CurrentJniBridge();
+        JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
+        void* window = LookupHostHandle(call.Arg(1));
+        jobject surface = (env != nullptr && window != nullptr && to_surface != nullptr)
+                              ? to_surface(env, window)
+                              : nullptr;
+        call.Return(surface != nullptr ? bridge->GuestObject(env, surface) : 0);
     });
     // The window outlives the guest's reference: it belongs to the view, and the
     // container keeps it for as long as the guest's surface exists.
@@ -3293,6 +3310,18 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                                        : nullptr;
         call.Return(RegisterHostHandle(buffer));
     });
+    // (const AHardwareBuffer*): the guest's buffer is a handle to the
+    // platform's (guest_hardware_buffer.cpp), whose client buffer the driver
+    // gives; eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID) looks it up above.
+    registry.Add("eglGetNativeClientBufferANDROID",
+                 [proc = EglProc("eglGetNativeClientBufferANDROID")](HleCall& call) {
+        using Function = void* (*)(const AHardwareBuffer*);
+        const AHardwareBuffer* buffer = HostHardwareBuffer(call.Arg(0));
+        void* client = proc != nullptr && buffer != nullptr
+                           ? reinterpret_cast<Function>(proc)(buffer)
+                           : nullptr;
+        call.Return(RegisterHostHandle(client));
+    });
     // The blob cache and debug callbacks are guest code the driver cannot
     // call. Taking the call and never calling back is what a driver without a
     // cache or debug output does.
@@ -3832,34 +3861,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         call.Return(0);
     });
 
-    // AHardwareBuffer (API 26): the container has no gralloc buffers to share
-    // with the guest. allocate fails and leaves no buffer, which callers check
-    // (Firefox's AndroidHardwareBuffer::Create returns null); every other call
-    // needs a buffer, so none can reach a real one.
-    registry.Add("AHardwareBuffer_allocate", [](HleCall& call) {
-        static std::atomic<bool> reported{false};
-        if (!reported.exchange(true)) {
-            ARMBAT_LOG_INFO("Armbat", "AHardwareBuffer_allocate: no hardware buffers, refused");
-        }
-        const std::uint32_t none = 0;
-        if (call.Arg(1) != 0) {
-            call.CopyOut(call.Arg(1), &none, sizeof(none));
-        }
-        call.Return(static_cast<std::uint32_t>(-EINVAL));
-    });
-    registry.Add("AHardwareBuffer_acquire", [](HleCall&) {});
-    registry.Add("AHardwareBuffer_release", [](HleCall&) {});
-    registry.Add("AHardwareBuffer_describe", [](HleCall& call) {
-        constexpr std::size_t kDescSize = 40;  // AHardwareBuffer_Desc
-        if (call.Arg(1) != 0) {
-            call.Zero(call.Arg(1), kDescSize);
-        }
-    });
-    for (const char* name : {"AHardwareBuffer_lock", "AHardwareBuffer_unlock",
-                             "AHardwareBuffer_sendHandleToUnixSocket",
-                             "AHardwareBuffer_recvHandleFromUnixSocket"}) {
-        registry.Add(name, [](HleCall& call) { call.Return(static_cast<std::uint32_t>(-EINVAL)); });
-    }
+    // AHardwareBuffer (API 26, lockPlanes/lockAndGetInfo/isSupported API 29):
+    // the platform's buffers behind guest handles.
+    RegisterHardwareBufferFunctions(registry);
 
     // System font iterator (API 29): no iterator, which callers handle by
     // listing the font directory themselves (Firefox scans /system/fonts).

@@ -1,3 +1,4 @@
+// Modified for Throwback32: LineLogSink.
 #include "armbat/guest_stdio.h"
 
 #include <cerrno>
@@ -15,6 +16,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 
 #include "armbat/guest_arena.h"
 #include "armbat/hle.h"
@@ -76,6 +79,40 @@ void ForwardStdio(int fd, std::string_view text) {
     if (StdioWriteSink& sink = Sink(); sink) {
         sink(fd, text);
     }
+}
+
+StdioWriteSink LineLogSink() {
+    struct Lines {
+        std::mutex mutex;
+        std::string pending[2];  // stdout, stderr
+    };
+    auto lines = std::make_shared<Lines>();
+    return [lines](int fd, std::string_view text) {
+        constexpr std::string_view kLinkerWarning = "WARNING: linker: ";
+        constexpr std::size_t kMaxLine = 1024;
+        const bool error = fd == 2;
+        const LogLevel level = error ? LogLevel::Error : LogLevel::Info;
+        std::lock_guard<std::mutex> lock(lines->mutex);
+        std::string& pending = lines->pending[error ? 1 : 0];
+        while (!text.empty()) {
+            const std::size_t end = text.find('\n');
+            if (end == std::string_view::npos) {
+                pending.append(text);
+                if (pending.size() >= kMaxLine) {
+                    LogText(level, "Guest", pending);
+                    pending.clear();
+                }
+                return;
+            }
+            pending.append(text.substr(0, end));
+            text.remove_prefix(end + 1);
+            const bool linker_copy = error && pending.compare(0, kLinkerWarning.size(), kLinkerWarning) == 0;
+            if (!pending.empty() && !linker_copy) {
+                LogText(level, "Guest", pending);
+            }
+            pending.clear();
+        }
+    };
 }
 
 struct GuestStdio::State {

@@ -528,6 +528,19 @@ void RegisterAaudioFunctions(HleRegistry& registry) {
     // tunes buffer sizes in the engines that ask; the shared path is the
     // conservative one, so the guest is told it is not on MMAP.
     registry.Add("AAudioStream_isMMapUsed", [](HleCall& call) { call.Return(0); });
+    // The process-wide MMAP policy (API 26), the platform's own: the streams the
+    // container opens for the guest are this process's streams.
+    registry.Add("AAudio_getMMapPolicy", [](HleCall& call) {
+        using Get = std::int32_t (*)();
+        static const auto get = Fn<Get>("AAudio_getMMapPolicy");
+        call.Return(static_cast<std::uint32_t>(get != nullptr ? get() : 0));  // AAUDIO_UNSPECIFIED
+    });
+    registry.Add("AAudio_setMMapPolicy", [](HleCall& call) {
+        using Set = std::int32_t (*)(std::int32_t);
+        static const auto set = Fn<Set>("AAudio_setMMapPolicy");
+        call.Return(static_cast<std::uint32_t>(
+            set != nullptr ? set(static_cast<std::int32_t>(call.Arg(0))) : kErrorUnavailable));
+    });
     static std::unordered_map<std::int32_t, std::uint32_t> result_texts;
     static std::unordered_map<std::int32_t, std::uint32_t> state_texts;
     registry.Add("AAudio_convertResultToText", [&registry](HleCall& call) {

@@ -13,6 +13,9 @@
 # locking, frame rate), linked against libandroid and libcamera2ndk, and the
 # newer-libc library (guest/compat.c), and the GLES/EGL entry points generated
 # from gl.xml/egl.xml (guest_gles_ext.cpp, tb32-gl guest test).
+# Also: the AHardwareBuffer forwarders (src/hle/guest_hardware_buffer.cpp) and
+# the libnativewindow shim; armbat_boot loses lld's DF_1_PIE bit
+# (tools/clear_df1_pie.py), which the guest's linker warns about.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -38,6 +41,7 @@ add_library(armbat_core STATIC
     src/hle/shadow_pages.cpp
     src/hle/guest_gles3.cpp
     src/hle/guest_gles_ext.cpp
+    src/hle/guest_hardware_buffer.cpp
     src/kernel/guest_kernel.cpp
     src/kernel/guest_signal.cpp
     src/kernel/guest_memory.cpp
@@ -360,8 +364,10 @@ add_custom_command(
             "${_sysroot_dir}/lib/libdl.so"
             "${_crt_dir}/crtend_android.o"
             "-o" "${_sysroot_boot}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/clear_df1_pie.py" "${_sysroot_boot}"
     DEPENDS
         "${PROJECT_SOURCE_DIR}/runtime/guest/boot.c"
+        "${PROJECT_SOURCE_DIR}/tools/clear_df1_pie.py"
         "${_crt_dir}/crtbegin_dynamic.o"
     COMMENT "Building the guest bionic boot program"
     VERBATIM
@@ -439,6 +445,24 @@ add_custom_command(
     VERBATIM
 )
 list(APPEND _shim_outputs "${_aaudio_shim}")
+# libnativewindow (API 26) carries the AHardwareBuffer and ANativeWindow calls
+# libandroid also exports. Its shim is taken from the API-33 stub: every call up
+# to that level has a registry entry (guest_hardware_buffer.cpp,
+# guest_android.cpp, guest_platform.cpp). The API-34 parcel calls take an
+# AParcel from libbinder_ndk, which no guest gets.
+set(_nativewindow_shim "${_shim_work}/lib/libnativewindow.so")
+file(GLOB _nativewindow_stub
+    "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/33/libnativewindow.so")
+add_custom_command(
+    OUTPUT "${_nativewindow_shim}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            --ndk "${ANDROID_NDK}" --out "${_shim_work}" --api 33 libnativewindow
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py" ${_nativewindow_stub}
+    COMMENT "Building the guest libnativewindow shim library"
+    VERBATIM
+)
+list(APPEND _shim_outputs "${_nativewindow_shim}")
 # libvulkan: the Vulkan bridge (src/hle/guest_vulkan.cpp). The API-35 stub
 # carries the 1.3 core entry points the platform loader exports.
 set(_vulkan_shim "${_shim_work}/lib/libvulkan.so")
@@ -469,6 +493,7 @@ set(_shim_embeds
     "libmediandk:libmediandk:kMediandk"
     "libOpenSLES:libopensles:kOpensles"
     "libaaudio:libaaudio:kAaudio"
+    "libnativewindow:libnativewindow:kNativewindow"
     "libvulkan:libvulkan:kVulkan"
     "libcamera2ndk:libcamera2ndk:kCamera2ndk"
 )

@@ -1,0 +1,9 @@
+# Throwback32 file, GPL-3; see COPYING.
+# soak.sh tap file: Stack Ball 1.2.42 (Unity il2cpp, GLES). Points from the
+# phone runs' Stack Ball steps (0.5,0.685 starts the first level; 0.5,0.6 is
+# the tower). Holding on the tower smashes down; the same spot starts the
+# next level. Nothing near the top bar or the corners.
+#   PHONE_LOCK=... soak.sh <apk-dir>/stackball-1.2.42 com.azurgames.stackball 60 soak/com.azurgames.stackball.taps
+at 25 screen 0.5 0.685
+wait 30
+every 4 hold=1500 screen 0.5 0.6

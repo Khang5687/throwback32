@@ -1,0 +1,15 @@
+# Throwback32 file, GPL-3; see COPYING.
+# soak.sh tap file: Subway Surfers 3.71.20 (Unity Mono) on our Vulkan path:
+# run with SWITCHES=debug.armbat.vulkan. The three start steps are the ones
+# that got into a run on the phone (run 100). Then only lane swipes and jumps
+# in the lower half: no taps, so the "Save me" box (it spends keys and offers
+# the key shop) is never pressed. After the first crash the game may stay on
+# its score screen; fps and memory still count, the dry run shows it.
+#   SWITCHES=debug.armbat.vulkan PHONE_LOCK=... soak.sh <apk-dir>/subwaysurfers-3.71.20-32only/com.kiloo.subwaysurf-32only.apk com.kiloo.subwaysurf 60 soak/com.kiloo.subwaysurf.taps
+at 76 swipe 0.245 0.564 0.5 0.564
+at 80 screen 0.5 0.652
+at 90 screen 0.5 0.595
+wait 100
+every 6 swipe 0.5 0.72 0.5 0.52
+every 6+2 swipe 0.5 0.72 0.8 0.72
+every 6+4 swipe 0.5 0.72 0.2 0.72

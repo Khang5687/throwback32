@@ -1,4 +1,4 @@
-// Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access.
+// Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access; GuestObject hands a platform call's Java result to the guest.
 #pragma once
 
 #include <jni.h>
@@ -55,6 +55,11 @@ public:
     // keeps a global reference to the activity and the archive calls back into
     // it from every thread long after the handover.
     std::uint32_t KeepObject(JNIEnv* env, jobject object);
+
+    // A Java object a platform call answered (ANativeWindow_toSurface), as the
+    // handle the guest gets from any JNI call: owned by the native call the
+    // guest is in, or by its thread when it runs its own loop.
+    std::uint32_t GuestObject(JNIEnv* env, jobject object);
 
     // Drops the local references this host thread made through the bridge. The
     // platform frees them when the thread detaches; a guest thread that runs its

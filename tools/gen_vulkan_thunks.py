@@ -36,6 +36,7 @@ CORE_VERSIONS = ["VK_VERSION_1_0", "VK_VERSION_1_1", "VK_VERSION_1_2", "VK_VERSI
 # structs the bridge cannot convert is dropped with a reason on stderr.
 EXTENSIONS = """
 VK_KHR_surface VK_KHR_android_surface VK_KHR_get_physical_device_properties2
+VK_ANDROID_external_memory_android_hardware_buffer
 VK_KHR_get_surface_capabilities2 VK_KHR_external_memory_capabilities
 VK_KHR_external_semaphore_capabilities VK_KHR_external_fence_capabilities
 VK_KHR_surface_protected_capabilities VK_EXT_swapchain_colorspace VK_GOOGLE_surfaceless_query
@@ -102,7 +103,8 @@ VK_GOOGLE_user_type VK_GOOGLE_decorate_string VK_AMD_buffer_marker
 """.split()
 
 # Written by hand in guest_vulkan.cpp: dispatchable handles come out of them,
-# they own memory maps, or they answer from the bridge rather than the host.
+# they own memory maps, they answer from the bridge rather than the host, or
+# they pass AHardwareBuffer handles.
 CUSTOM = {
     "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkEnumerateInstanceVersion",
     "vkEnumerateInstanceExtensionProperties", "vkEnumerateInstanceLayerProperties",
@@ -112,6 +114,7 @@ CUSTOM = {
     "vkAllocateCommandBuffers", "vkFreeCommandBuffers", "vkDestroyCommandPool",
     "vkAllocateMemory", "vkFreeMemory", "vkMapMemory", "vkUnmapMemory",
     "vkFlushMappedMemoryRanges", "vkInvalidateMappedMemoryRanges",
+    "vkGetAndroidHardwareBufferPropertiesANDROID", "vkGetMemoryAndroidHardwareBufferANDROID",
 }
 
 # Calls after which the bridge adjusts what the host answered, or records what
@@ -439,6 +442,8 @@ class Generator:
                 return
             if m.type == "void" and m.name == "ppData":
                 return
+            if m.type == "AHardwareBuffer" and for_param:
+                return
             raise Unsupported(f"{owner}.{m.name}: pointer to pointer")
         if m.type == "char":
             return
@@ -446,7 +451,7 @@ class Generator:
             if m.len or for_param:
                 return
             raise Unsupported(f"{owner}.{m.name}: void* without length")
-        if m.type == "ANativeWindow":
+        if m.type in ("ANativeWindow", "AHardwareBuffer"):
             return
         if m.type == "VkAllocationCallbacks":
             if for_param:
@@ -715,6 +720,8 @@ class Generator:
                 stmt = f"h->{m.name} = c.Str({ga});"
             elif m.type == "ANativeWindow":
                 stmt = f"h->{m.name} = static_cast<ANativeWindow*>(VkGuestWindow({ga}));"
+            elif m.type == "AHardwareBuffer":
+                stmt = f"h->{m.name} = VkGuestHardwareBuffer({ga});"
             elif kind == "dispatchable":
                 count = self.count_expr(name, m, loads)
                 stmt = f"h->{m.name} = c.DispArray<{m.type}>({ga}, {count});"

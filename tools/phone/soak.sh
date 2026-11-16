@@ -1,0 +1,521 @@
+#!/usr/bin/env bash
+# Throwback32 file, GPL-3; see COPYING.
+#
+# Throwback32: the long play test. Plays one 32-bit game inside the debug app
+# for N minutes with gentle scripted taps and logs how it holds up: one CSV row
+# a minute, a screenshot every 10 minutes, and a summary at the end. Runs on
+# the computer the phone is plugged into; talks to the phone only through adb.
+#
+#   soak.sh <apk | folder of split APKs> <package> <minutes> [tap file]
+#
+# Env:
+#   PHONE_LOCK     required: the lock file every phone user shares. The whole
+#                  run holds it (`flock -o`), so no other phone job starts in
+#                  the middle. adb's server is started before the lock is taken
+#                  (a server started under the lock would keep it forever).
+#   SERIAL         default <serial>
+#   OUT            result folder (default ./soak-<package>-<date>-<time>)
+#   NO_IMPORT=1    the game is already in the app's library: launch only
+#   LAUNCH_EXTRAS  more `am start` arguments, e.g. RetroArch's core and ROM
+#   SWITCHES       debug switches for this run, "name[=value] ...", e.g.
+#                  "debug.armbat.vulkan": each is written to the app's switch
+#                  folder before the launch and deleted at the end
+#   IMPORT_APKS    default import-apks.sh next to this script
+#   TAP            default tap.sh next to this script
+#   TIMEOUT        import wait in seconds, passed to import-apks.sh
+#
+# Tap file: one entry per line, `#` starts a comment. Only points given as
+# fractions 0..1 of the screen or of the guest's canvas; no text taps, no
+# permission answers. tap.sh taps only while dev.armbat.debug is in front and
+# holds the focus, so nothing outside our app is ever touched. Pick points on
+# the play field only: never a purchase, ad, sign-in or confirm button.
+#   wait <s>                    periodic taps start <s> s after the launch
+#   at <s> <tap>                one tap at <s> s after the launch (start
+#                               screens)
+#   every <s>[+<o>] <tap>       a tap every <s> s (at least 2), the first one
+#                               <o> s after `wait`
+#   <tap> is: [hold=<ms>] screen <fx> <fy> | [hold=<ms>] guest <fx> <fy> |
+#             swipe <fx1> <fy1> <fx2> <fy2>
+#
+# Every minute (samples.csv): the app's main pid (and whether it changed),
+# whether our app is in front, screen state, fps over that minute from the app
+# log's "gfx: eglSwapBuffers N" / "gfx: vkQueuePresentKHR N" counters (the
+# lines fps.sh reads), fps of our surface from SurfaceFlinger's frame times
+# (for games whose Java side swaps buffers, where the counter sees nothing),
+# PSS/RSS from `dumpsys meminfo` of the main process and all its slot
+# processes, threads and open fds, thermal status and temperatures from
+# `dumpsys thermalservice`, battery temperature, crash lines new in logcat,
+# guest-handled faults, and the taps done/refused. Logcat streams to
+# logcat.txt from the launch on (`logcat -T`, never `-c`). Screenshots at
+# minute 1, every 10 minutes and at the end. At the start and the end,
+# tango.txt records each of our processes' executable and how many of its
+# mappings name Tango or a 32-bit platform library (the proof that Tango and
+# the 32-bit driver stay out of our processes). The run ends early when the
+# app is gone for two samples in a row or a PIN lock shows. Then
+# soak-summary.py writes summary.md: fps over time, memory growth slope, pid
+# changes, crashes, thermals.
+#
+# What it changes on the phone: what import-apks.sh changes, the switch files
+# named in SWITCHES (deleted at the end), the app's launch and force-stop,
+# screenshots (piped, nothing stored on the phone), the taps above, waking the
+# screen and swiping away a lock screen without a PIN, and BACK on Android's
+# permission box for our app (it answers nothing). Never su, never a prop,
+# never a setting, never logcat -c, never an install.
+
+set -u
+SERIAL=${SERIAL:-<serial>}
+PKG=dev.armbat.debug
+D=$(cd "$(dirname "$0")" && pwd)
+SELF="$D/$(basename "$0")"
+IMPORT_APKS=${IMPORT_APKS:-$D/import-apks.sh}
+TAP=${TAP:-$D/tap.sh}
+LOGS=/sdcard/Android/data/$PKG/files/logs
+SW=$LOGS/switches
+export LC_ALL=C.UTF-8
+
+A() { adb -s "$SERIAL" "$@" < /dev/null; }
+die() { echo "soak: $*" >&2; exit 1; }
+usage() { die "usage: $0 <apk | folder of APKs> <package> <minutes> [tap file]"; }
+
+# ------------------------------------------------------------- the tap file --
+
+is_fraction() { [[ $1 =~ ^(0|1|0?\.[0-9]+|1\.0+)$ ]]; }
+is_int() { [[ $1 =~ ^[0-9]+$ ]]; }
+
+# Fills T_KIND/T_PERIOD/T_OFF/T_HOLD/T_ARGS and TAPWAIT; dies on a bad line.
+TAPWAIT=0
+T_KIND=(); T_PERIOD=(); T_OFF=(); T_HOLD=(); T_ARGS=()
+load_taps() {
+    local file=$1 line no=0 kind when hold mode n
+    set -f
+    while IFS= read -r line || [ -n "$line" ]; do
+        no=$((no + 1))
+        line=${line%%#*}
+        # shellcheck disable=SC2086
+        set -- $line
+        [ $# -eq 0 ] && continue
+        case "$1" in
+            wait) [ $# -eq 2 ] && is_int "$2" || die "$file:$no: wait <seconds>"; TAPWAIT=$2; continue ;;
+            at|every) [ $# -ge 4 ] || die "$file:$no: too short" ;;
+            *) die "$file:$no: unknown entry '$1'" ;;
+        esac
+        kind=$1; when=$2; shift 2
+        hold=0
+        case "$1" in hold=*) hold=${1#hold=}; is_int "$hold" || die "$file:$no: hold=<ms>"; shift ;; esac
+        mode=${1:-}; shift
+        case "$mode" in
+            screen|guest) n=2 ;;
+            swipe) n=4; [ "$hold" = 0 ] || die "$file:$no: hold does not go with swipe" ;;
+            *) die "$file:$no: '$mode': only screen, guest and swipe taps" ;;
+        esac
+        [ $# -eq "$n" ] || die "$file:$no: $mode takes $n fractions"
+        for f in "$@"; do is_fraction "$f" || die "$file:$no: '$f' is not a fraction 0..1"; done
+        n=${#T_KIND[@]}
+        T_KIND[n]=$kind; T_HOLD[n]=$hold; T_ARGS[n]="$mode $*"
+        if [ "$kind" = at ]; then
+            is_int "$when" || die "$file:$no: at <seconds>"
+            T_PERIOD[n]=0; T_OFF[n]=$when
+        else
+            [[ $when =~ ^([0-9]+)(\+([0-9]+))?$ ]] || die "$file:$no: every <s>[+<offset>]"
+            T_PERIOD[n]=${BASH_REMATCH[1]}; T_OFF[n]=${BASH_REMATCH[3]:-0}
+            [ "${T_PERIOD[n]}" -ge 2 ] || die "$file:$no: every needs at least 2 s"
+        fi
+    done < "$file"
+    set +f
+}
+
+# ------------------------------------------------------------ before the lock --
+
+if [ "${1:-}" != "--locked" ]; then
+    [ $# -ge 3 ] && [ $# -le 4 ] || usage
+    [ -e "$1" ] || die "no $1"
+    [[ $2 =~ ^[A-Za-z0-9._]+$ ]] || die "$2: not a package name"
+    is_int "$3" && [ "$3" -ge 1 ] || die "$3: minutes must be a whole number >= 1"
+    [ $# -lt 4 ] || [ -f "$4" ] || die "no tap file $4"
+    [ $# -lt 4 ] || load_taps "$4"
+    [ -n "${PHONE_LOCK:-}" ] || die "set PHONE_LOCK to the shared phone lock file"
+    command -v flock >/dev/null || die "flock is missing"
+    [ -f "$TAP" ] || die "no $TAP"
+    [ "${NO_IMPORT:-0}" = 1 ] || [ -f "$IMPORT_APKS" ] || die "no $IMPORT_APKS"
+    [ -f "$D/soak-summary.py" ] || die "no $D/soak-summary.py"
+    OUT=${OUT:-./soak-$2-$(date +%Y%m%d-%H%M%S)}
+    mkdir -p "$OUT/shots" || die "cannot make $OUT"
+    OUT=$(cd "$OUT" && pwd)
+    export OUT
+    APK=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+    adb start-server >/dev/null 2>&1
+    echo "soak: $2 for $3 min, results in $OUT (waiting for $PHONE_LOCK)"
+    exec flock -o "$PHONE_LOCK" bash "$SELF" --locked "$APK" "$2" "$3" ${4:+"$(cd "$(dirname "$4")" && pwd)/$(basename "$4")"}
+fi
+
+# ------------------------------------------------------------- under the lock --
+
+shift
+APK=$1; GPKG=$2; MINUTES=$3; TAPFILE=${4:-}
+[ -n "$TAPFILE" ] && load_taps "$TAPFILE"
+exec > >(tee -a "$OUT/run.log") 2>&1
+CSV=$OUT/samples.csv
+META=$OUT/meta.txt
+note() { echo "$(date +%T) $*"; NOTE="$NOTE${NOTE:+; }$*"; }
+meta() { printf '%s=%s\n' "$1" "$2" >> "$META"; }
+
+LCPID=""; SWITCHED=""; ENDED=""
+switches_off() {
+    local s
+    for s in $SWITCHED; do A shell "rm -f $SW/$s"; done
+    SWITCHED=""
+}
+cleanup() {
+    [ -n "$LCPID" ] && kill "$LCPID" 2>/dev/null
+    LCPID=""
+    switches_off
+}
+trap 'cleanup' EXIT
+trap 'ENDED="interrupted"' INT TERM
+
+# Our main-process pids, sorted (a guest fork can add a second process of the
+# same name).
+main_pids() { A shell pidof "$PKG" 2>/dev/null | tr -d '\r' | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -n | xargs; }
+# "pid name" for our main and slot processes.
+our_procs() { A shell ps -A -o PID,NAME 2>/dev/null | tr -d '\r' | awk -v p="$PKG" '$2 == p || index($2, p ":") == 1 { print $1, $2 }'; }
+
+in_front() {
+    local top focus
+    top=$(A shell dumpsys activity activities | tr -d '\r' | grep -m1 -E 'topResumedActivity=|mResumedActivity=')
+    focus=$(A shell dumpsys window | tr -d '\r' | grep 'mCurrentFocus=' | tr '\n' ' ')
+    case "$top" in *"$PKG/"*) ;; *) return 1 ;; esac
+    case "$focus" in *NotificationShade*|*StatusBar*|*Keyguard*) return 1 ;; esac
+    return 0
+}
+
+# Wakes the screen and swipes away a lock screen without a PIN.
+# Prints asleep/awake; returns 5 on a PIN lock.
+wake() {
+    local state=awake
+    if A shell dumpsys power | grep -q 'mWakefulness=Asleep'; then
+        A shell input keyevent KEYCODE_WAKEUP; sleep 1; state=asleep
+    fi
+    if A shell dumpsys window | grep -q 'isKeyguardShowing=true'; then
+        A shell dumpsys trust | grep -q 'deviceLocked=0' || { echo "$state"; return 5; }
+        A shell input swipe 540 2000 540 600 250; sleep 1
+    fi
+    echo "$state"
+}
+
+# Android's permission box for our app on top: BACK closes it unanswered.
+close_permission_box() {
+    if A shell dumpsys activity activities | tr -d '\r' | grep -m1 -E 'topResumedActivity=|mResumedActivity=' | grep -q permissioncontroller; then
+        A shell input keyevent KEYCODE_BACK
+        note "closed a permission box with BACK"
+    fi
+}
+
+# "TOTAL PSS RSS SWAPPSS" in kB of one process, from dumpsys meminfo.
+meminfo() {
+    A shell dumpsys meminfo "$1" 2>/dev/null | tr -d '\r' | awk '
+        /TOTAL PSS:/ {
+            for (i = 1; i < NF; i++) {
+                if ($i == "PSS:" && $(i - 1) == "TOTAL" && $(i - 2) == "SWAP") sw = $(i + 1)
+                else if ($i == "PSS:" && $(i - 1) == "TOTAL") pss = $(i + 1)
+                else if ($i == "RSS:" && $(i - 1) == "TOTAL") rss = $(i + 1)
+            }
+        }
+        $1 == "TOTAL" && $2 ~ /^[0-9]+$/ && tpss == "" { tpss = $2 }
+        END { if (pss == "") pss = tpss; print pss + 0, rss + 0, sw + 0 }'
+}
+
+# "threads fds" of one of our processes (run-as reads the app's own /proc).
+procstat() {
+    A shell "run-as $PKG sh -c 'grep ^Threads: /proc/$1/status; ls /proc/$1/fd | wc -l'" 2>/dev/null | tr -d '\r' |
+        awk '/^Threads:/ { t = $2; next } /^[0-9]+$/ { f = $1 } END { print (t == "" ? "" : t), (f == "" ? "" : f) }'
+}
+
+# "status,cpu_max,gpu_max,skin" from dumpsys thermalservice: the HAL's current
+# temperatures (types 0 CPU, 1 GPU, 3 skin), else the cached ones.
+thermal() {
+    A shell dumpsys thermalservice 2>/dev/null | tr -d '\r' | awk '
+        function take(line, which,   v, t) {
+            v = line; sub(/.*mValue=/, "", v); sub(/,.*/, "", v)
+            t = line; sub(/.*mType=/, "", t); sub(/,.*/, "", t)
+            if (!((which, t) in m) || v + 0 > m[which, t]) m[which, t] = v + 0
+            seen[which] = 1
+        }
+        /^Thermal Status:/ { st = $3 }
+        /^Cached temperatures:/ { sec = "cache"; next }
+        /^Current temperatures from HAL:/ { sec = "hal"; next }
+        /^[A-Z]/ { sec = "" }
+        sec != "" && /Temperature\{/ { take($0, sec) }
+        END {
+            w = ("hal" in seen) ? "hal" : "cache"
+            printf "%s,%s,%s,%s\n", st, ((w, 0) in m ? m[w, 0] : ""), ((w, 1) in m ? m[w, 1] : ""),
+                ((w, 3) in m ? m[w, 3] : "")
+        }'
+}
+
+# "temp_c level" from dumpsys battery.
+battery() {
+    A shell dumpsys battery 2>/dev/null | tr -d '\r' | awk '
+        $1 == "temperature:" { t = $2 / 10 } $1 == "level:" { l = $2 } END { print t "," l }'
+}
+
+# fps of our surface from SurfaceFlinger's last 127 frame times (read only).
+# Empty when the layer or the dump is not there.
+sf_fps() {
+    local layer
+    layer=$(A shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -F "$PKG" | grep -F SurfaceView | head -1)
+    [ -n "$layer" ] || layer=$(A shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -F "$PKG" | head -1)
+    [ -n "$layer" ] || return 0
+    case "$layer" in *"'"*) return 0 ;; esac
+    A shell "dumpsys SurfaceFlinger --latency '$layer'" 2>/dev/null | tr -d '\r' | awk '
+        NR > 1 && NF == 3 && $2 > 0 && $2 < 9000000000000000000 { t[++n] = $2 }
+        END {
+            if (n < 2) exit
+            lo = t[1]; hi = t[1]
+            for (i = 2; i <= n; i++) { if (t[i] < lo) lo = t[i]; if (t[i] > hi) hi = t[i] }
+            if (hi > lo) printf "%.1f\n", (n - 1) / ((hi - lo) / 1e9)
+        }'
+}
+
+# Appends the counter lines newer than the last saved one to swaps.txt.
+SWAPS=$OUT/swaps.txt
+pull_swaps() {
+    local last=""
+    [ -s "$SWAPS" ] && last=$(tail -1 "$SWAPS" | cut -c1-23)
+    A shell "cd $LOGS && cat \$(ls -r current.[0-9].log 2>/dev/null) current.log 2>/dev/null | grep -E 'gfx: (eglSwapBuffers|vkQueuePresentKHR) [0-9]+\$'" |
+        tr -d '\r' | awk -v t0="$T0LOG" -v last="$last" '{ ts = substr($0, 1, 23) } ts >= t0 && ts > last' >> "$SWAPS"
+}
+
+# "fps counter" over the counter pairs that end in (lo, hi]: per counter and
+# thread, frames between two lines over their time; the busiest one wins.
+window_fps() {
+    [ -s "$SWAPS" ] || return 0
+    awk -v lo="$1" -v hi="$2" '
+        function secs(d, t,   a, b) { split(d, a, "-"); split(t, b, ":"); return ((a[2] * 31 + a[3]) * 24 + b[1]) * 3600 + b[2] * 60 + b[3] }
+        {
+            tid = ""; for (i = 3; i <= NF; i++) if ($i ~ /^tid=/) { tid = $i; break }
+            k = $(NF - 1) " " tid; s = secs($1, $2); n = $NF; ts = $1 " " $2
+            if ((k in ps) && n > pn[k] && s > ps[k] && s - ps[k] <= 120 && ts > lo && ts <= hi) {
+                fr[k] += n - pn[k]; tm[k] += s - ps[k]
+            }
+            ps[k] = s; pn[k] = n
+        }
+        END {
+            for (k in fr) if (b == "" || fr[k] > fr[b]) b = k
+            if (b != "" && tm[b] > 0) { split(b, w, " "); printf "%.1f %s\n", fr[b] / tm[b], w[1] }
+        }' "$SWAPS"
+}
+
+# Crash lines in the logcat lines added since the last look, for our pids:
+# sets CR_NEW (crash lines) and CR_FAULTS (faults the guest's own handler
+# took). Runs in the main shell: it keeps LCLINES and PIDSEEN.
+LC=$OUT/logcat.txt
+LCLINES=0
+PIDSEEN=""
+CR_NEW=0; CR_FAULTS=0
+crash_scan() {
+    local now
+    CR_NEW=0; CR_FAULTS=0
+    now=$(wc -l < "$LC" 2>/dev/null || echo 0)
+    [ "$now" -gt "$LCLINES" ] || return 0
+    sed -n "$((LCLINES + 1)),${now}p" "$LC" > "$OUT/.chunk"
+    LCLINES=$now
+    PIDSEEN="$PIDSEEN $(sed -nE "s/.*Start proc ([0-9]+):$PKG[:/ ].*/\1/p" "$OUT/.chunk" | tr '\n' ' ')"
+    # logcat -v threadtime: date time pid tid level tag: message. The
+    # container's "signals: SIGSEGV handler at" startup line is not a crash.
+    awk -v pids=" $PIDSEEN " -v pkg="$PKG" '
+        { ours = index(pids, " " $3 " ") > 0 }
+        /signals: SIG[A-Z]+ handler at/ { next }
+        /FATAL|SIGSEGV|SIGABRT|Abort message|backtrace|ANR in|guest killed|guest exited/ {
+            if (ours || index($0, pkg)) print
+            else if ($5 == "F" && $6 ~ /^DEBUG/) print
+        }' "$OUT/.chunk" > "$OUT/.crash"
+    CR_NEW=$(wc -l < "$OUT/.crash")
+    cat "$OUT/.crash" >> "$OUT/crash.txt"
+    CR_FAULTS=$(grep -c 'taken by the guest' "$OUT/.chunk")
+    rm -f "$OUT/.chunk" "$OUT/.crash"
+}
+
+# Keeps `logcat -T` streaming into logcat.txt; restarts it from the last line
+# it wrote when adb dropped it.
+logcat_stream() {
+    local from=$1
+    A logcat -v threadtime -T "$from" >> "$LC" 2>> "$OUT/logcat.err" &
+    LCPID=$!
+}
+logcat_alive() {
+    [ -n "$LCPID" ] && kill -0 "$LCPID" 2>/dev/null && return
+    local from
+    from=$(grep -E '^[0-9]{2}-[0-9]{2} [0-9:.]{12} ' "$LC" 2>/dev/null | tail -1 | cut -c1-18)
+    [ -n "$from" ] || from=$T0LC
+    note "logcat stream restarted from $from"
+    logcat_stream "$from"
+}
+
+tango_check() {
+    local tag=$1 pid name
+    our_procs | while read -r pid name; do
+        A shell "run-as $PKG sh -c 'echo \$(readlink /proc/$pid/exe) \$(grep -ci tango /proc/$pid/maps) \$(grep -cE \" /(system|system_ext|product|vendor|odm)/lib/\" /proc/$pid/maps)'" 2>/dev/null |
+            tr -d '\r' | awk -v t="$tag" -v p="$pid" -v n="$name" 'NF == 3 { print t, p, n, "exe=" $1, "tango_maps=" $2, "lib32_maps=" $3 }'
+    done >> "$OUT/tango.txt"
+}
+
+shot() { A exec-out screencap -p > "$OUT/shots/$1.png" 2>/dev/null; }
+
+# Runs tap entry $1; counts it as done or refused.
+TAPS_OK=0; TAPS_NO=0
+run_tap() {
+    local i=$1 rc
+    # shellcheck disable=SC2086
+    if [ "${T_HOLD[i]}" -gt 0 ]; then
+        SERIAL=$SERIAL bash "$TAP" --hold "${T_HOLD[i]}" ${T_ARGS[i]} >> "$OUT/taps.log" 2>&1; rc=$?
+    else
+        SERIAL=$SERIAL bash "$TAP" ${T_ARGS[i]} >> "$OUT/taps.log" 2>&1; rc=$?
+    fi
+    if [ "$rc" = 0 ]; then TAPS_OK=$((TAPS_OK + 1)); else TAPS_NO=$((TAPS_NO + 1)); echo "$(date +%T) refused ($rc): ${T_ARGS[i]}" >> "$OUT/taps.log"; fi
+}
+
+# ------------------------------------------------------------------- start --
+
+: > "$META"
+meta package "$GPKG"; meta apk "$APK"; meta minutes "$MINUTES"; meta tapfile "$TAPFILE"
+meta switches "${SWITCHES:-}"; meta launch_extras "${LAUNCH_EXTRAS:-}"; meta serial "$SERIAL"
+meta app "$(A shell dumpsys package $PKG | tr -d '\r' | grep -m2 -E 'versionName=|lastUpdateTime=' | xargs)"
+meta device "$(A shell getprop ro.product.model | tr -d '\r') $(A shell getprop ro.build.display.id | tr -d '\r')"
+meta screen_off_timeout "$(A shell dumpsys power | tr -d '\r' | grep -m1 -oE 'mScreenOffTimeoutSetting=[0-9]+' | cut -d= -f2)"
+echo "== soak $GPKG for $MINUTES min from $APK"
+A shell am force-stop "$PKG"
+NOTE=""
+state=$(wake); [ $? = 5 ] && { meta end_reason "PIN lock showing at the start"; echo "== PIN lock showing: cannot run"; exit 5; }
+if [ -n "${SWITCHES:-}" ]; then
+    for s in $SWITCHES; do
+        name=${s%%=*}; val=""; [ "$name" != "$s" ] && val=${s#*=}
+        [[ $name =~ ^debug\.armbat\.[A-Za-z0-9_.]+$ ]] || die "switch '$name': must be debug.armbat.<name>"
+        [[ $val =~ ^[A-Za-z0-9_.,:=-]*$ ]] || die "switch '$name': value '$val' has odd characters"
+        if [ -z "$val" ]; then
+            A shell "mkdir -p $SW && touch $SW/$name" || die "cannot write switch $name"
+        else
+            A shell "mkdir -p $SW && echo $val > $SW/$name" || die "cannot write switch $name"
+        fi
+        SWITCHED="$SWITCHED $name"
+        echo "== switch $name=${val:-on}"
+    done
+fi
+if [ "${NO_IMPORT:-0}" != 1 ]; then
+    if ! SERIAL=$SERIAL bash "$IMPORT_APKS" "$GPKG" "$APK" > "$OUT/import.log" 2>&1; then
+        meta end_reason "import failed: $(tail -1 "$OUT/import.log" | cut -c1-160)"
+        echo "== import failed"; tail -3 "$OUT/import.log"
+        python3 "$D/soak-summary.py" "$OUT"
+        exit 1
+    fi
+    tail -1 "$OUT/import.log"
+fi
+
+now_phone=$(A shell "date '+%Y-%m-%d %H:%M:%S'" | tr -d '\r')
+T0LOG="$now_phone.000"; T0LC="${now_phone:5}.000"
+meta start "$now_phone"
+logcat_stream "$T0LC"
+# shellcheck disable=SC2086
+A shell am start -W -n "$PKG/dev.armbat.MainActivity" -e launch "$GPKG" ${LAUNCH_EXTRAS:-}
+START=$(date +%s)
+END=$((START + MINUTES * 60))
+
+T_DUE=()
+for i in "${!T_KIND[@]}"; do
+    if [ "${T_KIND[i]}" = at ]; then T_DUE[i]=$((START + T_OFF[i])); else T_DUE[i]=$((START + TAPWAIT + T_OFF[i])); fi
+done
+
+echo 'minute,host_time,phone_time,main_pids,pid_changed,front,screen,fps,fps_counter,sf_fps,pss_kb,rss_kb,swap_pss_kb,slot_pss_kb,procs,threads,fds,thermal_status,cpu_max_c,gpu_max_c,skin_c,battery_c,battery_pct,crash_new,guest_faults_new,taps_ok,taps_refused,note' > "$CSV"
+
+PID0=""; LASTPIDS=""; GONE=0; PREV_TS=$T0LOG
+sample() {
+    local m=$1 phone pids changed=no front=no screen fps fpsk sf pss=0 rss=0 swp=0 slotpss=0 procs=0 thr="" fds="" th bat p a b c
+    NOTE=${NOTE:-}
+    screen=$(wake); [ $? = 5 ] && { ENDED="PIN lock showing at minute $m"; }
+    [ "$screen" = asleep ] && note "screen was asleep, woke it"
+    close_permission_box
+    phone=$(A shell "date '+%Y-%m-%d %H:%M:%S'" | tr -d '\r')
+    pids=$(main_pids)
+    [ -z "$PID0" ] && PID0=$pids
+    if [ -n "$pids" ] && [ "$pids" != "$PID0" ]; then changed=yes; fi
+    [ -n "$LASTPIDS" ] && [ "$pids" != "$LASTPIDS" ] && note "main pid ${LASTPIDS:-none} -> ${pids:-none}"
+    LASTPIDS=$pids
+    if [ -z "$pids" ]; then GONE=$((GONE + 1)); note "app not running"; else GONE=0; fi
+    in_front && front=yes
+    logcat_alive
+    pull_swaps
+    read -r fps fpsk <<< "$(window_fps "$PREV_TS" "$phone.999")"
+    PREV_TS="$phone.999"
+    sf=$(sf_fps)
+    for p in $pids; do
+        read -r a b c <<< "$(meminfo "$p")"
+        pss=$((pss + a)); rss=$((rss + b)); swp=$((swp + c))
+    done
+    [ -n "$pids" ] || { pss=""; rss=""; swp=""; }
+    [ -n "$pids" ] && read -r thr fds <<< "$(procstat "${pids%% *}")"
+    while read -r p a; do
+        [ -n "$p" ] || continue
+        procs=$((procs + 1))
+        PIDSEEN="$PIDSEEN $p"
+        case "$a" in *:slot*) read -r b _ _ <<< "$(meminfo "$p")"; slotpss=$((slotpss + b)) ;; esac
+    done <<< "$(our_procs)"
+    th=$(thermal); bat=$(battery)
+    crash_scan
+    if [ "$m" = 1 ] || [ $((m % 10)) = 0 ]; then shot "$(printf 'm%03d' "$m")"; fi
+    # 24 values; thermal (4 fields) and battery (2) come comma-joined: 28 columns.
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"%s"\n' \
+        "$m" "$(date '+%F %T')" "$phone" "$pids" "$changed" "$front" "$screen" "${fps:-}" "${fpsk:-}" "$sf" \
+        "$pss" "$rss" "$swp" "$slotpss" "$procs" "$thr" "$fds" "${th:-,,,}" "${bat:-,}" "$CR_NEW" "$CR_FAULTS" \
+        "$TAPS_OK" "$TAPS_NO" "${NOTE//\"/}" >> "$CSV"
+    echo "$(date +%T) min $m: pid ${pids:-none} front=$front fps=${fps:--} sf=${sf:--} pss=${pss:--} kB threads=${thr:--} thermal=${th%%,*} crash=$CR_NEW taps=$TAPS_OK/$TAPS_NO"
+    TAPS_OK=0; TAPS_NO=0; NOTE=""
+}
+
+sleep 20
+tango_check start
+k=1; NEXT=$((START + 60))
+while [ -z "$ENDED" ]; do
+    now=$(date +%s)
+    for i in "${!T_DUE[@]}"; do
+        [ "${T_DUE[i]}" -gt 0 ] && [ "$now" -ge "${T_DUE[i]}" ] || continue
+        run_tap "$i"
+        if [ "${T_PERIOD[i]}" -gt 0 ]; then
+            T_DUE[i]=$((T_DUE[i] + T_PERIOD[i]))
+            now=$(date +%s)
+            while [ "${T_DUE[i]}" -le "$now" ]; do T_DUE[i]=$((T_DUE[i] + T_PERIOD[i])); done
+        else
+            T_DUE[i]=0
+        fi
+    done
+    now=$(date +%s)
+    if [ "$now" -ge "$NEXT" ]; then
+        sample "$k"
+        [ "$GONE" -ge 2 ] && ENDED="app gone since minute $((k - 1))"
+        [ -n "$ENDED" ] || [ "$k" -ge "$MINUTES" ] && break
+        k=$((k + 1)); NEXT=$((START + 60 * k))
+    fi
+    nxt=$NEXT
+    for i in "${!T_DUE[@]}"; do
+        [ "${T_DUE[i]}" -gt 0 ] && [ "${T_DUE[i]}" -lt "$nxt" ] && nxt=${T_DUE[i]}
+    done
+    now=$(date +%s)
+    [ "$nxt" -gt "$now" ] && [ -z "$ENDED" ] && sleep $((nxt - now))
+done
+
+# --------------------------------------------------------------------- end --
+
+meta end_reason "${ENDED:-ran the full $MINUTES min}"
+meta minutes_ran "$(($(wc -l < "$CSV") - 1))"
+meta end "$(A shell "date '+%Y-%m-%d %H:%M:%S'" | tr -d '\r')"
+meta end_pids "$(main_pids)"
+shot end
+tango_check end
+sleep 2
+cleanup
+mkdir -p "$OUT/app-logs"
+for f in $(A shell "ls $LOGS" 2>/dev/null | tr -d '\r'); do
+    case "$f" in current.log|current.[0-9].log|slot*.log) A pull "$LOGS/$f" "$OUT/app-logs/$f" >/dev/null 2>&1 ;; esac
+done
+A shell am force-stop "$PKG"
+gzip -f "$LC" 2>/dev/null
+python3 "$D/soak-summary.py" "$OUT"
+echo "== done: $OUT/summary.md"

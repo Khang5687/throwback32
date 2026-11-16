@@ -1,3 +1,4 @@
+// Modified for Throwback32: LineLogSink, the app's sink, logs one record per guest line.
 #pragma once
 
 #include <functional>
@@ -24,6 +25,15 @@ StdioWriteSink SetStdioSink(StdioWriteSink sink);
 // own diagnostics go through the write syscall, not through the HLE stdio
 // table, so both paths have to reach logcat.
 void ForwardStdio(int fd, std::string_view text);
+
+// The sink an Android app installs: guest stdout at Info and stderr at Error,
+// tag "Guest", one record per line. A program may write one line in pieces
+// (bionic's linker writes "WARNING: linker: ", the text and "\n" apart), so
+// text waits for its newline (or 1 KiB). A stderr line from the linker's
+// warnings ("WARNING: linker: ...") is dropped: the linker sends the same
+// warning to logd too, which arrives whole as a W/linker record, and on
+// Android an app's stderr goes to /dev/null.
+StdioWriteSink LineLogSink();
 
 // C stdio on top of host streams.
 //
