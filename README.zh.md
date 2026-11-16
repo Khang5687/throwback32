@@ -80,14 +80,14 @@ Armbat 是一个容器，用于在没有 32 位 ABI 的 64 位设备上运行 32
 /sdcard/armbat/
   logs/                            运行时和访客日志文件
   <package>-<version>.apk          导入的归档
-  android/data/<package>/
+  Android/data/<package>/
     files/                         Context.getFilesDir()
     cache/                         Context.getCacheDir()
     databases/                     SQLite 数据库
     shared_prefs/                  SharedPreferences
     external/files/                Context.getExternalFilesDir()
     external/cache/                Context.getExternalCacheDir()
-  android/obb/<package>/           扩展文件，main.*.obb 和 patch.*.obb
+  Android/obb/<package>/           扩展文件，main.*.obb 和 patch.*.obb
 ```
 
 导入的归档保存为 `<packageName>-<versionName>.apk`，例如
@@ -95,7 +95,7 @@ Armbat 是一个容器，用于在没有 32 位 ABI 的 64 位设备上运行 32
 应用库每个包只保留一份。手动复制到该文件夹的 APK 也会被识别。
 
 可以在首次启动前把数据放好：这些目录会在导入归档时创建，并在访客每次请求时再次创建。
-obb 只需复制到 `android/obb/<package>/`，存档复制到 `files/` 或 `external/files/`。
+obb 只需复制到 `Android/obb/<package>/`，存档复制到 `files/` 或 `external/files/`。
 
 没有“所有文件访问权限”，就无法读取该文件夹，应用库会一直为空，直到获得授权。
 

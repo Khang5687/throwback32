@@ -1346,6 +1346,204 @@ out:
     vkDestroySurfaceKHR(c->instance, surface, NULL);
 }
 
+// --- guest allocation callbacks -------------------------------------------------
+// The driver's host memory for objects made with an allocator comes from that
+// allocator, and everything it took is given back by the matching destroys.
+// Every block is recorded, so a free or reallocation of a pointer this
+// allocator never returned (a host pointer, or a window address converted
+// wrongly) counts as a stray.
+#define TRACKED 4096
+#define LOAD_INSTANCE_FROM(name) name = (PFN_##name)vkGetInstanceProcAddr(instance, #name);
+#define LOAD_DEVICE_FROM(name) name = (PFN_##name)vkGetDeviceProcAddr(device, #name);
+struct Tracker {
+    pthread_mutex_t lock;
+    void* blocks[TRACKED];
+    size_t sizes[TRACKED];
+    int allocations, frees, reallocations, live, strays, misaligned, full;
+};
+
+static int tracked_slot(struct Tracker* t, const void* p) {
+    for (int i = 0; i < TRACKED; ++i) {
+        if (t->blocks[i] == p) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void* tracked_new(struct Tracker* t, size_t size, size_t alignment) {
+    void* p = NULL;
+    if (posix_memalign(&p, alignment < sizeof(void*) ? sizeof(void*) : alignment,
+                       size ? size : 1) != 0) {
+        return NULL;
+    }
+    if (alignment != 0 && ((uintptr_t)p & (alignment - 1)) != 0) {
+        t->misaligned++;
+    }
+    const int slot = tracked_slot(t, NULL);
+    if (slot < 0) {
+        t->full++;
+        return p;
+    }
+    t->blocks[slot] = p;
+    t->sizes[slot] = size;
+    t->live++;
+    return p;
+}
+
+static void tracked_drop(struct Tracker* t, void* p) {
+    const int slot = tracked_slot(t, p);
+    if (slot < 0) {
+        t->strays++;
+        return;
+    }
+    t->blocks[slot] = NULL;
+    t->live--;
+    free(p);
+}
+
+static void* VKAPI_PTR tracked_allocation(void* user, size_t size, size_t alignment,
+                                          VkSystemAllocationScope scope) {
+    (void)scope;
+    struct Tracker* t = user;
+    pthread_mutex_lock(&t->lock);
+    t->allocations++;
+    void* p = tracked_new(t, size, alignment);
+    pthread_mutex_unlock(&t->lock);
+    return p;
+}
+
+static void* VKAPI_PTR tracked_reallocation(void* user, void* original, size_t size,
+                                            size_t alignment, VkSystemAllocationScope scope) {
+    (void)scope;
+    struct Tracker* t = user;
+    pthread_mutex_lock(&t->lock);
+    t->reallocations++;
+    void* p = NULL;
+    if (original == NULL) {
+        p = tracked_new(t, size, alignment);
+    } else if (size == 0) {
+        tracked_drop(t, original);
+    } else {
+        const int slot = tracked_slot(t, original);
+        if (slot < 0) {
+            t->strays++;
+        } else if ((p = tracked_new(t, size, alignment)) != NULL) {
+            memcpy(p, original, t->sizes[slot] < size ? t->sizes[slot] : size);
+            tracked_drop(t, original);
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    return p;
+}
+
+static void VKAPI_PTR tracked_free(void* user, void* memory) {
+    struct Tracker* t = user;
+    if (memory == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&t->lock);
+    t->frees++;
+    tracked_drop(t, memory);
+    pthread_mutex_unlock(&t->lock);
+}
+
+static void run_allocator(void) {
+    static struct Tracker t;
+    memset(&t, 0, sizeof t);
+    pthread_mutex_init(&t.lock, NULL);
+    const VkAllocationCallbacks callbacks = {&t, tracked_allocation, tracked_reallocation,
+                                             tracked_free, NULL, NULL};
+
+    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "tb32-vkclear allocator";
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    VkInstance instance = VK_NULL_HANDLE;
+    if (!vk_ok(vkCreateInstance(&ici, &callbacks, &instance), "allocator vkCreateInstance")) {
+        return;
+    }
+    VK_INSTANCE(LOAD_INSTANCE_FROM)
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    uint32_t devices = 1;
+    vkEnumeratePhysicalDevices(instance, &devices, &physical);
+    uint32_t families = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &families, NULL);
+    VkQueueFamilyProperties family_list[16];
+    families = families > 16 ? 16 : families;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &families, family_list);
+    uint32_t family = 0;
+    for (uint32_t i = 0; i < families; ++i) {
+        if (family_list[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            family = i;
+            break;
+        }
+    }
+    VkPhysicalDeviceMemoryProperties memory_types;
+    vkGetPhysicalDeviceMemoryProperties(physical, &memory_types);
+
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    queue.queueFamilyIndex = family;
+    queue.queueCount = 1;
+    queue.pQueuePriorities = &priority;
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &queue;
+    VkDevice device = VK_NULL_HANDLE;
+    if (vk_ok(vkCreateDevice(physical, &dci, &callbacks, &device), "allocator vkCreateDevice")) {
+        VK_DEVICE(LOAD_DEVICE_FROM)
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.queueFamilyIndex = family;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        if (vk_ok(vkCreateCommandPool(device, &pci, &callbacks, &pool), "allocator command pool")) {
+            VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cai.commandPool = pool;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            VkCommandBuffer cmd = VK_NULL_HANDLE;
+            if (vk_ok(vkAllocateCommandBuffers(device, &cai, &cmd), "allocator command buffer")) {
+                VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                vkBeginCommandBuffer(cmd, &bi);
+                vkEndCommandBuffer(cmd);
+            }
+            vkDestroyCommandPool(device, pool, &callbacks);
+        }
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        VkSampler sampler = VK_NULL_HANDLE;
+        if (vk_ok(vkCreateSampler(device, &sci, &callbacks, &sampler), "allocator sampler")) {
+            vkDestroySampler(device, sampler, &callbacks);
+        }
+        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence = VK_NULL_HANDLE;
+        if (vk_ok(vkCreateFence(device, &fci, &callbacks, &fence), "allocator fence")) {
+            vkDestroyFence(device, fence, &callbacks);
+        }
+        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = 65536;
+        mai.memoryTypeIndex = 0;
+        for (uint32_t i = 0; i < memory_types.memoryTypeCount; ++i) {
+            if (memory_types.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                mai.memoryTypeIndex = i;
+                break;
+            }
+        }
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (vk_ok(vkAllocateMemory(device, &mai, &callbacks, &memory), "allocator memory")) {
+            vkFreeMemory(device, memory, &callbacks);
+        }
+        vkDestroyDevice(device, &callbacks);
+    }
+    vkDestroyInstance(instance, &callbacks);
+    say("VK allocator: %d allocations, %d reallocations, %d frees, %d live, %d strays, "
+        "%d misaligned, %d untracked",
+        t.allocations, t.reallocations, t.frees, t.live, t.strays, t.misaligned, t.full);
+    check(t.allocations > 0, "allocator used by the driver");
+    check(t.live == 0 && t.full == 0, "allocator blocks all returned");
+    check(t.strays == 0, "allocator frees only its own blocks");
+}
+
 static void run_all(ANativeWindow* window) {
     struct Ctx c;
     memset(&c, 0, sizeof c);
@@ -1362,7 +1560,11 @@ static void run_all(ANativeWindow* window) {
             run_window(&c, window);
         }
     }
+    const int opened = c.device != VK_NULL_HANDLE;
     close_vulkan(&c);
+    if (opened) {
+        run_allocator();
+    }
     say("VK DONE fails=%d", g_fails);
 }
 

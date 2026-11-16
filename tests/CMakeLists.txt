@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds throwback32-run, the native speed tests and the A32 difftest harness.
+# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness and the shadow-pages test.
 # The binaries below are cross-compiled for the device and run over adb (see
 # README), so they are deliberately not registered with ctest: a host-side
 # `ctest` could only ever report "exec format error".
@@ -18,6 +18,16 @@ target_compile_features(armbat-apk PRIVATE cxx_std_20)
 add_executable(throwback32-run run_tool.cpp)
 target_link_libraries(throwback32-run PRIVATE armbat_core armbat_warnings)
 target_compile_features(throwback32-run PRIVATE cxx_std_20)
+
+# Throwback32: the Vulkan shadow-map page tracker (runtime/src/hle/
+# shadow_pages.cpp) on its own: a model check and a Unity-like replay that
+# prints faults, mprotects and time a submit. Builds on the host too (see the
+# file's header).
+add_executable(tb32-shadow-pages-test runtime/shadow_pages_test.cpp
+               ${PROJECT_SOURCE_DIR}/runtime/src/hle/shadow_pages.cpp)
+target_include_directories(tb32-shadow-pages-test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/src/hle)
+target_link_libraries(tb32-shadow-pages-test PRIVATE armbat_warnings)
+target_compile_features(tb32-shadow-pages-test PRIVATE cxx_std_20)
 
 # Throwback32: the JIT half of the A32/T32 differential tester
 # (tests/difftest/difftest.py). Static, so qemu-aarch64 runs it on the build

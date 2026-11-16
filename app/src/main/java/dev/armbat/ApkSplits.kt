@@ -21,14 +21,17 @@ object ApkSplits {
     }
 
     /**
-     * The splits of [apkPath], sorted by name as the platform orders
-     * splitSourceDirs; empty for a single archive.
+     * The splits of [apkPath], sorted by split name as the platform orders
+     * splitNames and splitSourceDirs; empty for a single archive. By name, not
+     * by path: PlayCore finds a split with a binary search of splitNames, and
+     * path order differs once one name is another's prefix followed by a
+     * character below '.' (`abc-x.apk` sorts before `abc.apk`).
      */
     fun paths(apkPath: String): List<String> =
         directory(apkPath)
             .listFiles { file -> file.isFile && file.extension.equals("apk", true) }
+            ?.sortedBy { it.nameWithoutExtension }
             ?.map { it.absolutePath }
-            ?.sorted()
             ?: emptyList()
 
     /** Base plus splits: every APK of the install, base first. */

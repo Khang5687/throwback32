@@ -1,4 +1,4 @@
-// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat.
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch.
 package dev.armbat
 
 import android.app.Activity
@@ -162,18 +162,33 @@ internal object GuestNatives {
 
     /**
      * Calls the guest Activity's dispatchActivityResult(who, requestCode,
-     * resultCode, data, reason), which hands a fragment's permission answer to
-     * that fragment. The platform hides the method from this application's
-     * classes, reflection included; native code looks it up the way
-     * [setActivityUiThread] writes its field and calls it on this thread.
-     * False when the method cannot be found.
+     * resultCode, data, reason): a null [who] is the activity's own
+     * onActivityResult (where AndroidX's ActivityResultRegistry listens), a
+     * fragment's or a permission request's `who` is that fragment's answer. The
+     * platform hides the method from this application's classes, reflection
+     * included; native code looks it up the way [setActivityUiThread] writes
+     * its field and calls it on this thread. False when the method cannot be
+     * found.
      */
     external fun dispatchActivityResult(
         activity: Activity,
-        who: String,
+        who: String?,
         requestCode: Int,
         resultCode: Int,
         data: android.content.Intent?,
         reason: String,
     ): Boolean
+
+    /**
+     * Calls one of Activity's private Pre and Post lifecycle-callback steps,
+     * named by [name] (`dispatchActivityPostStarted`, ...), with [state] for
+     * the Created and SaveInstanceState ones. The platform runs these around
+     * each lifecycle method in its perform steps, which the container does not
+     * call (see GuestLauncher.lifecycle), and AndroidX moves an activity's
+     * Lifecycle on them alone: without them a ComponentActivity never reaches
+     * STARTED, and neither its ActivityResultRegistry callbacks nor its
+     * lifecycle-bound observers ever run. Looked up the way
+     * [dispatchActivityResult] is. False when the step cannot be found.
+     */
+    external fun activityCallbacks(activity: Activity, name: String, state: android.os.Bundle?): Boolean
 }

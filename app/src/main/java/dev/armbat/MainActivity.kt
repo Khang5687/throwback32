@@ -1,9 +1,10 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too.
 package dev.armbat
 
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
@@ -105,6 +106,13 @@ class MainActivity : ComponentActivity() {
      */
     private var devImportObb: String? = null
 
+    /**
+     * The archive a recreated process has to start again because one of its
+     * activities waits for another application's answer
+     * ([GuestLauncher.restoreExternalRequests]).
+     */
+    private var restoreApk: String? = null
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
     }
@@ -113,6 +121,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         guest = GuestLauncher(this)
         guest.onFinished = { showLibrary() }
+        // A guest activity waited for another application's answer when the
+        // platform ended this process; it is brought back once the shell has
+        // the library (see the storage effect in Shell).
+        restoreApk = guest.restoreExternalRequests(savedInstanceState)
         guest.onStage = { stage -> launchStage = stage }
         // Back belongs to the archive while it runs: it is the game's own pause
         // screen or its own way out, not the container's. The platform turns
@@ -185,7 +197,9 @@ class MainActivity : ComponentActivity() {
     /**
      * Debug only: copies one expansion file into the guest's obb folder under
      * the container's own tree ([GuestStorage.obbDir]); the phone's real
-     * Android/obb is never written. Returns the line the log gets.
+     * Android/obb is never written. A file of the same name and size is left
+     * alone: the name carries the version, and a sweep re-imports every row's
+     * expansion files, some of them 650 MB. Returns the line the log gets.
      */
     private fun importObb(source: java.io.File): String {
         val match = OBB_NAME.matchEntire(source.name)
@@ -199,9 +213,13 @@ class MainActivity : ComponentActivity() {
         if (folder.canonicalPath.startsWith(real.canonicalPath + "/")) {
             return "refused: ${folder.path} is the phone's own obb folder"
         }
+        val target = java.io.File(folder, source.name)
+        if (target.isFile && target.length() == source.length()) {
+            return "already there: ${target.length()} bytes at ${target.path}"
+        }
         return runCatching {
-            folder.mkdirs()
-            val target = java.io.File(folder, source.name)
+            // Also moves an older lower-case folder into place first.
+            GuestStorage.ensure(packageName)
             val partial = java.io.File(folder, source.name + ".part")
             source.inputStream().use { input ->
                 partial.outputStream().use { output -> input.copyTo(output, 1 shl 20) }
@@ -323,12 +341,15 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     override fun startActivityFromChild(child: Activity, intent: Intent, requestCode: Int) {
-        if (guest.startGuestActivity(intent, requestCode)) {
-            return
-        }
-        super.startActivityFromChild(child, intent, requestCode)
+        startActivityFromChild(child, intent, requestCode, null)
     }
 
+    /**
+     * Anything the archive does not own leaves through [GuestLauncher.startExternal],
+     * which exports the archive's content URIs and, for a start that wants a
+     * result, starts it under a code of this activity's so the answer can be
+     * handed back to the guest activity (see [onActivityResult]).
+     */
     @Suppress("DEPRECATION")
     override fun startActivityFromChild(
         child: Activity,
@@ -339,7 +360,71 @@ class MainActivity : ComponentActivity() {
         if (guest.startGuestActivity(intent, requestCode)) {
             return
         }
-        super.startActivityFromChild(child, intent, requestCode, options)
+        guest.startExternal(child, null, intent, requestCode, options)
+    }
+
+    /**
+     * A guest activity's startIntentSenderForResult comes to its parent the
+     * same way; a PendingIntent of another application (a sign-in or a
+     * resolution screen) answers through [onActivityResult] like any other.
+     */
+    @Deprecated("Activity's own child callback, which the guest's IntentSender starts use")
+    override fun startIntentSenderFromChild(
+        child: Activity,
+        intent: IntentSender,
+        requestCode: Int,
+        fillInIntent: Intent?,
+        flagsMask: Int,
+        flagsValues: Int,
+        extraFlags: Int,
+    ) {
+        guest.startExternalSender(child, intent, requestCode, fillInIntent, flagsMask, flagsValues, extraFlags, null)
+    }
+
+    @Deprecated("Activity's own child callback, which the guest's IntentSender starts use")
+    override fun startIntentSenderFromChild(
+        child: Activity,
+        intent: IntentSender,
+        requestCode: Int,
+        fillInIntent: Intent?,
+        flagsMask: Int,
+        flagsValues: Int,
+        extraFlags: Int,
+        options: Bundle?,
+    ) {
+        guest.startExternalSender(child, intent, requestCode, fillInIntent, flagsMask, flagsValues, extraFlags, options)
+    }
+
+    /**
+     * Answers to the guest's starts of other applications arrive here under
+     * the codes [GuestLauncher.startExternal] chose; the container's own
+     * requests (AndroidX's registry) go on as before.
+     */
+    @Deprecated("Activity's own result callback, which the guest's requests use")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (guest.deliverExternalResult(requestCode, resultCode, data)) {
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    /**
+     * While another application is in front for a guest's result, the
+     * platform may end this process; what a new one needs to bring the
+     * waiting guest activity back goes into this activity's saved state.
+     */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (guest.isRunning()) {
+            // The window's view state is the guest's views then, and their
+            // saved states are classes of the archive: a recreated process
+            // reads this bundle with the container's class loader before any
+            // guest exists, and would fail on them. The guest's own state is
+            // saved with the guest (saveExternalRequests).
+            outState.remove("android:viewHierarchyState")
+        }
+        guest.saveExternalRequests(outState)
     }
 
     /**
@@ -666,6 +751,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
             refresh()
+            restoreApk?.let { path ->
+                restoreApk = null
+                val app = apps.firstOrNull { it.path == path }
+                if (app != null) {
+                    ArmbatLog.i("Armbat", "launch: ${app.packageName} comes back for a result")
+                    startGuest(app)
+                    return@LaunchedEffect
+                }
+                ArmbatLog.w("Armbat", "launch: $path to restore is not in the library")
+                guest.dropRestore()
+            }
             // Dev hook: `am start -e launch <package>` starts an application
             // without a tap, which is how the launcher is checked over adb.
             // Every other extra of that intent reaches the archive's activity,

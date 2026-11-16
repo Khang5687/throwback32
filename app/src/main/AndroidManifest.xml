@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process. -->
+<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -45,6 +45,31 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!--
+        Contacts, calendars, calls, SMS and nearby Bluetooth: declared by the
+        archives of the top-50 survey (READ_CONTACTS by most of them; each one
+        here by at least one). MainActivity asks only for the ones the running
+        archive declares. Background location is left
+        out on purpose: asked together with foreground location, which the
+        launcher does, the platform refuses both. SMS and call-log permissions
+        are restricted for a sideloaded container; the platform denies them
+        unless the user lifts that in the app's settings, which the guest then
+        sees as a plain denial.
+    -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.WRITE_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_MMS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <!--
         The library, a game's data and its expansion files live under one folder
         on the shared storage, so they can be filled and copied out with a file
@@ -117,6 +142,18 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!--
+            The archive's own content URIs as other apps reach them: a guest
+            activity start that leaves the container has its archive URIs
+            rewritten to this authority (GuestUriProxy). Not exported, so it
+            answers only the URIs an intent granted.
+        -->
+        <provider
+            android:name=".GuestUriProxy"
+            android:authorities="${applicationId}.guest"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -174,5 +211,24 @@
         <service android:name=".GuestSlotService$S5" android:exported="false" android:process=":slot5" />
         <service android:name=".GuestSlotService$S6" android:exported="false" android:process=":slot6" />
         <service android:name=".GuestSlotService$S7" android:exported="false" android:process=":slot7" />
+
+        <!--
+            A guest's broadcast PendingIntent for its own package (an alarm, a
+            notification action) is made for this receiver, with the guest's
+            intent inside (GuestReceivers). Only the container sends to it.
+        -->
+        <receiver
+            android:name=".GuestBroadcastReceiver"
+            android:exported="false" />
+
+        <!--
+            Runs the archive's scheduled jobs: GuestJobScheduler schedules them
+            for this service, which hands each to the archive's own job service
+            (GuestJobService). Only the platform's scheduler may bind it.
+        -->
+        <service
+            android:name=".GuestJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

@@ -35,11 +35,20 @@
 //               the pages the guest wrote, a wait only marks pages stale and
 //               the guest's next touch of one refreshes it
 //               (THROWBACK32_VK_DIRTY=0 or the debug.armbat.vkdirty switch
-//               set to 0 compares every page instead). Its cost is logged
-//               every few seconds ("vulkan: shadow sync ...").
+//               set to 0 compares every page instead). Only pages under a
+//               resource the GPU can write (an image, or a buffer whose usage
+//               allows writes) go stale; the rest change only by the guest
+//               (the debug.armbat.vkgpuwrites switch set to "all" treats
+//               every page as GPU-written). Its cost is logged every few
+//               seconds ("vulkan: shadow sync ...").
 //   * the loader's own entry points (vkGet*ProcAddr, enumeration, instance
 //     and device creation), which answer from the bridged subset only: an
 //     extension the bridge cannot convert is never offered.
+//   * allocation callbacks. A guest VkAllocationCallbacks becomes a host one
+//     whose functions run the guest's (see GuestAllocator below), so the
+//     driver's host memory comes from the guest's allocator, as the spec has
+//     it ("Host Memory": the implementation "will make callbacks to the
+//     application using the most specific allocator").
 //
 // Off by default: VulkanBridgeEnabled() decides whether the shim is served at
 // all, because an application that finds Vulkan picks it over GLES.
@@ -68,9 +77,11 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
 #include "armbat/handles.h"
 #include "armbat/hle.h"
+#include "armbat/jni_bridge.h"
 #include "armbat/log.h"
 #include "shadow_pages.h"
 
@@ -492,8 +503,252 @@ void VkFixProperties(VkPhysicalDevice, VkPhysicalDeviceProperties* properties) {
 void VkBeforeQueue(VkObj* object);
 void VkAfterWait(VkObj* object);
 bool VkChainExternalBuffer(VkObj* device, VkBufferCreateInfo* info, VkExternalMemoryBufferCreateInfo* external);
-void VkNoteBuffer(VkObj* device, const VkBuffer* buffer, bool exportable);
+void VkNoteBuffer(VkObj* device, const VkBuffer* buffer, bool exportable, const VkBufferCreateInfo* info);
 void VkForgetBuffer(VkObj* device, VkBuffer buffer);
+void VkNoteBufferBind(VkObj* device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset);
+void VkNoteImageBind(VkObj* device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset, const void* chain);
+void VkNoteSparseBind(VkObj* queue, std::uint32_t count, const VkBindSparseInfo* infos);
+
+// ---- guest allocation callbacks -------------------------------------------------
+//
+// The driver gets a host VkAllocationCallbacks whose functions call the guest's
+// on the calling thread (JniBridge::CallGuest: nested on the machine of a guest
+// thread, which is where every Vulkan command runs, or on a lent context for a
+// thread of the driver's own). The guest answers with window addresses, which
+// are host memory like any other to the driver. When no guest context can take
+// the call, the block is the host's own (posix_memalign), freed and resized the
+// same way: a pointer outside the window is one of those. One host structure
+// per distinct set of guest functions and user data, kept for the process,
+// so a vkDestroy* gets the same structure as the vkCreate* it matches.
+// The switch debug.armbat.vkalloc set to "off" hands the driver NULL instead.
+struct GuestAllocator {
+    std::uint32_t user = 0;
+    std::uint32_t allocation = 0;
+    std::uint32_t reallocation = 0;
+    std::uint32_t release = 0;
+    std::uint32_t internal_allocation = 0;
+    std::uint32_t internal_free = 0;
+    VkAllocationCallbacks host{};
+};
+
+struct GuestAllocators {
+    std::mutex mutex;
+    std::vector<std::unique_ptr<GuestAllocator>> list;
+    std::unordered_map<void*, std::size_t> host_blocks;  // host fallback blocks and their sizes
+    std::atomic<bool> said_fallback{false};
+};
+
+GuestAllocators& Allocators() {
+    static GuestAllocators* allocators = new GuestAllocators();
+    return *allocators;
+}
+
+bool InWindow(const void* pointer) {
+    const std::byte* p = static_cast<const std::byte*>(pointer);
+    const GuestArena& arena = g_registry->Arena();
+    return p >= arena.Base() && p < arena.Base() + arena.Size();
+}
+
+std::uint32_t WindowAddress(const void* pointer) {
+    return static_cast<std::uint32_t>(static_cast<const std::byte*>(pointer) -
+                                      g_registry->Arena().Base());
+}
+
+// Runs a guest callback. A nested run leaves its result in the caller's r0 and
+// r1, where the thunk that made the host call still reads its arguments from,
+// so both are put back.
+bool CallGuestAllocator(std::uint32_t function, const std::vector<std::uint32_t>& args,
+                        std::uint32_t* result) {
+    JniBridge* bridge = CurrentJniBridge();
+    if (bridge == nullptr || function == 0) {
+        return false;
+    }
+    A32Machine* machine = CurrentGuestMachine();
+    const std::uint32_t r0 = machine != nullptr ? machine->Reg(0) : 0;
+    const std::uint32_t r1 = machine != nullptr ? machine->Reg(1) : 0;
+    const bool ran = bridge->CallGuest(function, args, result);
+    if (machine != nullptr) {
+        machine->SetReg(0, r0);
+        machine->SetReg(1, r1);
+    }
+    return ran;
+}
+
+void* HostBlock(std::size_t size, std::size_t alignment) {
+    GuestAllocators& all = Allocators();
+    if (!all.said_fallback.exchange(true)) {
+        ARMBAT_LOG_WARN("Armbat", "vulkan: no guest context for an allocation callback on tid %d; "
+                                  "the host allocates instead", ::gettid());
+    }
+    void* block = nullptr;
+    if (::posix_memalign(&block, std::max(alignment, sizeof(void*)), size == 0 ? 1 : size) != 0) {
+        return nullptr;
+    }
+    const std::lock_guard lock(all.mutex);
+    all.host_blocks[block] = size;
+    return block;
+}
+
+VKAPI_ATTR void* VKAPI_CALL GuestAllocation(void* user, std::size_t size, std::size_t alignment,
+                                            VkSystemAllocationScope scope) {
+    const GuestAllocator* a = static_cast<const GuestAllocator*>(user);
+    if (size > 0xFFFFFFFFu || alignment > 0xFFFFFFFFu) {
+        return nullptr;
+    }
+    std::uint32_t address = 0;
+    if (!CallGuestAllocator(a->allocation,
+                            {a->user, static_cast<std::uint32_t>(size),
+                             static_cast<std::uint32_t>(alignment),
+                             static_cast<std::uint32_t>(scope)},
+                            &address)) {
+        return HostBlock(size, alignment);
+    }
+    return address != 0 ? g_registry->Arena().Ptr(address) : nullptr;
+}
+
+VKAPI_ATTR void VKAPI_CALL GuestFree(void* user, void* memory) {
+    if (memory == nullptr) {
+        return;
+    }
+    if (!InWindow(memory)) {
+        GuestAllocators& all = Allocators();
+        {
+            const std::lock_guard lock(all.mutex);
+            all.host_blocks.erase(memory);
+        }
+        std::free(memory);
+        return;
+    }
+    const GuestAllocator* a = static_cast<const GuestAllocator*>(user);
+    std::uint32_t ignored = 0;
+    if (!CallGuestAllocator(a->release, {a->user, WindowAddress(memory)}, &ignored)) {
+        LogOnce("guest allocator: no context to free a block, kept", "");
+    }
+}
+
+VKAPI_ATTR void* VKAPI_CALL GuestReallocation(void* user, void* original, std::size_t size,
+                                              std::size_t alignment,
+                                              VkSystemAllocationScope scope) {
+    if (original == nullptr) {
+        return GuestAllocation(user, size, alignment, scope);
+    }
+    if (size == 0) {
+        GuestFree(user, original);
+        return nullptr;
+    }
+    if (size > 0xFFFFFFFFu || alignment > 0xFFFFFFFFu) {
+        return nullptr;
+    }
+    if (!InWindow(original)) {
+        // A host fallback block stays on the host.
+        GuestAllocators& all = Allocators();
+        std::size_t old_size = 0;
+        {
+            const std::lock_guard lock(all.mutex);
+            const auto found = all.host_blocks.find(original);
+            old_size = found != all.host_blocks.end() ? found->second : 0;
+        }
+        void* block = HostBlock(size, alignment);
+        if (block == nullptr) {
+            return nullptr;
+        }
+        std::memcpy(block, original, std::min(old_size, size));
+        GuestFree(user, original);
+        return block;
+    }
+    const GuestAllocator* a = static_cast<const GuestAllocator*>(user);
+    std::uint32_t address = 0;
+    if (!CallGuestAllocator(a->reallocation,
+                            {a->user, WindowAddress(original), static_cast<std::uint32_t>(size),
+                             static_cast<std::uint32_t>(alignment),
+                             static_cast<std::uint32_t>(scope)},
+                            &address)) {
+        return nullptr;  // the original stays valid, as after any failed reallocation
+    }
+    return address != 0 ? g_registry->Arena().Ptr(address) : nullptr;
+}
+
+VKAPI_ATTR void VKAPI_CALL GuestInternalAllocation(void* user, std::size_t size,
+                                                   VkInternalAllocationType type,
+                                                   VkSystemAllocationScope scope) {
+    const GuestAllocator* a = static_cast<const GuestAllocator*>(user);
+    std::uint32_t ignored = 0;
+    CallGuestAllocator(a->internal_allocation,
+                       {a->user, static_cast<std::uint32_t>(std::min<std::size_t>(size, 0xFFFFFFFFu)),
+                        static_cast<std::uint32_t>(type), static_cast<std::uint32_t>(scope)},
+                       &ignored);
+}
+
+VKAPI_ATTR void VKAPI_CALL GuestInternalFree(void* user, std::size_t size,
+                                             VkInternalAllocationType type,
+                                             VkSystemAllocationScope scope) {
+    const GuestAllocator* a = static_cast<const GuestAllocator*>(user);
+    std::uint32_t ignored = 0;
+    CallGuestAllocator(a->internal_free,
+                       {a->user, static_cast<std::uint32_t>(std::min<std::size_t>(size, 0xFFFFFFFFu)),
+                        static_cast<std::uint32_t>(type), static_cast<std::uint32_t>(scope)},
+                       &ignored);
+}
+
+bool GuestAllocatorsOn() {
+    static const bool on = [] {
+        const bool enabled = LogSwitch("debug.armbat.vkalloc") != "off";
+        if (!enabled) {
+            ARMBAT_LOG_INFO("Armbat", "vulkan: guest allocation callbacks off (debug.armbat.vkalloc)");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+// The host allocator for a guest pAllocator: NULL for NULL, or for a structure
+// that cannot be read or lacks a required function (the call is invalid; the
+// driver would jump through it).
+const VkAllocationCallbacks* HostAllocator(std::uint32_t guest) {
+    if (guest == 0 || !GuestAllocatorsOn() || !g_registry->Arena().IsMapped(guest, 24)) {
+        return nullptr;
+    }
+    GuestAllocator key;
+    std::uint32_t words[6];
+    std::memcpy(words, g_registry->Arena().Ptr(guest), sizeof(words));
+    key.user = words[0];
+    key.allocation = words[1];
+    key.reallocation = words[2];
+    key.release = words[3];
+    key.internal_allocation = words[4];
+    key.internal_free = words[5];
+    if (key.allocation == 0 || key.reallocation == 0 || key.release == 0) {
+        LogOnce("guest allocator without allocation, reallocation or free functions, not used",
+                "");
+        return nullptr;
+    }
+    GuestAllocators& all = Allocators();
+    const std::lock_guard lock(all.mutex);
+    for (const auto& known : all.list) {
+        if (known->user == key.user && known->allocation == key.allocation &&
+            known->reallocation == key.reallocation && known->release == key.release &&
+            known->internal_allocation == key.internal_allocation &&
+            known->internal_free == key.internal_free) {
+            return &known->host;
+        }
+    }
+    auto made = std::make_unique<GuestAllocator>(key);
+    made->host.pUserData = made.get();
+    made->host.pfnAllocation = GuestAllocation;
+    made->host.pfnReallocation = GuestReallocation;
+    made->host.pfnFree = GuestFree;
+    const bool notify = key.internal_allocation != 0 && key.internal_free != 0;
+    made->host.pfnInternalAllocation = notify ? GuestInternalAllocation : nullptr;
+    made->host.pfnInternalFree = notify ? GuestInternalFree : nullptr;
+    ARMBAT_LOG_INFO("Armbat",
+                    "vulkan: guest allocator %zu: user 0x%08x alloc 0x%08x realloc 0x%08x free "
+                    "0x%08x%s",
+                    all.list.size() + 1, key.user, key.allocation, key.reallocation, key.release,
+                    notify ? " (+ internal notifications)" : "");
+    all.list.push_back(std::move(made));
+    return &all.list.back()->host;
+}
+
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -565,6 +820,11 @@ struct Mem {
     std::unique_ptr<std::byte[]> snapshot;  // shadow, coherent, untracked: last synced bytes
     int track = -1;                 // shadow, coherent: shadow_pages slot, -1 none
     bool active = false;            // shadow: the guest has it mapped
+    // Host-visible: one byte per host page, 1 where a resource the GPU can
+    // write is or was bound. Only those pages are refreshed after waits.
+    std::vector<std::uint8_t> gpu_pages;
+    std::size_t gpu_marked = 0;     // pages set in gpu_pages
+    bool gpu_all = false;           // imported: written from outside, every page
 };
 
 struct DeviceState {
@@ -595,6 +855,14 @@ struct DeviceState {
     // Only a dedicated allocation of one of these buffers is exported.
     std::unordered_set<std::uint64_t> export_buffers;
     std::unordered_map<std::uint64_t, bool> export_usage;
+    // Every live buffer: its size and whether its usage lets the GPU write it
+    // (binding it marks Mem::gpu_pages).
+    struct BufferInfo {
+        VkDeviceSize size = 0;
+        bool gpu_writes = true;
+        VkBufferUsageFlags usage = 0;
+    };
+    std::unordered_map<std::uint64_t, BufferInfo> buffers;
     // Shadow sync cost since the last "vulkan: shadow sync" line; under mutex.
     struct ShadowStats {
         std::uint64_t submits = 0;
@@ -605,6 +873,7 @@ struct DeviceState {
         std::uint64_t pushed = 0;        // bytes copied guest -> driver
         std::uint64_t pulled = 0;        // bytes copied driver -> guest
         std::uint64_t ns = 0;
+        std::uint64_t wait_ns = 0;       // the part of ns spent after waits
         std::chrono::steady_clock::time_point since{};
     } shadow_stats;
     std::unordered_map<void*, VkObj*> queues;
@@ -897,7 +1166,8 @@ void C_vkCreateInstance(HleCall& call) {
     info->pApplicationInfo = &app;
 
     VkInstance instance = VK_NULL_HANDLE;
-    const VkResult result = loader.global.vkCreateInstance(info, nullptr, &instance);
+    const VkResult result = loader.global.vkCreateInstance(
+        info, HostAllocator(call.Arg(vkarg::vkCreateInstance_pAllocator)), &instance);
     ARMBAT_LOG_INFO(kTag, "vulkan: vkCreateInstance api %u.%u (host loader %u.%u.%u) extensions [%s]: %d",
                     VK_API_VERSION_MAJOR(app.apiVersion), VK_API_VERSION_MINOR(app.apiVersion),
                     VK_API_VERSION_MAJOR(host_version), VK_API_VERSION_MINOR(host_version),
@@ -945,7 +1215,8 @@ void C_vkDestroyInstance(HleCall& call) {
     }
     InstanceState* state = o->inst;
     if (state->it.vkDestroyInstance != nullptr) {
-        state->it.vkDestroyInstance(state->host, nullptr);
+        state->it.vkDestroyInstance(state->host,
+                                    HostAllocator(call.Arg(vkarg::vkDestroyInstance_pAllocator)));
     }
     for (VkObj* pd : state->physical) {
         DropObj(pd);
@@ -1230,7 +1501,9 @@ void C_vkCreateDevice(HleCall& call) {
     info->ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
 
     VkDevice device = VK_NULL_HANDLE;
-    VkResult result = inst->it.vkCreateDevice(physical, info, nullptr, &device);
+    const VkAllocationCallbacks* const allocator =
+        HostAllocator(call.Arg(vkarg::vkCreateDevice_pAllocator));
+    VkResult result = inst->it.vkCreateDevice(physical, info, allocator, &device);
     if (result != VK_SUCCESS && (dev->tier != MapTier::kShadow || dev->host_import)) {
         // The extra extensions are the bridge's, not the guest's: never let
         // them cost the guest its device.
@@ -1250,7 +1523,7 @@ void C_vkCreateDevice(HleCall& call) {
         dev->tier = MapTier::kShadow;
         dev->host_import = false;
         why += "device creation with it failed; ";
-        result = inst->it.vkCreateDevice(physical, info, nullptr, &device);
+        result = inst->it.vkCreateDevice(physical, info, allocator, &device);
     }
     VkPhysicalDeviceProperties properties{};
     inst->it.vkGetPhysicalDeviceProperties(physical, &properties);
@@ -1335,7 +1608,8 @@ void C_vkDestroyDevice(HleCall& call) {
         dev->memories.clear();
     }
     if (dev->dt.vkDestroyDevice != nullptr) {
-        dev->dt.vkDestroyDevice(dev->host, nullptr);
+        dev->dt.vkDestroyDevice(dev->host,
+                                HostAllocator(call.Arg(vkarg::vkDestroyDevice_pAllocator)));
     }
     for (const auto& [reserve, length] : host_pages) {
         ReleaseGuestAnonymous(reserve, length);
@@ -1481,7 +1755,8 @@ void C_vkDestroyCommandPool(HleCall& call) {
     if (o == nullptr || o->kind != Kind::kDevice) {
         return;
     }
-    o->dt->vkDestroyCommandPool(o->dev->host, pool, nullptr);
+    o->dt->vkDestroyCommandPool(o->dev->host, pool,
+                                HostAllocator(call.Arg(vkarg::vkDestroyCommandPool_pAllocator)));
     std::lock_guard<std::mutex> lock(o->dev->mutex);
     auto it = o->dev->pools.find(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pool)));
     if (it != o->dev->pools.end()) {
@@ -1625,19 +1900,21 @@ void C_vkAllocateMemory(HleCall& call) {
         host_guest = PrepareHostImport(dev, info, &import_info, &host_reserve, &host_reserve_length);
     }
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = dev->dt.vkAllocateMemory(dev->host, info, nullptr, &memory);
+    const VkAllocationCallbacks* const allocator =
+        HostAllocator(call.Arg(vkarg::vkAllocateMemory_pAllocator));
+    VkResult result = dev->dt.vkAllocateMemory(dev->host, info, allocator, &memory);
     if (result != VK_SUCCESS && host_guest != 0) {
         LogOnce("host import failed, this allocation uses a shadow:", "vkAllocateMemory");
         info->pNext = guest_chain;
         info->allocationSize = asked;
         ReleaseGuestAnonymous(host_reserve, host_reserve_length);
         host_guest = 0;
-        result = dev->dt.vkAllocateMemory(dev->host, info, nullptr, &memory);
+        result = dev->dt.vkAllocateMemory(dev->host, info, allocator, &memory);
     }
     if (result != VK_SUCCESS && exported) {
         info->pNext = export_info.pNext;
         exported = false;
-        result = dev->dt.vkAllocateMemory(dev->host, info, nullptr, &memory);
+        result = dev->dt.vkAllocateMemory(dev->host, info, allocator, &memory);
     }
     if (result != VK_SUCCESS) {
         ReturnResult(call, result);
@@ -1649,6 +1926,9 @@ void C_vkAllocateMemory(HleCall& call) {
     mem->host_visible = visible;
     mem->coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     mem->exported = exported;
+    mem->gpu_all = ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) ||
+                   ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) ||
+                   ChainHas(guest_chain, VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID);
     if (host_guest != 0) {
         mem->tier = MapTier::kHost;
         mem->reserve = host_reserve;
@@ -1726,7 +2006,7 @@ void C_vkFreeMemory(HleCall& call) {
             dev->memories.erase(it);
         }
     }
-    dev->dt.vkFreeMemory(dev->host, memory, nullptr);
+    dev->dt.vkFreeMemory(dev->host, memory, HostAllocator(call.Arg(vkarg::vkFreeMemory_pAllocator)));
     if (host_reserve != 0) {
         ReleaseGuestAnonymous(host_reserve, host_reserve_length);
     }
@@ -1752,6 +2032,38 @@ std::uint64_t Pull(Mem* mem, std::uint64_t offset, std::uint64_t length) {
     return length;
 }
 
+// Coherent shadows are tracked by page protection unless the
+// debug.armbat.vkdirty switch (THROWBACK32_VK_DIRTY) is 0.
+bool DirtyTracking() {
+    static const bool on = [] {
+        std::string value;
+        if (const char* env = std::getenv("THROWBACK32_VK_DIRTY")) {
+            value = env;
+        } else {
+            value = LogSwitch("debug.armbat.vkdirty");
+        }
+        return value.empty() || value[0] != '0';
+    }();
+    return on;
+}
+
+// The debug.armbat.vkgpuwrites switch set to "all": every page of every
+// shadow is refreshed after waits, as if the GPU wrote all memory.
+bool GpuWritesAll() {
+    static const bool all = LogSwitch("debug.armbat.vkgpuwrites") == "all";
+    return all;
+}
+
+// Whether the GPU (or anything outside the guest) may write the page holding
+// `offset`: otherwise the driver's copy changes only by pushes.
+bool GpuWritten(const Mem* mem, std::uint64_t offset) {
+    if (mem->gpu_all || GpuWritesAll()) {
+        return true;
+    }
+    const auto page = static_cast<std::size_t>(offset / HostPage());
+    return page < mem->gpu_pages.size() && mem->gpu_pages[page] != 0;
+}
+
 // Coherent shadow memory without page tracking, page by page: what the guest
 // changed since the last sync goes to the driver; otherwise what the GPU
 // changed comes back.
@@ -1767,7 +2079,7 @@ void SyncCoherent(Mem* mem, bool pull, DeviceState::ShadowStats* stats) {
             std::memcpy(host + at, guest + at, n);
             std::memcpy(snap + at, guest + at, n);
             stats->pushed += n;
-        } else if (pull) {
+        } else if (pull && GpuWritten(mem, at)) {
             stats->driver_read += n;
             if (std::memcmp(host + at, snap + at, n) != 0) {
                 std::memcpy(guest + at, host + at, n);
@@ -1776,21 +2088,6 @@ void SyncCoherent(Mem* mem, bool pull, DeviceState::ShadowStats* stats) {
             }
         }
     }
-}
-
-// Coherent shadows are tracked by page protection unless the
-// debug.armbat.vkdirty switch (THROWBACK32_VK_DIRTY) is 0.
-bool DirtyTracking() {
-    static const bool on = [] {
-        std::string value;
-        if (const char* env = std::getenv("THROWBACK32_VK_DIRTY")) {
-            value = env;
-        } else {
-            value = LogSwitch("debug.armbat.vkdirty");
-        }
-        return value.empty() || value[0] != '0';
-    }();
-    return on;
 }
 
 // Called with dev->mutex held: one "vulkan: shadow sync" line every 5 s while
@@ -1810,16 +2107,37 @@ void ReportShadowStats(DeviceState* dev, std::chrono::steady_clock::time_point n
     const shadow_pages::Counters faults = shadow_pages::TakeCounters();
     const double ns = static_cast<double>(s.ns + faults.fault_ns);
     constexpr double kMiB = 1024.0 * 1024.0;
+    // Mapped shadow memory and how much of it the GPU may write.
+    double shadow_bytes = 0;
+    double gpu_bytes = 0;
+    for (const auto& [key, mem] : dev->memories) {
+        if (mem->tier != MapTier::kShadow || mem->reserve == 0) {
+            continue;
+        }
+        shadow_bytes += static_cast<double>(mem->size);
+        gpu_bytes += mem->gpu_all || GpuWritesAll()
+                         ? static_cast<double>(mem->size)
+                         : static_cast<double>(std::min<std::uint64_t>(mem->gpu_marked * HostPage(), mem->size));
+    }
     ARMBAT_LOG_INFO(kTag,
                     "vulkan: shadow sync, last %.1f s: %llu submits, %llu waits, %llu full-copy maps; "
                     "%.1f MiB compared, %.1f MiB of driver memory read, %.1f MiB pushed, %.1f MiB "
-                    "pulled; %llu write faults, %llu stale-page reads; %.1f ms in syncs and faults "
-                    "(%.1f%% of the time); page tracking %s",
+                    "pulled; %llu write faults (+%llu pages ahead), %llu stale-page reads (+%llu "
+                    "ahead); waits made %llu pages stale, found %llu unchanged and kept %llu; %.1f of "
+                    "%.1f MiB mapped is GPU-writable; %.1f ms in syncs and faults (%.1f%% of the "
+                    "time: faults %.1f, submits %.1f, waits %.1f ms; %llu mprotects); page tracking %s",
                     seconds, static_cast<unsigned long long>(s.submits),
                     static_cast<unsigned long long>(s.waits), static_cast<unsigned long long>(s.maps),
                     s.compared / kMiB, s.driver_read / kMiB, s.pushed / kMiB,
                     (s.pulled + faults.pulled) / kMiB, static_cast<unsigned long long>(faults.write_faults),
-                    static_cast<unsigned long long>(faults.stale_reads), ns / 1e6, ns / 1e7 / seconds,
+                    static_cast<unsigned long long>(faults.write_ahead),
+                    static_cast<unsigned long long>(faults.stale_reads),
+                    static_cast<unsigned long long>(faults.read_ahead),
+                    static_cast<unsigned long long>(faults.expired), static_cast<unsigned long long>(faults.verified),
+                    static_cast<unsigned long long>(faults.kept), gpu_bytes / kMiB, shadow_bytes / kMiB,
+                    ns / 1e6, ns / 1e7 / seconds, static_cast<double>(faults.fault_ns) / 1e6,
+                    static_cast<double>(s.ns - s.wait_ns) / 1e6, static_cast<double>(s.wait_ns) / 1e6,
+                    static_cast<unsigned long long>(faults.protects),
                     DirtyTracking() ? "on" : "off");
     s = DeviceState::ShadowStats{};
     s.since = now;
@@ -1854,7 +2172,11 @@ void SyncShadows(DeviceState* dev, bool pull) {
     }
     const auto end = std::chrono::steady_clock::now();
     (pull ? stats.waits : stats.submits) += 1;
-    stats.ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    stats.ns += ns;
+    if (pull) {
+        stats.wait_ns += ns;
+    }
     ReportShadowStats(dev, end);
 }
 
@@ -1921,20 +2243,162 @@ bool VkChainExternalBuffer(VkObj* device, VkBufferCreateInfo* info, VkExternalMe
     return true;
 }
 
-void VkNoteBuffer(VkObj* device, const VkBuffer* buffer, bool exportable) {
-    if (!exportable || buffer == nullptr || *buffer == VK_NULL_HANDLE || device->dev == nullptr) {
+// Whether the GPU may write a buffer: any usage but the read-only ones
+// (transfer source, uniform, vertex, index, indirect, uniform texel and
+// conditional-rendering data). A usage-flags-2 chain is taken as writable.
+bool BufferGpuWrites(const VkBufferCreateInfo* info) {
+    constexpr VkBufferUsageFlags kReadOnly =
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+        VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+    return (info->usage & ~kReadOnly) != 0 ||
+           ChainHas(info->pNext, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR);
+}
+
+void VkNoteBuffer(VkObj* device, const VkBuffer* buffer, bool exportable, const VkBufferCreateInfo* info) {
+    if (buffer == nullptr || *buffer == VK_NULL_HANDLE || device->dev == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> lock(device->dev->mutex);
-    device->dev->export_buffers.insert(BufferKey(*buffer));
+    if (exportable) {
+        device->dev->export_buffers.insert(BufferKey(*buffer));
+    }
+    if (info != nullptr) {
+        device->dev->buffers[BufferKey(*buffer)] =
+            DeviceState::BufferInfo{info->size, BufferGpuWrites(info), info->usage};
+    }
 }
 
 void VkForgetBuffer(VkObj* device, VkBuffer buffer) {
-    if (buffer == VK_NULL_HANDLE || device->dev == nullptr || device->dev->tier != MapTier::kFd) {
+    if (buffer == VK_NULL_HANDLE || device->dev == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> lock(device->dev->mutex);
     device->dev->export_buffers.erase(BufferKey(buffer));
+    device->dev->buffers.erase(BufferKey(buffer));
+}
+
+// Called with dev->mutex held: the GPU may write [offset, offset + length) of
+// a host-visible allocation from now on. `what` names the binding for the
+// log ("buffer", "image", "sparse"; usage for a buffer the bridge saw made):
+// the first marks are logged, as every GPU-writable page a guest touches
+// after a wait costs a fault or a compare.
+void MarkGpuWritable(DeviceState* dev, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize length,
+                     const char* what, std::uint64_t usage = 0) {
+    auto it = dev->memories.find(Key(memory));
+    if (it == dev->memories.end() || !it->second->host_visible || offset >= it->second->size) {
+        return;
+    }
+    Mem* mem = it->second.get();
+    length = std::min(length, mem->size - offset);
+    if (length == 0) {
+        return;
+    }
+    const std::uint64_t page = HostPage();
+    if (mem->gpu_pages.empty()) {
+        mem->gpu_pages.assign(static_cast<std::size_t>((mem->size + page - 1) / page), 0);
+    }
+    const auto first = static_cast<std::size_t>(offset / page);
+    const auto end = static_cast<std::size_t>((offset + length + page - 1) / page);
+    std::size_t marked = 0;
+    for (std::size_t p = first; p < end && p < mem->gpu_pages.size(); ++p) {
+        if (mem->gpu_pages[p] == 0) {
+            mem->gpu_pages[p] = 1;
+            ++mem->gpu_marked;
+            ++marked;
+        }
+    }
+    static std::atomic<int> logged{0};
+    if (marked != 0 && logged.fetch_add(1, std::memory_order_relaxed) < 48) {
+        ARMBAT_LOG_INFO(kTag,
+                        "vulkan: GPU-writable: %s (usage 0x%llx) at +0x%llx, %llu bytes, of a %llu-byte "
+                        "host-visible allocation: %zu new pages, %zu marked in it",
+                        what, static_cast<unsigned long long>(usage), static_cast<unsigned long long>(offset),
+                        static_cast<unsigned long long>(length), static_cast<unsigned long long>(mem->size),
+                        marked, mem->gpu_marked);
+    }
+    if (mem->track >= 0) {
+        shadow_pages::MarkGpuWritable(mem->track, static_cast<std::size_t>(offset),
+                                      static_cast<std::size_t>(length));
+    }
+}
+
+// A buffer bound to host-visible memory: its range is GPU-writable when its
+// usage allows writes (or the bridge never saw it created).
+void VkNoteBufferBind(VkObj* device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
+    DeviceState* dev = device->dev;
+    if (dev == nullptr || memory == VK_NULL_HANDLE) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    VkDeviceSize length = VK_WHOLE_SIZE;
+    auto it = dev->buffers.find(BufferKey(buffer));
+    if (it != dev->buffers.end()) {
+        if (!it->second.gpu_writes) {
+            return;
+        }
+        length = it->second.size;
+    }
+    MarkGpuWritable(dev, memory, offset, length, it != dev->buffers.end() ? "buffer" : "unknown buffer",
+                    it != dev->buffers.end() ? it->second.usage : 0);
+}
+
+// Any image may be rendered or copied into: its whole range (the rest of the
+// allocation for one plane of a disjoint image) is GPU-writable.
+void VkNoteImageBind(VkObj* device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset, const void* chain) {
+    DeviceState* dev = device->dev;
+    if (dev == nullptr || memory == VK_NULL_HANDLE) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    auto it = dev->memories.find(Key(memory));
+    if (it == dev->memories.end() || !it->second->host_visible) {
+        return;
+    }
+    VkDeviceSize length = VK_WHOLE_SIZE;
+    if (!ChainHas(chain, VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO)) {
+        VkMemoryRequirements requirements{};
+        dev->dt.vkGetImageMemoryRequirements(dev->host, image, &requirements);
+        if (requirements.size != 0) {
+            length = requirements.size;
+        }
+    }
+    MarkGpuWritable(dev, memory, offset, length, "image");
+}
+
+// Sparse binds: every bound range is GPU-writable.
+void VkNoteSparseBind(VkObj* queue, std::uint32_t count, const VkBindSparseInfo* infos) {
+    DeviceState* dev = queue->dev;
+    if (dev == nullptr || infos == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    auto mark = [dev](const VkSparseMemoryBind* binds, std::uint32_t n) {
+        for (std::uint32_t i = 0; binds != nullptr && i < n; ++i) {
+            if (binds[i].memory != VK_NULL_HANDLE) {
+                MarkGpuWritable(dev, binds[i].memory, binds[i].memoryOffset, binds[i].size, "sparse bind");
+            }
+        }
+    };
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const VkBindSparseInfo& info = infos[i];
+        for (std::uint32_t j = 0; info.pBufferBinds != nullptr && j < info.bufferBindCount; ++j) {
+            mark(info.pBufferBinds[j].pBinds, info.pBufferBinds[j].bindCount);
+        }
+        for (std::uint32_t j = 0; info.pImageOpaqueBinds != nullptr && j < info.imageOpaqueBindCount; ++j) {
+            mark(info.pImageOpaqueBinds[j].pBinds, info.pImageOpaqueBinds[j].bindCount);
+        }
+        for (std::uint32_t j = 0; info.pImageBinds != nullptr && j < info.imageBindCount; ++j) {
+            const VkSparseImageMemoryBindInfo& image = info.pImageBinds[j];
+            for (std::uint32_t k = 0; image.pBinds != nullptr && k < image.bindCount; ++k) {
+                if (image.pBinds[k].memory != VK_NULL_HANDLE) {
+                    MarkGpuWritable(dev, image.pBinds[k].memory, image.pBinds[k].memoryOffset, VK_WHOLE_SIZE,
+                                    "sparse image bind");
+                }
+            }
+        }
+    }
 }
 
 // fd tier, once per device: a byte written through the guest's view has to be
@@ -2040,8 +2504,13 @@ bool EstablishMapping(DeviceState* dev, Mem* mem) {
     mem->host = host;
     if (mem->coherent) {
         if (DirtyTracking()) {
+            // GPU marks from binds made before the map; nullptr: every page.
+            if (mem->gpu_pages.empty()) {
+                mem->gpu_pages.assign(static_cast<std::size_t>((mem->size + HostPage() - 1) / HostPage()), 0);
+            }
+            const std::uint8_t* gpu = mem->gpu_all || GpuWritesAll() ? nullptr : mem->gpu_pages.data();
             mem->track = shadow_pages::Track(GuestPtr(guest), static_cast<std::byte*>(host),
-                                             static_cast<std::size_t>(mem->size));
+                                             static_cast<std::size_t>(mem->size), gpu);
             if (mem->track < 0) {
                 LogOnce("page tracking not possible, this allocation compares pages:", "shadow_pages::Track");
             }

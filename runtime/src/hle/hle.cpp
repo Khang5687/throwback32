@@ -1,4 +1,4 @@
-// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub.
+// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps.
 #include "armbat/hle.h"
 
 #include <algorithm>
@@ -270,6 +270,18 @@ void HleRegistry::Add(std::string name, HleFunction function) {
     by_name_.emplace(name, static_cast<std::uint32_t>(functions_.size()));
     names_.push_back(std::move(name));
     functions_.push_back(std::move(function));
+}
+
+// Throwback32: the alias runs whatever handler `existing` holds when called, so
+// a later Add that replaces it (the container registers the GLES layer twice,
+// each time with fresh state) moves both names together.
+void HleRegistry::AddAlias(std::string name, std::string_view existing) {
+    const auto target = by_name_.find(std::string(existing));
+    if (target == by_name_.end()) {
+        return;
+    }
+    const std::uint32_t index = target->second;
+    Add(std::move(name), [this, index](HleCall& call) { functions_[index](call); });
 }
 
 std::uint32_t HleRegistry::Resolve(std::string_view name) const {
@@ -631,14 +643,16 @@ bool HleRegistry::DispatchIndex(std::uint32_t index, A32Machine& machine) {
 
 // The graphics entry points are forwarded silently, so the log cannot say how
 // far rendering got. The first call of every gl*/egl* name is reported, and
-// buffer swaps are counted once per five seconds. The count is a relaxed
-// increment of a per-function atomic: this runs on every draw.
+// buffer swaps (eglSwapBuffers, vkQueuePresentKHR) are counted once per 60, the
+// line fps.sh reads. The count is a relaxed increment of a per-function atomic:
+// this runs on every draw.
 std::uint32_t HleRegistry::CensusCall(std::uint32_t index) const {
     if (counts_ == nullptr || index >= counts_size_) {
         return 0;
     }
     const std::string& name = names_[index];
-    if (name.rfind("gl", 0) != 0 && name.rfind("egl", 0) != 0) {
+    const bool present = name[0] == 'v' && name == "vkQueuePresentKHR";
+    if (!present && name.rfind("gl", 0) != 0 && name.rfind("egl", 0) != 0) {
         return 0;
     }
     const std::uint32_t count = counts_[index].fetch_add(1, std::memory_order_relaxed) + 1;
@@ -646,8 +660,8 @@ std::uint32_t HleRegistry::CensusCall(std::uint32_t index) const {
         ARMBAT_LOG_INFO("Armbat", "gfx: first %s", name.c_str());
         return count;
     }
-    if (name == "eglSwapBuffers" && (count <= 3 || count % 60 == 0)) {
-        ARMBAT_LOG_INFO("Armbat", "gfx: eglSwapBuffers %u", count);
+    if ((present || name == "eglSwapBuffers") && (count <= 3 || count % 60 == 0)) {
+        ARMBAT_LOG_INFO("Armbat", "gfx: %s %u", name.c_str(), count);
     }
     return count;
 }

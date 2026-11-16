@@ -1,4 +1,4 @@
-// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge; SetWindowFlagsMethod for ANativeActivity_setWindowFlags; the camera and platform (configuration, choreographer, trace, window lock) forwarders; PumpThreadLooperOnHost for platform callbacks on a guest looper.
+// Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge; SetWindowFlagsMethod for ANativeActivity_setWindowFlags; the camera and platform (configuration, choreographer, trace, window lock) forwarders; PumpThreadLooperOnHost for platform callbacks on a guest looper; HleRegistry::AddAlias.
 // Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork.
 #pragma once
 
@@ -93,6 +93,11 @@ public:
     bool Prepare(std::string* error);
 
     void Add(std::string name, HleFunction function);
+
+    // A second name for an existing function: `name` gets its own stub that runs
+    // a copy of `existing`'s handler (as registered now). No-op when `existing`
+    // is not registered.
+    void AddAlias(std::string name, std::string_view existing);
 
     // Guest memory for an imported *variable* rather than a function, such as
     // `stdout`. The import resolves to the returned address, so guest code can

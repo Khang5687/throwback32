@@ -8,11 +8,11 @@
 // an array of guest pointers are handled by hand, here or in guest_gles.cpp.
 //
 // The prototypes come from the NDK's <GLES3/gl32.h>, so the host call has the
-// exact host signature. Extension entry points stay out: GL_NUM_EXTENSIONS is 0
-// and GL_EXTENSIONS is an allow-list, so an engine that follows the lists never
-// reaches them, and one that calls a fetched name blind gets the error stub. The guest is armeabi-v7a soft-float: floats arrive as
-// bits in core registers, and integers wider than a register never occur by
-// value in this list.
+// exact host signature. Extension entry points are generated from gl.xml
+// (guest_gles_ext.cpp) and registered after these, only where no handler here
+// has the name. The guest is armeabi-v7a soft-float: floats arrive as bits in
+// core registers, and integers wider than a register never occur by value in
+// this list.
 //
 // The same forwarder serves the ES 1.1 core calls guest_gles.cpp has no
 // handler for, the ES 1 OES calls engines import or look up (from
@@ -44,6 +44,7 @@
 #include "armbat/a32_machine.h"
 #include "armbat/hle.h"
 #include "armbat/log.h"
+#include "gles_ext.h"
 
 namespace armbat {
 namespace {
@@ -228,13 +229,30 @@ void RegisterGlesCoreForwarders(HleRegistry& registry) {
             }
         });
     }
-    // The pointers glGetPointerv answers (debug callback and its argument) are
-    // the ones the guest set, and glDebugMessageCallback keeps none.
+    // The pointers glGetPointerv answers for debug output (callback and its
+    // argument) are the ones the guest set, and glDebugMessageCallback keeps
+    // none. Throwback32: the ES 1 array pointers come from the driver, which
+    // holds what the guest passed: an arena address (rebased to the guest's) or
+    // an offset into the bound buffer.
     for (const char* name : {"glGetPointerv", "glGetPointervKHR"}) {
-        registry.Add(name, [](HleCall& call) {
-            const std::uint32_t zero = 0;
+        registry.Add(name, [&registry](HleCall& call) {
+            static const auto function =
+                reinterpret_cast<void (*)(unsigned int, void**)>(CoreSymbol("glGetPointerv"));
+            std::uint32_t value = 0;
+            const unsigned int pname = call.Arg(0);
+            if (pname != 0x8244 && pname != 0x8245 && function != nullptr) {
+                void* host = nullptr;
+                function(pname, &host);
+                const auto pointer = reinterpret_cast<std::uintptr_t>(host);
+                const auto base = reinterpret_cast<std::uintptr_t>(registry.Arena().Base());
+                if (pointer >= base && pointer - base < registry.Arena().Size()) {
+                    value = static_cast<std::uint32_t>(pointer - base);
+                } else if (pointer <= 0xffffffffu) {
+                    value = static_cast<std::uint32_t>(pointer);
+                }
+            }
             if (call.Arg(1) != 0) {
-                call.CopyOut(call.Arg(1), &zero, sizeof(zero));
+                call.CopyOut(call.Arg(1), &value, sizeof(value));
             }
         });
     }
@@ -249,7 +267,23 @@ void RegisterGlesCoreForwarders(HleRegistry& registry) {
     Forwarder<decltype(glGetBufferParameteri64v)>::Add(registry, "glGetBufferParameteri64v");
     Forwarder<decltype(glGetFragDataLocation)>::Add(registry, "glGetFragDataLocation");
     Forwarder<decltype(glGetInteger64i_v)>::Add(registry, "glGetInteger64i_v");
-    Forwarder<decltype(glGetInteger64v)>::Add(registry, "glGetInteger64v");
+    // The version and extension count glGetIntegerv answers (GlesOverrideValue
+    // in guest_gles.cpp), then the driver for the rest.
+    registry.Add("glGetInteger64v", [&registry](HleCall& call) {
+        static const auto function =
+            reinterpret_cast<void (*)(GLenum, GLint64*)>(CoreSymbol("glGetInteger64v"));
+        std::int64_t value = 0;
+        if (GlesOverrideValue(registry, call.Arg(0), &value)) {
+            call.CopyOut(call.Arg(1), &value, sizeof(value));
+            return;
+        }
+        auto* out = reinterpret_cast<GLint64*>(call.Mapped(call.Arg(1), sizeof(GLint64)));
+        if (function == nullptr || out == nullptr) {
+            ReportOnce("glGetInteger64v", "got an unmapped guest pointer; call skipped", call);
+            return;
+        }
+        function(call.Arg(0), out);
+    });
     Forwarder<decltype(glGetIntegeri_v)>::Add(registry, "glGetIntegeri_v");
     Forwarder<decltype(glGetProgramBinary)>::Add(registry, "glGetProgramBinary");
     Forwarder<decltype(glGetQueryiv)>::Add(registry, "glGetQueryiv");

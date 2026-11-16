@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing.
+// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over).
 package dev.armbat
 
 import android.content.Context
@@ -20,8 +20,15 @@ import androidx.core.net.toUri
  * level below the container's own folder:
  *
  *     armbat/<name>.apk
- *     armbat/android/data/<package>/{files,cache,databases,shared_prefs}
- *     armbat/android/obb/<package>
+ *     armbat/Android/data/<package>/{files,cache,databases,shared_prefs}
+ *     armbat/Android/obb/<package>
+ *
+ * `Android` is spelled as on a device because guests compose these paths
+ * themselves: the APK expansion library, Halfbrick's Mortar, PopCap's and
+ * Unreal 3's launchers all build `getExternalStorageDirectory() +
+ * "/Android/obb/" + package`, and that root is this folder
+ * ([GuestEnvironment]). Whether the storage under it folds case depends on the
+ * device's file system, so the folders carry the exact name instead.
  *
  * The shared storage is only reachable with "all files access": since Android
  * 11 an application cannot read an arbitrary folder on /sdcard without it.
@@ -77,7 +84,7 @@ object GuestStorage {
     fun isAvailable(): Boolean = Environment.isExternalStorageManager() || privateRoot() != null
 
     /** The guest's external tree, the stand-in for Android/data on the shared storage. */
-    fun dataDir(packageName: String): File = File(root(), "android/data/$packageName")
+    fun dataDir(packageName: String): File = File(root(), "Android/data/$packageName")
 
     /**
      * The external files directory of a guest. It is deliberately not the same
@@ -92,7 +99,7 @@ object GuestStorage {
     private fun externalDir(packageName: String): File = File(dataDir(packageName), "external")
 
     /** The guest's expansion files, the stand-in for Android/obb. */
-    fun obbDir(packageName: String): File = File(root(), "android/obb/$packageName")
+    fun obbDir(packageName: String): File = File(root(), "Android/obb/$packageName")
 
     private val DATA_FOLDERS = listOf("files", "cache", "databases", "shared_prefs")
 
@@ -105,6 +112,8 @@ object GuestStorage {
         if (packageName.isEmpty()) {
             return
         }
+        moveLowerCase("data", packageName)
+        moveLowerCase("obb", packageName)
         val data = dataDir(packageName)
         for (name in DATA_FOLDERS) {
             File(data, name).mkdirs()
@@ -112,6 +121,25 @@ object GuestStorage {
         externalFilesDir(packageName).mkdirs()
         externalCacheDir(packageName).mkdirs()
         obbDir(packageName).mkdirs()
+    }
+
+    /**
+     * Earlier builds kept a guest's folders under `android/` in lower case. On
+     * a file system that folds case that is already the new folder and nothing
+     * moves; on one that does not, the guest's saves and expansion files move
+     * to the spelling it composes. Both present means the guest has already
+     * written to the new one, which then wins and the old one is left alone.
+     */
+    private fun moveLowerCase(kind: String, packageName: String) {
+        val old = File(root(), "android/$kind/$packageName")
+        val new = File(root(), "Android/$kind/$packageName")
+        if (!old.isDirectory || new.exists()) {
+            return
+        }
+        new.parentFile?.mkdirs()
+        if (!old.renameTo(new)) {
+            ArmbatLog.w("Armbat", "storage: could not move ${old.path} to ${new.path}")
+        }
     }
 
     /**

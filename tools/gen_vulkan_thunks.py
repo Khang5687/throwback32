@@ -114,12 +114,27 @@ CUSTOM = {
     "vkFlushMappedMemoryRanges", "vkInvalidateMappedMemoryRanges",
 }
 
-# Calls after which the bridge adjusts what the host answered.
+# Calls after which the bridge adjusts what the host answered, or records what
+# the guest set up (buffer usages and binds decide which shadow pages the GPU
+# may write; a failed multi-bind may have bound some, so binds are recorded
+# whatever the result).
+_BIND_BUFFERS = ("for (std::uint32_t i = 0; pBindInfos != nullptr && i < bindInfoCount; ++i) "
+                 "VkNoteBufferBind(o, pBindInfos[i].buffer, pBindInfos[i].memory, pBindInfos[i].memoryOffset);")
+_BIND_IMAGES = ("for (std::uint32_t i = 0; pBindInfos != nullptr && i < bindInfoCount; ++i) "
+                "VkNoteImageBind(o, pBindInfos[i].image, pBindInfos[i].memory, pBindInfos[i].memoryOffset, "
+                "pBindInfos[i].pNext);")
 POST_HOOKS = {
     "vkGetPhysicalDeviceProperties": "VkFixProperties(physicalDevice, pProperties);",
     "vkGetPhysicalDeviceProperties2": "VkFixProperties(physicalDevice, &pProperties->properties);",
     "vkGetPhysicalDeviceProperties2KHR": "VkFixProperties(physicalDevice, &pProperties->properties);",
-    "vkCreateBuffer": "VkNoteBuffer(o, r >= 0 ? pBuffer : nullptr, vk_exportable);",
+    "vkCreateBuffer": "VkNoteBuffer(o, r >= 0 ? pBuffer : nullptr, vk_exportable, pCreateInfo);",
+    "vkBindBufferMemory": "VkNoteBufferBind(o, buffer, memory, memoryOffset);",
+    "vkBindBufferMemory2": _BIND_BUFFERS,
+    "vkBindBufferMemory2KHR": _BIND_BUFFERS,
+    "vkBindImageMemory": "VkNoteImageBind(o, image, memory, memoryOffset, nullptr);",
+    "vkBindImageMemory2": _BIND_IMAGES,
+    "vkBindImageMemory2KHR": _BIND_IMAGES,
+    "vkQueueBindSparse": "VkNoteSparseBind(o, bindInfoCount, pBindInfo);",
 }
 # Calls before which the bridge adjusts what the guest asked (the statement may
 # declare locals that must outlive the call).
@@ -584,8 +599,8 @@ class Generator:
         in_roots, out_roots = set(), set()
         for c in self.commands:
             for p in reg.commands[reg.command_alias.get(c, c)]["params"]:
-                # Guest allocators are ignored (the host gets NULL), so the
-                # struct is never read.
+                # Guest allocators become host ones by hand (HostAllocator in
+                # guest_vulkan.cpp), so no converter is generated for them.
                 if p.type == "VkAllocationCallbacks":
                     continue
                 if reg.kind(p.type) in ("struct", "union") and p.ptr:
@@ -836,7 +851,7 @@ class Generator:
             g = f"g_{p.name}"
             lines.append(f"    const std::uint32_t {g} = call.Arg({w});")
             if t == "VkAllocationCallbacks":
-                lines.append(f"    const VkAllocationCallbacks* {p.name} = nullptr;")
+                lines.append(f"    const VkAllocationCallbacks* {p.name} = HostAllocator({g});")
                 continue
             if t == "char":
                 lines.append(f"    const char* {p.name} = c.Str({g});")

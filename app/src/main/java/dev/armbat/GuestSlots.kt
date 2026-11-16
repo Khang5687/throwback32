@@ -8,7 +8,10 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * The process each of an archive's services declares, read from its manifest.
@@ -89,6 +92,37 @@ internal class GuestSlots(
         var key: String? = null
         var started = false
         val connections = mutableListOf<Remote>()
+        // Authorities a provider binding holds; never released, see provider().
+        val providers = mutableSetOf<String>()
+    }
+
+    /**
+     * One provider binding: the transport binder while the provider's process
+     * lives. A process that dies is started again by the binding, and callers
+     * wait for the new binder as for the first.
+     */
+    private class ProviderLink(val authority: String) : ServiceConnection {
+        @Volatile
+        var arrived = CountDownLatch(1)
+        @Volatile
+        var binder: IBinder? = null
+
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            binder = service
+            arrived.countDown()
+        }
+
+        override fun onNullBinding(name: ComponentName) {
+            ArmbatLog.w(TAG, "slots: provider $authority has no binder")
+            arrived.countDown()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            ArmbatLog.w(TAG, "slots: the process of provider $authority died")
+            binder?.let(GuestProviders::forget)
+            binder = null
+            arrived = CountDownLatch(1)
+        }
     }
 
     /**
@@ -124,6 +158,67 @@ internal class GuestSlots(
     // Guarded by this.
     private val slots = Array(GuestSlotService.SLOTS) { Slot(it) }
     private val remotes = java.util.IdentityHashMap<ServiceConnection, Remote>()
+    private val providerLinks = HashMap<String, ProviderLink>()
+    // Provider callbacks must not wait for the main thread, which may be the
+    // one blocked in provider().
+    private val providerThread: Executor by lazy { Executors.newSingleThreadExecutor() }
+
+    init {
+        // This world's ContentResolver reaches the other guest processes'
+        // providers through here.
+        GuestProviders.connector = ::provider
+    }
+
+    /**
+     * The transport binder of the archive's provider [authority], declared in
+     * guest process [process], for this process's ContentResolver
+     * ([GuestProviders]); null when it cannot be had.
+     *
+     * The main process hosts that process in a slot, as for a service, and
+     * keeps the slot for the rest of the run: the platform keeps a provider's
+     * process alive while a client holds it, and a ContentResolver holds it
+     * until it is released, which the guest cannot see. A slot allocates no
+     * slots; it asks the main process's GuestService, which answers from its
+     * own providers or from its slots. Blocks until the binder arrives, at most
+     * [PROVIDER_WAIT_SECONDS], as the platform's acquireProvider blocks while a
+     * provider's process starts.
+     */
+    fun provider(process: String, authority: String): IBinder? {
+        val (link, intent) = synchronized(this) {
+            providerLinks[authority]?.let { return@synchronized it to null }
+            val target = if (ownProcess == null) {
+                val slot = allocate(process)?.also { it.providers += authority } ?: run {
+                    ArmbatLog.w(TAG, "slots: all ${slots.size} in use, provider $authority ($process) refused")
+                    return null
+                }
+                Intent()
+                    .setClassName(BuildConfig.APPLICATION_ID, GuestSlotService.className(slot.index))
+                    .putExtra(GuestSlotService.EXTRA_APK, apkPath)
+                    .putExtra(GuestSlotService.EXTRA_PACKAGE, guestPackage)
+                    .putExtra(GuestSlotService.EXTRA_PROCESS, process)
+            } else {
+                Intent().setClassName(BuildConfig.APPLICATION_ID, GuestService::class.java.name)
+            }
+            // One onBind per authority: the platform compares intents
+            // without their extras.
+            target.putExtra(GuestSlotService.EXTRA_PROVIDER, authority).setIdentifier("provider:$authority")
+            ProviderLink(authority).also { providerLinks[authority] = it } to target
+        }
+        if (intent != null) {
+            val bound = runCatching {
+                platform.bindService(intent, Context.BIND_AUTO_CREATE, providerThread, link)
+            }.onFailure { ArmbatLog.e(TAG, "slots: bind provider $authority", it) }.getOrDefault(false)
+            ArmbatLog.i(TAG, "slots: provider $authority ($process) -> ${intent.component?.shortClassName} bound=$bound")
+            if (!bound) {
+                synchronized(this) { providerLinks.remove(authority) }
+                return null
+            }
+        }
+        if (!link.arrived.await(PROVIDER_WAIT_SECONDS, TimeUnit.SECONDS)) {
+            ArmbatLog.w(TAG, "slots: provider $authority ($process): no binder after $PROVIDER_WAIT_SECONDS s")
+        }
+        return link.binder
+    }
 
     /**
      * Context.bindService and bindIsolatedService: null when the intent is not
@@ -269,7 +364,7 @@ internal class GuestSlots(
 
     // Caller holds this.
     private fun free(slot: Slot) {
-        if (!slot.started && slot.connections.isEmpty()) {
+        if (!slot.started && slot.connections.isEmpty() && slot.providers.isEmpty()) {
             slot.key = null
         }
     }
@@ -299,5 +394,7 @@ internal class GuestSlots(
 
     private companion object {
         const val TAG = "Armbat"
+        // The platform's own wait for a provider's process to publish it.
+        const val PROVIDER_WAIT_SECONDS = 20L
     }
 }

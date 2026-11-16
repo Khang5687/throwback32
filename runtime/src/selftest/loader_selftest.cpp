@@ -1,4 +1,4 @@
-// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The contexts.* checks clear a borrower's thread data from a lent context's bionic block. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData.
+// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The contexts.* checks clear a borrower's thread data from a lent context's bionic block. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData. gles.reachable_names resolves every GLES/EGL name a guest can reach in a registry built as the container builds it; that registry's data area lies inside the arena, which is 160 MiB for it.
 #include "armbat/selftest.h"
 
 #include <algorithm>
@@ -45,6 +45,7 @@
 #include "guest_lib_syscalls.h"
 #include "guest_props.h"
 #include "armbat/lent_context.h"
+#include "../hle/gles_ext.h"
 
 namespace armbat {
 namespace {
@@ -58,7 +59,10 @@ constexpr std::uint32_t kDataAddr = 0x00500000;
 constexpr std::uint32_t kHeapBase = 0x02000000;
 constexpr std::uint32_t kHeapSize = 0x02000000;
 constexpr std::uint32_t kDlopenBase = 0x04000000;
-constexpr std::uint32_t kArenaSize = 0x08000000;
+// Up to 0x08000000 for the test's own layout; the second registry of
+// gles.reachable_names carves its data from kFullRegistryBase upward.
+constexpr std::uint32_t kArenaSize = 0x0A000000;
+constexpr std::uint32_t kFullRegistryBase = 0x08000000;
 constexpr std::uint32_t kStackAddr = 0x00800000;
 constexpr std::uint32_t kStackSize = 0x00040000;
 
@@ -146,6 +150,36 @@ SuiteReport RunLoaderSelftest() {
             : "missing: " + missing_framebuffer_oes;
     report.Check("gles.framebuffer_oes_exports", framebuffer_oes_resolves,
                  framebuffer_oes_detail);
+
+    // Every GLES/EGL name a guest can import or fetch through eglGetProcAddress
+    // (the registry's core and extension commands this layer claims) resolves
+    // in a registry built as the container builds it. Resolve only: this
+    // registry installs no stubs. Its data symbols (_ctype_, ...) are carved
+    // from base + 2 MiB, which has to lie inside the arena: a base outside it
+    // handed out unmapped cells and the first table copy crashed the test.
+    {
+        HleRegistry full(machine, arena, kFullRegistryBase);
+        RegisterStandardFunctions(full);
+        RegisterAndroidFunctions(full);
+        RegisterGlesFunctions(full);
+        std::size_t total = 0;
+        std::size_t missing_count = 0;
+        std::string missing;
+        for (const std::string& name : GlesEglReachableNames()) {
+            ++total;
+            if (full.Resolve(name) == 0) {
+                ++missing_count;
+                if (missing.size() < 400) {
+                    missing += ' ' + name;
+                }
+            }
+        }
+        report.Check("gles.reachable_names", total > 0 && missing_count == 0,
+                     missing_count == 0
+                         ? "all " + std::to_string(total) + " resolve"
+                         : std::to_string(missing_count) + " of " + std::to_string(total) +
+                               " missing:" + missing);
+    }
 
     heap.RegisterFunctions(hle);
 

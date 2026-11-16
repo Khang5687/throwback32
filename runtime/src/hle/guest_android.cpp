@@ -1,5 +1,5 @@
-﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration; ANativeWindow_getFormat asks the platform; ANativeActivity_setWindowFlags posts Window.setFlags through GuestNatives.setWindowFlags; AConfiguration moved to guest_platform.cpp (the platform's own), which is registered here with the camera calls; AAssetDir_rewind; motion events carry their button state; a guest looper can be pumped on a platform looper (PumpThreadLooperOnHost), so platform callbacks such as choreographer frames run in its pollOnce/pollAll; guest looper sources map ALOOPER_EVENT_* bits to poll bits and back.
-// Also: eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, EGLImages from GL objects (eglCreateImageKHR/eglDestroyImageKHR, glEGLImageTarget*OES) and EGL_NV_system_time are forwarded; image extensions that need a guest pointer stay hidden.
+﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration; ANativeWindow_getFormat asks the platform; ANativeActivity_setWindowFlags posts Window.setFlags through GuestNatives.setWindowFlags; AConfiguration moved to guest_platform.cpp (the platform's own), which is registered here with the camera calls; AAssetDir_rewind; motion events carry their button state; a guest looper can be pumped on a platform looper (PumpThreadLooperOnHost), so platform callbacks such as choreographer frames run in its pollOnce/pollAll; EGL 1.5 and EGL extension calls (generated from egl.xml, platform display/window surface, EGLImage, native client buffer by hand), EGL extension list filtered by egl.xml, attribute lists read pair by pair, eglQueryString cells per display, eglReleaseThread/Wait*/BindAPI/QueryAPI forwarded, eglGetProcAddress null for an extension the driver lacks; a warning when two GL contexts are in use at once or one is made current again after another; the debug.armbat.perf switch logs once a second where the presenting thread's time went; EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are kept out of the guest's extension list.
+// Also: guest looper sources map ALOOPER_EVENT_* bits to poll bits and back; eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, eglDestroyImageKHR, glEGLImageTarget*OES and EGL_NV_system_time are forwarded.
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/sensor.h>
@@ -9,8 +9,10 @@
 
 #include "armbat/log.h"
 #include <dlfcn.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include <bit>
 #include <chrono>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <condition_variable>
 #include <cstring>
@@ -43,6 +46,7 @@
 #include "armbat/handles.h"
 #include "armbat/hle.h"
 #include "armbat/jni_bridge.h"
+#include "gles_ext.h"
 
 // The Android platform libraries an ARMv7 native activity imports: assets,
 // configuration, window, looper, input and EGL. The Java side of the platform
@@ -853,19 +857,15 @@ void* EglSymbol(const char* name) {
     return library != nullptr ? dlsym(library, name) : nullptr;
 }
 
-// A name the platform's eglGetProcAddress resolves: its driver's extensions.
-void* HostEglProc(const char* name) {
+// Throwback32: an EGL call by name: libEGL's export, else (an extension it
+// does not export) the host eglGetProcAddress.
+void* EglProc(const char* name) {
+    if (void* symbol = EglSymbol(name)) {
+        return symbol;
+    }
     using GetProcAddress = void* (*)(const char*);
-    static const auto get_proc_address =
-        reinterpret_cast<GetProcAddress>(EglSymbol("eglGetProcAddress"));
-    return get_proc_address != nullptr ? get_proc_address(name) : nullptr;
-}
-
-// Served calls of an extension the platform may not have: the guest gets them
-// from eglGetProcAddress only when the platform has them too.
-bool HostLacksEglExtension(const std::string& name) {
-    return (name == "eglGetSystemTimeNV" || name == "eglGetSystemTimeFrequencyNV") &&
-           HostEglProc(name.c_str()) == nullptr;
+    static const auto get_proc = reinterpret_cast<GetProcAddress>(EglSymbol("eglGetProcAddress"));
+    return get_proc != nullptr ? get_proc(name) : nullptr;
 }
 
 // ---- frame probe (Throwback32) ------------------------------------------------
@@ -971,16 +971,197 @@ void ProbeFrame(void* display, void* surface) {
                     lit, center[0], center[1], center[2], center[3], error);
 }
 
-std::vector<std::int32_t> ReadInts(HleCall& call, std::uint32_t address, std::size_t limit) {
-    std::vector<std::int32_t> values(limit, 0);
+// ---- frame pacing (Throwback32) ----------------------------------------------
+//
+// The switch debug.armbat.perf: once a second the log says where the time of
+// the thread that presents went, which tells a game that holds its own frame
+// rate from one the container slows down:
+//   perf: 30 swaps by tid 812 UnityMain: cpu 310 ms, in swap 40 ms, elsewhere
+//   650 ms; process cpu 145%; busiest 812 UnityMain 31%, 840 Worker 12%, ...
+// "in swap" is time inside the host eglSwapBuffers (vsync, GPU back-pressure).
+// "elsewhere" is the rest of the second: the guest sleeping or waiting on a
+// lock or a file. A thread near 1000 ms of cpu is CPU-bound; one with little
+// cpu and little time in swap sleeps by its own choice.
+bool PacingEnabled() {
+    static const bool enabled = [] {
+        const std::string value = LogSwitch("debug.armbat.perf");
+        const bool on = !value.empty() && value[0] != '0';
+        if (on) {
+            ARMBAT_LOG_INFO("Armbat", "perf: on");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+struct Pacing {
+    std::atomic<std::uint64_t> swaps{0};
+    std::atomic<std::uint64_t> swap_ns{0};
+    std::atomic<int> tid{0};
+    std::atomic<std::uint64_t> thread_cpu_ns{0};  // the presenting thread's, at its last swap
+};
+
+Pacing& PacingState() {
+    static Pacing* pacing = new Pacing();
+    return *pacing;
+}
+
+// utime + stime in clock ticks, and the thread's name, from a /proc stat file.
+bool ReadStatTicks(const std::string& path, std::uint64_t* ticks, std::string* name) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    char text[512];
+    const ssize_t length = ::read(fd, text, sizeof(text) - 1);
+    ::close(fd);
+    if (length <= 0) {
+        return false;
+    }
+    text[length] = '\0';
+    const char* open = std::strchr(text, '(');
+    const char* close = std::strrchr(text, ')');
+    if (open == nullptr || close == nullptr || close < open) {
+        return false;
+    }
+    if (name != nullptr) {
+        name->assign(open + 1, close);
+    }
+    // After the name: state is field 3, utime 14 and stime 15.
+    const char* p = close + 2;
+    unsigned long long utime = 0;
+    unsigned long long stime = 0;
+    for (int field = 3; field <= 15 && *p != '\0'; ++field) {
+        if (field == 14) {
+            utime = std::strtoull(p, nullptr, 10);
+        } else if (field == 15) {
+            stime = std::strtoull(p, nullptr, 10);
+        }
+        p = std::strchr(p, ' ');
+        if (p == nullptr) {
+            break;
+        }
+        ++p;
+    }
+    *ticks = utime + stime;
+    return true;
+}
+
+[[noreturn]] void PacingLoop() {
+    Pacing& pacing = PacingState();
+    const long hz = ::sysconf(_SC_CLK_TCK) > 0 ? ::sysconf(_SC_CLK_TCK) : 100;
+    std::uint64_t last_swaps = 0;
+    std::uint64_t last_swap_ns = 0;
+    std::uint64_t last_cpu_ns = 0;
+    int last_tid = 0;
+    std::uint64_t last_process = 0;
+    std::map<int, std::uint64_t> last_threads;
+    auto last_time = std::chrono::steady_clock::now();
+    ReadStatTicks("/proc/self/stat", &last_process, nullptr);
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const auto now = std::chrono::steady_clock::now();
+        const double wall_ms =
+            std::chrono::duration<double, std::milli>(now - last_time).count();
+        last_time = now;
+        const std::uint64_t swaps = pacing.swaps.load(std::memory_order_relaxed);
+        const std::uint64_t swap_ns = pacing.swap_ns.load(std::memory_order_relaxed);
+        const std::uint64_t cpu_ns = pacing.thread_cpu_ns.load(std::memory_order_relaxed);
+        const int tid = pacing.tid.load(std::memory_order_relaxed);
+
+        std::uint64_t process = 0;
+        ReadStatTicks("/proc/self/stat", &process, nullptr);
+        const double process_ms = static_cast<double>(process - last_process) * 1000.0 / hz;
+        last_process = process;
+
+        // Every thread's share of this second, busiest first.
+        std::map<int, std::uint64_t> threads;
+        std::vector<std::pair<std::uint64_t, std::string>> busiest;
+        std::string presenter_name;
+        if (DIR* dir = ::opendir("/proc/self/task")) {
+            while (const dirent* entry = ::readdir(dir)) {
+                const int task = std::atoi(entry->d_name);
+                if (task <= 0) {
+                    continue;
+                }
+                std::uint64_t ticks = 0;
+                std::string name;
+                if (!ReadStatTicks("/proc/self/task/" + std::string(entry->d_name) + "/stat",
+                                   &ticks, &name)) {
+                    continue;
+                }
+                threads[task] = ticks;
+                if (task == tid) {
+                    presenter_name = name;
+                }
+                const auto before = last_threads.find(task);
+                const std::uint64_t used = before != last_threads.end() && ticks >= before->second
+                                               ? ticks - before->second
+                                               : 0;
+                if (used > 0) {
+                    busiest.emplace_back(used, std::to_string(task) + " " + name);
+                }
+            }
+            ::closedir(dir);
+        }
+        last_threads.swap(threads);
+        std::sort(busiest.begin(), busiest.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string top;
+        for (std::size_t i = 0; i < busiest.size() && i < 4; ++i) {
+            top += (i == 0 ? " " : ", ") + busiest[i].second + " " +
+                   std::to_string(busiest[i].first * 100 / hz) + "%";
+        }
+
+        if (swaps != last_swaps) {
+            const double frame_cpu_ms =
+                tid == last_tid ? static_cast<double>(cpu_ns - last_cpu_ns) / 1e6 : 0.0;
+            const double in_swap_ms = static_cast<double>(swap_ns - last_swap_ns) / 1e6;
+            const double elsewhere = std::max(0.0, wall_ms - frame_cpu_ms - in_swap_ms);
+            ARMBAT_LOG_INFO("Armbat",
+                            "perf: %llu swaps by tid %d %s: cpu %.0f ms, in swap %.0f ms, "
+                            "elsewhere %.0f ms of %.0f; process cpu %.0f%%; busiest%s",
+                            static_cast<unsigned long long>(swaps - last_swaps), tid,
+                            presenter_name.c_str(), frame_cpu_ms, in_swap_ms, elsewhere,
+                            wall_ms, process_ms * 100.0 / wall_ms, top.c_str());
+        }
+        last_swaps = swaps;
+        last_swap_ns = swap_ns;
+        last_cpu_ns = cpu_ns;
+        last_tid = tid;
+    }
+}
+
+// Called by the presenting thread around its host swap.
+void NotePacing(std::uint64_t in_swap_ns) {
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(PacingLoop).detach(); });
+    Pacing& pacing = PacingState();
+    timespec cpu{};
+    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
+    pacing.tid.store(static_cast<int>(::gettid()), std::memory_order_relaxed);
+    pacing.thread_cpu_ns.store(static_cast<std::uint64_t>(cpu.tv_sec) * 1000000000ull +
+                                   static_cast<std::uint64_t>(cpu.tv_nsec),
+                               std::memory_order_relaxed);
+    pacing.swap_ns.fetch_add(in_swap_ns, std::memory_order_relaxed);
+    pacing.swaps.fetch_add(1, std::memory_order_relaxed);
+}
+
+// An EGLint attribute list, read pair by pair up to EGL_NONE. A fixed 256-byte
+// copy fails whole for a list near the end of a mapping, and a context would
+// then lose its EGL_CONTEXT_CLIENT_VERSION and come up as ES 1. A null list
+// stays null for the host.
+std::vector<std::int32_t> ReadInts(HleCall& call, std::uint32_t address) {
     if (address == 0) {
         return {};
     }
-    call.CopyIn(address, values.data(), values.size() * sizeof(std::int32_t));
-    while (!values.empty() && values.back() == 0) {
-        values.pop_back();
+    std::vector<std::int32_t> values;
+    if (!ReadAttribInts(call, address, &values)) {
+        ARMBAT_LOG_WARN("Armbat", "egl: attribute list at 0x%08x unmapped after %zu words",
+                        address, values.size());
+        values.resize(values.size() & ~std::size_t{1});
+        values.push_back(0x3038);  // EGL_NONE
     }
-    values.push_back(0);
     return values;
 }
 
@@ -1735,76 +1916,16 @@ void RegisterSensorFunctions(HleRegistry& registry) {
     });
 }
 
-// EGL extensions that add entry points, with those entry points. An extension
-// stays in the guest's list only when every one of them resolves in the HLE
-// table; one the table does not name adds no function and passes through.
-// EGL_KHR_stream* is a family of its own and goes whole. kGuestPointerImage
-// is never registered: eglCreateImageKHR takes GL objects only, so the image
-// sources that are guest pointers (native buffers, pixmaps, dma-bufs) stay out.
-constexpr const char* kGuestPointerImage = "eglCreateImageKHR from a guest pointer";
-
-struct EglExtensionEntries {
-    const char* extension;
-    const char* functions[5];
-};
-
+// EGL extensions stay in the guest's list only when every entry point egl.xml
+// gives them resolves in the HLE table (gles_ext.h); one the registry does not
+// know adds no function and passes through. EGL_KHR_stream* is a family of its
+// own and goes whole; EGL_KHR_lock_surface* hands out a host pointer to the
+// locked pixels through eglQuerySurface, which the guest cannot use.
+// EGL_ANDROID_image_native_buffer names a guest ANativeWindowBuffer (from a
+// guest AHardwareBuffer or gralloc) as an EGLImage source; those are guest
+// structs the driver cannot read, so it goes until AHardwareBuffer is a host
+// buffer. EGL_ANDROID_create_native_client_buffer requires it and goes with it.
 std::string FilterEglExtensions(const HleRegistry& registry, const char* text) {
-    static const EglExtensionEntries kEntries[] = {
-        {"EGL_ANDROID_get_frame_timestamps",
-         {"eglGetNextFrameIdANDROID", "eglGetFrameTimestampsANDROID",
-          "eglGetFrameTimestampSupportedANDROID", "eglGetCompositorTimingANDROID",
-          "eglGetCompositorTimingSupportedANDROID"}},
-        {"EGL_ANDROID_presentation_time", {"eglPresentationTimeANDROID"}},
-        {"EGL_ANDROID_native_fence_sync", {"eglDupNativeFenceFDANDROID"}},
-        {"EGL_ANDROID_blob_cache", {"eglSetBlobCacheFuncsANDROID"}},
-        {"EGL_ANDROID_get_native_client_buffer", {"eglGetNativeClientBufferANDROID"}},
-        {"EGL_ANDROID_create_native_client_buffer", {"eglCreateNativeClientBufferANDROID"}},
-        {"EGL_ANDROID_image_native_buffer",
-         {"eglCreateImageKHR", "eglDestroyImageKHR", kGuestPointerImage}},
-        {"EGL_ANDROID_front_buffer_auto_refresh", {"eglSurfaceAttrib"}},
-        {"EGL_KHR_mutable_render_buffer", {"eglSurfaceAttrib"}},
-        {"EGL_KHR_fence_sync",
-         {"eglCreateSyncKHR", "eglDestroySyncKHR", "eglClientWaitSyncKHR",
-          "eglGetSyncAttribKHR"}},
-        {"EGL_KHR_reusable_sync",
-         {"eglCreateSyncKHR", "eglDestroySyncKHR", "eglClientWaitSyncKHR",
-          "eglGetSyncAttribKHR", "eglSignalSyncKHR"}},
-        {"EGL_KHR_wait_sync", {"eglWaitSyncKHR"}},
-        {"EGL_KHR_cl_event2", {"eglCreateSync64KHR"}},
-        {"EGL_EXT_client_sync", {"eglClientSignalSyncEXT"}},
-        {"EGL_EXT_sync_reuse", {"eglUnsignalSyncEXT"}},
-        {"EGL_KHR_image", {"eglCreateImageKHR", "eglDestroyImageKHR", kGuestPointerImage}},
-        {"EGL_KHR_image_base", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
-        {"EGL_KHR_image_pixmap", {"eglCreateImageKHR", "eglDestroyImageKHR", kGuestPointerImage}},
-        {"EGL_KHR_gl_texture_2D_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
-        {"EGL_KHR_gl_texture_cubemap_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
-        {"EGL_KHR_gl_texture_3D_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
-        {"EGL_KHR_gl_renderbuffer_image", {"eglCreateImageKHR", "eglDestroyImageKHR"}},
-        {"EGL_EXT_image_dma_buf_import",
-         {"eglCreateImageKHR", "eglDestroyImageKHR", kGuestPointerImage}},
-        {"EGL_EXT_image_dma_buf_import_modifiers",
-         {"eglQueryDmaBufFormatsEXT", "eglQueryDmaBufModifiersEXT"}},
-        {"EGL_KHR_swap_buffers_with_damage", {"eglSwapBuffersWithDamageKHR"}},
-        {"EGL_EXT_swap_buffers_with_damage", {"eglSwapBuffersWithDamageEXT"}},
-        {"EGL_KHR_partial_update", {"eglSetDamageRegionKHR"}},
-        {"EGL_KHR_lock_surface", {"eglLockSurfaceKHR", "eglUnlockSurfaceKHR"}},
-        {"EGL_KHR_lock_surface2", {"eglLockSurfaceKHR", "eglUnlockSurfaceKHR"}},
-        {"EGL_KHR_lock_surface3",
-         {"eglLockSurfaceKHR", "eglUnlockSurfaceKHR", "eglQuerySurface64KHR"}},
-        {"EGL_KHR_debug", {"eglDebugMessageControlKHR", "eglQueryDebugKHR", "eglLabelObjectKHR"}},
-        {"EGL_KHR_display_reference", {"eglQueryDisplayAttribKHR"}},
-        {"EGL_EXT_platform_base",
-         {"eglGetPlatformDisplayEXT", "eglCreatePlatformWindowSurfaceEXT",
-          "eglCreatePlatformPixmapSurfaceEXT"}},
-        {"EGL_EXT_device_base",
-         {"eglQueryDeviceAttribEXT", "eglQueryDeviceStringEXT", "eglQueryDevicesEXT",
-          "eglQueryDisplayAttribEXT"}},
-        {"EGL_EXT_device_query",
-         {"eglQueryDeviceAttribEXT", "eglQueryDeviceStringEXT", "eglQueryDisplayAttribEXT"}},
-        {"EGL_EXT_device_enumeration", {"eglQueryDevicesEXT"}},
-        {"EGL_EXT_surface_compression", {"eglQuerySupportedCompressionRatesEXT"}},
-        {"EGL_EXT_compositor", {"eglCompositorSetContextListEXT", "eglCompositorSwapPolicyEXT"}},
-    };
     std::string kept;
     std::string dropped;
     const char* cursor = text;
@@ -1821,14 +1942,12 @@ std::string FilterEglExtensions(const HleRegistry& registry, const char* text) {
         }
         const std::string name(cursor, end);
         cursor = end;
-        bool served = name.rfind("EGL_KHR_stream", 0) != 0;
-        for (const EglExtensionEntries& entry : kEntries) {
-            if (served && name == entry.extension) {
-                for (const char* function : entry.functions) {
-                    served = served && (function == nullptr || registry.Resolve(function) != 0);
-                }
-            }
-        }
+        bool known = false;
+        const bool served = name.rfind("EGL_KHR_stream", 0) != 0 &&
+                            name.rfind("EGL_KHR_lock_surface", 0) != 0 &&
+                            name != "EGL_ANDROID_image_native_buffer" &&
+                            name != "EGL_ANDROID_create_native_client_buffer" &&
+                            (ExtensionServed(registry, ExtensionApi::kEgl, name, &known) || !known);
         std::string& list = served ? kept : dropped;
         if (!list.empty()) {
             list += ' ';
@@ -1895,6 +2014,74 @@ void SetGuestNetworkLookup(std::uint32_t address) {
     g_network_lookup.store(address, std::memory_order_release);
 }
 
+namespace {
+
+// The GL binding cache in guest_gles.cpp (bound array/element buffer, vertex
+// array, pixel-store alignment, map records) is kept per container, not per
+// EGL context. That is right while one context is in use at a time, which is
+// what every game run so far does: Unity moves its one context between two
+// threads, Gameloft and Firefox drop a probe context before making the real
+// one. Two contexts current on two threads at once, or a return to an earlier
+// context, would break that, so it is said once in the log
+// ("gles: multi-context ...") for the sweep to find.
+struct ContextUse {
+    std::mutex mutex;
+    std::map<int, std::uint32_t> current;  // thread id -> guest context
+    std::vector<std::uint32_t> order;      // contexts in the order first made current
+    bool said_concurrent = false;
+    bool said_return = false;
+};
+
+ContextUse& Contexts() {
+    static ContextUse* use = new ContextUse();
+    return *use;
+}
+
+void NoteMakeCurrent(std::uint32_t context) {
+    ContextUse& use = Contexts();
+    const int tid = static_cast<int>(::gettid());
+    const std::lock_guard lock(use.mutex);
+    if (context == 0) {
+        use.current.erase(tid);
+        return;
+    }
+    use.current[tid] = context;
+    for (const auto& [other_tid, other] : use.current) {
+        if (other != context && !use.said_concurrent) {
+            use.said_concurrent = true;
+            ARMBAT_LOG_WARN("Armbat",
+                            "gles: multi-context: contexts %u (thread %d) and %u (thread %d) are "
+                            "current at once; GL bindings are tracked per container",
+                            context, tid, other, other_tid);
+        }
+    }
+    if (!use.order.empty() && use.order.back() == context) {
+        return;
+    }
+    const auto seen = std::find(use.order.begin(), use.order.end(), context);
+    if (seen != use.order.end()) {
+        if (!use.said_return) {
+            use.said_return = true;
+            ARMBAT_LOG_WARN("Armbat",
+                            "gles: multi-context: context %u made current again after %u; GL "
+                            "bindings are tracked per container",
+                            context, use.order.back());
+        }
+        use.order.erase(seen);
+    }
+    use.order.push_back(context);
+}
+
+void NoteDestroyContext(std::uint32_t context) {
+    ContextUse& use = Contexts();
+    const std::lock_guard lock(use.mutex);
+    use.order.erase(std::remove(use.order.begin(), use.order.end(), context), use.order.end());
+    for (auto it = use.current.begin(); it != use.current.end();) {
+        it = it->second == context ? use.current.erase(it) : std::next(it);
+    }
+}
+
+}  // namespace
 void RegisterAndroidFunctions(HleRegistry& registry) {
     // ---- AAssetManager ----------------------------------------------------
     //
@@ -2795,7 +2982,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         using Function = int (*)(void*, const int*, void**, int, int*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglChooseConfig"));
         void* display = LookupHostHandle(call.Arg(0));
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(1), 64);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(1));
         const int count = static_cast<int>(call.Arg(3));
         // Ask for a full page of configs even when the caller only wants the
         // count (config_size == 0); some implementations report zero matches
@@ -2892,7 +3079,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglCreateContext", [](HleCall& call) {
         using Function = void* (*)(void*, void*, void*, const int*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglCreateContext"));
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3), 64);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3));
         // Throwback32: the version the guest asks for goes through as it is. The
         // ES 3.0 surface is served now, and the driver answers ES 3.x for 2
         // anyway; rewriting 3 to 2 under a minor version the guest also sent
@@ -2931,7 +3118,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglCreateWindowSurface", [](HleCall& call) {
         using Function = void* (*)(void*, void*, void*, const int*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglCreateWindowSurface"));
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3), 64);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3));
         // The third argument is the guest's ANativeWindow handle, not the host
         // window pointer: the container registered that pointer when the
         // framework created the surface.
@@ -2952,12 +3139,182 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglCreatePbufferSurface", [](HleCall& call) {
         using Function = void* (*)(void*, void*, const int*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglCreatePbufferSurface"));
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(2), 64);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(2));
         void* surface = function != nullptr
                             ? function(LookupHostHandle(call.Arg(0)),
                                        LookupHostHandle(call.Arg(1)), attribs.data())
                             : nullptr;
         call.Return(RegisterHostHandle(surface));
+    });
+    // Throwback32: the EGL 1.5 and extension calls whose native objects or
+    // client buffers need the handle table; tools/gen_gles_thunks.py leaves
+    // these out and serves the plain ones (registered after this layer).
+    // EGLAttrib lists (1.5) are 4 bytes a word in the guest and widened here;
+    // the EXT/KHR forms take EGLint lists.
+    for (const bool wide : {true, false}) {
+        const char* const name = wide ? "eglGetPlatformDisplay" : "eglGetPlatformDisplayEXT";
+        void* const proc = EglProc(name);
+        registry.Add(name, [name, wide, proc](HleCall& call) {
+            using Function = void* (*)(unsigned int, void*, const void*);
+            std::vector<std::intptr_t> wide_attribs;
+            const std::vector<std::int32_t> attribs = wide ? std::vector<std::int32_t>{}
+                                                            : ReadInts(call, call.Arg(2));
+            if (wide && !WidenAttribs(call, call.Arg(2), &wide_attribs)) {
+                call.Return(0);
+                return;
+            }
+            const void* list = wide ? static_cast<const void*>(
+                                          wide_attribs.empty() ? nullptr : wide_attribs.data())
+                                    : static_cast<const void*>(
+                                          attribs.empty() ? nullptr : attribs.data());
+            // Android's only native display is EGL_DEFAULT_DISPLAY (0).
+            void* const native = reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(1)));
+            void* display = proc != nullptr ? reinterpret_cast<Function>(proc)(call.Arg(0), native, list)
+                                            : nullptr;
+            const std::uint32_t handle = RegisterHostHandle(display);
+            Log(std::string(name) + "(platform=" + std::to_string(call.Arg(0)) + ") -> handle " +
+                std::to_string(handle));
+            call.Return(handle);
+        });
+    }
+    for (const bool wide : {true, false}) {
+        const char* const name =
+            wide ? "eglCreatePlatformWindowSurface" : "eglCreatePlatformWindowSurfaceEXT";
+        void* const proc = EglProc(name);
+        registry.Add(name, [name, wide, proc](HleCall& call) {
+            using Function = void* (*)(void*, void*, void*, const void*);
+            std::vector<std::intptr_t> wide_attribs;
+            const std::vector<std::int32_t> attribs = wide ? std::vector<std::int32_t>{}
+                                                            : ReadInts(call, call.Arg(3));
+            if (wide && !WidenAttribs(call, call.Arg(3), &wide_attribs)) {
+                call.Return(0);
+                return;
+            }
+            const void* list = wide ? static_cast<const void*>(
+                                          wide_attribs.empty() ? nullptr : wide_attribs.data())
+                                    : static_cast<const void*>(
+                                          attribs.empty() ? nullptr : attribs.data());
+            // The window is the guest's ANativeWindow handle, as for
+            // eglCreateWindowSurface.
+            void* surface = proc != nullptr
+                                ? reinterpret_cast<Function>(proc)(LookupHostHandle(call.Arg(0)),
+                                                                   LookupHostHandle(call.Arg(1)),
+                                                                   LookupHostHandle(call.Arg(2)), list)
+                                : nullptr;
+            const std::uint32_t handle = RegisterHostHandle(surface);
+            if (surface != nullptr) {
+                g_window_surfaces.fetch_add(1, std::memory_order_relaxed);
+            }
+            Log(std::string(name) + "(window=" + std::to_string(call.Arg(2)) + ") -> " +
+                std::to_string(handle));
+            call.Return(handle);
+        });
+    }
+    // Android has no native pixmaps: the host refuses each of these with
+    // EGL_BAD_NATIVE_PIXMAP (or EGL_BAD_PARAMETER), and the guest reads that
+    // from eglGetError as on a device.
+    for (const char* name : {"eglCreatePixmapSurface", "eglCreatePlatformPixmapSurface",
+                             "eglCreatePlatformPixmapSurfaceEXT"}) {
+        void* const proc = EglProc(name);
+        registry.Add(name, [proc](HleCall& call) {
+            using Function = void* (*)(void*, void*, void*, const void*);
+            static const std::int32_t kNone[] = {0x3038};
+            void* surface = proc != nullptr
+                                ? reinterpret_cast<Function>(proc)(LookupHostHandle(call.Arg(0)),
+                                                                   LookupHostHandle(call.Arg(1)),
+                                                                   nullptr, kNone)
+                                : nullptr;
+            call.Return(RegisterHostHandle(surface));
+        });
+    }
+    registry.Add("eglCopyBuffers", [proc = EglProc("eglCopyBuffers")](HleCall& call) {
+        using Function = unsigned int (*)(void*, void*, void*);
+        call.Return(proc != nullptr ? reinterpret_cast<Function>(proc)(
+                                          LookupHostHandle(call.Arg(0)),
+                                          LookupHostHandle(call.Arg(1)), nullptr)
+                                    : 0u);
+    });
+    registry.Add("eglCreatePbufferFromClientBuffer",
+                 [proc = EglProc("eglCreatePbufferFromClientBuffer")](HleCall& call) {
+        using Function = void* (*)(void*, unsigned int, void*, void*, const int*);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(4));
+        void* surface =
+            proc != nullptr
+                ? reinterpret_cast<Function>(proc)(
+                      LookupHostHandle(call.Arg(0)), call.Arg(1),
+                      reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(2))),
+                      LookupHostHandle(call.Arg(3)), attribs.empty() ? nullptr : attribs.data())
+                : nullptr;
+        call.Return(RegisterHostHandle(surface));
+    });
+    // An EGLImage. The client buffer is a GL object name for the texture and
+    // renderbuffer targets, a handle from eglCreateNativeClientBufferANDROID
+    // for EGL_NATIVE_BUFFER_ANDROID, and must be null for a dma-buf import.
+    for (const bool wide : {true, false}) {
+        const char* const name = wide ? "eglCreateImage" : "eglCreateImageKHR";
+        void* const proc = EglProc(name);
+        registry.Add(name, [name, wide, proc](HleCall& call) {
+            using Function = void* (*)(void*, void*, unsigned int, void*, const void*);
+            std::vector<std::intptr_t> wide_attribs;
+            const std::vector<std::int32_t> attribs = wide ? std::vector<std::int32_t>{}
+                                                            : ReadInts(call, call.Arg(4));
+            if (wide && !WidenAttribs(call, call.Arg(4), &wide_attribs)) {
+                call.Return(0);
+                return;
+            }
+            const void* list = wide ? static_cast<const void*>(
+                                          wide_attribs.empty() ? nullptr : wide_attribs.data())
+                                    : static_cast<const void*>(
+                                          attribs.empty() ? nullptr : attribs.data());
+            const unsigned int target = call.Arg(2);
+            void* buffer = nullptr;
+            if (target == 0x3140) {  // EGL_NATIVE_BUFFER_ANDROID
+                buffer = LookupHostHandle(call.Arg(3));
+            } else if (target != 0x3270) {  // EGL_LINUX_DMA_BUF_EXT takes null
+                buffer = reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(3)));
+            }
+            void* image = proc != nullptr
+                              ? reinterpret_cast<Function>(proc)(LookupHostHandle(call.Arg(0)),
+                                                                 LookupHostHandle(call.Arg(1)),
+                                                                 target, buffer, list)
+                              : nullptr;
+            const std::uint32_t handle = RegisterHostHandle(image);
+            Log(std::string(name) + "(target=" + std::to_string(target) + ") -> " +
+                std::to_string(handle));
+            call.Return(handle);
+        });
+    }
+    registry.Add("eglCreateNativeClientBufferANDROID",
+                 [proc = EglProc("eglCreateNativeClientBufferANDROID")](HleCall& call) {
+        using Function = void* (*)(const int*);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(0));
+        void* buffer = proc != nullptr ? reinterpret_cast<Function>(proc)(
+                                             attribs.empty() ? nullptr : attribs.data())
+                                       : nullptr;
+        call.Return(RegisterHostHandle(buffer));
+    });
+    // The blob cache and debug callbacks are guest code the driver cannot
+    // call. Taking the call and never calling back is what a driver without a
+    // cache or debug output does.
+    registry.Add("eglSetBlobCacheFuncsANDROID", [](HleCall&) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+            Log("eglSetBlobCacheFuncsANDROID: guest callbacks kept out of the driver");
+        }
+    });
+    registry.Add("eglDebugMessageControlKHR",
+                 [proc = EglProc("eglDebugMessageControlKHR")](HleCall& call) {
+        using Function = int (*)(void*, const std::intptr_t*);
+        std::vector<std::intptr_t> attribs;
+        if (!WidenAttribs(call, call.Arg(1), &attribs)) {
+            call.Return(0x3004u);  // EGL_BAD_ATTRIBUTE
+            return;
+        }
+        // With a null callback the driver keeps none, so messages go nowhere.
+        call.Return(static_cast<std::uint32_t>(
+            proc != nullptr ? reinterpret_cast<Function>(proc)(
+                                  nullptr, attribs.empty() ? nullptr : attribs.data())
+                            : 0x3000));  // EGL_SUCCESS
     });
     registry.Add("eglMakeCurrent", [](HleCall& call) {
         using Function = int (*)(void*, void*, void*, void*);
@@ -2971,6 +3328,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         Log("eglMakeCurrent(display=" + std::to_string(call.Arg(0)) + " draw=" +
             std::to_string(call.Arg(1)) + " read=" + std::to_string(call.Arg(2)) + " context=" +
             std::to_string(call.Arg(3)) + ") -> " + std::to_string(result));
+        if (result != 0) {
+            NoteMakeCurrent(call.Arg(3));
+        }
         call.Return(static_cast<std::uint32_t>(result));
     });
     registry.Add("eglSwapBuffers", [](HleCall& call) {
@@ -2981,7 +3341,16 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         if (FrameProbeEnabled()) {
             ProbeFrame(display, surface);
         }
+        const bool pacing = PacingEnabled();
+        const auto before = pacing ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
         const int result = function != nullptr ? function(display, surface) : 0;
+        if (pacing) {
+            NotePacing(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - before)
+                    .count()));
+        }
         if (result == 0) {
             // A frame that never reaches the window: the surface is gone or was
             // never this thread's. Said a few times, with EGL's reason.
@@ -3011,6 +3380,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                                ? function(LookupHostHandle(call.Arg(0)),
                                           LookupHostHandle(call.Arg(1)))
                                : 0;
+        if (result != 0) {
+            NoteDestroyContext(call.Arg(1));
+        }
         call.Return(static_cast<std::uint32_t>(result));
     });
     registry.Add("eglDestroySurface", [](HleCall& call) {
@@ -3100,7 +3472,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         using Function = void* (*)(void*, void*, void*, const int*);
         static const auto function =
             reinterpret_cast<Function>(EglSymbol("eglCreatePixmapSurface"));
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3), 64);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3));
         void* surface = function != nullptr
                             ? function(LookupHostHandle(call.Arg(0)),
                                        LookupHostHandle(call.Arg(1)), nullptr, attribs.data())
@@ -3122,7 +3494,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         using Function = void* (*)(void*, unsigned int, void*, void*, const int*);
         static const auto function =
             reinterpret_cast<Function>(EglSymbol("eglCreatePbufferFromClientBuffer"));
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(4), 64);
+        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(4));
         void* surface =
             function != nullptr
                 ? function(LookupHostHandle(call.Arg(0)), call.Arg(1),
@@ -3130,26 +3502,6 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                            LookupHostHandle(call.Arg(3)), attribs.data())
                 : nullptr;
         call.Return(RegisterHostHandle(surface));
-    });
-    // EGLImages from GL objects (a texture or renderbuffer name is a value the
-    // platform takes as it is). A native buffer, pixmap or dma-buf would be a
-    // guest pointer: the platform gets none and refuses it, and the extensions
-    // that promise those stay hidden (FilterEglExtensions).
-    registry.Add("eglCreateImageKHR", [](HleCall& call) {
-        using Function = void* (*)(void*, void*, unsigned int, void*, const int*);
-        static const auto function = reinterpret_cast<Function>(EglSymbol("eglCreateImageKHR"));
-        const unsigned int target = call.Arg(2);
-        constexpr unsigned int kGlTexture2d = 0x30B1;
-        constexpr unsigned int kGlRenderbuffer = 0x30B9;
-        const bool gl_object = target >= kGlTexture2d && target <= kGlRenderbuffer;
-        void* buffer = gl_object ? reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(3)))
-                                 : nullptr;
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(4), 64);
-        void* image = function != nullptr
-                          ? function(LookupHostHandle(call.Arg(0)), LookupHostHandle(call.Arg(1)),
-                                     target, buffer, attribs.data())
-                          : nullptr;
-        call.Return(RegisterHostHandle(image));
     });
     registry.Add("eglDestroyImageKHR", [](HleCall& call) {
         using Function = unsigned int (*)(void*, void*);
@@ -3164,30 +3516,28 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
          {"glEGLImageTargetTexture2DOES", "glEGLImageTargetRenderbufferStorageOES"}) {
         registry.Add(name, [name](HleCall& call) {
             using Function = void (*)(unsigned int, void*);
-            const auto function = reinterpret_cast<Function>(HostEglProc(name));
+            const auto function = reinterpret_cast<Function>(EglProc(name));
             if (function != nullptr) {
                 function(call.Arg(0), LookupHostHandle(call.Arg(1)));
             }
         });
     }
-    // EGL_NV_system_time passes the extension filter, so its two calls are
-    // served, from the platform's driver. eglGetProcAddress below hands them
-    // out only when the platform has them (HostLacksEglExtension): a null is
-    // what tells an engine to use its own clock.
+    // EGL_NV_system_time: its two calls are served from the platform's driver.
+    // eglGetProcAddress below hands them out only when the platform has them
+    // (the extension-command check there): a null is what tells an engine to
+    // use its own clock.
     for (const char* name : {"eglGetSystemTimeNV", "eglGetSystemTimeFrequencyNV"}) {
         registry.Add(name, [name](HleCall& call) {
             using Function = std::uint64_t (*)();
-            const auto function = reinterpret_cast<Function>(HostEglProc(name));
+            const auto function = reinterpret_cast<Function>(EglProc(name));
             const std::uint64_t value = function != nullptr ? function() : 0;
             call.ReturnPair(static_cast<std::uint32_t>(value & 0xffffffffu),
                             static_cast<std::uint32_t>(value >> 32));
         });
     }
-    for (const char* name : {"eglReleaseThread", "eglWaitClient", "eglWaitGL", "eglWaitNative"}) {
-        registry.Add(name, [](HleCall& call) { call.Return(1); });
-    }
-    registry.Add("eglBindAPI", [](HleCall& call) { call.Return(1); });
-    registry.Add("eglQueryAPI", [](HleCall& call) { call.Return(0x30a0u); });  // EGL_OPENGL_ES_API
+    // eglReleaseThread, eglWaitClient/GL/Native, eglBindAPI and eglQueryAPI are
+    // the driver's (generated): a released context can be made current on
+    // another thread, and EGL_OPENGL_API is refused as on a device.
     registry.Add("eglQueryString", [&registry](HleCall& call) {
         using Function = const char* (*)(void*, int);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglQueryString"));
@@ -3212,19 +3562,21 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             text = filtered.c_str();
         }
         // The string lives in the host library, so it has to be copied where the
-        // guest can reach it. Keep one cell per attribute: callers do hold on to
+        // guest can reach it. One cell per display and attribute (the client
+        // extensions of EGL_NO_DISPLAY differ from a display's), under a lock,
+        // and a cell once handed out is never freed: callers hold on to
         // EGL_EXTENSIONS and the like.
         struct CachedString {
             std::uint32_t cell = 0;
             std::string text;
         };
-        static std::unordered_map<int, CachedString> cache;
-        CachedString& entry = cache[attribute];
+        static std::mutex cache_mutex;
+        static std::unordered_map<std::uint64_t, CachedString> cache;
+        const std::lock_guard cache_lock(cache_mutex);
+        CachedString& entry =
+            cache[(static_cast<std::uint64_t>(call.Arg(0)) << 32) | static_cast<std::uint32_t>(attribute)];
         const std::size_t length = std::strlen(text);
         if (entry.cell == 0 || entry.text != std::string(text, length)) {
-            if (entry.cell != 0) {
-                registry.ReleaseData(entry.cell);
-            }
             entry.text.assign(text, length);
             entry.cell = registry.AllocateData(static_cast<std::uint32_t>(length + 1));
             if (entry.cell == 0) {
@@ -3233,8 +3585,8 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             }
             call.CopyOut(entry.cell, entry.text.c_str(), entry.text.size() + 1);
         }
-        Log("eglQueryString(attr=" + std::to_string(attribute) + "): " +
-            entry.text.substr(0, 120));
+        Log("eglQueryString(display=" + std::to_string(call.Arg(0)) + " attr=" +
+            std::to_string(attribute) + "): " + entry.text.substr(0, 120));
         call.Return(entry.cell);
     });
     registry.Add("eglGetProcAddress", [&registry](HleCall& call) {
@@ -3243,13 +3595,20 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             call.Return(0);
             return;
         }
-        std::uint32_t address = HostLacksEglExtension(name) ? 0 : registry.Resolve(name);
+        std::uint32_t address = registry.Resolve(name);
+        // Throwback32: an extension command the host driver does not have
+        // answers null, as a device's EGL does; engines probe features by their
+        // proc address, and the generated forwarder would only drop the call.
+        const bool extension = IsExtensionCommand(name);
+        if (address != 0 && extension && EglProc(name.c_str()) == nullptr) {
+            address = 0;
+        }
         // A null here is a function the guest then cannot call, and the only
-        // other trace of it is the silence that follows. A gl* name gets the
-        // stub that raises GL_INVALID_OPERATION instead, so an engine that
+        // other trace of it is the silence that follows. A core gl* name gets
+        // the stub that raises GL_INVALID_OPERATION instead, so an engine that
         // calls without checking gets an error it can see, not a jump to 0.
         const bool unresolved = address == 0;
-        if (unresolved && name.compare(0, 2, "gl") == 0) {
+        if (unresolved && !extension && name.compare(0, 2, "gl") == 0) {
             address = registry.Resolve(kUnresolvedGlName);
         }
         static std::mutex seen_mutex;
@@ -3269,6 +3628,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         }
         call.Return(address);
     });
+    // The rest of EGL 1.5 and the EGL extensions, generated from egl.xml; each
+    // registers only where no handler above has the name.
+    RegisterGeneratedEglFunctions(registry);
 
     // ---- bitmap -----------------------------------------------------------
     //

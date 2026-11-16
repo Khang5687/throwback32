@@ -116,14 +116,14 @@ own `/sdcard`.
 /sdcard/armbat/
   logs/                            runtime and guest log files
   <package>-<version>.apk          imported archives
-  android/data/<package>/
+  Android/data/<package>/
     files/                         Context.getFilesDir()
     cache/                         Context.getCacheDir()
     databases/                     SQLite databases
     shared_prefs/                  SharedPreferences
     external/files/                Context.getExternalFilesDir()
     external/cache/                Context.getExternalCacheDir()
-  android/obb/<package>/           expansion files, main.*.obb and patch.*.obb
+  Android/obb/<package>/           expansion files, main.*.obb and patch.*.obb
 ```
 
 An imported archive is stored as `<packageName>-<versionName>.apk`, for example
@@ -133,7 +133,7 @@ APK copied into the folder by hand is picked up as well.
 
 Data can be put in place before the first launch: these directories are created
 when the archive is imported, and again whenever the guest asks for one. An obb
-only has to be copied into `android/obb/<package>/`, a save into `files/` or
+only has to be copied into `Android/obb/<package>/`, a save into `files/` or
 `external/files/`.
 
 Without "all files access" the folder cannot be read and the library stays empty
@@ -147,6 +147,9 @@ it itself: starting it with `am start -n dev.armbat.debug/dev.armbat.MainActivit
 and starts it. Debug builds also log to
 `/sdcard/Android/data/dev.armbat.debug/files/logs` (the app's log plus its own
 logcat). Uninstalling the app removes both. `tools/phone/selftest.sh` uses this.
+`tools/phone/app-sweep.sh` imports and runs a folder of APK sets this way, one
+app after another (90 s each, safe first-run taps only), and writes one CSV row
+per app; `tools/phone/app-sweep-summary.py` turns the CSV into a table.
 
 ## Build requirements
 

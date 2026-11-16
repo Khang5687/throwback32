@@ -8,10 +8,11 @@
 # page tracker), the tb32-vkclear guest test, the system-property library
 # (guest/props.c), the lent-context thread-data clearing
 # (src/runtime/lent_context.cpp), the libcamera2ndk shim with its forwarders
-# (src/hle/guest_camera.cpp) and the platform forwarders of
+# (src/hle/guest_camera.cpp), the platform forwarders of
 # src/hle/guest_platform.cpp (configuration, choreographer, trace, CPU window
 # locking, frame rate), linked against libandroid and libcamera2ndk, and the
-# newer-libc library (guest/compat.c).
+# newer-libc library (guest/compat.c), and the GLES/EGL entry points generated
+# from gl.xml/egl.xml (guest_gles_ext.cpp, tb32-gl guest test).
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -36,6 +37,7 @@ add_library(armbat_core STATIC
     src/hle/guest_vulkan.cpp
     src/hle/shadow_pages.cpp
     src/hle/guest_gles3.cpp
+    src/hle/guest_gles_ext.cpp
     src/kernel/guest_kernel.cpp
     src/kernel/guest_signal.cpp
     src/kernel/guest_memory.cpp
@@ -512,6 +514,24 @@ add_custom_target(vulkan_thunks DEPENDS "${_vk_thunks}" "${_vk_layout_obj}")
 add_dependencies(armbat_core vulkan_thunks)
 set_source_files_properties(src/hle/guest_vulkan.cpp PROPERTIES OBJECT_DEPENDS "${_vk_thunks}")
 
+# --- GLES/EGL generated entry points (Throwback32) ----------------------------
+# tools/gen_gles_thunks.py reads gl.xml and egl.xml and writes the forwarders,
+# aliases and extension tables guest_gles_ext.cpp includes.
+set(_gl_registry "${PROJECT_SOURCE_DIR}/third_party/registry/gl.xml")
+set(_egl_registry "${PROJECT_SOURCE_DIR}/third_party/registry/egl.xml")
+set(_gles_thunks "${CMAKE_BINARY_DIR}/generated/gles_thunks.inc")
+add_custom_command(
+    OUTPUT "${_gles_thunks}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_gles_thunks.py"
+            --gl "${_gl_registry}" --egl "${_egl_registry}" --out "${_gles_thunks}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_gles_thunks.py" "${_gl_registry}" "${_egl_registry}"
+    COMMENT "Generating the GLES/EGL entry points"
+    VERBATIM
+)
+add_custom_target(gles_thunks DEPENDS "${_gles_thunks}")
+add_dependencies(armbat_core gles_thunks)
+set_source_files_properties(src/hle/guest_gles_ext.cpp PROPERTIES OBJECT_DEPENDS "${_gles_thunks}")
+
 # --- Guest worker stub -------------------------------------------------------
 # Platform threads (ART) cannot hold an ARM frame: their registers, stack and
 # TLS are the host's, and two of them can be in guest code at once. This stub
@@ -777,3 +797,21 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(tb32_vulkan_guests ALL DEPENDS "${_tb32_vk_apk}")
+
+# tb32-gl (tests/gles/tb32gl.c): the GLES/EGL layer's end-to-end test, headless
+# under throwback32-run on a pbuffer (ES 3 then ES 1 context).
+set(_tb32_gl_so "${_guest_lib_dir}/libtb32_gl.so")
+set(_tb32_gl_apk "${_tb32_bench_dir}/tb32-gl.apk")
+armbat_guest_module("${_tb32_gl_so}" "libtb32_gl.so"
+    "${PROJECT_SOURCE_DIR}/tests/gles/tb32gl.c" "${CMAKE_C_COMPILER}"
+    "${ARMBAT_GUEST_LINKED_FLAGS};-llog;-lEGL;-lGLESv3")
+add_custom_command(
+    OUTPUT "${_tb32_gl_apk}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_gl_so}" --name "libtb32_gl.so" --output "${_tb32_gl_apk}"
+    DEPENDS "${_tb32_gl_so}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-gl.apk"
+    VERBATIM
+)
+add_custom_target(tb32_gl_guests ALL DEPENDS "${_tb32_gl_apk}")

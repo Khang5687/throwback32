@@ -36,6 +36,10 @@ import kotlin.concurrent.withLock
  * service's own binder exists and then hands the call to it in this process.
  * A slot ends its process when the platform destroys it, so the next guest the
  * slot is given starts from a clean process.
+ *
+ * A slot also hands out the archive's content providers of its process
+ * ([EXTRA_PROVIDER]): the main process's ContentResolver binds it for one, and
+ * gets the provider's transport behind the same kind of forwarding binder.
  */
 open class GuestSlotService : Service() {
 
@@ -58,9 +62,24 @@ open class GuestSlotService : Service() {
     }
 
     override fun onBind(intent: Intent): IBinder {
+        intent.getStringExtra(EXTRA_PROVIDER)?.let { return provider(intent, it) }
         val forwarder = Forwarder(guestName(intent))
         forwarders[Intent.FilterComparison(intent)] = forwarder
         connect(intent, forwarder)
+        return forwarder
+    }
+
+    // Kept for the slot's life: onUnbind finds no forwarder for it, so the
+    // platform keeps the binder it was given and never asks again.
+    private fun provider(intent: Intent, authority: String): IBinder {
+        val forwarder = Forwarder("provider $authority")
+        GuestSlotWorld.whenReady(this, intent) { world ->
+            val transport = world?.let { GuestProviders.binder(authority) }
+            forwarder.deliver(
+                transport,
+                if (world == null) "the archive did not boot in this slot" else "it is not installed in this slot's process",
+            )
+        }
         return forwarder
     }
 
@@ -122,8 +141,9 @@ open class GuestSlotService : Service() {
     /**
      * The binder a client of the slot holds: every call waits for the guest
      * service's binder, then goes to it unchanged (same code, parcels, flags).
+     * GuestService hands out provider transports the same way.
      */
-    private class Forwarder(private val label: String) : Binder() {
+    internal class Forwarder(private val label: String) : Binder() {
         private val lock = ReentrantLock()
         private val changed = lock.newCondition()
         private var target: IBinder? = null
@@ -187,6 +207,8 @@ open class GuestSlotService : Service() {
         const val EXTRA_PACKAGE = "dev.armbat.slot.PACKAGE"
         const val EXTRA_PROCESS = "dev.armbat.slot.PROCESS"
         const val EXTRA_INTENT = "dev.armbat.slot.INTENT"
+        /** The authority of an archive provider the bind asks for, instead of a service. */
+        const val EXTRA_PROVIDER = "dev.armbat.slot.PROVIDER"
 
         fun className(index: Int): String = "${GuestSlotService::class.java.name}\$S$index"
 
@@ -426,6 +448,7 @@ internal object GuestSlotWorld {
             loader,
             guestContext,
             guestContext.applicationSlot,
+            process,
         )
         ArmbatLog.i(TAG, "slot: $process ready")
         return World(apkPath, process, loader, services)

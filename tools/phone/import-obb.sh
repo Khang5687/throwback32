@@ -13,8 +13,16 @@
 #
 # The file names must keep the platform's form (main|patch).<version>.<package>.obb:
 # the app reads the package from the name. Each file lands in
-# <app tree>/android/obb/<package>/ (the debug app's private tree,
-# /sdcard/Android/data/dev.armbat.debug/files/armbat/...).
+# <app tree>/Android/obb/<package>/ (the debug app's private tree,
+# /sdcard/Android/data/dev.armbat.debug/files/armbat/...), which is where the
+# guest looks: its Environment root is <app tree>, and its getObbDir(s) answer
+# that folder.
+#
+# A file already there with the same size is left alone, and nothing is pushed
+# when every file is: app-sweep.sh calls this for every row that has an obb/
+# folder, and PvZ 2's is 650 MB. The app tree comes from the last
+# "(library <tree>)" the app logged on an `import`; without one the app itself
+# makes the same check after the push.
 #
 # What it changes on the phone:
 #   - pushes the files to /data/local/tmp/open-tango32/obb/ and, if the app
@@ -38,7 +46,7 @@ die() { echo "import-obb: $*" >&2; exit 1; }
 
 if [ "${1:-}" = "--undo" ]; then
     A shell rm -rf "$STAGE"
-    A shell "run-as $PKG rm -rf files/dev-import/obb" || true
+    A shell "run-as $PKG sh -c 'rm -rf files/dev-import/obb*'" || true
     echo "undo done"
     exit 0
 fi
@@ -52,14 +60,39 @@ for f in "$@"; do
     esac
 done
 
+# Every run stages under its own folder name, so the app's log lines of this
+# run are told apart from older runs' by path alone, across a log rotation too.
+RUN=$(date +%Y%m%d-%H%M%S)-$$
+names=()
+for f in "$@"; do
+    names+=("$(basename "$f")")
+done
+
+tree=$(A shell "grep -o '(library [^)]*)' $LOG 2>/dev/null" | tr -d '\r' | tail -1 \
+    | sed 's/^(library //; s/)$//')
+if [ -n "$tree" ]; then
+    have=0
+    for f in "$@"; do
+        name=$(basename "$f")
+        package=${name#*.}
+        package=${package#*.}
+        package=${package%.obb}
+        size=$(A shell "stat -c %s '$tree/Android/obb/$package/$name' 2>/dev/null" | tr -d '\r')
+        [ "$size" = "$(stat -c %s "$f")" ] && have=$((have + 1))
+    done
+    if [ "$have" -eq "${#names[@]}" ]; then
+        echo "import-obb: already there: ${names[*]} in $tree"
+        exit 0
+    fi
+fi
+
+STAGE=$STAGE/$RUN
 echo "== stage in $STAGE"
 A shell mkdir -p "$STAGE" || die "mkdir $STAGE failed"
-names=()
 for f in "$@"; do
     name=$(basename "$f")
     A push "$f" "$STAGE/$name" || die "push $name failed"
     A shell chmod 644 "$STAGE/$name"
-    names+=("$name")
 done
 
 # One app start with every path in the extra (':'-separated); waits for one
@@ -77,7 +110,8 @@ run_import() {
     started=$(date +%s)
     while :; do
         local lines
-        lines=$(A shell "grep -F 'dev import-obb $dir/' $LOG 2>/dev/null" | tr -d '\r')
+        # current.1.log is where a line went if the log rotated meanwhile.
+        lines=$(A shell "grep -hF 'dev import-obb $dir/' $LOG ${LOG%.log}.1.log 2>/dev/null" | tr -d '\r')
         if [ "$(printf '%s\n' "$lines" | grep -c 'dev import-obb')" -ge "${#names[@]}" ]; then
             printf '%s\n' "$lines" | sed 's/.*dev import-obb /dev import-obb /'
             return 0
@@ -92,19 +126,19 @@ echo "$result"
 if printf '%s\n' "$result" | grep -q "unreadable"; then
     # The app's SELinux domain may not read /data/local/tmp; run-as can.
     echo "== app cannot read $STAGE; copying into its files dir with run-as"
-    A shell "run-as $PKG mkdir -p files/dev-import/obb" || die "run-as mkdir failed"
+    A shell "run-as $PKG mkdir -p files/dev-import/obb-$RUN" || die "run-as mkdir failed"
     for name in "${names[@]}"; do
-        A shell "run-as $PKG cp $STAGE/$name files/dev-import/obb/$name" || die "run-as cp $name failed"
+        A shell "run-as $PKG cp $STAGE/$name files/dev-import/obb-$RUN/$name" || die "run-as cp $name failed"
     done
     A shell rm -rf "$STAGE"
-    result=$(run_import "$INTERNAL/obb") || die "no result in $LOG"
+    result=$(run_import "$INTERNAL/obb-$RUN") || die "no result in $LOG"
     echo "$result"
-    A shell "run-as $PKG rm -rf files/dev-import/obb"
+    A shell "run-as $PKG rm -rf files/dev-import/obb-$RUN"
 else
     A shell rm -rf "$STAGE"
 fi
 A shell am force-stop "$PKG"
-if [ "$(printf '%s\n' "$result" | grep -c ': copied ')" -ge "${#names[@]}" ]; then
+if [ "$(printf '%s\n' "$result" | grep -cE ': (copied|already there:) ')" -ge "${#names[@]}" ]; then
     echo "import-obb: done"
 else
     die "not every file was copied (see above)"

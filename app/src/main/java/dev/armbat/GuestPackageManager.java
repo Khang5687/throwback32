@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists).
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -28,6 +28,8 @@ final class GuestPackageManager extends PackageManager {
     private final String[] requestedPermissions;
     private volatile java.util.Map<String, android.content.pm.ActivityInfo> archiveActivities;
     private volatile java.util.Map<String, android.content.pm.ServiceInfo> archiveServices;
+    private volatile java.util.List<android.content.pm.ProviderInfo> archiveProviderList;
+    private volatile java.util.List<android.content.pm.ActivityInfo> archiveReceiverList;
 
     GuestPackageManager(PackageManager base, ApplicationInfo archive, String archivePath,
                         String nativeLibraryDir, String hostPackage) {
@@ -131,20 +133,67 @@ final class GuestPackageManager extends PackageManager {
     }
 
     /**
-     * The platform's service matches without the absent packages: the
-     * container refuses to bind them, so a guest must not find them first.
-     * Unibill binds only when the query finds one billing service, and
-     * waits forever for a connection the refused bind never makes.
+     * The platform's NameNotFoundException for a package it does not have,
+     * given for the absent packages wherever the platform would give it.
      */
-    private static java.util.List<android.content.pm.ResolveInfo> withoutAbsentServices(
+    private static void requirePresent(String packageName) throws NameNotFoundException {
+        if (isAbsentPackage(packageName)) {
+            throw new NameNotFoundException(packageName + " is not installed");
+        }
+    }
+
+    private static void requirePresent(android.content.ComponentName component) throws NameNotFoundException {
+        if (component != null) {
+            requirePresent(component.getPackageName());
+        }
+    }
+
+    /** The package an intent names, by component or by package; null for an implicit one. */
+    private static String namedPackage(android.content.Intent intent) {
+        if (intent == null) {
+            return null;
+        }
+        android.content.ComponentName component = intent.getComponent();
+        return component != null ? component.getPackageName() : intent.getPackage();
+    }
+
+    private static String packageOf(android.content.pm.ResolveInfo info) {
+        if (info.activityInfo != null) {
+            return info.activityInfo.packageName;
+        }
+        if (info.serviceInfo != null) {
+            return info.serviceInfo.packageName;
+        }
+        if (info.providerInfo != null) {
+            return info.providerInfo.packageName;
+        }
+        return info.resolvePackageName;
+    }
+
+    /**
+     * The platform's matches without the absent packages' components: on a
+     * device without them, nothing of theirs matches. The container refuses
+     * to bind them, so a guest must not find them first: Unibill binds only
+     * when the query finds one billing service, and waits forever for a
+     * connection the refused bind never makes. Firebase's instance-id code
+     * looks for Play services' token receiver the same way and, finding it,
+     * sends its token request there instead of failing with
+     * MISSING_INSTANCEID_SERVICE.
+     */
+    private static java.util.List<android.content.pm.ResolveInfo> withoutAbsent(
             java.util.List<android.content.pm.ResolveInfo> found) {
+        return withoutAbsent(found, GuestPackageManager::packageOf);
+    }
+
+    private static <T> java.util.List<T> withoutAbsent(
+            java.util.List<T> found, java.util.function.Function<T, String> packageOf) {
         if (found == null) {
             return null;
         }
-        java.util.List<android.content.pm.ResolveInfo> answer = new java.util.ArrayList<>(found.size());
-        for (android.content.pm.ResolveInfo info : found) {
-            if (info.serviceInfo == null || !isAbsentPackage(info.serviceInfo.packageName)) {
-                answer.add(info);
+        java.util.List<T> answer = new java.util.ArrayList<>(found.size());
+        for (T item : found) {
+            if (item == null || !isAbsentPackage(packageOf.apply(item))) {
+                answer.add(item);
             }
         }
         return answer;
@@ -271,6 +320,148 @@ final class GuestPackageManager extends PackageManager {
         copy.applicationInfo =
                 merged(found.applicationInfo != null ? found.applicationInfo : archive, flags);
         return copy;
+    }
+
+    /**
+     * The archive's content providers in manifest order, as the platform
+     * describes them for an installed package: packageName is the guest's,
+     * processName is never empty (a provider without android:process lives in
+     * the package's process), and metaData is kept, because FileProvider and
+     * androidx.startup read their configuration from it.
+     *
+     * The archive is not installed, so the platform knows none of these; the
+     * guest's providers are created by GuestProviders from this list, and a
+     * provider that checks its own declaration (androidx.startup asks
+     * getProviderInfo for its InitializationProvider's meta-data before it
+     * starts WorkManager) is answered from it as well.
+     */
+    java.util.List<android.content.pm.ProviderInfo> archiveProviders() {
+        if (archive == null || archivePath == null) {
+            return java.util.Collections.emptyList();
+        }
+        java.util.List<android.content.pm.ProviderInfo> providers = archiveProviderList;
+        if (providers == null) {
+            synchronized (this) {
+                providers = archiveProviderList;
+                if (providers == null) {
+                    providers = new java.util.ArrayList<>();
+                    try {
+                        @SuppressWarnings("deprecation")
+                        PackageInfo archived = base.getPackageArchiveInfo(
+                                archivePath,
+                                PackageManager.GET_PROVIDERS | PackageManager.GET_META_DATA
+                                        | PackageManager.GET_URI_PERMISSION_PATTERNS);
+                        if (archived != null && archived.providers != null) {
+                            for (android.content.pm.ProviderInfo provider : archived.providers) {
+                                android.content.pm.ProviderInfo copy =
+                                        new android.content.pm.ProviderInfo(provider);
+                                copy.packageName = guestPackage();
+                                if (copy.processName == null) {
+                                    copy.processName = guestPackage();
+                                }
+                                copy.applicationInfo = merged(
+                                        provider.applicationInfo != null ? provider.applicationInfo : archive,
+                                        PackageManager.GET_META_DATA);
+                                providers.add(copy);
+                            }
+                        }
+                    } catch (RuntimeException ignored) {
+                        // An archive the platform cannot parse declares nothing.
+                    }
+                    providers = java.util.Collections.unmodifiableList(providers);
+                    archiveProviderList = providers;
+                }
+            }
+        }
+        return providers;
+    }
+
+    /**
+     * The archive's manifest receivers as the platform parses them: process
+     * expanded (never empty), enabled, exported and permission resolved, even
+     * where the manifest writes them as resource references (WorkManager's
+     * receivers take android:enabled from @bool resources). GuestReceivers
+     * reads the intent filters, which PackageInfo drops, from the manifest.
+     */
+    java.util.List<android.content.pm.ActivityInfo> archiveReceivers() {
+        if (archive == null || archivePath == null) {
+            return java.util.Collections.emptyList();
+        }
+        java.util.List<android.content.pm.ActivityInfo> receivers = archiveReceiverList;
+        if (receivers == null) {
+            synchronized (this) {
+                receivers = archiveReceiverList;
+                if (receivers == null) {
+                    receivers = new java.util.ArrayList<>();
+                    try {
+                        @SuppressWarnings("deprecation")
+                        PackageInfo archived = base.getPackageArchiveInfo(
+                                archivePath, PackageManager.GET_RECEIVERS | PackageManager.GET_META_DATA);
+                        if (archived != null && archived.receivers != null) {
+                            for (android.content.pm.ActivityInfo receiver : archived.receivers) {
+                                android.content.pm.ActivityInfo copy = new android.content.pm.ActivityInfo(receiver);
+                                copy.packageName = guestPackage();
+                                if (copy.processName == null) {
+                                    copy.processName = guestPackage();
+                                }
+                                receivers.add(copy);
+                            }
+                        }
+                    } catch (RuntimeException ignored) {
+                        // An archive the platform cannot parse declares nothing.
+                    }
+                    receivers = java.util.Collections.unmodifiableList(receivers);
+                    archiveReceiverList = receivers;
+                }
+            }
+        }
+        return receivers;
+    }
+
+    /** The archive's base APK, or null when this manager answers for no archive. */
+    String archiveApkPath() {
+        return archive != null ? archivePath : null;
+    }
+
+    /** One of {@link #archiveProviders()} as a query with [flags] sees it. */
+    private static android.content.pm.ProviderInfo asQueried(android.content.pm.ProviderInfo provider,
+                                                             int flags) {
+        android.content.pm.ProviderInfo copy = new android.content.pm.ProviderInfo(provider);
+        if ((flags & PackageManager.GET_META_DATA) == 0) {
+            copy.metaData = null;
+        }
+        return copy;
+    }
+
+    private android.content.pm.ProviderInfo archiveProvider(android.content.ComponentName component,
+                                                            int flags) {
+        if (component == null || !guestPackage().equals(component.getPackageName())) {
+            return null;
+        }
+        for (android.content.pm.ProviderInfo provider : archiveProviders()) {
+            if (provider.name.equals(component.getClassName())) {
+                return asQueried(provider, flags);
+            }
+        }
+        return null;
+    }
+
+    /** The archive's provider that serves [authority]; a declaration may list several, split by ';'. */
+    private android.content.pm.ProviderInfo archiveProviderFor(String authority, int flags) {
+        if (authority == null) {
+            return null;
+        }
+        for (android.content.pm.ProviderInfo provider : archiveProviders()) {
+            if (provider.authority == null) {
+                continue;
+            }
+            for (String declared : provider.authority.split(";")) {
+                if (declared.trim().equals(authority)) {
+                    return asQueried(provider, flags);
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -473,6 +664,12 @@ final class GuestPackageManager extends PackageManager {
         if (holdsLegacyStorage(arg1)) {
             return PackageManager.PERMISSION_GRANTED;
         }
+        // Firebase asks whether Play services holds the C2DM send permission
+        // before it sends a token request there; a package that is not
+        // installed holds nothing.
+        if (isAbsentPackage(arg1)) {
+            return PackageManager.PERMISSION_DENIED;
+        }
         return base.checkPermission(arg0, arg1);
     }
 
@@ -560,6 +757,9 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public int checkSignatures(java.lang.String arg0, java.lang.String arg1) {
+        if (isAbsentPackage(arg0) || isAbsentPackage(arg1)) {
+            return SIGNATURE_UNKNOWN_PACKAGE;
+        }
         return base.checkSignatures(arg0, arg1);
     }
 
@@ -585,21 +785,25 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.graphics.drawable.Drawable getActivityBanner(android.content.ComponentName arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getActivityBanner(arg0);
     }
 
     @Override
     public android.graphics.drawable.Drawable getActivityBanner(android.content.Intent arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(namedPackage(arg0));
         return base.getActivityBanner(arg0);
     }
 
     @Override
     public android.graphics.drawable.Drawable getActivityIcon(android.content.ComponentName arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getActivityIcon(arg0);
     }
 
     @Override
     public android.graphics.drawable.Drawable getActivityIcon(android.content.Intent arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(namedPackage(arg0));
         return base.getActivityIcon(arg0);
     }
 
@@ -609,16 +813,19 @@ final class GuestPackageManager extends PackageManager {
         if (declared != null) {
             return declared;
         }
+        requirePresent(arg0);
         return base.getActivityInfo(arg0, arg1);
     }
 
     @Override
     public android.graphics.drawable.Drawable getActivityLogo(android.content.ComponentName arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getActivityLogo(arg0);
     }
 
     @Override
     public android.graphics.drawable.Drawable getActivityLogo(android.content.Intent arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(namedPackage(arg0));
         return base.getActivityLogo(arg0);
     }
 
@@ -634,13 +841,20 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.graphics.drawable.Drawable getApplicationBanner(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getApplicationBanner(arg0);
     }
 
     @Override
     public int getApplicationEnabledSetting(java.lang.String arg0) {
         // The archive is not installed; its enabled state is the default one.
-        return isArchivePackage(arg0) ? COMPONENT_ENABLED_STATE_DEFAULT : base.getApplicationEnabledSetting(arg0);
+        if (isArchivePackage(arg0)) {
+            return COMPONENT_ENABLED_STATE_DEFAULT;
+        }
+        if (isAbsentPackage(arg0)) {
+            throw new IllegalArgumentException("Unknown package: " + arg0);
+        }
+        return base.getApplicationEnabledSetting(arg0);
     }
 
     @Override
@@ -650,6 +864,7 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.graphics.drawable.Drawable getApplicationIcon(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getApplicationIcon(arg0);
     }
 
@@ -665,6 +880,7 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.graphics.drawable.Drawable getApplicationLogo(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getApplicationLogo(arg0);
     }
 
@@ -679,6 +895,9 @@ final class GuestPackageManager extends PackageManager {
             Integer state = archiveComponentStates.get(arg0.getClassName());
             return state != null ? state : COMPONENT_ENABLED_STATE_DEFAULT;
         }
+        if (arg0 != null && isAbsentPackage(arg0.getPackageName())) {
+            throw new IllegalArgumentException("Unknown component: " + arg0);
+        }
         return base.getComponentEnabledSetting(arg0);
     }
 
@@ -689,17 +908,17 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.graphics.drawable.Drawable getDrawable(java.lang.String arg0, int arg1, android.content.pm.ApplicationInfo arg2) {
-        return base.getDrawable(arg0, arg1, arg2);
+        return isAbsentPackage(arg0) ? null : base.getDrawable(arg0, arg1, arg2);
     }
 
     @Override
     public java.util.List<android.content.pm.ApplicationInfo> getInstalledApplications(int arg0) {
-        return base.getInstalledApplications(arg0);
+        return withoutAbsent(base.getInstalledApplications(arg0), info -> info.packageName);
     }
 
     @Override
     public java.util.List<android.content.pm.PackageInfo> getInstalledPackages(int arg0) {
-        return base.getInstalledPackages(arg0);
+        return withoutAbsent(base.getInstalledPackages(arg0), info -> info.packageName);
     }
 
     @Override
@@ -713,6 +932,9 @@ final class GuestPackageManager extends PackageManager {
         // every caller already handles.
         if (isArchivePackage(arg0)) {
             return null;
+        }
+        if (isAbsentPackage(arg0)) {
+            throw new IllegalArgumentException("Unknown package: " + arg0);
         }
         return base.getInstallerPackageName(arg0);
     }
@@ -734,12 +956,12 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.Intent getLaunchIntentForPackage(java.lang.String arg0) {
-        return base.getLaunchIntentForPackage(arg0);
+        return isAbsentPackage(arg0) ? null : base.getLaunchIntentForPackage(arg0);
     }
 
     @Override
     public android.content.Intent getLeanbackLaunchIntentForPackage(java.lang.String arg0) {
-        return base.getLeanbackLaunchIntentForPackage(arg0);
+        return isAbsentPackage(arg0) ? null : base.getLeanbackLaunchIntentForPackage(arg0);
     }
 
     @Override
@@ -749,16 +971,19 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public int[] getPackageGids(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getPackageGids(arg0);
     }
 
     @Override
     public int[] getPackageGids(java.lang.String arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getPackageGids(arg0, arg1);
     }
 
     @Override
     public android.content.pm.PackageInfo getPackageInfo(android.content.pm.VersionedPackage arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0 != null ? arg0.getPackageName() : null);
         return base.getPackageInfo(arg0, arg1);
     }
 
@@ -775,12 +1000,18 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.lang.String[] getPackagesForUid(int arg0) {
-        return base.getPackagesForUid(arg0);
+        java.lang.String[] found = base.getPackagesForUid(arg0);
+        if (found == null) {
+            return null;
+        }
+        java.util.List<java.lang.String> kept =
+                withoutAbsent(java.util.Arrays.asList(found), name -> name);
+        return kept.isEmpty() ? null : kept.toArray(new java.lang.String[0]);
     }
 
     @Override
     public java.util.List<android.content.pm.PackageInfo> getPackagesHoldingPermissions(java.lang.String[] arg0, int arg1) {
-        return base.getPackagesHoldingPermissions(arg0, arg1);
+        return withoutAbsent(base.getPackagesHoldingPermissions(arg0, arg1), info -> info.packageName);
     }
 
     @Override
@@ -805,26 +1036,35 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.ProviderInfo getProviderInfo(android.content.ComponentName arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
+        android.content.pm.ProviderInfo declared = archiveProvider(arg0, arg1);
+        if (declared != null) {
+            return declared;
+        }
+        requirePresent(arg0);
         return base.getProviderInfo(arg0, arg1);
     }
 
     @Override
     public android.content.pm.ActivityInfo getReceiverInfo(android.content.ComponentName arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getReceiverInfo(arg0, arg1);
     }
 
     @Override
     public android.content.res.Resources getResourcesForActivity(android.content.ComponentName arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getResourcesForActivity(arg0);
     }
 
     @Override
     public android.content.res.Resources getResourcesForApplication(android.content.pm.ApplicationInfo arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0 != null ? arg0.packageName : null);
         return base.getResourcesForApplication(arg0);
     }
 
     @Override
     public android.content.res.Resources getResourcesForApplication(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
+        requirePresent(arg0);
         return base.getResourcesForApplication(arg0);
     }
 
@@ -834,6 +1074,7 @@ final class GuestPackageManager extends PackageManager {
         if (declared != null) {
             return declared;
         }
+        requirePresent(arg0);
         return base.getServiceInfo(arg0, arg1);
     }
 
@@ -885,7 +1126,7 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.lang.CharSequence getText(java.lang.String arg0, int arg1, android.content.pm.ApplicationInfo arg2) {
-        return base.getText(arg0, arg1, arg2);
+        return isAbsentPackage(arg0) ? null : base.getText(arg0, arg1, arg2);
     }
 
     @Override
@@ -905,7 +1146,7 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.res.XmlResourceParser getXml(java.lang.String arg0, int arg1, android.content.pm.ApplicationInfo arg2) {
-        return base.getXml(arg0, arg1, arg2);
+        return isAbsentPackage(arg0) ? null : base.getXml(arg0, arg1, arg2);
     }
 
     @Override
@@ -940,12 +1181,12 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.util.List<android.content.pm.ResolveInfo> queryBroadcastReceivers(android.content.Intent arg0, int arg1) {
-        return base.queryBroadcastReceivers(arg0, arg1);
+        return withoutAbsent(base.queryBroadcastReceivers(arg0, arg1));
     }
 
     @Override
     public java.util.List<android.content.pm.ProviderInfo> queryContentProviders(java.lang.String arg0, int arg1, int arg2) {
-        return base.queryContentProviders(arg0, arg1, arg2);
+        return withoutAbsent(base.queryContentProviders(arg0, arg1, arg2), info -> info.packageName);
     }
 
     @Override
@@ -955,17 +1196,17 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.util.List<android.content.pm.ResolveInfo> queryIntentActivities(android.content.Intent arg0, int arg1) {
-        return base.queryIntentActivities(arg0, arg1);
+        return withoutAbsent(base.queryIntentActivities(arg0, arg1));
     }
 
     @Override
     public java.util.List<android.content.pm.ResolveInfo> queryIntentActivityOptions(android.content.ComponentName arg0, android.content.Intent[] arg1, android.content.Intent arg2, int arg3) {
-        return base.queryIntentActivityOptions(arg0, arg1, arg2, arg3);
+        return withoutAbsent(base.queryIntentActivityOptions(arg0, arg1, arg2, arg3));
     }
 
     @Override
     public java.util.List<android.content.pm.ResolveInfo> queryIntentContentProviders(android.content.Intent arg0, int arg1) {
-        return base.queryIntentContentProviders(arg0, arg1);
+        return withoutAbsent(base.queryIntentContentProviders(arg0, arg1));
     }
 
     @Override
@@ -982,7 +1223,7 @@ final class GuestPackageManager extends PackageManager {
             answer.add(resolved);
             return answer;
         }
-        return withoutAbsentServices(base.queryIntentServices(arg0, arg1));
+        return withoutAbsent(base.queryIntentServices(arg0, arg1));
     }
 
     @Override
@@ -1009,12 +1250,21 @@ final class GuestPackageManager extends PackageManager {
             info.isDefault = true;
             return info;
         }
-        return base.resolveActivity(arg0, arg1);
+        android.content.pm.ResolveInfo found = base.resolveActivity(arg0, arg1);
+        return found != null && isAbsentPackage(packageOf(found)) ? null : found;
     }
 
     @Override
     public android.content.pm.ProviderInfo resolveContentProvider(java.lang.String arg0, int arg1) {
-        return base.resolveContentProvider(arg0, arg1);
+        // The archive's own authority resolves to its own declaration, as it
+        // does for an installed package. Facebook's SDK checks this way that
+        // the application declared its FacebookContentProvider.
+        android.content.pm.ProviderInfo declared = archiveProviderFor(arg0, arg1);
+        if (declared != null) {
+            return declared;
+        }
+        android.content.pm.ProviderInfo found = base.resolveContentProvider(arg0, arg1);
+        return found != null && isAbsentPackage(found.packageName) ? null : found;
     }
 
     @Override

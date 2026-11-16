@@ -1,4 +1,4 @@
-// Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState.
+// Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
 // Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat.
 #include <jni.h>
 
@@ -16,6 +16,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
@@ -684,5 +686,64 @@ Java_dev_armbat_GuestNatives_dispatchActivityResult(JNIEnv* env, jclass /*self*/
         return JNI_FALSE;
     }
     env->CallVoidMethod(activity, method, who, request_code, result_code, data, reason);
+    return JNI_TRUE;
+}
+
+// Calls one of Activity's private dispatchActivityPre*/Post* methods (Created,
+// Started, Resumed, Paused, Stopped, SaveInstanceState, Destroyed), the steps
+// performCreate, performStart and the rest run around the lifecycle method. They
+// are what reaches the Pre/Post ActivityLifecycleCallbacks, of the activity and
+// of its Application; AndroidX drives every activity's Lifecycle from them on
+// API 29 and newer. The container calls the lifecycle methods themselves, not
+// perform*, so these are called here. Each method is looked up from a trusted
+// thread once; [state] is the Bundle of the Created and SaveInstanceState steps.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_armbat_GuestNatives_activityCallbacks(JNIEnv* env, jclass /*self*/, jobject activity,
+                                               jstring name, jobject state) {
+    static std::mutex lock;
+    static jclass activity_class = nullptr;
+    static std::vector<std::pair<std::string, jmethodID>> methods;
+    if (activity == nullptr || name == nullptr) {
+        return JNI_FALSE;
+    }
+    const char* chars = env->GetStringUTFChars(name, nullptr);
+    if (chars == nullptr) {
+        return JNI_FALSE;
+    }
+    std::string method_name(chars);
+    env->ReleaseStringUTFChars(name, chars);
+    const bool takes_bundle = method_name.ends_with("Created") || method_name.ends_with("SaveInstanceState");
+    jmethodID method = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (activity_class == nullptr) {
+            jclass local = env->FindClass("android/app/Activity");
+            if (local == nullptr) {
+                env->ExceptionClear();
+                return JNI_FALSE;
+            }
+            activity_class = static_cast<jclass>(env->NewGlobalRef(local));
+            env->DeleteLocalRef(local);
+        }
+        for (const auto& [known, id] : methods) {
+            if (known == method_name) {
+                method = id;
+                break;
+            }
+        }
+        if (method == nullptr) {
+            method = FindTrustedMethod(env, "android/app/Activity", method_name.c_str(),
+                                       takes_bundle ? "(Landroid/os/Bundle;)V" : "()V");
+            if (method == nullptr) {
+                return JNI_FALSE;
+            }
+            methods.emplace_back(method_name, method);
+        }
+    }
+    if (takes_bundle) {
+        env->CallNonvirtualVoidMethod(activity, activity_class, method, state);
+    } else {
+        env->CallNonvirtualVoidMethod(activity, activity_class, method);
+    }
     return JNI_TRUE;
 }

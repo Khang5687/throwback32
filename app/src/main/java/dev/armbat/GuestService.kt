@@ -1,3 +1,4 @@
+// Modified for Throwback32: onBind hands a slot process one of the archive's content providers (GuestSlotService.EXTRA_PROVIDER).
 package dev.armbat
 
 import android.app.Notification
@@ -26,9 +27,22 @@ import android.os.IBinder
  *
  * Nothing here talks to the guest: the service exists only to give the process
  * the importance a running application has.
+ *
+ * A slot process (GuestSlots) binds it for one of the archive's content
+ * providers: the main process answers with its own provider's transport, or
+ * one it reaches in another slot.
  */
 class GuestService : Service() {
-    override fun onBind(intent: Intent?): IBinder? = null
+    // Finding the provider can wait for another slot to boot, so the binder
+    // answers at once and forwards each call once the transport is known.
+    override fun onBind(intent: Intent?): IBinder? {
+        val authority = intent?.getStringExtra(GuestSlotService.EXTRA_PROVIDER) ?: return null
+        val forwarder = GuestSlotService.Forwarder("provider $authority")
+        Thread({
+            forwarder.deliver(GuestProviders.binder(authority), "no guest in this process declares it")
+        }, "armbat-provider").start()
+        return forwarder
+    }
 
     override fun onCreate() {
         super.onCreate()

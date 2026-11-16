@@ -1,4 +1,4 @@
-// Modified for Throwback32: the factories return PendingIntent? (null for FLAG_NO_CREATE with no match, as the platform does).
+// Modified for Throwback32: the factories return PendingIntent? (null for FLAG_NO_CREATE with no match, as the platform does); a broadcast PendingIntent for the guest's own package goes to GuestBroadcastReceiver, which hands it to the archive's receiver (GuestReceivers).
 package dev.armbat
 
 import android.app.PendingIntent
@@ -136,14 +136,27 @@ object GuestPendingIntents {
         options,
     )
 
+    /**
+     * A broadcast for the guest's own package (its alarm receiver, its
+     * notification action) is made for the container's GuestBroadcastReceiver
+     * with the guest's intent inside, for the same reason as an activity
+     * PendingIntent: the platform would refuse the package and has no receiver
+     * of the archive to deliver to.
+     */
     @JvmStatic
     fun getBroadcast(
         context: Context,
         requestCode: Int,
         intent: Intent,
         flags: Int,
-    ): PendingIntent? =
-        PendingIntent.getBroadcast(sender(context), requestCode, intent, legacy(flags))
+    ): PendingIntent? {
+        val routed = if (context.packageName == CONTAINER_PACKAGE) {
+            intent
+        } else {
+            GuestReceivers.pendingIntent(context.packageName, intent) ?: intent
+        }
+        return PendingIntent.getBroadcast(sender(context), requestCode, routed, legacy(flags))
+    }
 
     @JvmStatic
     fun getService(

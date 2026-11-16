@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls and their answers.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -3116,6 +3116,64 @@ struct JniBridge::Impl {
         InvokeCall(call, returns, family == 2, family == 1, object, type, ref.method,
                    values.empty() ? nullptr : values.data(), result_descriptor);
         current_call = previous;
+        TraceCall(env, call, ref, returns, result_descriptor);
+    }
+
+    // Debug switch debug.armbat.jnicalls: the Java methods guest code calls and
+    // what each answered, for a guest that waits on Java without saying for
+    // what (Critical Ops polls something every frame after its asset-pack
+    // queries). The value is a comma list of method-name substrings, or 1 for
+    // every method; each method is logged 40 times, so a per-frame poll shows
+    // its pattern without using up the rest.
+    void TraceCall(JNIEnv* env, HleCall& call, const MethodRef& ref, char returns,
+                   const char* result_descriptor) {
+        static const std::string filter = LogSwitch("debug.armbat.jnicalls");
+        if (filter.empty() || filter == "0" || !TraceMatches(filter, ref.name) ||
+            !LogAllowed(("jnicall-" + ref.name + ref.signature).c_str(), 40)) {
+            return;
+        }
+        const std::uint32_t r0 = call.Machine().Reg(0);
+        std::string answer;
+        if (returns == 'V') {
+            answer = "void";
+        } else if (returns == 'J' || returns == 'D') {
+            char text[48];
+            std::snprintf(text, sizeof(text), "0x%08x%08x", call.Machine().Reg(1), r0);
+            answer = text;
+        } else if (returns == 'L' || returns == '[') {
+            if (r0 == 0) {
+                answer = "null";
+            } else if (result_descriptor != nullptr &&
+                       std::strcmp(result_descriptor, "Ljava/lang/String;") == 0) {
+                std::string text = StringOf(env, static_cast<jstring>(Resolve(r0)));
+                if (text.size() > 200) {
+                    text.resize(200);
+                    text += "...";
+                }
+                answer = "\"" + text + "\"";
+            } else {
+                answer = "object #" + std::to_string(r0);
+            }
+        } else {
+            answer = std::to_string(static_cast<std::int32_t>(r0));
+        }
+        ARMBAT_LOG_INFO("Armbat", "jni call: %s%s at 0x%08x -> %s", ref.name.c_str(),
+                        ref.signature.c_str(), current_env_lr, answer.c_str());
+    }
+
+    static bool TraceMatches(const std::string& filter, const std::string& name) {
+        if (filter == "1") {
+            return true;
+        }
+        std::size_t start = 0;
+        while (start < filter.size()) {
+            const std::size_t end = std::min(filter.find(',', start), filter.size());
+            if (end > start && name.find(filter.substr(start, end - start)) != std::string::npos) {
+                return true;
+            }
+            start = end + 1;
+        }
+        return false;
     }
 
     // Reads or writes one field. The field id carries the signature, so all

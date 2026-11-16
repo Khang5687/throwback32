@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler refuses the archive's jobs (GuestJobScheduler) where the platform's threw at their uninstalled job service.; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir.
 package dev.armbat
 
 import android.app.Activity
@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.IntentSender
 import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
@@ -238,6 +239,9 @@ class GuestLauncher(private val host: Activity) {
 
         override fun getPackageManager(): android.content.pm.PackageManager = guestPackageManager
 
+        /** The archive's own authorities answer from its providers (GuestProviders). */
+        override fun getContentResolver(): android.content.ContentResolver = GuestProviders.resolver(baseContext)
+
         /**
          * A package the device does not have answers the way the platform
          * answers for one that is not installed: with NameNotFoundException.
@@ -404,10 +408,10 @@ class GuestLauncher(private val host: Activity) {
 
         /**
          * The archive's job services are not installed, so its jobs are
-         * refused here rather than thrown at by the platform; see
-         * GuestJobScheduler.
+         * scheduled for the container's GuestJobService, which runs them in
+         * the archive's service here; see GuestJobScheduler.
          */
-        private val guestJobScheduler by lazy { GuestJobScheduler(guestPackage) }
+        private val guestJobScheduler by lazy { GuestJobScheduler(this, guestPackage) }
 
         override fun getSystemService(name: String): Any? = when (name) {
             LAYOUT_INFLATER_SERVICE -> guestInflater
@@ -436,7 +440,7 @@ class GuestLauncher(private val host: Activity) {
          * than the container's private one: the guest's Java code runs in this
          * process and touches the host filesystem directly, so a path the
          * native side maps would never be reached from here. Both sides answer
-         * the same tree instead -- armbat/android/data/<package>.
+         * the same tree instead -- armbat/Android/data/<package>.
          */
         override fun getFilesDir(): File {
             val dir = File(GuestStorage.dataDir(guestPackage), "files")
@@ -489,14 +493,22 @@ class GuestLauncher(private val host: Activity) {
         /**
          * Where an application looks for its expansion files. Answered with the
          * shared tree so both a game that asks the framework and one that builds
-         * /sdcard/Android/obb/<package> itself (the kernel maps that path) find
-         * the files the user put there.
+         * /sdcard/Android/obb/<package> itself (the kernel maps that path, and
+         * a path composed from the redirected Environment root is this same
+         * folder) find the files the user put there.
          */
         override fun getObbDir(): File = GuestStorage.obbDir(guestPackage).also {
             if (!it.exists()) {
                 GuestStorage.ensure(guestPackage)
             }
         }
+
+        /**
+         * The platform's list form of [getObbDir]: without it the container's
+         * own obb folders answer, which hold nothing for the guest. PvZ 2's
+         * and Halfbrick's support libraries call it.
+         */
+        override fun getObbDirs(): Array<File?> = arrayOf(getObbDir())
 
         override fun getPackageResourcePath(): String = guestApkPath
 
@@ -527,17 +539,14 @@ class GuestLauncher(private val host: Activity) {
          */
         private fun isUnavailableService(service: Intent): Boolean {
             // The billing helper binds with an implicit intent (no package), so
-            // the action has to be checked as well as an explicit package name.
+            // the action has to be checked as well as an explicit package or
+            // component.
+            if (isAbsentTarget(service)) {
+                return true
+            }
             val packageName = service.`package`
-            if (packageName != null) {
-                if (packageName == "com.android.vending" ||
-                    packageName == "com.google.android.gms" ||
-                    packageName == "com.google.android.gsf" ||
-                    packageName == "com.google.android.gms.phenotype" ||
-                    packageName == "com.bda.controller"
-                ) {
-                    return true
-                }
+            if (packageName == "com.google.android.gms.phenotype" || packageName == "com.bda.controller") {
+                return true
             }
             val action = service.action ?: return false
             return action.startsWith("com.android.vending.") ||
@@ -546,6 +555,13 @@ class GuestLauncher(private val host: Activity) {
                 action == "com.bda.controller.IControllerService" ||
                 action.startsWith("com.bda.controller.")
         }
+
+        /** An intent addressed, by package or component, to a package the device does not have. */
+        private fun isAbsentTarget(intent: Intent): Boolean =
+            GuestPackageManager.isAbsentPackage(intent.component?.packageName ?: intent.`package`)
+
+        private fun unavailableName(service: Intent): String? =
+            service.component?.packageName ?: service.`package` ?: service.action
 
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean =
             bind(service, conn, flags, null, null) { super.bindService(service, conn, flags) }
@@ -629,7 +645,7 @@ class GuestLauncher(private val host: Activity) {
             platform: () -> Boolean,
         ): Boolean {
             if (isUnavailableService(service)) {
-                ArmbatLog.i(TAG, "bindService refused: ${service.`package` ?: service.action} is not part of this device")
+                ArmbatLog.i(TAG, "bindService refused: ${unavailableName(service)} is not part of this device")
                 return false
             }
             slots.bind(service, conn, flags, executor, instanceName)?.let { return it }
@@ -654,7 +670,7 @@ class GuestLauncher(private val host: Activity) {
 
         override fun startService(service: Intent): ComponentName? {
             if (isUnavailableService(service)) {
-                ArmbatLog.i(TAG, "startService refused: ${service.`package` ?: service.action} is not part of this device")
+                ArmbatLog.i(TAG, "startService refused: ${unavailableName(service)} is not part of this device")
                 return null
             }
             slots.start(service)?.let { return it }
@@ -663,6 +679,10 @@ class GuestLauncher(private val host: Activity) {
         }
 
         override fun startForegroundService(service: Intent): ComponentName? {
+            if (isUnavailableService(service)) {
+                ArmbatLog.i(TAG, "startForegroundService refused: ${unavailableName(service)} is not part of this device")
+                return null
+            }
             slots.start(service)?.let { return it }
             services.start(service)?.let { return it }
             return super.startForegroundService(service)
@@ -681,12 +701,12 @@ class GuestLauncher(private val host: Activity) {
          */
         override fun startActivity(intent: Intent) {
             if (startGuest(intent)) return
-            super.startActivity(intent)
+            super.startActivity(GuestUriProxy.export(intent))
         }
 
         override fun startActivity(intent: Intent, options: android.os.Bundle?) {
             if (startGuest(intent)) return
-            super.startActivity(intent, options)
+            super.startActivity(GuestUriProxy.export(intent), options)
         }
 
         /**
@@ -723,6 +743,105 @@ class GuestLauncher(private val host: Activity) {
                 return super.registerReceiver(receiver, filter, flags)
             }
             return super.registerReceiver(receiver, filter, flags or RECEIVER_EXPORTED)
+        }
+
+        /**
+         * The guest's broadcasts: the archive's manifest receivers get theirs
+         * through GuestReceivers, and the platform a copy addressed to the
+         * container, which the guest's dynamic receivers are registered in.
+         * [result] marks the ordered forms with a result receiver, which the
+         * platform must still call when only archive receivers were addressed.
+         * A broadcast addressed to a package the device does not have reaches
+         * nobody, as on a device without it: Firebase's and GCM's token
+         * requests to Play services would otherwise reach the phone's own copy.
+         */
+        private fun broadcast(intent: Intent, permission: String?, result: Boolean, send: (Intent, String?) -> Unit) {
+            val platform = if (isAbsentTarget(intent)) {
+                null
+            } else {
+                GuestReceivers.send(intent)
+            } ?: if (result) GuestReceivers.nobody(intent) else return
+            val (routed, allowed) = GuestReceivers.permission(platform, permission)
+            send(routed, allowed)
+        }
+
+        override fun sendBroadcast(intent: Intent) =
+            broadcast(intent, null, false) { routed, _ -> super.sendBroadcast(routed) }
+
+        override fun sendBroadcast(intent: Intent, receiverPermission: String?) =
+            broadcast(intent, receiverPermission, false) { routed, allowed -> super.sendBroadcast(routed, allowed) }
+
+        override fun sendBroadcast(intent: Intent, receiverPermission: String?, options: Bundle?) =
+            broadcast(intent, receiverPermission, false) { routed, allowed ->
+                super.sendBroadcast(routed, allowed, options)
+            }
+
+        override fun sendOrderedBroadcast(intent: Intent, receiverPermission: String?) =
+            broadcast(intent, receiverPermission, false) { routed, allowed ->
+                super.sendOrderedBroadcast(routed, allowed)
+            }
+
+        override fun sendOrderedBroadcast(intent: Intent, receiverPermission: String?, options: Bundle?) =
+            broadcast(intent, receiverPermission, false) { routed, allowed ->
+                super.sendOrderedBroadcast(routed, allowed, options)
+            }
+
+        override fun sendOrderedBroadcast(
+            intent: Intent,
+            receiverPermission: String?,
+            resultReceiver: BroadcastReceiver?,
+            scheduler: android.os.Handler?,
+            initialCode: Int,
+            initialData: String?,
+            initialExtras: Bundle?,
+        ) = broadcast(intent, receiverPermission, resultReceiver != null) { routed, allowed ->
+            super.sendOrderedBroadcast(routed, allowed, resultReceiver, scheduler, initialCode, initialData, initialExtras)
+        }
+
+        override fun sendOrderedBroadcast(
+            intent: Intent,
+            receiverPermission: String?,
+            receiverAppOp: String?,
+            resultReceiver: BroadcastReceiver?,
+            scheduler: android.os.Handler?,
+            initialCode: Int,
+            initialData: String?,
+            initialExtras: Bundle?,
+        ) = broadcast(intent, receiverPermission, resultReceiver != null) { routed, allowed ->
+            super.sendOrderedBroadcast(
+                routed, allowed, receiverAppOp, resultReceiver, scheduler, initialCode, initialData, initialExtras,
+            )
+        }
+
+        override fun sendOrderedBroadcast(
+            intent: Intent,
+            receiverPermission: String?,
+            options: Bundle?,
+            resultReceiver: BroadcastReceiver?,
+            scheduler: android.os.Handler?,
+            initialCode: Int,
+            initialData: String?,
+            initialExtras: Bundle?,
+        ) = broadcast(intent, receiverPermission, resultReceiver != null) { routed, allowed ->
+            super.sendOrderedBroadcast(
+                routed, allowed, options, resultReceiver, scheduler, initialCode, initialData, initialExtras,
+            )
+        }
+
+        override fun sendOrderedBroadcast(
+            intent: Intent,
+            initialCode: Int,
+            receiverPermission: String?,
+            receiverAppOp: String?,
+            resultReceiver: BroadcastReceiver?,
+            scheduler: android.os.Handler?,
+            initialData: String?,
+            initialExtras: Bundle?,
+            options: Bundle?,
+        ) = broadcast(intent, receiverPermission, resultReceiver != null) { routed, allowed ->
+            super.sendOrderedBroadcast(
+                routed, initialCode, allowed, receiverAppOp, resultReceiver, scheduler, initialData, initialExtras, options,
+            )
         }
 
         override fun getTheme(): Resources.Theme {
@@ -908,6 +1027,8 @@ class GuestLauncher(private val host: Activity) {
             val className: String,
             val intent: Intent,
             val requestCode: Int,
+            /** The state a recreated process brings the activity back with. */
+            val savedState: Bundle? = null,
         ) : Action
 
         class Finish(val hosted: Hosted) : Action
@@ -1018,8 +1139,7 @@ class GuestLauncher(private val host: Activity) {
             if (startGuestActivity(intent, requestCode)) {
                 return null
             }
-            ArmbatLog.i(TAG, "guest startActivity leaves the container: $intent")
-            host.startActivity(intent, options)
+            startExternal(target, null, intent, requestCode, options)
             return null
         }
 
@@ -1050,8 +1170,7 @@ class GuestLauncher(private val host: Activity) {
             if (startGuestActivity(intent, requestCode)) {
                 return null
             }
-            ArmbatLog.i(TAG, "guest startActivity leaves the container: $intent")
-            host.startActivity(intent, options)
+            startExternal(activity, target, intent, requestCode, options)
             return null
         }
     }
@@ -1299,10 +1418,24 @@ class GuestLauncher(private val host: Activity) {
             prepared.loader,
             context,
             context.applicationSlot,
+            prepared.archiveInfo?.processName ?: prepared.packageName,
         )
         val session = Session(prepared, context, application, screen, virtualWidth, virtualHeight)
         this.session = session
         stage(LaunchStage.ACTIVITY)
+        val restoring = restore?.takeIf { it.apkPath == prepared.apkPath }
+        restore = null
+        if (restoring != null) {
+            // The process was ended while another application was in front
+            // for this activity's result: it comes back first, with the state
+            // it saved, and the result is handed to it (see open).
+            ArmbatLog.i(TAG, "guest restore: ${restoring.className} comes back for its result")
+            val intent = restoring.intent ?: Intent().setClassName(prepared.packageName, restoring.className)
+            intent.setExtrasClassLoader(prepared.loader)
+            restoring.state?.classLoader = prepared.loader
+            request(Action.Start(restoring.className, intent, -1, restoring.state))
+            return
+        }
         // Dev hook: `-e dev.armbat.activity <class>` starts one of the
         // archive's other activities first, as `am start -n` reaches any
         // exported activity of an installed application (RetroArch's
@@ -1379,6 +1512,13 @@ class GuestLauncher(private val host: Activity) {
             return
         }
         startHosted(created)
+        start.savedState?.let { state ->
+            // The platform restores the view hierarchy after onStart, and a
+            // result that waited for the activity arrives before onResume.
+            runCatching { lifecycle(created.activity, "onRestoreInstanceState", state) }
+                .onFailure { ArmbatLog.w(TAG, "guest restore: onRestoreInstanceState failed", it) }
+            deliverRestoredResults(created)
+        }
         if (pending.isNotEmpty()) {
             return
         }
@@ -1433,7 +1573,7 @@ class GuestLauncher(private val host: Activity) {
         destroyHosted(hosted)
         val caller = session.stack.lastOrNull()
         if (caller == null) {
-            guestFinished()
+            guestFinished(hosted)
             return
         }
         deliverResult(caller, hosted)
@@ -1455,9 +1595,21 @@ class GuestLauncher(private val host: Activity) {
     /**
      * The archive finished every activity it had: its session is over, and the
      * host is told so it can show its own screen again.
+     *
+     * When another application started the container for a result (a guest
+     * PendingIntent it sent with startIntentSenderForResult, say), the archive's
+     * last activity is the one it was waiting on: that activity's result is
+     * handed back and the container's activity ends, which is what that
+     * application sees from an installed one.
      */
-    private fun guestFinished() {
+    private fun guestFinished(last: Hosted) {
         ArmbatLog.i(TAG, "guest finished: the archive has no activity left")
+        if (host.callingActivity != null) {
+            val (code, data) = last.finishedResult ?: (resultCode(last.activity) to resultData(last.activity))
+            ArmbatLog.i(TAG, "guest result $code goes to ${host.callingActivity}")
+            host.setResult(code, data?.let { GuestUriProxy.export(it) })
+            host.finish()
+        }
         destroy()
         onFinished?.invoke()
     }
@@ -1658,7 +1810,7 @@ class GuestLauncher(private val host: Activity) {
         session.stack.addLast(hosted)
         try {
             ArmbatLog.i(TAG, "lifecycle: onCreate calling ${activity.javaClass.name}")
-            lifecycle(activity, "onCreate", null)
+            lifecycle(activity, "onCreate", request.savedState)
         } catch (error: Throwable) {
             session.stack.remove(hosted)
             throw error
@@ -1926,6 +2078,11 @@ class GuestLauncher(private val host: Activity) {
                 "request=$requestCode code=$code data=${data != null}" +
                 if (current != code) " (set to $current after finish(), which the platform ignores)" else "",
         )
+        callOnActivityResult(caller.activity, requestCode, code, data)
+    }
+
+    /** Activity.onActivityResult is protected; the platform calls it the same way. */
+    private fun callOnActivityResult(activity: Activity, requestCode: Int, code: Int, data: Intent?) {
         runCatching {
             val method = Activity::class.java.getDeclaredMethod(
                 "onActivityResult",
@@ -1934,7 +2091,7 @@ class GuestLauncher(private val host: Activity) {
                 Intent::class.java,
             )
             method.isAccessible = true
-            method.invoke(caller.activity, requestCode, code, data)
+            method.invoke(activity, requestCode, code, data)
         }.onFailure { ArmbatLog.w(TAG, "guest activity result: $it") }
     }
 
@@ -2017,6 +2174,244 @@ class GuestLauncher(private val host: Activity) {
             }
         }
         return true
+    }
+
+    /**
+     * A guest activity's start of another application for a result. The
+     * container's activity makes the start under a code of its own (two guest
+     * activities may use the same code, and any code of the guest's may clash
+     * with the container's), and the answer goes back to [activity] under the
+     * guest's [requestCode] and [who]. [activity] is null for a request a
+     * recreated process read back from the saved state; [className] then names
+     * the activity that comes back for it.
+     */
+    private class ExternalRequest(
+        val activity: Activity?,
+        val className: String,
+        val who: String?,
+        val requestCode: Int,
+    )
+
+    /** Requests still waiting for their answer, by container code, oldest first. */
+    private val externalRequests = LinkedHashMap<Int, ExternalRequest>()
+    private var nextExternalCode = FIRST_EXTERNAL_CODE
+
+    /** Answers that arrived before the recreated activity they belong to existed. */
+    private class RestoredResult(val request: ExternalRequest, val resultCode: Int, val data: Intent?)
+
+    private val restoredResults = ArrayList<RestoredResult>()
+
+    /** The activity a recreated process starts with, instead of the launcher one. */
+    private class Restore(val apkPath: String, val className: String, val intent: Intent?, val state: Bundle?)
+
+    private var restore: Restore? = null
+
+    /**
+     * A guest activity starts something outside the archive: a camera, a
+     * document picker, a share target, an account chooser. The intent leaves
+     * through the container's activity with the archive's content URIs
+     * exported (GuestUriProxy). The guest activity is the container's child,
+     * so the platform hands an answer to the container's activity: a start for
+     * a result is therefore made by that activity under a code of its own and
+     * remembered, and [deliverExternalResult] hands the answer back. Before,
+     * the answer reached the container's onActivityResult and was dropped.
+     */
+    fun startExternal(activity: Activity?, who: String?, intent: Intent, requestCode: Int, options: Bundle?) {
+        val exported = GuestUriProxy.export(intent)
+        if (requestCode < 0 || activity == null) {
+            ArmbatLog.i(TAG, "guest startActivity leaves the container: $intent")
+            host.startActivity(exported, options)
+            return
+        }
+        val code = addExternalRequest(activity, who, requestCode)
+        ArmbatLog.i(TAG, "guest startActivityForResult $requestCode leaves the container as $code: $intent")
+        try {
+            @Suppress("DEPRECATION")
+            host.startActivityForResult(exported, code, options)
+        } catch (error: RuntimeException) {
+            // ActivityNotFoundException and the like reach the guest as they
+            // would from its own activity, and nothing will answer the request.
+            synchronized(externalRequests) { externalRequests.remove(code) }
+            throw error
+        }
+    }
+
+    /**
+     * The IntentSender form of [startExternal]: Activity.startIntentSenderForResult
+     * of a guest activity, which a PendingIntent of another application (a
+     * resolution or a sign-in screen) needs. The fill-in intent's URIs are
+     * exported the same way.
+     */
+    fun startExternalSender(
+        activity: Activity,
+        sender: IntentSender,
+        requestCode: Int,
+        fillIn: Intent?,
+        flagsMask: Int,
+        flagsValues: Int,
+        extraFlags: Int,
+        options: Bundle?,
+    ) {
+        val exported = fillIn?.let { GuestUriProxy.export(it) }
+        if (requestCode < 0) {
+            ArmbatLog.i(TAG, "guest startIntentSender leaves the container: $sender")
+            host.startIntentSender(sender, exported, flagsMask, flagsValues, extraFlags, options)
+            return
+        }
+        val code = addExternalRequest(activity, null, requestCode)
+        ArmbatLog.i(TAG, "guest startIntentSenderForResult $requestCode leaves the container as $code: $sender")
+        try {
+            @Suppress("DEPRECATION")
+            host.startIntentSenderForResult(sender, code, exported, flagsMask, flagsValues, extraFlags, options)
+        } catch (error: Exception) {
+            synchronized(externalRequests) { externalRequests.remove(code) }
+            throw error
+        }
+    }
+
+    private fun addExternalRequest(activity: Activity, who: String?, requestCode: Int): Int =
+        synchronized(externalRequests) {
+            // A request nobody answered (the other application kept its task)
+            // must not hold its code for ever: the oldest one gives way.
+            if (externalRequests.size > LAST_EXTERNAL_CODE - FIRST_EXTERNAL_CODE) {
+                externalRequests.remove(externalRequests.keys.first())
+            }
+            var code = nextExternalCode
+            while (code in externalRequests) {
+                code = if (code >= LAST_EXTERNAL_CODE) FIRST_EXTERNAL_CODE else code + 1
+            }
+            nextExternalCode = if (code >= LAST_EXTERNAL_CODE) FIRST_EXTERNAL_CODE else code + 1
+            externalRequests[code] = ExternalRequest(activity, activity.javaClass.name, who, requestCode)
+            code
+        }
+
+    /**
+     * The container's activity got an answer. One for a guest request goes to
+     * the guest activity that asked, the way the platform delivers it: through
+     * dispatchActivityResult with the request's who and code, so the activity's
+     * onActivityResult (and AndroidX's ActivityResultRegistry behind it) or the
+     * fragment that asked receives it, before the activity resumes. An answer
+     * for an activity a recreated process has not brought back yet waits for
+     * it. Returns false for the container's own requests.
+     */
+    fun deliverExternalResult(code: Int, resultCode: Int, data: Intent?): Boolean {
+        if (code !in FIRST_EXTERNAL_CODE..LAST_EXTERNAL_CODE) {
+            return false
+        }
+        val request = synchronized(externalRequests) { externalRequests.remove(code) }
+        if (request == null) {
+            ArmbatLog.w(TAG, "guest activity result $code: no request waits for it")
+            return true
+        }
+        val stack = session?.stack
+        val activity = if (request.activity != null) {
+            request.activity.takeIf { asked -> stack?.any { it.activity === asked && !it.destroyed } == true }
+        } else {
+            stack?.lastOrNull { it.activity.javaClass.name == request.className && !it.destroyed }?.activity
+        }
+        when {
+            activity != null -> dispatchExternal(activity, request, resultCode, data)
+            request.activity == null && restore != null -> {
+                ArmbatLog.i(TAG, "guest activity result ${request.requestCode} waits for ${request.className}")
+                restoredResults.add(RestoredResult(request, resultCode, data))
+            }
+            else -> ArmbatLog.w(TAG, "guest activity result ${request.requestCode}: ${request.className} is gone")
+        }
+        return true
+    }
+
+    private fun dispatchExternal(activity: Activity, request: ExternalRequest, resultCode: Int, data: Intent?) {
+        ArmbatLog.i(
+            TAG,
+            "guest activity result from outside: ${request.className} request=${request.requestCode} " +
+                "code=$resultCode data=${data != null}",
+        )
+        // ActivityThread gives the answer the receiving activity's class
+        // loader, so extras of the guest's own classes can be read.
+        data?.setExtrasClassLoader(activity.classLoader)
+        if (!GuestNatives.dispatchActivityResult(activity, request.who, request.requestCode, resultCode, data, "external")) {
+            ArmbatLog.w(TAG, "guest activity result: dispatchActivityResult not found")
+            if (request.who == null) {
+                callOnActivityResult(activity, request.requestCode, resultCode, data)
+            }
+        }
+    }
+
+    /** A recreated activity has started: the answers that waited for it arrive. */
+    private fun deliverRestoredResults(hosted: Hosted) {
+        val name = hosted.activity.javaClass.name
+        val ready = restoredResults.filter { it.request.className == name }
+        restoredResults.removeAll(ready.toSet())
+        ready.forEach { dispatchExternal(hosted.activity, it.request, it.resultCode, it.data) }
+    }
+
+    /**
+     * The container's activity saves its state while a guest request is out:
+     * the other application is in front, and the platform may end this
+     * process before it answers. Saved with that state, the only state the
+     * platform keeps for this process, is what a new one needs to hand the
+     * answer over: the archive, the activity that asked last with its intent
+     * and its own saved state, and that activity's requests. The platform
+     * would bring back the whole task; the container brings back only the
+     * activity that waits, so the archive's activities below it are gone
+     * after such a restore.
+     */
+    fun saveExternalRequests(outState: Bundle) {
+        val session = session ?: return
+        val requests = synchronized(externalRequests) { externalRequests.entries.map { it.key to it.value } }
+        val latest = requests.lastOrNull()?.second ?: return
+        val activity = latest.activity ?: return
+        if (session.stack.none { it.activity === activity && !it.destroyed }) {
+            return
+        }
+        val mine = requests.filter { it.second.activity === activity }
+        val state = Bundle()
+        runCatching { instrumentation.callActivityOnSaveInstanceState(activity, state) }
+            .onFailure { ArmbatLog.w(TAG, "guest restore: onSaveInstanceState failed", it) }
+        outState.putBundle(
+            EXTERNAL_STATE_KEY,
+            Bundle().apply {
+                putString("apk", session.prepared.apkPath)
+                putString("class", latest.className)
+                putParcelable("intent", activity.intent)
+                putBundle("state", state)
+                putIntArray("codes", mine.map { it.first }.toIntArray())
+                putStringArray("who", mine.map { it.second.who }.toTypedArray())
+                putIntArray("requests", mine.map { it.second.requestCode }.toIntArray())
+            },
+        )
+        ArmbatLog.i(TAG, "guest restore: ${latest.className} saved with ${mine.size} request(s) out")
+    }
+
+    /**
+     * Reads back what [saveExternalRequests] saved, in a recreated process.
+     * Returns the archive to start again, which then begins with the activity
+     * that waits (see start); null when nothing waits.
+     */
+    fun restoreExternalRequests(saved: Bundle?): String? {
+        val bundle = saved?.getBundle(EXTERNAL_STATE_KEY) ?: return null
+        val apk = bundle.getString("apk") ?: return null
+        val className = bundle.getString("class") ?: return null
+        val codes = bundle.getIntArray("codes") ?: IntArray(0)
+        val whos = bundle.getStringArray("who")
+        val requestCodes = bundle.getIntArray("requests") ?: IntArray(0)
+        synchronized(externalRequests) {
+            codes.forEachIndexed { index, code ->
+                val requestCode = requestCodes.getOrNull(index) ?: return@forEachIndexed
+                externalRequests[code] = ExternalRequest(null, className, whos?.getOrNull(index), requestCode)
+            }
+        }
+        val intent = androidx.core.os.BundleCompat.getParcelable(bundle, "intent", Intent::class.java)
+        restore = Restore(apk, className, intent, bundle.getBundle("state"))
+        ArmbatLog.i(TAG, "guest restore: $className of $apk waits for ${codes.size} answer(s)")
+        return apk
+    }
+
+    /** The archive to restore is gone from the library: its answers are dropped. */
+    fun dropRestore() {
+        restore = null
+        restoredResults.clear()
+        synchronized(externalRequests) { externalRequests.values.removeAll { it.activity == null } }
     }
 
     /** The result an archive set before finishing, as the platform reads it. */
@@ -2347,22 +2742,47 @@ class GuestLauncher(private val host: Activity) {
         android.os.Process.killProcess(android.os.Process.myPid())
     }
 
+    /** Pre and Post steps the runtime did not have, each logged once. */
+    private val missingCallbackSteps = HashSet<String>()
+
     /**
      * Activity's lifecycle methods are protected, and performCreate/performStart
      * do bookkeeping that assumes a real attach(). Calling the overrides directly
      * is enough for an old application and keeps the host's own lifecycle intact.
+     *
+     * The one part of perform* a current application cannot do without is the
+     * Pre and Post lifecycle callbacks around each method: AndroidX moves a
+     * ComponentActivity's Lifecycle on them alone (API 29 and newer), so
+     * without them its ActivityResultRegistry never hands a result to its
+     * callback and its lifecycle-bound observers never run. They are called
+     * here, around the method, as perform* does.
      */
     private fun lifecycle(activity: Activity, name: String, argument: Any? = null) {
-        val method = if (name == "onCreate") {
+        val takesBundle = name == "onCreate" || name == "onRestoreInstanceState"
+        val method = if (takesBundle) {
             Activity::class.java.getDeclaredMethod(name, android.os.Bundle::class.java)
         } else {
             Activity::class.java.getDeclaredMethod(name)
         }
         method.isAccessible = true
-        if (argument != null || name == "onCreate") {
+        val step = CALLBACK_STEPS[name]
+        val state = argument as? android.os.Bundle
+        step?.let { lifecycleCallbacks(activity, "dispatchActivityPre$it", state) }
+        if (takesBundle) {
             method.invoke(activity, argument)
         } else {
             method.invoke(activity)
+        }
+        step?.let { lifecycleCallbacks(activity, "dispatchActivityPost$it", state) }
+    }
+
+    /** One Pre or Post callback step; a missing one is logged once and skipped. */
+    private fun lifecycleCallbacks(activity: Activity, name: String, state: android.os.Bundle?) {
+        if (GuestNatives.activityCallbacks(activity, name, state)) {
+            return
+        }
+        if (missingCallbackSteps.add(name)) {
+            ArmbatLog.w(TAG, "lifecycle: $name not found, its callbacks are skipped")
         }
     }
 
@@ -2658,6 +3078,24 @@ class GuestLauncher(private val host: Activity) {
         // apart from any code of its own and inside the 16 bits AndroidX allows.
         const val FIRST_PERMISSION_CODE = 0x7a00
         const val LAST_PERMISSION_CODE = 0x7aff
+        // The container activity's request codes for a guest activity's start
+        // of another application for a result, in a range of their own.
+        const val FIRST_EXTERNAL_CODE = 0x7b00
+        const val LAST_EXTERNAL_CODE = 0x7eff
+        // Where MainActivity's saved state keeps what a recreated process needs
+        // to bring the requesting guest activity back (see saveExternalRequests).
+        const val EXTERNAL_STATE_KEY = "dev.armbat.guest.external"
+
+        // The lifecycle methods perform* surrounds with Pre and Post callback
+        // steps, and the name part of those steps (dispatchActivityPreStarted).
+        val CALLBACK_STEPS = mapOf(
+            "onCreate" to "Created",
+            "onStart" to "Started",
+            "onResume" to "Resumed",
+            "onPause" to "Paused",
+            "onStop" to "Stopped",
+            "onDestroy" to "Destroyed",
+        )
 
         /**
          * The storage permissions the platform stopped granting.
@@ -2835,6 +3273,8 @@ class GuestLauncher(private val host: Activity) {
          * The Application a guest process starts with, made from the manifest's
          * <application android:name> exactly as the platform makes it: in the
          * main process and in every slot process the archive's services use.
+         * The archive's providers of [process] are installed between its
+         * attachBaseContext and its onCreate, where the platform installs them.
          *
          * An archive that names none still gets one: that is what a device
          * installs, and it is the framework's own class attached to the
@@ -2849,6 +3289,7 @@ class GuestLauncher(private val host: Activity) {
             loader: ClassLoader,
             context: Context,
             slot: ApplicationSlot,
+            process: String,
         ): Application {
             val application = if (className.isNullOrEmpty()) {
                 Application()
@@ -2874,8 +3315,31 @@ class GuestLauncher(private val host: Activity) {
             // where getPackageName, getResources and getContentResolver answer
             // from.
             attachBaseContext(application, context)
+            allowFileUris(context.applicationInfo.targetSdkVersion)
+            GuestProviders.install(application, loader, process)
+            GuestReceivers.install(application, loader, process, context)
+            GuestJobScheduler.attach(application, process)
             application.onCreate()
             return application
+        }
+
+        /**
+         * Before Android 7 an app could hand another app a file:// URI; the
+         * platform ends an app targeting 24 or newer that does, at
+         * bind-application time, and leaves older ones alone. The container
+         * targets the current SDK, so an archive built for 23 or lower would
+         * die sharing a photo or opening a downloaded file the way it was
+         * written to. The receiving app still needs to be able to read the
+         * path, which the container's private storage does not allow; the
+         * difference is a failed share instead of an ended app.
+         */
+        private fun allowFileUris(targetSdk: Int) {
+            if (targetSdk >= android.os.Build.VERSION_CODES.N) {
+                return
+            }
+            runCatching { android.os.StrictMode::class.java.getMethod("disableDeathOnFileUriExposure").invoke(null) }
+                .onSuccess { ArmbatLog.i(TAG, "strictmode: file:// URIs allowed, the archive targets $targetSdk") }
+                .onFailure { ArmbatLog.w(TAG, "strictmode: file:// URIs still end the app", it) }
         }
 
         internal fun activityThread(): Any? = runCatching {
