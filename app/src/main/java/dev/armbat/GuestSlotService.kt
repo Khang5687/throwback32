@@ -348,6 +348,7 @@ internal object GuestSlotWorld {
             GuestLauncher.nativeLibraries(context, apkPath),
             context.classLoader,
             apkPath,
+            GuestLauncher.apacheHttpLegacy(context.applicationInfo.sharedLibraryFiles, archiveInfo?.targetSdkVersion ?: 0),
         )
         GuestNatives.loadArchive(
             apkPath,

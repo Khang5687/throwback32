@@ -1,4 +1,4 @@
-// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path.
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection).
 package dev.armbat
 
 import android.app.Activity
@@ -170,6 +170,14 @@ internal object GuestNatives {
      * how the container keeps both inside the guest.
      */
     external fun setActivityParent(activity: Activity, parent: Activity): Boolean
+
+    /**
+     * The field [name] of a platform class, looked up from a thread without
+     * Java frames, the way [setActivityUiThread] writes its field: the non-SDK
+     * policy that hides it from this application's classes trusts that
+     * thread. Null when the class has no such field. [GuestReflection] asks.
+     */
+    external fun trustedDeclaredField(type: Class<*>, name: String): java.lang.reflect.Field?
 
     /**
      * Calls the guest Activity's dispatchActivityResult(who, requestCode,

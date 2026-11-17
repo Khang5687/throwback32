@@ -1,4 +1,4 @@
-// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData. gles.reachable_names resolves every GLES/EGL name a guest can reach in a registry built as the container builds it; that registry's data area lies inside the arena, which is 160 MiB for it.
+// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. kernel.inotify* watch a directory through inotify_init1 and the legacy inotify_init. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData. gles.reachable_names resolves every GLES/EGL name a guest can reach in a registry built as the container builds it; that registry's data area lies inside the arena, which is 160 MiB for it.
 // Also: hardwarebuffer.cpu_roundtrip writes an AHardwareBuffer through the guest's lock, reads it on the platform, and back; hardwarebuffer.egl_image makes an EGLImage of it through eglGetNativeClientBufferANDROID and reads its pixels through a texture.
 // Also: the x86_64 host build (ARMBAT_HOST_BUILD) has none of the platform's libraries, so it leaves out gles.reachable_names and the camera, image reader, choreographer and hardware buffer checks.
 #include "armbat/selftest.h"
@@ -668,6 +668,36 @@ SuiteReport RunLoaderSelftest() {
     report.Check("kernel.futex_wake", woken == 0,
                  detail::Format("a wake with junk in r3-r5 returned %d (0: nobody waiting)",
                                 static_cast<std::int32_t>(woken)));
+
+    // Dropbox's file observer starts with inotify_init1 and died with ENOSYS
+    // (InotifyError 38) when the container had no inotify calls.
+    {
+        const std::string directory = temp_path.substr(0, temp_path.find_last_of('/'));
+        const std::string kName = "armbat-inotify-test.bin";
+        const std::string file = directory + "/" + kName;
+        const std::uint32_t directory_address = kDataAddr + 0xB00;
+        const std::uint32_t file_address = kDataAddr + 0xC00;
+        const std::uint32_t name_address = kDataAddr + 0xD00;
+        if (file.size() >= 0x100) {
+            report.Fail("kernel.inotify", "temporary path too long: " + file);
+        } else {
+            std::memcpy(arena.Ptr(directory_address), directory.c_str(), directory.size() + 1);
+            std::memcpy(arena.Ptr(file_address), file.c_str(), file.size() + 1);
+            std::memcpy(arena.Ptr(name_address), kName.c_str(), kName.size() + 1);
+            for (const std::uint32_t legacy : {0u, 1u}) {
+                std::remove(file.c_str());
+                const std::int32_t watched = static_cast<std::int32_t>(
+                    call_in(*syscalls, "lib_inotify_probe",
+                            {directory_address, file_address, name_address, legacy}));
+                report.Check(legacy != 0 ? "kernel.inotify_init" : "kernel.inotify_init1",
+                             watched == 0,
+                             detail::Format("IN_CREATE probe in %s returned %d (0: event named "
+                                            "the file)",
+                                            directory.c_str(), watched));
+            }
+            std::remove(file.c_str());
+        }
+    }
 
     std::remove(temp_path.c_str());
 

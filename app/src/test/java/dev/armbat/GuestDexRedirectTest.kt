@@ -144,6 +144,45 @@ class GuestDexRedirectTest {
         assertNull(GuestDex.redirect(wholeMap, lineage))
     }
 
+    /**
+     * Class.getDeclaredField in both invoke forms has to become a static call
+     * on the same registers to a GuestReflection helper of the matching
+     * prototype, or every class that reflects fails verification. The other
+     * Class lookups stay the platform's.
+     */
+    @Test
+    fun declaredFieldLookupReachesGuestReflection() {
+        val reference = ImmutableMethodReference(
+            "Ljava/lang/Class;", "getDeclaredField", listOf("Ljava/lang/String;"), "Ljava/lang/reflect/Field;",
+        )
+        val short = GuestDex.redirect(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 5, 0, 0, 0, reference),
+            lineage,
+        ) as Instruction35c
+        val range = GuestDex.redirect(
+            ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 17, 2, reference),
+            lineage,
+        ) as Instruction3rc
+
+        assertEquals(Opcode.INVOKE_STATIC, short.opcode)
+        assertEquals(4, short.registerC)
+        assertEquals(5, short.registerD)
+        assertEquals(Opcode.INVOKE_STATIC_RANGE, range.opcode)
+        assertEquals(17, range.startRegister)
+        assertEquals(2, range.registerCount)
+        val target = short.reference as MethodReference
+        assertEquals("Ldev/armbat/GuestReflection;", target.definingClass)
+        val helper = GuestReflection::class.java.getMethod(target.name, Class::class.java, String::class.java)
+        assertTrue(java.lang.reflect.Modifier.isStatic(helper.modifiers))
+        assertEquals(java.lang.reflect.Field::class.java, helper.returnType)
+
+        val method = ImmutableMethodReference(
+            "Ljava/lang/Class;", "getDeclaredMethod",
+            listOf("Ljava/lang/String;", "[Ljava/lang/Class;"), "Ljava/lang/reflect/Method;",
+        )
+        assertNull(GuestDex.redirect(ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 2, 3, 0, 0, method), lineage))
+    }
+
     @Test
     fun alarmCancelReachesGuestAlarms() {
         val call = ImmutableInstruction35c(

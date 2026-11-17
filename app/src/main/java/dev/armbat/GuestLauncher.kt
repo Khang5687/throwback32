@@ -1,4 +1,5 @@
 // Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch; the guest's ApplicationInfo.nativeLibraryDir is the host directory holding the extracted armv7 libraries (guestLibraryDir), and its name is the archive's Application class; GuestDex learns the running archive at launch for the dex its code loads later (attachDynamic); a 0-byte .so entry is a placeholder and not one of the archive's library names; an activity that finished in onCreate gets no decor, as on the platform; the archive's requested permissions (archivePermissions) are recorded at launch for GuestAlarms too; a dev launch's data URI and dev.armbat.action extra become the first guest intent's data and action; GuestAccounts learns the archive at launch; presentGuestAbi also gives GuestProcess the guest's 32-bit system library folder (the runtime's sysroot), for its LD_LIBRARY_PATH.
+// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader).
 package dev.armbat
 
 import android.app.Activity
@@ -38,6 +39,7 @@ import android.view.Window
 import android.view.WindowManager
 import android.widget.FrameLayout
 import dalvik.system.DexClassLoader
+import dalvik.system.PathClassLoader
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
@@ -91,12 +93,20 @@ class GuestLauncher(private val host: Activity) {
         libraryPath: String?,
         parent: ClassLoader,
         private val apkPath: String,
+        httpLegacyJar: String? = null,
     ) : DexClassLoader(dexPath, optimizedDirectory, libraryPath, parent) {
         private val archive: String = File(apkPath).toURI().toURL().toString()
 
         // The platform's own loader, below the container's: on a device it is
-        // the only thing between an application's dex and the boot class path.
+        // the only thing between an application's dex and the boot class path,
+        // apart from the shared libraries below.
         private val platform: ClassLoader = parent.parent ?: ClassLoader.getSystemClassLoader().parent
+
+        // The platform's Apache HTTP client ([apacheHttpLegacy]): a device puts
+        // it ahead of the dex of an archive that targets below API 28. Clash of
+        // Clans ships the SDK's stub copies of those classes in its own dex,
+        // and each of them throws "Stub!".
+        private val httpLegacy: SharedLibrary? = httpLegacyJar?.let { SharedLibrary(it, platform) }
 
         /**
          * An archive whose activity derives from NativeActivity expects the
@@ -108,9 +118,11 @@ class GuestLauncher(private val host: Activity) {
          * parent has to be skipped here and the class defined by this loader.
          *
          * Every other name is looked up as an installed application's loader
-         * would: the platform first, then the archive's own dex, and only then
-         * the container, whose classes (dev.armbat.*, which the rewritten dex
-         * calls) the archive does not carry. The container's libraries must not
+         * would: the platform first, then its shared libraries (the Apache
+         * HTTP client for an archive that targets below 28), then the
+         * archive's own dex, and only then the container, whose classes
+         * (dev.armbat.*, which the rewritten dex calls) the archive does not
+         * carry. The container's libraries must not
          * come before the archive's: a guest that bundles a different androidx
          * than ours would get half its classes from each copy, and package-
          * private access between them fails (Firefox's FragmentActivity on our
@@ -130,6 +142,7 @@ class GuestLauncher(private val host: Activity) {
             } catch (_: ClassNotFoundException) {
                 // Not a platform class.
             }
+            httpLegacy?.own(name)?.let { return it }
             try {
                 return findClass(name)
             } catch (_: ClassNotFoundException) {
@@ -166,6 +179,19 @@ class GuestLauncher(private val host: Activity) {
             GuestNatives.libraryLoaded(name)
             return super.findLibrary(name)
         }
+    }
+
+    /**
+     * A shared library's jar, asked for its own classes only: the guest
+     * loader has asked the platform already.
+     */
+    private class SharedLibrary(jar: String, platform: ClassLoader) : PathClassLoader(jar, platform) {
+        fun own(name: String): Class<*>? =
+            findLoadedClass(name) ?: try {
+                findClass(name)
+            } catch (_: ClassNotFoundException) {
+                null
+            }
     }
 
     /** The archive's Application, shared by a guest context and every copy of it. */
@@ -1435,6 +1461,7 @@ class GuestLauncher(private val host: Activity) {
             nativeDir,
             host.classLoader,
             apkPath,
+            apacheHttpLegacy(host.applicationInfo.sharedLibraryFiles, targetSdk),
         )
         // The archive's own libraries have to be mapped before its static
         // initializers run: they call System.loadLibrary and then straight
@@ -1764,7 +1791,7 @@ class GuestLauncher(private val host: Activity) {
         destroyHosted(hosted)
         val caller = session.stack.lastOrNull()
         if (caller == null) {
-            guestFinished(hosted)
+            lastFinished(session, hosted)
             return
         }
         deliverResult(caller, hosted)
@@ -1781,6 +1808,26 @@ class GuestLauncher(private val host: Activity) {
             }
         }
         settle(caller)
+    }
+
+    /**
+     * The archive's last activity has ended. An archive may start its next
+     * one right after that finish() instead of before it, and from another
+     * thread (Pizza Business's splash timer calls finish() and then
+     * startActivity()): on a device the process outlives its activities and
+     * the new one opens. The session ends only once nothing was started for
+     * [LAST_ACTIVITY_GRACE_MS]; before, the finish was applied first and the
+     * start that followed found no session.
+     */
+    private fun lastFinished(session: Session, last: Hosted) {
+        if (pending.any { it is Action.Start }) {
+            return
+        }
+        host.window.decorView.postDelayed({
+            if (this.session === session && session.stack.isEmpty() && pending.none { it is Action.Start }) {
+                guestFinished(last)
+            }
+        }, LAST_ACTIVITY_GRACE_MS)
     }
 
     /**
@@ -3385,6 +3432,30 @@ class GuestLauncher(private val host: Activity) {
                 },
             )
         }
+
+        /**
+         * The jar of the platform's org.apache.http.legacy library for an
+         * archive that targets below API 28, or null. A device adds that
+         * library to such an application's class loader, ahead of its own dex,
+         * whether or not its manifest asks for it; one that targets 28 or
+         * later has to ask, and the container's own copy, after the archive's
+         * dex, serves it. The container declares the library itself, so the
+         * platform has listed its jar among [sharedLibraryFiles]. An unknown
+         * target (0) changes nothing.
+         */
+        internal fun apacheHttpLegacy(sharedLibraryFiles: Array<String>?, targetSdk: Int): String? {
+            if (targetSdk <= 0 || targetSdk >= Build.VERSION_CODES.P) {
+                return null
+            }
+            return sharedLibraryFiles?.firstOrNull { File(it).name == HTTP_LEGACY_JAR }
+                ?: "/system/framework/$HTTP_LEGACY_JAR".takeIf { File(it).isFile }
+        }
+
+        private const val HTTP_LEGACY_JAR = "org.apache.http.legacy.jar"
+
+        // How long a session with no activity left waits for the archive to
+        // start another one ([lastFinished]).
+        private const val LAST_ACTIVITY_GRACE_MS = 500L
 
         /**
          * The directory the guest's class loader resolves native library names

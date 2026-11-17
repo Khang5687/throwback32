@@ -1,5 +1,5 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
-// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it.
+// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread.
 #include <jni.h>
 
 #include <android/log.h>
@@ -776,6 +776,64 @@ Java_dev_armbat_GuestNatives_setActivityParent(JNIEnv* env, jclass /*self*/, job
     return WriteTrustedField(env, activity, "mParent", "Landroid/app/Activity;", parent)
                ? JNI_TRUE
                : JNI_FALSE;
+}
+
+// Class.getDeclaredField(name) on a platform class, called from a thread
+// without Java frames: ART takes the reflection caller from the first Java
+// frame below the call and trusts a thread that has none, the same way
+// WriteTrustedField's lookup is let through. A field a caller that targets an
+// older SDK could look up (LayoutInflater.mConstructorArgs, max-target-p) is
+// then found for the archive's code too; reading and writing through the Field
+// it gets is not checked again. A missing field answers null and the caller
+// keeps its own NoSuchFieldException.
+extern "C" JNIEXPORT jobject JNICALL
+Java_dev_armbat_GuestNatives_trustedDeclaredField(JNIEnv* env, jobject /*self*/, jclass type,
+                                                  jstring name) {
+    if (type == nullptr || name == nullptr) {
+        return nullptr;
+    }
+    JavaVM* vm = nullptr;
+    if (env->GetJavaVM(&vm) != JNI_OK) {
+        return nullptr;
+    }
+    auto type_ref = static_cast<jclass>(env->NewGlobalRef(type));
+    auto name_ref = static_cast<jstring>(env->NewGlobalRef(name));
+    jobject found = nullptr;
+    std::thread worker([&] {
+        JNIEnv* worker_env = nullptr;
+        if (vm->AttachCurrentThreadAsDaemon(&worker_env, nullptr) != JNI_OK) {
+            return;
+        }
+        jclass class_class = worker_env->FindClass("java/lang/Class");
+        if (class_class != nullptr) {
+            const jmethodID get = worker_env->GetMethodID(
+                class_class, "getDeclaredField", "(Ljava/lang/String;)Ljava/lang/reflect/Field;");
+            if (get != nullptr) {
+                jobject field = worker_env->CallObjectMethod(type_ref, get, name_ref);
+                if (field != nullptr && worker_env->ExceptionCheck() == JNI_FALSE) {
+                    found = worker_env->NewGlobalRef(field);
+                }
+                if (field != nullptr) {
+                    worker_env->DeleteLocalRef(field);
+                }
+            }
+            worker_env->DeleteLocalRef(class_class);
+        }
+        // NoSuchFieldException included: the caller throws its own.
+        if (worker_env->ExceptionCheck()) {
+            worker_env->ExceptionClear();
+        }
+        vm->DetachCurrentThread();
+    });
+    worker.join();
+    env->DeleteGlobalRef(name_ref);
+    env->DeleteGlobalRef(type_ref);
+    if (found == nullptr) {
+        return nullptr;
+    }
+    jobject local = env->NewLocalRef(found);
+    env->DeleteGlobalRef(found);
+    return local;
 }
 
 // Calls Activity.dispatchActivityResult(who, requestCode, resultCode, data,

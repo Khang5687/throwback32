@@ -1,4 +1,5 @@
 // Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts; rewrites are made against path stand-ins and kept by content and rewriter (GuestDexStore), so a rebuilt container or another build reuses them, and the launch cache key no longer names the container APK; Process.is64Bit and System.getenv(String) go through GuestProcess, which answers as the 32-bit process the guest is.
+// Also: Class.getDeclaredField goes through GuestReflection.
 package dev.armbat
 
 import android.content.Context
@@ -251,6 +252,11 @@ object GuestDex {
     // The page console a WebView client passes to its base class.
     private const val WEB_CHROME_CLIENT_CLASS = "Landroid/webkit/WebChromeClient;"
     private const val GUEST_WEB_CONSOLE = "Ldev/armbat/GuestWebConsole;"
+
+    // A platform field the non-SDK policy hides from the container's target
+    // SDK but not from the archive's ([GuestReflection]).
+    private const val CLASS_CLASS = "Ljava/lang/Class;"
+    private const val GUEST_REFLECTION = "Ldev/armbat/GuestReflection;"
 
     // UI a guest shows from a thread whose Looper never loops ([GuestUi]).
     // Instance calls on whatever subclass the call site names, so the class
@@ -1034,11 +1040,17 @@ object GuestDex {
      *   it, and the archive is not installed, so even its own type refuses
      *   it; [GuestAccounts] keeps the accounts of the archive's own types.
      *
+     * Class.getDeclaredField(String): the platform hides its private fields by
+     *   the caller's target SDK, which in the container is the current one;
+     *   [GuestReflection] finds a platform field the archive's older target
+     *   could still see (Adobe Reader's Calligraphy: LayoutInflater's
+     *   mConstructorArgs).
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
      * AlarmManager, ActivityManager, NotificationManager, AccountManager,
-     * WebChromeClient, Notification.Builder) take the receiver as their first
-     * argument and become a static call on the same registers.
+     * WebChromeClient, Notification.Builder, Class) take the receiver as their
+     * first argument and become a static call on the same registers.
      */
     internal fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
@@ -1101,6 +1113,14 @@ object GuestDex {
                 GUEST_WEB_CONSOLE.takeIf { reference.name == "onConsoleMessage" },
                 Opcode.INVOKE_SUPER,
                 Opcode.INVOKE_SUPER_RANGE,
+            )
+            CLASS_CLASS -> Triple(
+                GUEST_REFLECTION.takeIf {
+                    reference.name == "getDeclaredField" &&
+                        reference.parameterTypes.map { it.toString() } == listOf(STRING_CLASS)
+                },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
             )
             else -> Triple(null, null, null)
         }

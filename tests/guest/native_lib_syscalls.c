@@ -1,4 +1,4 @@
-// Modified for Throwback32: lib_fstat_size reads st_size at offset 20, where the ARM kernel's struct stat has it. lib_futex_wake_junk wakes with junk in r3-r5, the way Rust's three-argument futex_wake reaches the kernel.
+// Modified for Throwback32: lib_fstat_size reads st_size at offset 20, where the ARM kernel's struct stat has it. lib_futex_wake_junk wakes with junk in r3-r5, the way Rust's three-argument futex_wake reaches the kernel. lib_inotify_probe watches a directory through the inotify calls.
 // Guest code that talks to the kernel directly, the way bionic does: `SVC #0`
 // with the syscall number in r7 and arguments in r0-r5. Armbat reserves
 // SVC #0xFFFFFF for "return to host", so #0 stays free for the Linux ABI.
@@ -21,6 +21,10 @@
 #define SYS_clock_gettime 263
 #define SYS_futex 240
 #define SYS_getrandom 384
+#define SYS_inotify_init 316
+#define SYS_inotify_add_watch 317
+#define SYS_inotify_rm_watch 318
+#define SYS_inotify_init1 360
 
 #define PROT_READ 1
 #define PROT_WRITE 2
@@ -284,4 +288,54 @@ int lib_futex_wake_junk(void) {
     const int kFutexWakePrivate = 1 | 128;
     return syscall6(SYS_futex, (int)&word, kFutexWakePrivate, 1, 0x00000004, 0x00000010,
                     (int)0xdeadbeef);
+}
+
+// Watches `directory` for IN_CREATE, creates `file` in it (named `name`
+// there) and reads the event back, the way Dropbox's file observer starts.
+// `legacy` uses inotify_init (316), which a 64-bit kernel no longer has,
+// else inotify_init1(IN_NONBLOCK). Answers 0 when the event names the file,
+// else a negative step code (an errno from a call is added to it).
+int lib_inotify_probe(const char* directory, const char* file, const char* name, int legacy) {
+    const int kInNonblock = 04000;
+    const int kInCreate = 0x100;
+    const int fd = legacy ? syscall0(SYS_inotify_init)
+                          : syscall1(SYS_inotify_init1, kInNonblock);
+    if (fd < 0) {
+        return -1000 + fd;
+    }
+    const int wd = syscall3(SYS_inotify_add_watch, fd, (int)directory, kInCreate);
+    if (wd < 0) {
+        syscall1(SYS_close, fd);
+        return -2000 + wd;
+    }
+    const int created = syscall3(SYS_open, (int)file, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (created < 0) {
+        syscall1(SYS_close, fd);
+        return -3000 + created;
+    }
+    syscall1(SYS_close, created);
+    // struct inotify_event: int wd, u32 mask, u32 cookie, u32 len, char name[].
+    int event[64];
+    const int length = syscall3(SYS_read, fd, (int)event, sizeof(event));
+    int result = 0;
+    if (length < 16) {
+        result = -4000 + (length < 0 ? length : 0);
+    } else if (event[0] != wd || (event[1] & kInCreate) == 0) {
+        result = -5000;
+    } else {
+        const char* seen = (const char*)&event[4];
+        int index = 0;
+        while (name[index] != '\0' && seen[index] == name[index]) {
+            ++index;
+        }
+        if (name[index] != '\0' || seen[index] != '\0') {
+            result = -6000;
+        }
+    }
+    const int removed = syscall2(SYS_inotify_rm_watch, fd, wd);
+    if (result == 0 && removed != 0) {
+        result = -7000 + removed;
+    }
+    syscall1(SYS_close, fd);
+    return result;
 }

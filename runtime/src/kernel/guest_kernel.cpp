@@ -1,5 +1,5 @@
 ﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000; set to 2 it also logs every successful open/openat with its path. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees. The syscall counter and last call number are relaxed atomics (ThreadSanitizer, host build).
-// Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority; debug.armbat.netio logs each Internet socket's connect, SO_ERROR, sends, receives and close.
+// Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority; debug.armbat.netio logs each Internet socket's connect, SO_ERROR, sends, receives and close. inotify_init (316), inotify_init1 (360), inotify_add_watch (317) and inotify_rm_watch (318) run on the host.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -238,6 +239,13 @@ enum SyscallNumber : std::uint32_t {
     kSysEventfd2 = 356,
     kSysMemfdCreate = 385,
     kSysEpollCreate1 = 357,
+    // Dropbox's file observer (InotifyError 38 without them). The events a
+    // guest reads are the host's: struct inotify_event has the same layout on
+    // both ABIs. inotify_init is only in the 32-bit table, as init1(0).
+    kSysInotifyInit = 316,
+    kSysInotifyAddWatch = 317,
+    kSysInotifyRmWatch = 318,
+    kSysInotifyInit1 = 360,
     kSysDup3 = 358,
     kSysPipe2 = 359,
     kSysPrlimit64 = 369,
@@ -3347,6 +3355,33 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         return fd < 0 ? -errno : fd;
     }
+
+    case kSysInotifyInit:
+    case kSysInotifyInit1: {
+        // IN_NONBLOCK and IN_CLOEXEC are O_NONBLOCK and O_CLOEXEC, which have
+        // the same values on ARM and arm64.
+        const int flags = number == kSysInotifyInit1 ? static_cast<int>(args[0]) : 0;
+        const int fd = ::inotify_init1(flags);
+        if (fd >= 0) {
+            TrackGuestFd(fd);
+        }
+        return fd < 0 ? -errno : fd;
+    }
+
+    case kSysInotifyAddWatch: {
+        std::string path;
+        if (!ReadString(args[1], path)) {
+            return -EFAULT;
+        }
+        const std::string host_path = MapPath(ResolveGuestPath(path));
+        const int wd = ::inotify_add_watch(static_cast<int>(args[0]), host_path.c_str(), args[2]);
+        return wd < 0 ? -errno : wd;
+    }
+
+    case kSysInotifyRmWatch:
+        return ::inotify_rm_watch(static_cast<int>(args[0]), static_cast<int>(args[1])) == 0
+                   ? 0
+                   : -errno;
 
     // A JIT's dual mapping (one RW view, one RX view of the same pages) and
     // shared-memory IPC start here. The host memfd is the guest's descriptor;

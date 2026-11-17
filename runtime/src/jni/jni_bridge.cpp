@@ -1,7 +1,7 @@
 ﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers. NIOAccess.getBasePointer answers the buffer's guest address, not the host one cut to 32 bits; MemoryNote counts the direct-buffer mirrors.
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
 // Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block. BindExports binds the Java_* entry points of a library file loaded at run time (System.load of an unpacked superpack library).
-// Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots. The list of handed-out local references is compacted on every JNI and native call once it passes its limit, not only when the live count is over budget (it grew by one entry per handle: about 37 MB a minute in Apple Flinger); MemoryNote counts it and the method and field tables.
+// Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots. The list of handed-out local references is compacted on every JNI and native call once it passes its limit, not only when the live count is over budget (it grew by one entry per handle: about 37 MB a minute in Apple Flinger); MemoryNote counts it and the method and field tables. 16384 native trampolines (was 512), and a guest RegisterNatives that runs out of them answers JNI_ERR instead of handing ART a null entry. PopLocalFrame holds the kept object by a local reference while the frame is released (it made a new handle from the frame's deleted global).
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -54,7 +54,13 @@ constexpr std::uint32_t kJniTableSize = 240;
 // One arm64 trampoline is 72 bytes; the stride keeps them 16-byte aligned so the
 // literal pools stay aligned as well.
 constexpr std::size_t kTrampolineStride = 96;
-constexpr std::size_t kTrampolineCount = 512;
+// One per bound native. UC Browser binds over 4400 (libtorrent4j alone exports
+// 3169 Java_* entry points, libwebviewuc 1045); with 512 its libunet's
+// JNI_OnLoad got no slot and ART refused the registration ("native function
+// is null at index 0"). The memfd's pages are only touched as slots are
+// written, so the reserve costs address space. The id is a movz immediate.
+constexpr std::size_t kTrampolineCount = 16384;
+static_assert(kTrampolineCount <= 0x10000, "a trampoline id is a 16-bit movz immediate");
 
 JavaVM* g_vm = nullptr;
 
@@ -1703,13 +1709,21 @@ struct JniBridge::Impl {
             // PopLocalFrame returns the object it was asked to keep, and that one
             // must outlive the frame it came from: it is handed back in the frame
             // below, which is where a device puts it too.
-            jobject kept = Resolve(call.Arg(1));
             if (g_local_frames.empty()) {
                 call.Return(call.Arg(1));
                 return;
             }
+            // The kept handle is usually one of the frame's own, and releasing
+            // the frame deletes the global reference behind it. ART's local
+            // reference holds the object across that release; the dead global
+            // itself went into NewGlobalRef, which CheckJNI aborts on (Hungry
+            // Shark's UbiServices bridge, in injectActivity).
+            JNIEnv* env = HostEnv();
+            jobject resolved = Resolve(call.Arg(1));
+            jobject kept = resolved != nullptr ? env->NewLocalRef(resolved) : nullptr;
             ReleaseLocalFrame(g_local_frames.size() - 1);
-            call.Return(kept == nullptr ? 0u : Handle(HostEnv(), kept));
+            // Handle() drops the local reference once its own global is made.
+            call.Return(kept == nullptr ? 0u : Handle(env, kept));
         });
 
         add(JNI_IDX(NewStringUTF), [this](HleCall& call) {
@@ -2824,9 +2838,19 @@ struct JniBridge::Impl {
             call.CopyIn(call.Arg(2) + i * 12, entry, sizeof(entry));
             natives.push_back(NativeMethod{entry[2], signatures[i], names[i]});
             const std::uint32_t id = static_cast<std::uint32_t>(natives.size() - 1);
+            void* trampoline = MakeTrampoline(id);
+            if (trampoline == nullptr) {
+                // A null entry makes ART throw NoSuchMethodError on the
+                // guest's thread; a table the runtime cannot take answers
+                // JNI_ERR instead, which the guest's JNI_OnLoad can handle.
+                ARMBAT_LOG_WARN("Armbat", "jni: no trampoline for %s%s; RegisterNatives fails",
+                                names[i].c_str(), signatures[i].c_str());
+                SealTrampolines();
+                return static_cast<std::uint32_t>(JNI_ERR);
+            }
             table.push_back(JNINativeMethod{const_cast<char*>(names[i].c_str()),
                                             const_cast<char*>(signatures[i].c_str()),
-                                            MakeTrampoline(id)});
+                                            trampoline});
         }
         const jint result = env->RegisterNatives(type, table.data(), static_cast<jint>(table.size()));
         SealTrampolines();
