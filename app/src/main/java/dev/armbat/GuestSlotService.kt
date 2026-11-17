@@ -327,6 +327,7 @@ internal object GuestSlotWorld {
         }.getOrNull()
         GuestAlarms.targetSdk = archiveInfo?.targetSdkVersion ?: 0
         GuestAlarms.requestedPermissions = GuestLauncher.archivePermissions(context, apkPath)
+        GuestAccounts.start(context, apkPath, packageName)
         val dexFiles = GuestDex.prepare(
             context,
             apkPath,

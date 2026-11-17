@@ -156,26 +156,7 @@ class GuestDexRedirectTest {
             ) to "V",
         )
         for ((call, returnType) in calls) {
-            val (owner, name, parameters) = call
-            val instruction = ImmutableInstruction3rc(
-                Opcode.INVOKE_VIRTUAL_RANGE,
-                10,
-                parameters.sumOf { if (it == "J") 2 else 1 } + 1,
-                ImmutableMethodReference(owner, name, parameters, returnType),
-            )
-
-            val moved = GuestDex.redirect(instruction, lineage) as Instruction3rc
-            val target = moved.reference as MethodReference
-
-            assertEquals(Opcode.INVOKE_STATIC_RANGE, moved.opcode)
-            assertEquals(10, moved.startRegister)
-            val helperClass = Class.forName(target.definingClass.removePrefix("L").removeSuffix(";").replace('/', '.'))
-            val helper = helperClass.methods.single { method ->
-                method.name == name &&
-                    method.parameterTypes.map { descriptor(it) } == target.parameterTypes.map { it.toString() }
-            }
-            assertTrue(java.lang.reflect.Modifier.isStatic(helper.modifiers))
-            assertEquals(returnType, descriptor(helper.returnType))
+            assertReachesStaticHelper(call, returnType)
         }
 
         val listener = ImmutableInstruction3rc(
@@ -192,8 +173,78 @@ class GuestDexRedirectTest {
         assertNull(GuestDex.redirect(listener, lineage))
     }
 
+    /**
+     * Each AccountManager call the rewrite moves must land on a GuestAccounts
+     * helper with the receiver first; a missing one is a NoSuchMethodError
+     * where Shazam adds its sync account in MainActivity.onCreate. The
+     * authenticator's own calls (getAuthToken) stay with the platform.
+     */
+    @Test
+    fun accountCallsReachGuestAccounts() {
+        val account = "Landroid/accounts/Account;"
+        val string = "Ljava/lang/String;"
+        val calls = listOf(
+            Triple("addAccountExplicitly", listOf(account, string, "Landroid/os/Bundle;"), "Z"),
+            Triple("addAccountExplicitly", listOf(account, string, "Landroid/os/Bundle;", "Ljava/util/Map;"), "Z"),
+            Triple("removeAccountExplicitly", listOf(account), "Z"),
+            Triple("getAccountsByType", listOf(string), "[$account"),
+            Triple("getAccounts", emptyList(), "[$account"),
+            Triple("getUserData", listOf(account, string), string),
+            Triple("setUserData", listOf(account, string, string), "V"),
+            Triple("getPassword", listOf(account), string),
+            Triple("setPassword", listOf(account, string), "V"),
+            Triple("clearPassword", listOf(account), "V"),
+            Triple("peekAuthToken", listOf(account, string), string),
+            Triple("setAuthToken", listOf(account, string, string), "V"),
+            Triple("invalidateAuthToken", listOf(string, string), "V"),
+        )
+        for ((name, parameters, returnType) in calls) {
+            val target = assertReachesStaticHelper(Triple("Landroid/accounts/AccountManager;", name, parameters), returnType)
+            assertEquals("Ldev/armbat/GuestAccounts;", target.definingClass)
+        }
+
+        val token = ImmutableInstruction3rc(
+            Opcode.INVOKE_VIRTUAL_RANGE,
+            10,
+            7,
+            ImmutableMethodReference(
+                "Landroid/accounts/AccountManager;",
+                "getAuthToken",
+                listOf(account, string, "Landroid/os/Bundle;", "Z", "Landroid/accounts/AccountManagerCallback;", "Landroid/os/Handler;"),
+                "Landroid/accounts/AccountManagerFuture;",
+            ),
+        )
+        assertNull(GuestDex.redirect(token, lineage))
+    }
+
+    /** Moves a range call and checks a static helper with the receiver first takes it. */
+    private fun assertReachesStaticHelper(call: Triple<String, String, List<String>>, returnType: String): MethodReference {
+        val (owner, name, parameters) = call
+        val instruction = ImmutableInstruction3rc(
+            Opcode.INVOKE_VIRTUAL_RANGE,
+            10,
+            parameters.sumOf { if (it == "J") 2 else 1 } + 1,
+            ImmutableMethodReference(owner, name, parameters, returnType),
+        )
+
+        val moved = GuestDex.redirect(instruction, lineage) as Instruction3rc
+        val target = moved.reference as MethodReference
+
+        assertEquals(Opcode.INVOKE_STATIC_RANGE, moved.opcode)
+        assertEquals(10, moved.startRegister)
+        val helperClass = Class.forName(target.definingClass.removePrefix("L").removeSuffix(";").replace('/', '.'))
+        val helper = helperClass.methods.single { method ->
+            method.name == name &&
+                method.parameterTypes.map { descriptor(it) } == target.parameterTypes.map { it.toString() }
+        }
+        assertTrue(java.lang.reflect.Modifier.isStatic(helper.modifiers))
+        assertEquals(returnType, descriptor(helper.returnType))
+        return target
+    }
+
     private fun descriptor(type: Class<*>): String = when {
         type == Void.TYPE -> "V"
+        type.isArray -> "[" + descriptor(type.componentType!!)
         type == Integer.TYPE -> "I"
         type == java.lang.Long.TYPE -> "J"
         type == java.lang.Boolean.TYPE -> "Z"
