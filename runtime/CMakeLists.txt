@@ -15,7 +15,10 @@
 # generated from gl.xml/egl.xml (guest_gles_ext.cpp, tb32-gl guest test).
 # Also: the AHardwareBuffer forwarders (src/hle/guest_hardware_buffer.cpp) and
 # the libnativewindow shim; armbat_boot loses lld's DF_1_PIE bit
-# (tools/clear_df1_pie.py), which the guest's linker warns about.
+# (tools/clear_df1_pie.py), which the guest's linker warns about. The sysroot
+# also serves ICU 76 (libicuuc, libicui18n), built from upstream icu4c source
+# (third_party/icu, an ExternalProject), and the tb32-icu guest test
+# (tests/hard/icu.c) uses it.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -394,10 +397,58 @@ foreach(_entry IN LISTS _sysroot_embeds)
     list(APPEND _sysroot_header_list "${_header}")
 endforeach()
 
+# --- ICU (third_party/icu) ------------------------------------------------------
+# An app that opens /system/lib/libicuuc.so itself (Viber's libsqliteX.so) gets
+# ICU, as on a phone with a 32-bit userland. The source is the pinned upstream
+# release (third_party/icu/PROVENANCE.md), downloaded at build time and checked
+# against its SHA-512; TB32_ICU_SOURCE may name a local copy of the same file.
+# The libraries are built by the NDK's own armeabi-v7a toolchain and read the
+# host's data file (ICU_DATA in the guest's environment).
+include(ExternalProject)
+set(TB32_ICU_SOURCE
+    "https://github.com/unicode-org/icu/releases/download/release-76-1/icu4c-76_1-src.tgz"
+    CACHE STRING "icu4c-76_1-src.tgz: URL or local path")
+ExternalProject_Add(icu4c_source
+    URL "${TB32_ICU_SOURCE}"
+    URL_HASH SHA512=b702ab62fb37a1574d5f4a768326d0f8fa30d9db5b015605b5f8215b5d8547f83d84880c586d3dcc7b6c76f8d47ef34e04b0f51baa55908f737024dd79a42a6c
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ""
+    INSTALL_COMMAND ""
+)
+ExternalProject_Get_Property(icu4c_source SOURCE_DIR)
+set(_icu_source_dir "${SOURCE_DIR}/source")
+set(_icu_build_dir "${CMAKE_BINARY_DIR}/icu-armeabi-v7a")
+ExternalProject_Add(icu_guest
+    SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/icu"
+    BINARY_DIR "${_icu_build_dir}"
+    DEPENDS icu4c_source
+    CMAKE_ARGS
+        "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK}/build/cmake/android.toolchain.cmake"
+        "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+        -DANDROID_ABI=armeabi-v7a
+        -DANDROID_PLATFORM=android-21
+        -DANDROID_STL=c++_static
+        -DCMAKE_BUILD_TYPE=Release
+        "-DICU_SOURCE_DIR=${_icu_source_dir}"
+    INSTALL_COMMAND ""
+    BUILD_BYPRODUCTS "${_icu_build_dir}/libicuuc.so" "${_icu_build_dir}/libicui18n.so"
+)
+foreach(_icu_entry IN ITEMS "libicuuc:kLibicuuc" "libicui18n:kLibicui18n")
+    string(REPLACE ":" ";" _parts "${_icu_entry}")
+    list(GET _parts 0 _icu_lib)
+    list(GET _parts 1 _icu_name)
+    set(_header "${CMAKE_BINARY_DIR}/generated/sysroot_${_icu_lib}.h")
+    armbat_embed_binary("${_icu_build_dir}/${_icu_lib}.so" "${_header}" "sysroot_${_icu_lib}"
+        "${_icu_name}")
+    list(APPEND _sysroot_header_list "${_header}")
+endforeach()
+
 set(_boot_header "${CMAKE_BINARY_DIR}/generated/guest_boot.h")
 armbat_embed_binary("${_sysroot_boot}" "${_boot_header}" guest_boot kBoot)
 
 add_custom_target(guest_sysroot DEPENDS ${_sysroot_header_list} "${_boot_header}")
+add_dependencies(guest_sysroot icu_guest)
 
 # --- Guest platform shims ----------------------------------------------------
 # A game links against libEGL, libGLESv2, libandroid, liblog, libOpenSLES and
@@ -834,6 +885,24 @@ foreach(_tb32_sysload_name IN ITEMS sysload sysload_orphan)
     list(APPEND _tb32_sysload_outputs "${_tb32_sysload_so}")
 endforeach()
 add_custom_target(tb32_sysload_guests ALL DEPENDS ${_tb32_sysload_outputs})
+
+# tb32-icu (tests/hard/icu.c): the sysroot's ICU opened by path, as Viber's
+# libsqliteX.so does, headless under throwback32-run.
+set(_tb32_icu_so "${_guest_lib_dir}/libtb32_icu.so")
+set(_tb32_icu_apk "${_tb32_bench_dir}/tb32-icu.apk")
+armbat_guest_module("${_tb32_icu_so}" "libtb32_icu.so"
+    "${PROJECT_SOURCE_DIR}/tests/hard/icu.c" "${CMAKE_C_COMPILER}"
+    "${ARMBAT_GUEST_LINKED_FLAGS};-ldl")
+add_custom_command(
+    OUTPUT "${_tb32_icu_apk}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_icu_so}" --name "libtb32_icu.so" --output "${_tb32_icu_apk}"
+    DEPENDS "${_tb32_icu_so}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-icu.apk"
+    VERBATIM
+)
+add_custom_target(tb32_icu_guest ALL DEPENDS "${_tb32_icu_apk}")
 
 # tb32-vkclear (tests/vulkan/tb32vk.c): the Vulkan bridge's end-to-end test.
 # One library: its main() runs headless under throwback32-run, and its

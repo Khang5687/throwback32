@@ -1,5 +1,5 @@
 // Modified for Throwback32: serves the fast-call shims, the system-property library, the newer-libc library (libthrowback32_compat.so), the AAudio shim and the libGLESv3, libmediandk and libcamera2ndk shims; serves the libvulkan shim only while the Vulkan bridge is on.
-// Also: serves the libnativewindow shim.
+// Also: serves the libnativewindow shim and ICU (libicuuc.so, libicui18n.so, built from third_party/icu).
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -41,6 +41,8 @@
 #include "sysroot_linker.h"
 #include "sysroot_libstdcpp.h"
 #include "sysroot_libz.h"
+#include "sysroot_libicuuc.h"
+#include "sysroot_libicui18n.h"
 
 namespace armbat {
 namespace {
@@ -65,6 +67,14 @@ const Image kImages[] = {
     {"libstdc++.so", "/system/lib/libstdc++.so", sysroot_libstdcpp::kLibstdcppImage,
      sysroot_libstdcpp::kLibstdcppSize},
     {"libz.so", "/system/lib/libz.so", sysroot_libz::kLibzImage, sysroot_libz::kLibzSize},
+    // ICU 76 from upstream source (third_party/icu): an app that opens
+    // /system/lib/libicuuc.so itself (Viber's libsqliteX.so) finds it, as on a
+    // phone with a 32-bit userland. Its data is the host's /apex/com.android.i18n
+    // file (ICU_DATA in the guest's environment).
+    {"libicuuc.so", "/system/lib/libicuuc.so", sysroot_libicuuc::kLibicuucImage,
+     sysroot_libicuuc::kLibicuucSize},
+    {"libicui18n.so", "/system/lib/libicui18n.so", sysroot_libicui18n::kLibicui18nImage,
+     sysroot_libicui18n::kLibicui18nSize},
     {"libEGL.so", "/system/lib/libEGL.so", shims::kEglImage, shims::kEglSize},
     {"libGLESv1_CM.so", "/system/lib/libGLESv1_CM.so", shims::kGlesv1Image, shims::kGlesv1Size},
     {"libGLESv2.so", "/system/lib/libGLESv2.so", shims::kGlesv2Image, shims::kGlesv2Size},

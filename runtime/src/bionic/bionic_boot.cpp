@@ -1,4 +1,4 @@
-// Modified for Throwback32: the auxiliary vector is recorded for the guest's /proc/self/auxv and carries AT_HWCAP2 (kGuestHwcap2); CopyString() puts a lasting string in guest malloc memory; the debug switch debug.armbat.guestenv adds one NAME=VALUE to the guest's environment.
+// Modified for Throwback32: the auxiliary vector is recorded for the guest's /proc/self/auxv and carries AT_HWCAP2 (kGuestHwcap2); CopyString() puts a lasting string in guest malloc memory; the debug switch debug.armbat.guestenv adds one NAME=VALUE to the guest's environment. The guest environment names the i18n and tzdata modules and sets ICU_DATA for the sysroot ICU.
 #include "armbat/bionic_boot.h"
 
 #include <algorithm>
@@ -218,6 +218,12 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
         "ANDROID_ASSETS=/system/app",
         "LD_LIBRARY_PATH=/system/lib:/armbat/app-libs",
         "PATH=/system/bin",
+        // A device's environment names the i18n and tzdata modules. The
+        // sysroot's ICU (/system/lib/libicuuc.so, third_party/icu) is built
+        // without data and reads the host's own icudt<NN>l.dat from ICU_DATA.
+        "ANDROID_I18N_ROOT=/apex/com.android.i18n",
+        "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
+        "ICU_DATA=/apex/com.android.i18n/etc/icu",
     };
     std::vector<std::uint32_t> env_addresses;
     for (const char* item : environment) {
