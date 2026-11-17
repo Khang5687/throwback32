@@ -1,3 +1,4 @@
+/* Modified for Throwback32: a lender retires when its borrower's platform thread exits: it starts its successor on the same context and returns, so bionic's thread exit runs the borrower's key destructors (the allocator's thread cache, emutls data) and thread_local destructors and unmaps the detached thread's stack. */
 /*
  * Guest contexts for platform threads.
  *
@@ -16,20 +17,35 @@
  * bionic made it, and therefore owns a TLS block and a stack nobody else uses.
  *
  * A lender publishes the thread pointer and a stack pointer far enough below
- * its own parked frames that the two can share one stack, then parks. It must
- * never return: the stack and the TLS block are unlinked with the thread.
+ * its own parked frames that the two can share one stack, then parks.
+ *
+ * When the platform thread that borrowed it exits, the container asks the
+ * lender to retire. The borrower's thread data is in the lender's bionic block:
+ * key values (the allocator's thread cache, emutls __thread blocks), the C++
+ * thread_local destructor list, errno. A real thread gives all of that back on
+ * its way out, and so does the lender: it starts a successor on the same
+ * context, then returns, and bionic's pthread_exit runs the destructors and,
+ * the thread being detached, unmaps the stack and the block.
  */
 
 #include <stdint.h>
 
 /* Layout shared with the container (runtime/src/runtime/guest_container.cpp). */
 struct armbat_context {
-    /* 0 until the fields below are valid; the container waits for it. */
+    /* 0 until tls and sp are valid; the container waits for it. 2 when a
+     * retiring lender could not start its successor. */
     uint32_t ready;
     uint32_t tls;
     uint32_t sp;
-    /* Stays 0 for the life of the thread and is what the park waits on. */
+    /* 0 while the lender parks; the container sets 1 to retire it. */
     uint32_t park;
+    /* bionic's pthread_create, a detached pthread_attr_t, and where the
+     * successor's pthread_t goes. Written by the container before the first
+     * lender starts. */
+    uint32_t create;
+    uint32_t attr;
+    uint32_t thread;
+    uint32_t unused;
 };
 
 /* Keep the park's frames clear of the stack a borrowed call starts on. */
@@ -64,16 +80,37 @@ static void armbat_park(uint32_t *address) {
                          : "memory");
 }
 
-/* Thread entry point. The container creates it through bionic's pthread_create. */
-void *armbat_lender(void *argument) {
+/* bionic's pthread_create, called through the pointer the container wrote: an
+ * import would be answered by the platform table, as `syscall` would. */
+typedef int (*armbat_create_fn)(uint32_t *thread, uint32_t attr, void *(*start)(void *),
+                                void *argument);
+
+/* The lender's body. Static, so the successor's start address is computed
+ * pc-relative: the exported name's address would come from a GOT slot that
+ * the container's loader resolves against the platform table first. */
+static void *armbat_lend(void *argument) {
     struct armbat_context *context = (struct armbat_context *)argument;
     context->tls = armbat_thread_pointer();
     /* The frames of this loop sit at the top of the stack; a call that starts
      * 32 KiB lower grows down from there and can never reach them. */
     context->sp = ((uint32_t)__builtin_frame_address(0) - ARMBAT_CONTEXT_MARGIN) & ~7u;
     __atomic_store_n(&context->ready, 1, __ATOMIC_RELEASE);
-    for (;;) {
+    while (__atomic_load_n(&context->park, __ATOMIC_ACQUIRE) == 0) {
         armbat_park(&context->park);
     }
+    /* Retire. The successor parks on the same word, so it goes back to 0; the
+     * container cleared ready before it set park. */
+    __atomic_store_n(&context->park, 0, __ATOMIC_RELAXED);
+    armbat_create_fn create = (armbat_create_fn)context->create;
+    if (create(&context->thread, context->attr, armbat_lend, context) != 0) {
+        __atomic_store_n(&context->ready, 2, __ATOMIC_RELEASE);
+    }
+    /* bionic's pthread_exit runs from here: the borrower's destructors, then
+     * the stack and the thread block go. */
     return 0;
+}
+
+/* Thread entry point. The container creates it through bionic's pthread_create. */
+void *armbat_lender(void *argument) {
+    return armbat_lend(argument);
 }

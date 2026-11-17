@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness and the shadow-pages test.
+# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test and the thread-churn test.
 # The binaries below are cross-compiled for the device and run over adb (see
 # README), so they are deliberately not registered with ctest: a host-side
 # `ctest` could only ever report "exec format error".
@@ -28,6 +28,13 @@ add_executable(tb32-shadow-pages-test runtime/shadow_pages_test.cpp
 target_include_directories(tb32-shadow-pages-test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/src/hle)
 target_link_libraries(tb32-shadow-pages-test PRIVATE armbat_warnings)
 target_compile_features(tb32-shadow-pages-test PRIVATE cxx_std_20)
+
+# Throwback32: `tb32-thread-churn <tb32-threadchurn.apk> <cache> [threads]`:
+# short-lived platform threads that each run one guest native must leave
+# nothing behind (RSS, guest heap, key destructors).
+add_executable(tb32-thread-churn runtime/thread_churn.cpp)
+target_link_libraries(tb32-thread-churn PRIVATE armbat_core armbat_warnings)
+target_compile_features(tb32-thread-churn PRIVATE cxx_std_20)
 
 # Throwback32: the JIT half of the A32/T32 differential tester
 # (tests/difftest/difftest.py). Static, so qemu-aarch64 runs it on the build

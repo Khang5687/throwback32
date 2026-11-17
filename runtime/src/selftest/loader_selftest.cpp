@@ -1,4 +1,4 @@
-// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The contexts.* checks clear a borrower's thread data from a lent context's bionic block. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData. gles.reachable_names resolves every GLES/EGL name a guest can reach in a registry built as the container builds it; that registry's data area lies inside the arena, which is 160 MiB for it.
+// Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData. gles.reachable_names resolves every GLES/EGL name a guest can reach in a registry built as the container builds it; that registry's data area lies inside the arena, which is 160 MiB for it.
 // Also: hardwarebuffer.cpu_roundtrip writes an AHardwareBuffer through the guest's lock, reads it on the platform, and back; hardwarebuffer.egl_image makes an EGLImage of it through eglGetNativeClientBufferANDROID and reads its pixels through a texture.
 #include "armbat/selftest.h"
 
@@ -47,7 +47,6 @@
 #include "guest_lib_stdio.h"
 #include "guest_lib_syscalls.h"
 #include "guest_props.h"
-#include "armbat/lent_context.h"
 #include "../hle/gles_ext.h"
 
 namespace armbat {
@@ -1194,72 +1193,6 @@ SuiteReport RunLoaderSelftest() {
             heap.Release(answer_addr);
             heap.Release(name_addr);
         }
-    }
-
-    // --- Lent contexts (runtime/src/runtime/lent_context.cpp) -----------------
-    // A context a platform thread gives back goes to the next one with the
-    // borrower's thread data cleared. The block is laid out the way the pinned
-    // Android 7 libc reads it: pthread_getspecific finds key k's sequence at
-    // thread + 0x74 + 8k and its value 4 bytes later (k up to 0x8c), __errno
-    // answers tls + 8, __cxa_thread_atexit_impl links at thread + 0x4c, and the
-    // thread pointer is thread + 0x50.
-    {
-        constexpr std::uint32_t kBlock = 1756;  // sizeof(pthread_internal_t)
-        const std::uint32_t storage = heap.Allocate(kBlock + 8);
-        const std::uint32_t thread = (storage + 7) & ~7u;
-        const std::uint32_t tls = thread + 0x50;
-        const auto put = [&](std::uint32_t address, std::uint32_t value) {
-            std::memcpy(arena.Ptr(address), &value, sizeof(value));
-        };
-        const auto get = [&](std::uint32_t address) {
-            std::uint32_t value = 0;
-            std::memcpy(&value, arena.Ptr(address), sizeof(value));
-            return value;
-        };
-        // The lender as bionic made it...
-        std::memset(arena.Ptr(thread), 0, kBlock);
-        put(thread + 8, 4242);       // tid
-        put(tls + 0, tls);           // self slot
-        put(tls + 4, thread);        // thread slot
-        put(tls + 20, 0x5eed0000);   // stack guard slot
-        // ...and what a borrower left in it.
-        put(tls + 8, 11);                         // errno
-        put(tls + 24, thread + 1244);             // dlerror slot
-        put(thread + 0x4c, 0x00123400);           // thread_local destructors
-        put(thread + 44, 0x00123500);             // cleanup stack
-        put(thread + 0x74, 3);                    // key 0: sequence, value
-        put(thread + 0x78, 0x0000abc0);
-        put(thread + 0x74 + 8 * 0x8c, 5);         // key 140, the last
-        put(thread + 0x78 + 8 * 0x8c, 0x0000def0);
-        std::memcpy(arena.Ptr(thread + 1244), "dlopen failed", 14);
-
-        const bool cleared = ClearLentThreadData(arena, tls);
-        bool keys_clear = true;
-        for (std::uint32_t key = 0; key <= 0x8c; ++key) {
-            keys_clear = keys_clear && get(thread + 0x74 + 8 * key) == 0 &&
-                         get(thread + 0x78 + 8 * key) == 0;
-        }
-        report.Check("contexts.clear_thread_data",
-                     cleared && keys_clear && get(tls + 8) == 0 && get(tls + 24) == 0 &&
-                         get(thread + 0x4c) == 0 && get(thread + 44) == 0 &&
-                         get(thread + 1244) == 0,
-                     detail::Format("cleared=%d keys=%d errno=%u dlerror=0x%08x "
-                                    "dtors=0x%08x cleanup=0x%08x",
-                                    cleared ? 1 : 0, keys_clear ? 1 : 0, get(tls + 8),
-                                    get(tls + 24), get(thread + 0x4c), get(thread + 44)));
-        report.Check("contexts.keep_identity",
-                     get(tls) == tls && get(tls + 4) == thread &&
-                         get(tls + 20) == 0x5eed0000 && get(thread + 8) == 4242,
-                     detail::Format("self=0x%08x thread=0x%08x guard=0x%08x tid=%u", get(tls),
-                                    get(tls + 4), get(tls + 20), get(thread + 8)));
-
-        // A block whose thread slot does not point back is not bionic's.
-        put(tls + 4, thread + 4);
-        put(tls + 8, 11);
-        const bool refused = !ClearLentThreadData(arena, tls) && get(tls + 8) == 11;
-        report.Check("contexts.refuse_unknown_block", refused,
-                     detail::Format("errno word %u after a refused clear", get(tls + 8)));
-        heap.Release(storage);
     }
 
     // --- libc++ diagnostics -------------------------------------------------

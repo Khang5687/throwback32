@@ -1,18 +1,17 @@
 # Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests, the
 # fast-call shims, the Throwback32 speed tests, the signal test, the Tango
 # hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
-# mapshared.c), the AAudio shim, the libGLESv3 and libmediandk shims, the dex
-# native-signature reader, the ES 3.x core GL forwarders and the NdkMedia
-# forwarders (linked against the platform's libmediandk), the Vulkan bridge
-# (generated thunks, the libvulkan shim, the 32-bit layout check, the shadow
-# page tracker), the tb32-vkclear guest test, the system-property library
-# (guest/props.c), the lent-context thread-data clearing
-# (src/runtime/lent_context.cpp), the libcamera2ndk shim with its forwarders
-# (src/hle/guest_camera.cpp), the platform forwarders of
-# src/hle/guest_platform.cpp (configuration, choreographer, trace, CPU window
-# locking, frame rate), linked against libandroid and libcamera2ndk, and the
-# newer-libc library (guest/compat.c), and the GLES/EGL entry points generated
-# from gl.xml/egl.xml (guest_gles_ext.cpp, tb32-gl guest test).
+# mapshared.c), the thread-churn guest (tests/hard/threadchurn.c), the AAudio
+# shim, the libGLESv3 and libmediandk shims, the dex native-signature reader,
+# the ES 3.x core GL forwarders and the NdkMedia forwarders (linked against the
+# platform's libmediandk), the Vulkan bridge (generated thunks, the libvulkan
+# shim, the 32-bit layout check, the shadow page tracker), the tb32-vkclear
+# guest test, the system-property library (guest/props.c), the libcamera2ndk
+# shim with its forwarders (src/hle/guest_camera.cpp), the platform forwarders
+# of src/hle/guest_platform.cpp (configuration, choreographer, trace, CPU
+# window locking, frame rate), linked against libandroid and libcamera2ndk,
+# and the newer-libc library (guest/compat.c), and the GLES/EGL entry points
+# generated from gl.xml/egl.xml (guest_gles_ext.cpp, tb32-gl guest test).
 # Also: the AHardwareBuffer forwarders (src/hle/guest_hardware_buffer.cpp) and
 # the libnativewindow shim; armbat_boot loses lld's DF_1_PIE bit
 # (tools/clear_df1_pie.py), which the guest's linker warns about.
@@ -59,7 +58,6 @@ add_library(armbat_core STATIC
     src/runtime/log.cpp
     src/runtime/symbolizer.cpp
     src/runtime/guest_container.cpp
-    src/runtime/lent_context.cpp
 )
 
 # Gradle passes the APK's versionName/versionCode so the number has one owner;
@@ -758,9 +756,10 @@ set(_tb32_bench_exe_flags ${ARMBAT_GUEST_ARCH_FLAGS}
 set(_tb32_bench_dir "${CMAKE_BINARY_DIR}/bench")
 set(_tb32_bench_outputs)
 # tests/signals/signals.c, the Tango hard-case probes in tests/hard (rows H1
-# and H2) and the SQLite-WAL/MMKV mapping test (mapshared) are not speed
-# tests but are built the same way: the library runs under throwback32-run,
-# the executable is the native reference.
+# and H2), the SQLite-WAL/MMKV mapping test (mapshared) and the thread-churn
+# guest (threadchurn, driven by tb32-thread-churn) are not speed tests but are
+# built the same way: the library runs under throwback32-run, the executable
+# is the native reference.
 set(_tb32_bench_list
     "bench=${TB32_ZB_DIR}/bench_dynamic.c"
     "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
@@ -769,7 +768,8 @@ set(_tb32_bench_list
     "signals=${PROJECT_SOURCE_DIR}/tests/signals/signals.c"
     "t32hard=${PROJECT_SOURCE_DIR}/tests/hard/t32hard.c"
     "toppage=${PROJECT_SOURCE_DIR}/tests/hard/toppage.c"
-    "mapshared=${PROJECT_SOURCE_DIR}/tests/hard/mapshared.c")
+    "mapshared=${PROJECT_SOURCE_DIR}/tests/hard/mapshared.c"
+    "threadchurn=${PROJECT_SOURCE_DIR}/tests/hard/threadchurn.c")
 foreach(_tb32_entry IN LISTS _tb32_bench_list)
     string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
     list(GET _tb32_parts 0 _tb32_name)

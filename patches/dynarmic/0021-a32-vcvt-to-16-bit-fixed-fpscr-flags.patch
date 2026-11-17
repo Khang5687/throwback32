@@ -1,0 +1,73 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_floating_point.cpp b/src/dynarmic/backend/arm64/emit_arm64_floating_point.cpp
+index 22ec0ec24a14ee92c146f2b452fcc4f5459efd12..5ff2fbc23a5608759ce435b578b43450526dd176 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_floating_point.cpp
+@@ -81,22 +81,57 @@ static void EmitToFixed(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst*
+     ctx.fpsr.Load();
+ 
+     if (rounding_mode == FP::RoundingMode::TowardsZero) {
+-        if constexpr (is_signed) {
+-            if constexpr (bitsize_to == 16) {
+-                code.FCVTZS(Rto, Vfrom, fbits + 16);
+-                code.ASR(Wscratch0, Rto, 31);
+-                code.ADD(Rto, Rto, Wscratch0, LSR, 16);  // Round towards zero when truncating
+-                code.LSR(Rto, Rto, 16);
+-            } else if (fbits) {
++        if constexpr (bitsize_to == 16) {
++            // Throwback32: converted at the real fbits into 32 bits, then
++            // saturated to 16 here. The 16-more-fraction-bits trick this
++            // replaces raised the flags of a different conversion: no Inexact
++            // when only those 16 bits were dropped, Invalid Operation for
++            // unsigned values in (-1, 0) that truncate to 0. FPToFixed raises
++            // Invalid Operation on overflow and Inexact only without it, so on
++            // a 16-bit overflow this conversion's own flags give way to IOC
++            // (IDC, from a flushed input, stays). The guest's flags are set
++            // aside around it and merged back.
++            oaknut::Label in_range;
++            code.MRS(Xscratch0, oaknut::SystemReg::FPSR);
++            code.MOV(Xscratch1, 0);
++            code.MSR(oaknut::SystemReg::FPSR, Xscratch1);
++            if constexpr (is_signed) {
++                if (fbits) {
++                    code.FCVTZS(Rto, Vfrom, fbits);
++                } else {
++                    code.FCVTZS(Rto, Vfrom);
++                }
++                code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
++                code.SXTH(Wscratch2, Rto);
++                code.CMP(Wscratch2, Rto);
++                code.B(EQ, in_range);
++                code.ASR(Rto, Rto, 31);
++                code.EOR(Rto, Rto, 0x7FFF);  // 0x7FFF, or 0xFFFF8000 below range
++            } else {
++                if (fbits) {
++                    code.FCVTZU(Rto, Vfrom, fbits);
++                } else {
++                    code.FCVTZU(Rto, Vfrom);
++                }
++                code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
++                code.LSR(Wscratch2, Rto, 16);
++                code.CBZ(Wscratch2, in_range);
++                code.MOV(Rto, 0xFFFF);
++            }
++            code.AND(Xscratch1, Xscratch1, 0x80);  // IDC
++            code.ORR(Xscratch1, Xscratch1, 1);     // IOC
++            code.l(in_range);
++            code.UXTH(Rto, Rto);
++            code.ORR(Xscratch0, Xscratch0, Xscratch1);
++            code.MSR(oaknut::SystemReg::FPSR, Xscratch0);
++        } else if constexpr (is_signed) {
++            if (fbits) {
+                 code.FCVTZS(Rto, Vfrom, fbits);
+             } else {
+                 code.FCVTZS(Rto, Vfrom);
+             }
+         } else {
+-            if constexpr (bitsize_to == 16) {
+-                code.FCVTZU(Rto, Vfrom, fbits + 16);
+-                code.LSR(Rto, Rto, 16);
+-            } else if (fbits) {
++            if (fbits) {
+                 code.FCVTZU(Rto, Vfrom, fbits);
+             } else {
+                 code.FCVTZU(Rto, Vfrom);

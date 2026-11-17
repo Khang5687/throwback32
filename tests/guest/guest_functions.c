@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes), neon_pinned (single ASIMD encodings pinned to reference results) and coproc_absent (an MRC for a coprocessor the machine does not install); corrects the VADDHN/VSUBHN lane comment; adds thumb_cmp_t2_low (Thumb CMP T2 with two low registers); adds unpriv_ldst (the A32 LDRT/STRT family) plus system_cps and system_stm_usr (CPS and STM with user registers, in User mode); adds packed_sat_qc (UQADD8 leaves FPSCR.QC alone) and thumb_mrs_apsr (MRS in Thumb state).
+﻿// Modified for Throwback32: adds neon_qaddsub_64 (64-bit VQADD/VQSUB lanes), neon_pinned (single ASIMD encodings pinned to reference results) and coproc_absent (an MRC for a coprocessor the machine does not install); corrects the VADDHN/VSUBHN lane comment; adds thumb_cmp_t2_low (Thumb CMP T2 with two low registers); adds unpriv_ldst (the A32 LDRT/STRT family) plus system_cps and system_stm_usr (CPS and STM with user registers, in User mode); adds packed_sat_qc (UQADD8 leaves FPSCR.QC alone) and thumb_mrs_apsr (MRS in Thumb state); adds vcvt_s16_inexact (VCVT to 16-bit fixed point sets FPSCR.IXC).
 // Guest routines compiled as ARMv7 A32 and executed through the JIT.
 //
 // Contract: every exported function ends with SVC #0xFFFFFF after placing its
@@ -347,6 +347,25 @@ GUEST_EXPORT void packed_sat_qc(u32* out, u32 a, u32 b) {
     out[0] = sum;
     out[1] = fpscr;
     guest_exit((fpscr >> 27) & 1);
+}
+
+// VCVT.S16.F32 with one fraction bit: 0.75 becomes 1 and drops a half, so
+// FPSCR.IXC must be set. The host converted with 16 more fraction bits, where
+// 0.75 is exact, and left IXC clear (Dynarmic patch 0021). out[0] = the result
+// bits, out[1] = FPSCR afterwards; exits with the IXC bit.
+GUEST_EXPORT void vcvt_s16_inexact(u32* out, u32 bits) {
+    u32 result, fpscr;
+    __asm__ volatile("mov r3, #0\n\tvmsr fpscr, r3\n\t"
+                     "vmov s0, %2\n\t"
+                     "vcvt.s16.f32 s0, s0, #1\n\t"
+                     "vmov %0, s0\n\t"
+                     "vmrs %1, fpscr"
+                     : "=&r"(result), "=&r"(fpscr)
+                     : "r"(bits)
+                     : "r3", "s0", "memory");
+    out[0] = result;
+    out[1] = fpscr;
+    guest_exit((fpscr >> 4) & 1);
 }
 
 // MRS APSR in Thumb state: the execution state bits (IT, J, T) read as zero

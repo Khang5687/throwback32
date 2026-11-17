@@ -20,8 +20,9 @@
 // service slot) never truncates a file the first one is reading; 96 lent
 // contexts instead of 24 (Firefox's JNA calls come from dozens of threads);
 // libthrowback32_props.so goes into the global group before the application,
-// so its property calls get the host's values; a context given back has the
-// borrower's thread data cleared (ClearLentThreadData) before the next one;
+// so its property calls get the host's values; a context given back retires
+// its lender, whose thread exit runs the borrower's key and thread_local
+// destructors, and a detached successor takes the slot;
 // libthrowback32_compat.so (the libc calls newer than the guest's Android 7
 // libc) goes into the global group the same way; libarmbat_net.so's
 // android_getaddrinfofornetwork is handed to the HLE libandroid entry; the
@@ -78,7 +79,8 @@
 #include "guest_unwind.h"
 #include "guest_attach.h"
 #include "armbat/jni_bridge.h"
-#include "armbat/lent_context.h"
+#include <linux/futex.h>
+#include <sys/syscall.h>
 
 namespace armbat {
 namespace {
@@ -144,25 +146,29 @@ constexpr std::uint32_t kWorkerSlots = 96;
 
 // Mirror of `struct armbat_context` in runtime/guest/attach.c: the two sides
 // talk through one page, so the layout is a contract, not an implementation
-// detail.
+// detail. A context carries its own pthread_t output: those used to start at a
+// fixed 0x100, inside the array, and pthread_create wrote its answer into the
+// ready/tls/sp/park words of the last contexts, so those lenders parked on a
+// pointer instead of a zero and never slept -- five threads spun at a full core
+// each -- and a borrowed context handed the engine a pthread_t as its TLS base.
 struct WorkerContext {
-    std::uint32_t ready;
+    std::uint32_t ready;   // 1 when tls and sp are valid, 2 when a successor failed
     std::uint32_t tls;
     std::uint32_t sp;
-    std::uint32_t park;
+    std::uint32_t park;    // set to 1 to retire the lender
+    std::uint32_t create;  // bionic's pthread_create
+    std::uint32_t attr;    // kWorkerAttr: a detached pthread_attr_t
+    std::uint32_t thread;  // the lender's pthread_t
+    std::uint32_t unused;
 };
 
-static_assert(sizeof(WorkerContext) == 16, "the guest lender stub expects this layout");
-static_assert(kWorkerSlots * sizeof(WorkerContext) <= 0x1000, "the contexts must fit one page");
-// The pthread_t outputs live in the same page, right after the contexts. They used
-// to start at a fixed 0x100, which is inside the array: pthread_create wrote its
-// answer into the ready/tls/sp/park words of the last contexts, so those lenders
-// parked on a pointer instead of a zero and never slept -- five threads spun at a
-// full core each -- and a borrowed context handed the engine a pthread_t as its
-// TLS base and stack pointer.
-constexpr std::uint32_t kWorkerThreadIds = kWorkerSlots * sizeof(WorkerContext);
-static_assert(kWorkerThreadIds + kWorkerSlots * sizeof(std::uint32_t) <= 0x1000,
-              "the thread ids must fit the context page");
+static_assert(sizeof(WorkerContext) == 32, "the guest lender stub expects this layout");
+// The detached thread attributes every lender is created with, in the same
+// page, after the contexts. Detached, because a retired lender is never joined:
+// a joinable one would keep its stack and thread block after it exits.
+constexpr std::uint32_t kWorkerAttr = kWorkerSlots * sizeof(WorkerContext);
+constexpr std::uint32_t kWorkerAttrSize = 64;  // bionic's pthread_attr_t is 24 bytes
+static_assert(kWorkerAttr + kWorkerAttrSize <= 0x1000, "the contexts must fit one page");
 
 // A library whose JNI_OnLoad has not run yet. The file name is what
 // System.loadLibrary asks for; the soname is what the image calls itself and
@@ -741,9 +747,15 @@ struct GuestContainer::Impl {
         const std::uint32_t libc = bionic->Dlopen("libc.so", 2 /*RTLD_NOW*/);
         const std::uint32_t create =
             libc != 0 ? bionic->Dlsym(libc, "pthread_create") : 0;
-        if (lender == 0 || create == 0) {
+        const std::uint32_t attr_init =
+            libc != 0 ? bionic->Dlsym(libc, "pthread_attr_init") : 0;
+        const std::uint32_t attr_detach =
+            libc != 0 ? bionic->Dlsym(libc, "pthread_attr_setdetachstate") : 0;
+        if (lender == 0 || create == 0 || attr_init == 0 || attr_detach == 0) {
             ARMBAT_LOG_ERROR("Armbat",
-                                "contexts: lender=0x%08x pthread_create=0x%08x", lender, create);
+                             "contexts: lender=0x%08x pthread_create=0x%08x "
+                             "pthread_attr_init=0x%08x pthread_attr_setdetachstate=0x%08x",
+                             lender, create, attr_init, attr_detach);
             return;
         }
         if (!arena.Map(kWorkerJobsAddr, 0x1000)) {
@@ -751,14 +763,25 @@ struct GuestContainer::Impl {
             return;
         }
         auto* contexts = reinterpret_cast<WorkerContext*>(arena.Ptr(kWorkerJobsAddr));
-        std::memset(contexts, 0, kWorkerSlots * sizeof(WorkerContext));
-        // pthread_t outputs, above the contexts in the same page.
-        const std::uint32_t thread_ids = kWorkerJobsAddr + kWorkerThreadIds;
+        std::memset(contexts, 0, 0x1000);
+        const std::uint32_t attr = kWorkerJobsAddr + kWorkerAttr;
+        std::uint32_t attr_answer = Invoke(attr_init, {attr});
+        if (attr_answer == 0) {
+            attr_answer = Invoke(attr_detach, {attr, 1 /*PTHREAD_CREATE_DETACHED*/});
+        }
+        if (attr_answer != 0) {
+            ARMBAT_LOG_ERROR("Armbat", "contexts: detached attributes failed, %d",
+                             static_cast<int>(attr_answer));
+            return;
+        }
         int started = 0;
         for (std::uint32_t i = 0; i < kWorkerSlots; ++i) {
             const std::uint32_t context = kWorkerJobsAddr + i * sizeof(WorkerContext);
-            const std::uint32_t answer =
-                Invoke(create, {thread_ids + i * 4, 0, lender, context});
+            contexts[i].create = create;
+            contexts[i].attr = attr;
+            const std::uint32_t answer = Invoke(
+                create, {context + static_cast<std::uint32_t>(offsetof(WorkerContext, thread)),
+                         attr, lender, context});
             if (static_cast<std::int32_t>(answer) != 0) {
                 ARMBAT_LOG_ERROR("Armbat",
                                     "contexts: pthread_create failed, %d", static_cast<int>(answer));
@@ -873,42 +896,31 @@ struct GuestContainer::Impl {
 
     // A platform thread that exits gives its context back. The machine is that
     // thread's alone -- nothing else ever ran on it -- so it is dropped with the
-    // JIT code it translated, and the slot returns to the pool for the next Java
-    // thread ART hands a native call to. The thread data the borrower left in
-    // the lender's bionic block (key values, errno, thread_local destructors) is
-    // cleared first: the next borrower starts as a new thread does.
+    // JIT code it translated. The thread data the borrower left in the lender's
+    // bionic block (key values with the allocator's thread cache and emutls
+    // blocks, thread_local destructors, errno) is given back the way a real
+    // thread gives it back: the lender retires, its pthread_exit runs the
+    // destructors and unmaps its stack, and the successor it started takes the
+    // slot. Clearing the block instead dropped all of it without freeing any:
+    // every Java thread that ever called a native leaked its thread cache.
     void ReleaseContext(int index, A32Machine* attached_machine) {
         armbat::UnregisterLiveGuestThread(*attached_machine);
         // A proxy may still be taking a signal on it; it is done with the
         // machine once the gate closes.
         attached_machine->CloseEntryGate();
-        if (index >= 0 && index < context_count) {
-            const auto* contexts = reinterpret_cast<const WorkerContext*>(arena.Ptr(contexts_addr));
-            const std::uint32_t tls = contexts[index].tls;
-            if (ClearLentThreadData(arena, tls)) {
-                ARMBAT_LOG_INFO("Armbat", "contexts: tid=%d gave slot %d back, thread data cleared",
-                                ::gettid(), index);
-            } else {
-                ARMBAT_LOG_WARN("Armbat",
-                                "contexts: slot %d tls=0x%08x is not a bionic thread block; "
-                                "its thread data stays",
-                                index, tls);
-            }
-        }
         const std::uint32_t processor = attached_machine->ProcessorId();
         if (const auto monitor = attached_machine->Settings().exclusive_monitor) {
             monitor->ClearProcessor(processor);
         }
         {
+            // From here a signal for the lender is the lender's again: its
+            // destructors run on its own thread.
             const std::lock_guard lock(context_mutex);
             for (auto it = attached.begin(); it != attached.end(); ++it) {
                 if (it->get() == attached_machine) {
                     attached.erase(it);
                     break;
                 }
-            }
-            if (index >= 0 && index < context_count) {
-                free_contexts.push_back(index);
             }
         }
         {
@@ -917,6 +929,36 @@ struct GuestContainer::Impl {
                 free_processors.push_back(processor);
             }
         }
+        if (index >= 0 && index < context_count && RetireLender(index)) {
+            const std::lock_guard lock(context_mutex);
+            free_contexts.push_back(index);
+        }
+    }
+
+    // Asks the lender of `index` to exit and waits for the successor it starts
+    // to publish its own block and stack. False, and the slot stays out of the
+    // pool, when there is no successor.
+    bool RetireLender(int index) {
+        auto* contexts = reinterpret_cast<WorkerContext*>(arena.Ptr(contexts_addr));
+        WorkerContext& context = contexts[index];
+        const std::uint32_t old_tls = context.tls;
+        __atomic_store_n(&context.ready, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&context.park, 1u, __ATOMIC_RELEASE);
+        ::syscall(SYS_futex, &context.park, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        std::uint32_t ready = 0;
+        while ((ready = __atomic_load_n(&context.ready, __ATOMIC_ACQUIRE)) == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        if (ready != 1) {
+            ARMBAT_LOG_ERROR("Armbat", "contexts: slot %d lost: its lender %s", index,
+                             ready == 0 ? "did not retire in 5 s" : "could not start a successor");
+            return false;
+        }
+        ARMBAT_LOG_INFO("Armbat", "contexts: tid=%d gave slot %d back, lender tls=0x%08x -> 0x%08x",
+                        ::gettid(), index, old_tls, context.tls);
+        return true;
     }
 
     bool StartBionic(const std::string& cache_dir, std::uint32_t target_sdk, std::string* error) {

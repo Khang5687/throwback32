@@ -1,4 +1,4 @@
-// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones; checks the A32 unprivileged loads/stores and the CPS / STM-user-registers forms in User mode; checks that UQADD8 leaves FPSCR.QC alone and that MRS in Thumb state reads T as zero.
+// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones; checks the A32 unprivileged loads/stores and the CPS / STM-user-registers forms in User mode; checks that UQADD8 leaves FPSCR.QC alone and that MRS in Thumb state reads T as zero; checks that VCVT to 16-bit fixed point sets FPSCR.IXC when it drops a fraction.
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -183,6 +183,25 @@ SuiteReport RunJitSelftest() {
         const std::uint32_t bits = machine.Call(GuestSym(generated::sym::thumb_mrs_apsr), {});
         report.Check("jit.thumb_mrs_apsr", bits == 0,
                      Format("execution state bits=0x%08x error=\"%s\"", bits, machine.LastError().c_str()));
+    }
+    // VCVT.S16.F32 #1 sets FPSCR.IXC when it drops a fraction the host's
+    // wider conversion kept (Dynarmic patch 0021); an exact value leaves it
+    // clear. Results are sign-extended to 32 bits.
+    {
+        struct Case {
+            std::uint32_t bits, result, ixc;
+        };
+        constexpr Case kCases[] = {{0x3F400000u, 1u, 1u}, {0xBF400000u, 0xFFFFFFFFu, 1u}, {0x40000000u, 4u, 0u}};
+        auto* out = reinterpret_cast<std::uint32_t*>(arena.Ptr(kBufferA));
+        bool ok = true;
+        std::string detail;
+        for (const Case& c : kCases) {
+            out[0] = out[1] = 0xDEADBEEFu;
+            const std::uint32_t ixc = machine.Call(GuestSym(generated::sym::vcvt_s16_inexact), {kBufferA, c.bits});
+            ok = ok && ixc == c.ixc && out[0] == c.result;
+            detail += Format("0x%08x->0x%08x ixc=%u fpscr=0x%08x; ", c.bits, out[0], ixc, out[1]);
+        }
+        report.Check("jit.vcvt_s16_inexact", ok, detail + Format("error=\"%s\"", machine.LastError().c_str()));
     }
 
     // --- Scalar memory -------------------------------------------------------

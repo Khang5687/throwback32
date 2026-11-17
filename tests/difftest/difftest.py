@@ -1101,6 +1101,9 @@ REGRESS = [
     ("0019", "VQADD.U8 d0, d1, d2 (still sets QC, neighbour)", 0xF3010012),
     ("0020", "MRS r6, APSR: execution state bits read as zero", 0xE10F6000, "a32"),
     ("0020", "MRS r6, APSR: T bit reads as zero", 0xF3EF8600, "t32"),
+    ("0021", "VCVT.S16.F32 s14, s14, #0 (no IXC beside IOC)", 0xEEBE7A48),
+    ("0021", "VCVT.U16.F32 s11, s11, #1 (no IOC for (-1, 0))", 0xEEFF5A67),
+    ("0021", "VCVT.S16.F64 d28, d28, #15 (no IXC beside IOC)", 0xEEFECB60),
 ]
 FAULT_CATEGORIES = ("abort", "value", "status", "flags")
 
