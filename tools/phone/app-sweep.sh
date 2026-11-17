@@ -73,7 +73,10 @@
 #     our processes in logcat (plus tombstone lines naming our app)
 #   - guest_killed: the first "guest killed" or "guest exited" line
 #   - fps: from the app log's "gfx: eglSwapBuffers N" or "gfx: vkQueuePresentKHR
-#     N" lines (same math as fps.sh; the counter with more samples wins)
+#     N" lines (same math as fps.sh; the counter with more samples wins). Only
+#     the every-60th lines count: the counter also logs frames 1 to 3, and a
+#     2 -> 3 step one frame apart read as 100 fps for a game that stopped
+#     drawing after its third frame. Empty means fewer than 120 frames.
 #   - unimplemented: "hle: unimplemented" names and JNIEnv entries
 #   - missing_libs: library "X" not found, and sym:S for cannot locate symbol
 #   - first_error: the first E/ line of this run's app log
@@ -399,7 +402,7 @@ run_one() {
     crash=$(wc -l < "$OUT/crash.txt" | tr -d ' ')
     killed=$(printf '%s\n' "$own" | grep -m1 -oE '(signal: guest killed by .*|guest exited code .*)' | cut -c1-200)
     fps=$(printf '%s\n' "$own" | grep -hE "gfx: (eglSwapBuffers|vkQueuePresentKHR) [0-9]+$" | awk '
-        {k=$(NF-1); split($2,t,":"); s=t[1]*3600+t[2]*60+t[3]; n=$NF
+        {k=$(NF-1); split($2,t,":"); s=t[1]*3600+t[2]*60+t[3]; n=$NF; if (n < 60) next
          if (ps[k] && s>ps[k] && n>pn[k]) {f=(n-pn[k])/(s-ps[k]); c[k]++; sum[k]+=f; v[k, c[k]]=f} ps[k]=s; pn[k]=n}
         END {for (k in c) if (b == "" || c[k] > c[b]) b=k; if (b == "") exit
              for (i = 1; i <= c[b]; i++) w[i]=v[b, i]; asort(w); printf "%.1f %.1f\n", sum[b]/c[b], w[int(c[b]/2)+1]}')

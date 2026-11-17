@@ -32,7 +32,8 @@
 // the calling thread through CallHere; the watchdog logs a "mem:" line once a
 // minute (resident memory by mapping, host malloc, guest heap, direct-buffer
 // mirrors); an archive library that would not open at launch is remembered
-// (FailedLibraryPath) so the Java side can open it when it loads it.
+// (FailedLibraryPath) so the Java side can open it when it loads it; the
+// main guest stack is 8 MiB at 0xD8000000, not 256 KiB below 0x00800000.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -97,8 +98,14 @@ namespace {
 constexpr std::uint32_t kTrapAddr = 0x00f00000;
 constexpr std::uint32_t kStubAddr = 0x00e00000;
 constexpr std::uint32_t kDataAddr = 0x00500000;
-constexpr std::uint32_t kMainStackAddr = 0x00800000;
-constexpr std::uint32_t kMainStackSize = 0x00040000;
+// The main thread's stack: 8 MiB, Android's main-thread stack (RLIMIT_STACK),
+// above the thread stacks (0xD0000000 + 64 MiB) with unmapped space on both
+// sides. Library constructors and JNI_OnLoad run on it, and a 256 KiB one
+// left no room: FIFA Mobile's libFIFAMobileNeon.so constructor allocates a
+// 256 KiB frame and faulted 0x3f0 bytes below the 256 KiB stack this was.
+// Only touched pages cost memory.
+constexpr std::uint32_t kMainStackAddr = 0xD8000000;
+constexpr std::uint32_t kMainStackSize = 0x00800000;
 constexpr std::uint32_t kHeapBase = 0x02000000;
 constexpr std::uint32_t kHeapSize = 0x04000000;      // 64 MiB
 constexpr std::uint32_t kDlopenBase = 0x06000000;    // images grow upward
