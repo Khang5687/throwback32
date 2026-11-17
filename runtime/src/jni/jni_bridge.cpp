@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers.
+﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers. NIOAccess.getBasePointer answers the buffer's guest address, not the host one cut to 32 bits; MemoryNote counts the direct-buffer mirrors.
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
 // Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block. BindExports binds the Java_* entry points of a library file loaded at run time (System.load of an unpacked superpack library).
 #include "armbat/jni_bridge.h"
@@ -2002,6 +2002,12 @@ struct JniBridge::Impl {
                     return;
                 }
             }
+            // The one static method whose answer is a host address the guest
+            // cannot use as it is (GuestBasePointer).
+            if (name == "getBasePointer" && signature == "(Ljava/nio/Buffer;)J" &&
+                ClassDescriptor(env, type).find("java/nio/NIOAccess") != std::string::npos) {
+                nio_base_pointer.store(method, std::memory_order_release);
+            }
             call.Return(AddMethod(env, method, name, signature, true));
         });
 
@@ -3022,6 +3028,31 @@ struct JniBridge::Impl {
         }
     }
 
+    // java.nio.NIOAccess.getBasePointer(Buffer), as the guest looked it up
+    // (GetStaticMethodID); null until then.
+    std::atomic<jmethodID> nio_base_pointer{nullptr};
+
+    // NIOAccess.getBasePointer answers the host address of a direct buffer's
+    // current position; the platform's own GLES glue and libGDX's AndroidGL20
+    // (Apple Flinger) read every Buffer argument that way. A guest pointer is
+    // 32 bits, and the host address cut to its low half points into nothing
+    // ("gles: glBufferData got unmapped guest range 0xc1b93840+192") or, worse,
+    // into some unrelated mapped guest memory. The guest gets the buffer's
+    // arena address instead -- its own memory, or its mirror for a buffer Java
+    // allocated -- plus the same offset. Zero (not a direct buffer) stays zero.
+    jlong GuestBasePointer(JNIEnv* env, jobject buffer, jlong host_pointer) {
+        if (host_pointer == 0 || buffer == nullptr) {
+            return host_pointer;
+        }
+        auto* base = static_cast<std::byte*>(env->GetDirectBufferAddress(buffer));
+        const std::uint32_t guest = base != nullptr ? DirectBufferAddress(env, buffer) : 0;
+        if (guest == 0) {
+            return 0;
+        }
+        const jlong offset = host_pointer - static_cast<jlong>(reinterpret_cast<std::uintptr_t>(base));
+        return static_cast<jlong>(guest) + offset;
+    }
+
     // Calls one Java method and hands the result back in the guest's ABI: a
     // float or a double arrives as its bit pattern in r0/r0:r1 (softfp), an
     // object as a reference handle, a long as a pair of words.
@@ -3110,6 +3141,10 @@ struct JniBridge::Impl {
                 jlong value = 0;
                 if (is_static) {
                     value = env->CallStaticLongMethodA(static_cast<jclass>(type), method, args);
+                    if (args != nullptr &&
+                        method == nio_base_pointer.load(std::memory_order_acquire)) {
+                        value = GuestBasePointer(env, args[0].l, value);
+                    }
                 } else if (nonvirtual) {
                     value = env->CallNonvirtualLongMethodA(object, static_cast<jclass>(type),
                                                            method, args);
@@ -4265,6 +4300,16 @@ std::string JniBridge::BindExports(JNIEnv* env,
         return "natives: the archive's class loader is not known yet\n";
     }
     return impl_->BindExports(env, exports);
+}
+
+std::string JniBridge::MemoryNote() const {
+    const std::lock_guard lock(impl_->mirrors_mutex);
+    std::uint64_t bytes = 0;
+    for (const Impl::DirectMirror& mirror : impl_->mirrors) {
+        bytes += mirror.capacity;
+    }
+    return "mirrors=" + std::to_string(impl_->mirrors.size()) +
+           " mirror_kib=" + std::to_string(bytes / 1024);
 }
 
 std::uint32_t JniBridge::GuestEnv() const { return impl_->env_pointer; }

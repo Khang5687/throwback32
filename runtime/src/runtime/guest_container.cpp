@@ -29,7 +29,9 @@
 // native activity's window reference is given back after
 // onNativeWindowDestroyed, as NativeActivity does; OpenGuestFile loads an
 // ARMv7 library file by path at run time (SoLoader's unpacked superpack), on
-// the calling thread through CallHere.
+// the calling thread through CallHere; the watchdog logs a "mem:" line once a
+// minute (resident memory by mapping, host malloc, guest heap, direct-buffer
+// mirrors).
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -51,6 +53,7 @@
 #include "armbat/log.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <memory>
@@ -222,6 +225,59 @@ bool InstallKernelHelpers(GuestArena& arena) {
                         "kernel helpers: barrier, cmpxchg and tls at 0x%08x",
                         kKuserPageAddr);
     return true;
+}
+
+// Resident memory of this process by mapping name, largest first, as
+// "total=KiB name=KiB ..." from /proc/self/smaps. The guest arena is one
+// mapping per protection run and is summed under one name. A soak whose memory
+// climbs reads from this line which kind of memory it is: the host's malloc
+// (scudo), the Java heap (dalvik-*), the GPU driver's, or the guest's own.
+std::string ResidentByMapping(std::uintptr_t arena_begin, std::uintptr_t arena_end,
+                              std::size_t top) {
+    std::FILE* smaps = std::fopen("/proc/self/smaps", "re");
+    if (smaps == nullptr) {
+        return {};
+    }
+    std::unordered_map<std::string, unsigned long long> kib;
+    unsigned long long total = 0;
+    std::string current = "[anon]";
+    char line[512];
+    while (std::fgets(line, sizeof(line), smaps) != nullptr) {
+        unsigned long long begin = 0;
+        unsigned long long end = 0;
+        int name_at = 0;
+        if (std::sscanf(line, "%llx-%llx %*s %*s %*s %*s %n", &begin, &end, &name_at) == 2 &&
+            name_at > 0) {
+            if (begin >= arena_begin && end <= arena_end) {
+                current = "[guest arena]";
+                continue;
+            }
+            std::string name = line + name_at;
+            while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) {
+                name.pop_back();
+            }
+            // A file's folder says nothing here; its name does.
+            if (!name.empty() && name.front() == '/') {
+                name = name.substr(name.find_last_of('/') + 1);
+            }
+            current = name.empty() ? "[anon]" : name;
+            continue;
+        }
+        unsigned long long value = 0;
+        if (std::strncmp(line, "Rss:", 4) == 0 && std::sscanf(line + 4, "%llu", &value) == 1) {
+            kib[current] += value;
+            total += value;
+        }
+    }
+    std::fclose(smaps);
+    std::vector<std::pair<std::string, unsigned long long>> sorted(kib.begin(), kib.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::string text = "total=" + std::to_string(total);
+    for (std::size_t i = 0; i < sorted.size() && i < top; ++i) {
+        text += " " + sorted[i].first + "=" + std::to_string(sorted[i].second);
+    }
+    return text;
 }
 
 // Reads a whole file into memory. Used to inspect an application library's
@@ -645,6 +701,17 @@ struct GuestContainer::Impl {
                 const unsigned long long dispatches = kernel->Calls();
                 const bool progressed = dispatches != last_dispatches;
                 last_dispatches = dispatches;
+                // Once a minute, where the process's memory is: a soak that
+                // sees PSS climb needs to know whose memory climbs.
+                if (ticks % 12 == 0) {
+                    const auto arena_begin = reinterpret_cast<std::uintptr_t>(arena.Base());
+                    const struct mallinfo host = ::mallinfo();
+                    ARMBAT_LOG_INFO(
+                        "Armbat", "mem: rss_kib %s; host_malloc_kib=%zu guest_heap_kib=%u %s",
+                        ResidentByMapping(arena_begin, arena_begin + arena.Size(), 10).c_str(),
+                        static_cast<std::size_t>(host.uordblks) / 1024, heap->InUse() / 1024,
+                        jni != nullptr ? jni->MemoryNote().c_str() : "");
+                }
                 if (!progressed && ticks % 12 != 0) {
                     continue;
                 }
