@@ -146,6 +146,12 @@ public:
     // between the guest and the framework runs the area dry.
     void ReleaseData(std::uint32_t address);
 
+    // The start of the live AllocateData block that holds `address`, or 0.
+    // AOSP-style JNI code (libGDX's AndroidGL20) releases an array at
+    // base + buffer offset, not at the pointer the Get returned; ART accepts
+    // that, so the bridge maps it back to its block.
+    std::uint32_t LiveDataBase(std::uint32_t address);
+
     std::size_t Count() const { return functions_.size(); }
 
     // The graphics calls that build a shader or issue a draw, as one compact

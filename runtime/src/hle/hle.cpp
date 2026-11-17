@@ -1,4 +1,4 @@
-// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps.
+// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps; LiveDataBase finds the data block holding an interior address.
 #include "armbat/hle.h"
 
 #include <algorithm>
@@ -376,6 +376,22 @@ void HleRegistry::ReleaseData(std::uint32_t address) {
         data_free_[at - 1].size += data_free_[at].size;
         data_free_.erase(data_free_.begin() + static_cast<std::ptrdiff_t>(at));
     }
+}
+
+std::uint32_t HleRegistry::LiveDataBase(std::uint32_t address) {
+    if (address == 0) {
+        return 0;
+    }
+    const std::lock_guard lock(data_mutex_);
+    if (data_live_.count(address) != 0) {
+        return address;
+    }
+    for (const auto& [base, size] : data_live_) {
+        if (address > base && address - base < size) {
+            return base;
+        }
+    }
+    return 0;
 }
 
 std::uint32_t HleRegistry::AddData(std::string name, std::uint32_t size) {

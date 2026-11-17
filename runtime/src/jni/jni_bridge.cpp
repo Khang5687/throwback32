@@ -1,6 +1,7 @@
 ﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers. NIOAccess.getBasePointer answers the buffer's guest address, not the host one cut to 32 bits; MemoryNote counts the direct-buffer mirrors.
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
 // Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block. BindExports binds the Java_* entry points of a library file loaded at run time (System.load of an unpacked superpack library).
+// Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -124,7 +125,10 @@ thread_local DeferredReturn g_deferred_return;
 // per file. The platform drops a thread's local references when the thread
 // detaches; DetachHostThread asks the bridge to do the same, which is the only
 // thing that gives an image loader's memory back.
-thread_local std::vector<std::uint32_t> g_thread_refs;
+// Each entry carries the slot's generation: a slot is handed out again once
+// enough others were freed after it, and the entry must not release the newer
+// reference that took it over.
+thread_local std::vector<PendingRef> g_thread_refs;
 
 // The newest references the guest deleted inside a native call that has not
 // returned yet (see MarkDeleted). Only the last few have to outlive the delete;
@@ -565,7 +569,10 @@ struct JniBridge::Impl {
         bool weak = false;
     };
     std::vector<Ref> refs;
-    std::vector<std::uint32_t> free_refs;
+    // Freed slots, oldest first. A slot is handed out again only once
+    // kRecycleDelay newer ones were freed after it (see ReleaseRefLocked).
+    std::deque<std::uint32_t> free_refs;
+    static constexpr std::size_t kRecycleDelay = 65536;
     std::uint32_t next_generation = 0;
     std::unordered_map<jobject, std::uint32_t> ref_ids;
 
@@ -594,7 +601,7 @@ struct JniBridge::Impl {
     // overshoot is one pass. Arrays are created and consumed within a few calls,
     // hence the much smaller window when the byte budget is what blew.
     static constexpr std::size_t kLocalRefRecentLarge = 256;
-    std::vector<std::uint32_t> local_refs;   // guarded by refs_mutex
+    std::vector<PendingRef> local_refs;   // guarded by refs_mutex
     std::vector<std::uint32_t> dropped_refs_;   // guarded by refs_mutex
     std::atomic<std::size_t> local_ref_count{0};
     std::atomic<std::size_t> local_ref_history{0};
@@ -952,17 +959,17 @@ struct JniBridge::Impl {
             refs[handle - 1].bytes = tracked;
             local_ref_bytes.fetch_add(tracked, std::memory_order_relaxed);
         }
+        const PendingRef made{handle, refs[handle - 1].generation, false};
         if (!g_local_frames.empty()) {
             // The frame owns it: ReleaseLocalFrame hands it back when the native
             // call that made it returns.
-            g_local_frames.back().push_back(
-                PendingRef{handle, refs[handle - 1].generation, false});
+            g_local_frames.back().push_back(made);
         } else {
             // Nothing else will hand it back: the guest runs its own loop and
             // never returns to Java, so only the thread's exit can release it.
-            g_thread_refs.push_back(handle);
+            g_thread_refs.push_back(made);
         }
-        local_refs.push_back(handle);
+        local_refs.push_back(made);
         local_ref_count.fetch_add(1, std::memory_order_relaxed);
         local_ref_history.store(local_refs.size(), std::memory_order_relaxed);
         if (own_local) {
@@ -997,9 +1004,9 @@ struct JniBridge::Impl {
     // Caller holds refs_mutex.
     std::uint32_t InsertRef(jobject object, bool guest_owned) {
         ++next_generation;
-        if (!free_refs.empty()) {
-            const std::uint32_t handle = free_refs.back();
-            free_refs.pop_back();
+        if (free_refs.size() > kRecycleDelay) {
+            const std::uint32_t handle = free_refs.front();
+            free_refs.pop_front();
             refs[handle - 1] = Ref{object, guest_owned, next_generation, false};
             return handle;
         }
@@ -1055,13 +1062,14 @@ struct JniBridge::Impl {
                 local_ref_count.store(live - 1, std::memory_order_relaxed);
             }
         }
-        // The slot is deliberately not recycled. A guest that keeps a handle
-        // past the call that made it is broken, and the cheapest way to say so
-        // is a null reference: a recycled slot would hand it a live but
-        // unrelated object, which reads as a random type error deep inside the
-        // app. The table grows by one Ref per handle the guest asked for, which
-        // a normal session never notices.
-        (void)free_refs;
+        // A freed slot is handed out again, but only after kRecycleDelay newer
+        // ones were freed. A guest that keeps a handle past the call that made
+        // it is broken, and the cheapest way to say so is a null reference: a
+        // slot recycled at once would hand it a live but unrelated object, which
+        // reads as a random type error deep inside the app. Never recycling grew
+        // the table by one Ref per handle ever made: libGDX makes one per GL
+        // call from Java, and Apple Flinger's table took about 100 MB a minute.
+        free_refs.push_back(handle);
     }
 
     // A reference the guest deletes is released when the call that deleted it
@@ -1129,19 +1137,21 @@ struct JniBridge::Impl {
             const std::size_t recent_from =
                 local_refs.size() > recent ? local_refs.size() - recent : 0;
             for (std::size_t i = 0; i < local_refs.size(); ++i) {
-                const std::uint32_t handle = local_refs[i];
+                const PendingRef made = local_refs[i];
+                const std::uint32_t handle = made.handle;
                 if (handle == 0 || handle > refs.size()) {
                     continue;
                 }
                 Ref& entry = refs[handle - 1];
-                if (entry.object == nullptr || entry.guest_owned) {
+                if (entry.object == nullptr || entry.guest_owned ||
+                    entry.generation != made.generation) {
                     continue;   // already released by the guest
                 }
                 // A compaction pass drops nothing: only a table over budget may
                 // retire a reference the guest has not resolved lately.
                 if ((!over_budget && !over_bytes) || i >= recent_from || entry.touched) {
                     entry.touched = false;
-                    local_refs[write++] = handle;
+                    local_refs[write++] = made;
                 } else {
                     dropped_refs_.push_back(handle);
                 }
@@ -1159,11 +1169,12 @@ struct JniBridge::Impl {
             // word per handle it ever made.
             if (g_thread_refs.size() > 1024) {
                 std::size_t keep = 0;
-                for (const std::uint32_t handle : g_thread_refs) {
-                    const bool live = handle != 0 && handle <= refs.size() &&
-                                      refs[handle - 1].object != nullptr;
+                for (const PendingRef& made : g_thread_refs) {
+                    const bool live = made.handle != 0 && made.handle <= refs.size() &&
+                                      refs[made.handle - 1].object != nullptr &&
+                                      refs[made.handle - 1].generation == made.generation;
                     if (live) {
-                        g_thread_refs[keep++] = handle;
+                        g_thread_refs[keep++] = made;
                     }
                 }
                 g_thread_refs.resize(keep);
@@ -1186,15 +1197,15 @@ struct JniBridge::Impl {
         if (g_thread_refs.empty()) {
             return;
         }
-        std::vector<std::uint32_t> handles;
+        std::vector<PendingRef> handles;
         handles.swap(g_thread_refs);
         JNIEnv* env = HostEnv();
         if (env == nullptr) {
             return;
         }
         const std::lock_guard lock(refs_mutex);
-        for (const std::uint32_t handle : handles) {
-            ReleaseRefLocked(handle, false);
+        for (const PendingRef& made : handles) {
+            ReleaseRefLocked(made.handle, false, made.generation);
         }
     }
 
@@ -2656,7 +2667,10 @@ struct JniBridge::Impl {
     void ReleaseArrayElements(HleCall& call) {
         JNIEnv* env = HostEnv();
         jarray array = static_cast<jarray>(Resolve(call.Arg(1)));
-        const std::uint32_t block = call.Arg(2);
+        // AOSP-style bindings (libGDX's AndroidGL20 getPointer/releasePointer)
+        // release at base + buffer offset; ART ignores the pointer, so the
+        // block is found by the address it holds, not only its start.
+        const std::uint32_t block = imports.LiveDataBase(call.Arg(2));
         if (block == 0) {
             return;
         }
@@ -4303,13 +4317,21 @@ std::string JniBridge::BindExports(JNIEnv* env,
 }
 
 std::string JniBridge::MemoryNote() const {
+    std::size_t slots = 0;
+    std::size_t free_slots = 0;
+    {
+        const std::lock_guard lock(impl_->refs_mutex);
+        slots = impl_->refs.size();
+        free_slots = impl_->free_refs.size();
+    }
     const std::lock_guard lock(impl_->mirrors_mutex);
     std::uint64_t bytes = 0;
     for (const Impl::DirectMirror& mirror : impl_->mirrors) {
         bytes += mirror.capacity;
     }
     return "mirrors=" + std::to_string(impl_->mirrors.size()) +
-           " mirror_kib=" + std::to_string(bytes / 1024);
+           " mirror_kib=" + std::to_string(bytes / 1024) + " ref_slots=" + std::to_string(slots) +
+           " ref_free=" + std::to_string(free_slots);
 }
 
 std::uint32_t JniBridge::GuestEnv() const { return impl_->env_pointer; }
