@@ -31,7 +31,8 @@
 // ARMv7 library file by path at run time (SoLoader's unpacked superpack), on
 // the calling thread through CallHere; the watchdog logs a "mem:" line once a
 // minute (resident memory by mapping, host malloc, guest heap, direct-buffer
-// mirrors).
+// mirrors); an archive library that would not open at launch is remembered
+// (FailedLibraryPath) so the Java side can open it when it loads it.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1327,6 +1328,13 @@ struct GuestContainer::Impl {
         std::uint32_t path = 0;
     };
     std::vector<DeferredLibrary> deferred;
+    // Archive libraries the bionic path could not open at launch, by file and
+    // soname (FailedLibraryPath).
+    struct FailedLibrary {
+        std::string file;
+        std::string soname;
+    };
+    std::vector<FailedLibrary> failed;
     // Java_* entry points of the libraries the bionic path loaded, for the JNI
     // bridge to register with the host runtime.
     std::vector<GuestExport> bionic_exports;
@@ -1767,10 +1775,12 @@ std::string GuestContainer::DescribeAddress(std::uint32_t address) const {
     return "outside the loaded images";
 }
 
-bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* version) {
-    // System.loadLibrary takes the name without prefix and suffix; the mapped
-    // images are known by their file name. A native caller may hand over either
-    // form, and the soname is a third.
+namespace {
+
+// System.loadLibrary takes the name without prefix and suffix; the mapped
+// images are known by their file name. A native caller may hand over either
+// form, and the soname is a third.
+std::string LibraryFileName(const std::string& library) {
     std::string file = library;
     const std::size_t slash = file.find_last_of('/');
     if (slash != std::string::npos) {
@@ -1782,6 +1792,23 @@ bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* versi
     if (file.size() < 3 || file.compare(file.size() - 3, 3, ".so") != 0) {
         file += ".so";
     }
+    return file;
+}
+
+}  // namespace
+
+std::string GuestContainer::FailedLibraryPath(const std::string& library) const {
+    const std::string file = LibraryFileName(library);
+    for (const Impl::FailedLibrary& entry : impl_->failed) {
+        if (entry.file == file || entry.soname == file || entry.soname == library) {
+            return impl_->app_lib_dir + "/" + entry.file;
+        }
+    }
+    return std::string();
+}
+
+bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* version) {
+    const std::string file = LibraryFileName(library);
     // Guest code runs on the thread that is loading the library (CallHere).
     auto run_here = [this](std::uint32_t function, std::uint32_t first, std::uint32_t second,
                            std::uint32_t* value) {
@@ -2195,6 +2222,7 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     report += "bionic: app libraries " + std::to_string(extracted.size()) + "\n";
     impl_->on_load.clear();
     impl_->deferred.clear();
+    impl_->failed.clear();
     impl_->bionic_exports.clear();
     impl_->bionic_handles.clear();
 
@@ -2375,7 +2403,11 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
             if (open_library(index)) {
                 opened[index] = 1;
             } else {
+                // Its DT_NEEDED may only appear later (a library the archive
+                // unpacks itself); the Java side opens it when it loads it.
                 reported[index] = 1;
+                impl_->failed.push_back(
+                    Impl::FailedLibrary{extracted[index].file, extracted[index].soname});
             }
             changed = true;
         }

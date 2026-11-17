@@ -6,7 +6,7 @@
 #
 #   tools/host/run-tests.sh [asan|tsan|all] [test ...]
 #
-# Tests: selftest t32hard thread-churn guest-file icu exclusive-aba (default:
+# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba (default:
 # all). A test fails when it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-x64-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
@@ -39,7 +39,7 @@ all) flavours=(asan tsan) ;;
     exit 2
     ;;
 esac
-all_tests=(selftest t32hard thread-churn guest-file icu exclusive-aba)
+all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba)
 if [[ $# -gt 0 ]]; then
     tests=("$@")
 else
@@ -143,7 +143,7 @@ for f in "${flavours[@]}"; do
         continue
     fi
     if ! "${prefix[@]}" "$cmake" --build "$build" --target armbat-selftest throwback32-run \
-        tb32-thread-churn tb32-guest-file tb32-exclusive-aba tb32_bench_guests \
+        tb32-thread-churn tb32-guest-file tb32-late-library tb32-exclusive-aba tb32_bench_guests \
         tb32_sysload_guests tb32_icu_guest >"$build/host-build.log" 2>&1; then
         echo "FAIL $preset build (see $build/host-build.log)"
         failed=1
@@ -160,6 +160,7 @@ for f in "${flavours[@]}"; do
         t32hard) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-t32hard.apk" "$cache") ;;
         thread-churn) cmd=("$build/tests/tb32-thread-churn" "$build/bench/tb32-threadchurn.apk" "$cache" "$threads") ;;
         guest-file) cmd=("$build/tests/tb32-guest-file" "$build/bench/tb32-t32hard.apk" "$cache" "$build/bench/sysload") ;;
+        late-library) cmd=("$build/tests/tb32-late-library" "$build/bench/tb32-sysload-late.apk" "$cache" "$build/bench/sysload") ;;
         icu) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-icu.apk" "$cache") ;;
         exclusive-aba) cmd=("$build/tests/tb32-exclusive-aba" 8 20000 8) ;;
         esac

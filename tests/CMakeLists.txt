@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test, the load-by-path test and the exclusive-monitor ABA test; the x86_64 host build links them dynamically (the sanitizers need it) and has no native speed tests.
+# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test, the load-by-path test, the late archive library test and the exclusive-monitor ABA test; the x86_64 host build links them dynamically (the sanitizers need it) and has no native speed tests.
 # The binaries below are cross-compiled for the device and run over adb (see
 # README), so they are deliberately not registered with ctest: a host-side
 # `ctest` could only ever report "exec format error".
@@ -42,6 +42,14 @@ target_compile_features(tb32-thread-churn PRIVATE cxx_std_20)
 add_executable(tb32-guest-file runtime/guest_file.cpp)
 target_link_libraries(tb32-guest-file PRIVATE armbat_core armbat_warnings)
 target_compile_features(tb32-guest-file PRIVATE cxx_std_20)
+
+# Throwback32: `tb32-late-library <tb32-sysload-late.apk> <cache> <bench/sysload>`:
+# an archive library that cannot open at launch (its dependency only appears
+# later, as Facebook's superpack libraries do) is remembered and opens once
+# its dependency is loaded.
+add_executable(tb32-late-library runtime/late_library.cpp)
+target_link_libraries(tb32-late-library PRIVATE armbat_core armbat_warnings)
+target_compile_features(tb32-late-library PRIVATE cxx_std_20)
 
 # Throwback32: the JIT half of the A32/T32 differential tester
 # (tests/difftest/difftest.py). Static, so qemu-aarch64 runs it on the build

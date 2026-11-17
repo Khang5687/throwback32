@@ -3,7 +3,8 @@
 # hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
 # mapshared.c), the thread-churn guest (tests/hard/threadchurn.c), the
 # lock-free stack ABA guest (tests/hard/abastack.c), the
-# load-by-path guests (tests/hard/sysload*.c, bench/sysload), the AAudio
+# load-by-path guests (tests/hard/sysload*.c, bench/sysload, the late archive
+# library apk bench/tb32-sysload-late.apk), the AAudio
 # shim, the libGLESv3 and libmediandk shims, the dex native-signature reader,
 # the ES 3.x core GL forwarders and the NdkMedia forwarders (linked against the
 # platform's libmediandk), the Vulkan bridge (generated thunks, the libvulkan
@@ -937,6 +938,20 @@ foreach(_tb32_sysload_name IN ITEMS sysload sysload_orphan)
     )
     list(APPEND _tb32_sysload_outputs "${_tb32_sysload_so}")
 endforeach()
+# tb32-late-library's archive: libtb32_sysload.so without its dependency, so
+# the launch cannot open it until the test loads libtb32_sysload_dep.so by
+# path (Facebook's libterminate_handler_manager.so and libdexload.so).
+set(_tb32_sysload_late_apk "${_tb32_bench_dir}/tb32-sysload-late.apk")
+add_custom_command(
+    OUTPUT "${_tb32_sysload_late_apk}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_sysload_dir}/libtb32_sysload.so" --name "libtb32_sysload.so"
+            --output "${_tb32_sysload_late_apk}"
+    DEPENDS "${_tb32_sysload_dir}/libtb32_sysload.so" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-sysload-late.apk"
+    VERBATIM
+)
+list(APPEND _tb32_sysload_outputs "${_tb32_sysload_late_apk}")
 add_custom_target(tb32_sysload_guests ALL DEPENDS ${_tb32_sysload_outputs})
 
 # tb32-icu (tests/hard/icu.c): the sysroot's ICU opened by path, as Viber's

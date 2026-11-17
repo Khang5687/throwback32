@@ -53,6 +53,7 @@ export ARMBAT_NINJA=~/Android/Sdk/cmake/3.31.6/bin/ninja
 | `t32hard` | `throwback32-run bench/tb32-t32hard.apk` |
 | `thread-churn` | `tb32-thread-churn bench/tb32-threadchurn.apk` (2000 threads; `ARMBAT_HOST_THREADS`) |
 | `guest-file` | `tb32-guest-file` on `bench/sysload` |
+| `late-library` | `tb32-late-library bench/tb32-sysload-late.apk` on `bench/sysload` |
 | `icu` | `throwback32-run bench/tb32-icu.apk` |
 | `exclusive-aba` | `tb32-exclusive-aba 8 20000 8` |
 

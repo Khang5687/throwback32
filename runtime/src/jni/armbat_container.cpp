@@ -1,5 +1,5 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
-// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running).
+// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it.
 #include <jni.h>
 
 #include <android/log.h>
@@ -188,6 +188,65 @@ Java_dev_armbat_GuestNatives_registerNatives(JNIEnv* env, jobject /*self*/, jobj
     return env->NewStringUTF(text.c_str());
 }
 
+namespace {
+
+// Loads the ARMv7 file at `path` into the guest: the guest's linker opens it,
+// its Java_* entry points are bound for the archive's classes and its
+// JNI_OnLoad runs on this thread. Answers the empty string when the file is
+// loaded (now or before), else the reason; `version` gets the JNI_OnLoad
+// answer when the entry ran. The caller holds g_library_mutex.
+std::string LoadGuestFileLocked(JNIEnv* env, armbat::GuestContainer* container,
+                                const std::string& path, std::uint32_t* version) {
+    char resolved[PATH_MAX];
+    const std::string key = ::realpath(path.c_str(), resolved) != nullptr ? resolved : path;
+    if (g_guest_files.count(key) != 0) {
+        return std::string();
+    }
+    armbat::GuestContainer::GuestFile file;
+    std::string error;
+    if (!container->OpenGuestFile(path, &file, &error)) {
+        ARMBAT_LOG_WARN("Armbat", "System.load(%s): %s", path.c_str(), error.c_str());
+        return "dlopen failed: " + error;
+    }
+    const std::string bound = container->Jni().BindExports(env, file.exports);
+    LogLines("System.load(" + path + ") " + bound);
+    if (file.on_load != 0) {
+        // The platform's frame is the entry's caller on a device; the scope
+        // gives the entry's lookups the access that frame has.
+        const armbat::LibraryEntryScope entry;
+        std::uint32_t answer = 0;
+        if (!container->CallHere(file.on_load, container->Jni().GuestVm(), 0, &answer)) {
+            return "no guest context to run JNI_OnLoad of " + path;
+        }
+        ARMBAT_LOG_INFO("Armbat", "JNI_OnLoad: %s=0x%08x", path.c_str(), answer);
+        if (version != nullptr) {
+            *version = answer;
+        }
+        // The answer below is a JNI call, and CheckJNI aborts one made with a
+        // throwable the entry left pending.
+        container->Jni().DropGuestException("after JNI_OnLoad");
+        // As the platform: JNI_ERR or an unknown version fails the load, and a
+        // later load of the same file tries the entry again.
+        if (static_cast<std::int32_t>(answer) < JNI_VERSION_1_2) {
+            char message[96];
+            std::snprintf(message, sizeof(message), "JNI_OnLoad returned 0x%08x in ", answer);
+            return message + path;
+        }
+    }
+    g_guest_files.insert(key);
+    return std::string();
+}
+
+void ThrowUnsatisfiedLink(JNIEnv* env, const std::string& message) {
+    jclass error = env->FindClass("java/lang/UnsatisfiedLinkError");
+    if (error != nullptr) {
+        env->ThrowNew(error, message.c_str());
+        env->DeleteLocalRef(error);
+    }
+}
+
+}  // namespace
+
 // The archive's Java side has just called System.loadLibrary, which is where
 // the platform runs the library's JNI_OnLoad: the entry reads Java state that
 // the caller has set up by then (Unity's proxy asks UnityPlayer.currentActivity
@@ -200,6 +259,9 @@ Java_dev_armbat_GuestNatives_registerNatives(JNIEnv* env, jobject /*self*/, jobj
 // thread, hence the recursive one: re-entry is the platform's own behaviour.
 // Answers the version the archive returned, or -1 when the library has no
 // pending entry (no JNI_OnLoad, or it already ran).
+//
+// An archive library that would not open at launch is opened now, by its
+// path (LoadGuestFileLocked): see GuestContainer::FailedLibraryPath.
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstring library) {
     armbat::GuestContainer* container = g_container.get();
@@ -213,18 +275,33 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
     // the entry's lookups the access that frame has.
     const armbat::LibraryEntryScope entry;
     if (!container->CallOnLoad(name, &version)) {
-        return -1;
+        // Facebook's libterminate_handler_manager.so needs libdexload.so, which
+        // only exists once its SoLoader has unpacked the superpack: at launch
+        // the open failed, so neither its Java_* entry points nor its
+        // JNI_OnLoad reached the bridge, and nativeInstallTerminateHandler had
+        // no implementation. The platform opens a library when the Java side
+        // loads it, and so does this, with whatever is loaded by then.
+        const std::string path = container->FailedLibraryPath(name);
+        if (path.empty()) {
+            return -1;
+        }
+        ARMBAT_LOG_INFO("Armbat", "startup: %s failed at launch, opening %s now", name.c_str(),
+                        path.c_str());
+        version = 0;
+        const std::string failure = LoadGuestFileLocked(env, container, path, &version);
+        if (!failure.empty()) {
+            // As a failed System.loadLibrary on the platform; a later load
+            // tries again.
+            ThrowUnsatisfiedLink(env, failure);
+            return 0;
+        }
+        return version != 0 ? static_cast<jint>(version) : -1;
     }
     ARMBAT_LOG_INFO("Armbat", "JNI_OnLoad: %s=0x%08x", name.c_str(), version);
     if (version == 0) {
         // The platform fails System.loadLibrary when the entry refuses, and the
         // archive's own catch decides what to do with that.
-        jclass error = env->FindClass("java/lang/UnsatisfiedLinkError");
-        if (error != nullptr) {
-            const std::string message = "JNI_OnLoad failed in " + name;
-            env->ThrowNew(error, message.c_str());
-            env->DeleteLocalRef(error);
-        }
+        ThrowUnsatisfiedLink(env, "JNI_OnLoad failed in " + name);
         return 0;
     }
     return static_cast<jint>(version);
@@ -245,42 +322,9 @@ Java_dev_armbat_GuestNatives_loadGuestFile(JNIEnv* env, jobject /*self*/, jstrin
         return env->NewStringUTF("no guest container is running");
     }
     const std::lock_guard<std::recursive_mutex> lock(g_library_mutex);
-    const std::string path = StringOf(env, path_string);
-    char resolved[PATH_MAX];
-    const std::string key = ::realpath(path.c_str(), resolved) != nullptr ? resolved : path;
-    if (g_guest_files.count(key) != 0) {
-        return nullptr;
-    }
-    armbat::GuestContainer::GuestFile file;
-    std::string error;
-    if (!container->OpenGuestFile(path, &file, &error)) {
-        ARMBAT_LOG_WARN("Armbat", "System.load(%s): %s", path.c_str(), error.c_str());
-        return env->NewStringUTF(("dlopen failed: " + error).c_str());
-    }
-    const std::string bound = container->Jni().BindExports(env, file.exports);
-    LogLines("System.load(" + path + ") " + bound);
-    if (file.on_load != 0) {
-        // The platform's frame is the entry's caller on a device; the scope
-        // gives the entry's lookups the access that frame has.
-        const armbat::LibraryEntryScope entry;
-        std::uint32_t version = 0;
-        if (!container->CallHere(file.on_load, container->Jni().GuestVm(), 0, &version)) {
-            return env->NewStringUTF(("no guest context to run JNI_OnLoad of " + path).c_str());
-        }
-        ARMBAT_LOG_INFO("Armbat", "JNI_OnLoad: %s=0x%08x", path.c_str(), version);
-        // The answer below is a JNI call, and CheckJNI aborts one made with a
-        // throwable the entry left pending.
-        container->Jni().DropGuestException("after JNI_OnLoad");
-        // As the platform: JNI_ERR or an unknown version fails the load, and a
-        // later load of the same file tries the entry again.
-        if (static_cast<std::int32_t>(version) < JNI_VERSION_1_2) {
-            char message[96];
-            std::snprintf(message, sizeof(message), "JNI_OnLoad returned 0x%08x in ", version);
-            return env->NewStringUTF((message + path).c_str());
-        }
-    }
-    g_guest_files.insert(key);
-    return nullptr;
+    const std::string failure =
+        LoadGuestFileLocked(env, container, StringOf(env, path_string), nullptr);
+    return failure.empty() ? nullptr : env->NewStringUTF(failure.c_str());
 }
 
 // The archive's Java activity, handed over before onCreate. ANativeActivity.clazz

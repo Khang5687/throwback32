@@ -1,4 +1,4 @@
-// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time.
+// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; FailedLibraryPath names an archive library that would not open at launch.
 #pragma once
 
 #include <cstdint>
@@ -104,6 +104,14 @@ public:
         std::vector<GuestExport> exports;
     };
     bool OpenGuestFile(const std::string& path, GuestFile* out, std::string* error);
+
+    // The extracted file of an archive library LoadApk could not open at
+    // launch, named as CallOnLoad takes it; empty when there is none. A
+    // DT_NEEDED name nothing provided yet is the usual reason: Facebook's
+    // libterminate_handler_manager.so needs libdexload.so, which its SoLoader
+    // unpacks from a superpack only later. The Java side opens the file
+    // (OpenGuestFile) when it loads the library, as the platform would.
+    std::string FailedLibraryPath(const std::string& library) const;
 
     // The address of an exported symbol of the libraries LoadApk opened on the
     // bionic path, as the guest's own dlsym answers it for each library in load
