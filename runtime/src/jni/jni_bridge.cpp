@@ -1,7 +1,7 @@
 ﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers. NIOAccess.getBasePointer answers the buffer's guest address, not the host one cut to 32 bits; MemoryNote counts the direct-buffer mirrors.
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
 // Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block. BindExports binds the Java_* entry points of a library file loaded at run time (System.load of an unpacked superpack library).
-// Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots.
+// Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots. The list of handed-out local references is compacted on every JNI and native call once it passes its limit, not only when the live count is over budget (it grew by one entry per handle: about 37 MB a minute in Apple Flinger); MemoryNote counts it and the method and field tables.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -3667,12 +3667,10 @@ struct JniBridge::Impl {
         }
         current_env_index = index;
         current_env_lr = machine_ref.Reg(14);
-        // Both budgets are checked here. The byte budget is the one an image
+        // Both budgets, and the history list's own limit, are checked inside;
+        // the check is three relaxed loads. The byte budget is the one an image
         // loader trips: it keeps its reference count low and its arrays huge.
-        if (local_ref_count.load(std::memory_order_relaxed) > kLocalRefBudget ||
-            local_ref_bytes.load(std::memory_order_relaxed) > kLocalRefBytes) {
-            TrimLocalRefs();
-        }
+        TrimLocalRefs();
         HleCall call(machine_ref, arena);
         if (index < jni_calls.size() && !seen[index]) {
             seen[index] = true;
@@ -4049,6 +4047,10 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
     g_deferred_return.pending = OwnedRef{};
     ReleaseRef(deferred.handle, deferred.guest_owned, deferred.generation);
     ReleaseOrphanedReturns();
+    // A GL binding releases every handle when its call returns, so the live
+    // count never nears the budget while the history list grows by an entry
+    // per argument; this is where that list gets compacted (see TrimLocalRefs).
+    TrimLocalRefs();
 
     // Everything this call hands the guest lives for exactly this call.
     const std::size_t frame_base = g_local_frames.size();
@@ -4319,10 +4321,16 @@ std::string JniBridge::BindExports(JNIEnv* env,
 std::string JniBridge::MemoryNote() const {
     std::size_t slots = 0;
     std::size_t free_slots = 0;
+    std::size_t local_list = 0;
+    std::size_t methods = 0;
+    std::size_t fields = 0;
     {
         const std::lock_guard lock(impl_->refs_mutex);
         slots = impl_->refs.size();
         free_slots = impl_->free_refs.size();
+        local_list = impl_->local_refs.size();
+        methods = impl_->method_refs.size();
+        fields = impl_->field_refs.size();
     }
     const std::lock_guard lock(impl_->mirrors_mutex);
     std::uint64_t bytes = 0;
@@ -4331,7 +4339,10 @@ std::string JniBridge::MemoryNote() const {
     }
     return "mirrors=" + std::to_string(impl_->mirrors.size()) +
            " mirror_kib=" + std::to_string(bytes / 1024) + " ref_slots=" + std::to_string(slots) +
-           " ref_free=" + std::to_string(free_slots);
+           " ref_free=" + std::to_string(free_slots) + " locals=" +
+           std::to_string(impl_->local_ref_count.load(std::memory_order_relaxed)) +
+           " local_list=" + std::to_string(local_list) + " methods=" + std::to_string(methods) +
+           " fields=" + std::to_string(fields);
 }
 
 std::uint32_t JniBridge::GuestEnv() const { return impl_->env_pointer; }
