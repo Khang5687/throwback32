@@ -26,6 +26,9 @@ import androidx.annotation.RequiresApi
  * Process.myProcessName name this process after the archive's package, so a
  * library that runs its setup only "in the main process" finds it.
  *
+ * The process is 64-bit, the guest it runs is not: Process.is64Bit and the
+ * LD_LIBRARY_PATH a guest reads describe the 32-bit process the guest is.
+ *
  * [GuestDex] redirects the archive's call sites here; the static ones keep their
  * prototype, the instance ones (Runtime, ActivityManager) take the receiver
  * first.
@@ -34,6 +37,7 @@ object GuestProcess {
 
     private const val TAG = "Armbat"
     private const val FRAMES = 10
+    private const val LD_LIBRARY_PATH = "LD_LIBRARY_PATH"
 
     /** The archive's package, set at launch; empty before that. */
     @Volatile
@@ -48,6 +52,44 @@ object GuestProcess {
      */
     @Volatile
     var guestProcess: String? = null
+
+    /**
+     * The guest's 32-bit system library folder: the runtime's sysroot
+     * (`<codeCacheDir>/sysroot`, GuestSysroot in runtime/src/bionic), the
+     * libc, liblog and platform shims the guest's linker serves for
+     * /system/lib. Set with the guest's ABI at launch; null before that.
+     */
+    @Volatile
+    var systemLibraries: String? = null
+
+    /**
+     * Process.is64Bit: false. The guest runs on the 32-bit ARM CPU the JIT
+     * emulates and Build.SUPPORTED_ABIS already names only that CPU
+     * ([GuestLauncher.presentGuestAbi]); the container's own answer, true,
+     * contradicts it. SoLoader picks its ABIs as SUPPORTED_ABIS minus those of
+     * the other bitness, so the two answers together left none: Facebook
+     * unpacked nothing from its armeabi-v7a superpack, and its start died on
+     * "couldn't find DSO to load: libbreakpad.so".
+     */
+    @JvmStatic
+    fun is64Bit(): Boolean = false
+
+    /**
+     * System.getenv(name). LD_LIBRARY_PATH names [systemLibraries]: once
+     * is64Bit is false, SoLoader looks for the system libraries a packed
+     * library needs (libc.so, liblog.so) in LD_LIBRARY_PATH, else in
+     * /vendor/lib:/system/lib, and a phone without a 32-bit userland has no
+     * /system/lib, so each of them would be "not found". The sysroot holds
+     * exactly the libraries the guest's linker hands out under those names.
+     * Every other name is answered from the process's own environment.
+     */
+    @JvmStatic
+    fun getenv(name: String?): String? {
+        if (name == LD_LIBRARY_PATH) {
+            systemLibraries?.let { return it }
+        }
+        return System.getenv(name)
+    }
 
     @JvmStatic
     fun getHistoricalProcessExitReasons(

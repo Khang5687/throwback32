@@ -320,7 +320,7 @@ internal object GuestSlotWorld {
         GuestStorage.ensure(packageName)
         GuestProcess.guestPackage = packageName
         GuestProcess.guestProcess = process
-        GuestLauncher.presentGuestAbi()
+        GuestLauncher.presentGuestAbi(context)
         @Suppress("DEPRECATION")
         val archiveInfo = runCatching {
             context.packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_META_DATA)?.applicationInfo

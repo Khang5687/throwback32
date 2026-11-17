@@ -110,6 +110,40 @@ class GuestDexRedirectTest {
         assertNull(GuestDex.redirect(call, lineage))
     }
 
+    /**
+     * Facebook's SoLoader asks Process.is64Bit and System.getenv("LD_LIBRARY_PATH")
+     * to choose its ABIs and system library folders. Both calls have to reach a
+     * static GuestProcess helper with the same prototype, or the patched class
+     * fails with NoSuchMethodError; getenv() without a name stays the platform's.
+     */
+    @Test
+    fun bitnessCallsReachGuestProcess() {
+        val calls = listOf(
+            ImmutableMethodReference("Landroid/os/Process;", "is64Bit", emptyList<String>(), "Z"),
+            ImmutableMethodReference("Ljava/lang/System;", "getenv", listOf("Ljava/lang/String;"), "Ljava/lang/String;"),
+        )
+        for (reference in calls) {
+            val call = ImmutableInstruction35c(Opcode.INVOKE_STATIC, reference.parameterTypes.size, 3, 0, 0, 0, 0, reference)
+
+            val moved = GuestDex.redirect(call, lineage) as Instruction35c
+            val target = moved.reference as MethodReference
+
+            assertEquals(Opcode.INVOKE_STATIC, moved.opcode)
+            assertEquals(call.registerC, moved.registerC)
+            assertEquals("Ldev/armbat/GuestProcess;", target.definingClass)
+            val parameters = target.parameterTypes.map { Class.forName(it.toString().removePrefix("L").removeSuffix(";").replace('/', '.')) }
+            val helper = GuestProcess::class.java.getMethod(target.name, *parameters.toTypedArray())
+            assertTrue(java.lang.reflect.Modifier.isStatic(helper.modifiers))
+            assertEquals(reference.returnType, descriptor(helper.returnType))
+        }
+
+        val wholeMap = ImmutableInstruction35c(
+            Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0,
+            ImmutableMethodReference("Ljava/lang/System;", "getenv", emptyList<String>(), "Ljava/util/Map;"),
+        )
+        assertNull(GuestDex.redirect(wholeMap, lineage))
+    }
+
     @Test
     fun alarmCancelReachesGuestAlarms() {
         val call = ImmutableInstruction35c(

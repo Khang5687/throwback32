@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts; rewrites are made against path stand-ins and kept by content and rewriter (GuestDexStore), so a rebuilt container or another build reuses them, and the launch cache key no longer names the container APK.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts; rewrites are made against path stand-ins and kept by content and rewriter (GuestDexStore), so a rebuilt container or another build reuses them, and the launch cache key no longer names the container APK; Process.is64Bit and System.getenv(String) go through GuestProcess, which answers as the 32-bit process the guest is.
 package dev.armbat
 
 import android.content.Context
@@ -189,7 +189,7 @@ object GuestDex {
     // VideoView route; the rest keep their static prototype.
     private const val GUEST_PROCESS = "Ldev/armbat/GuestProcess;"
     private const val PROCESS_CLASS = "Landroid/os/Process;"
-    private val PROCESS_METHODS = setOf("killProcess", "sendSignal", "myProcessName")
+    private val PROCESS_METHODS = setOf("killProcess", "sendSignal", "myProcessName", "is64Bit")
     private const val SYSTEM_CLASS = "Ljava/lang/System;"
     private const val RUNTIME_CLASS = "Ljava/lang/Runtime;"
     private val RUNTIME_METHODS = setOf("exit", "halt")
@@ -999,6 +999,11 @@ object GuestDex {
      *   container's while the guest's context names the archive's package;
      *   [GuestProcess] answers as the archive's process.
      *
+     * Process.is64Bit, System.getenv(String): the process is 64-bit, the guest
+     *   a 32-bit ARM one; [GuestProcess] answers false and, for LD_LIBRARY_PATH,
+     *   the guest's 32-bit system library folder, so SoLoader picks the
+     *   armeabi-v7a libraries and finds the system libraries they need.
+     *
      * WebChromeClient.onConsoleMessage, as a super call: the page's console
      *   reaches logcat only, where a phone's per-process quota drops it during
      *   a busy start; a client that hands the message on to its base class
@@ -1138,6 +1143,8 @@ object GuestDex {
                 GUEST_PROCESS.takeIf { reference.name in PROCESS_METHODS }
             SYSTEM_CLASS -> when {
                 reference.name == "exit" -> GUEST_PROCESS
+                // getenv() with no name returns the whole map and is left alone.
+                reference.name == "getenv" && reference.parameterTypes.size == 1 -> GUEST_PROCESS
                 isLoad(reference) -> GUEST_LIBRARIES
                 else -> null
             }
