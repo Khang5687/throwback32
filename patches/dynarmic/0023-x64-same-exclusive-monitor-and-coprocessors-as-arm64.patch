@@ -1,0 +1,85 @@
+diff --git a/src/dynarmic/backend/x64/a32_interface.cpp b/src/dynarmic/backend/x64/a32_interface.cpp
+index d690aadade81594ccfa87c4ac515365cce7fe190..1ffcef278200d441789629ed95d3b799bc6cf9e0 100644
+--- a/src/dynarmic/backend/x64/a32_interface.cpp
++++ b/src/dynarmic/backend/x64/a32_interface.cpp
+@@ -213,7 +213,15 @@ private:
+         }
+         block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+ 
+-        IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
++        // Throwback32: as the arm64 backend does, so an access to a coprocessor
++        // the user did not install is an undefined instruction, not an assert.
++        u16 installed_coprocessors = 0;
++        for (size_t i = 0; i < conf.coprocessors.size(); ++i) {
++            if (conf.coprocessors[i]) {
++                installed_coprocessors |= static_cast<u16>(1 << i);
++            }
++        }
++        IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors});
+         Optimization::PolyfillPass(ir_block, polyfill_options);
+         Optimization::NamingPass(ir_block);
+         if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
+diff --git a/src/dynarmic/backend/x64/exclusive_monitor.cpp b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+index 984b67bb02736f409efc94acb79dba1585c35f3b..f57f604f3e9e3668a840f35dad66a99bd58dc044 100644
+--- a/src/dynarmic/backend/x64/exclusive_monitor.cpp
++++ b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+@@ -3,16 +3,27 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++// Throwback32: the same monitor as backend/arm64/exclusive_monitor.cpp (one
++// slot per processor, striped generations in the header), so the host test
++// build on x86_64 runs the guest's LDREX/STREX the way the device does. The
++// x64 inline exclusive path (A32::UserConfig::fastmem_exclusive_access) still
++// takes the process-wide lock and compares values only; Throwback32 leaves it
++// off, its default.
++
+ #include "dynarmic/interface/exclusive_monitor.h"
+ 
+ #include <algorithm>
++#include <thread>
+ 
+ #include <mcl/assert.hpp>
+ 
+ namespace Dynarmic {
+ 
+ ExclusiveMonitor::ExclusiveMonitor(size_t processor_count)
+-        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS), exclusive_values(processor_count) {}
++        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS)
++        , exclusive_values(processor_count)
++        , exclusive_generations(processor_count, 0)
++        , stripes(std::make_unique<Stripe[]>(kStripeCount)) {}
+ 
+ size_t ExclusiveMonitor::GetProcessorCount() const {
+     return exclusive_addresses.size();
+@@ -26,20 +37,22 @@ void ExclusiveMonitor::Unlock() {
+     lock.Unlock();
+ }
+ 
++void ExclusiveMonitor::Yield() {
++    std::this_thread::yield();
++}
++
+ bool ExclusiveMonitor::CheckAndClear(size_t processor_id, VAddr address) {
+     const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
+ 
+-    Lock();
+-    if (exclusive_addresses[processor_id] != masked_address) {
+-        Unlock();
++    // This processor's own slot only; see the arm64 file.
++    const VAddr reserved =
++        __atomic_load_n(&exclusive_addresses[processor_id], __ATOMIC_RELAXED);
++    if (reserved != masked_address) {
+         return false;
+     }
+ 
+-    for (VAddr& other_address : exclusive_addresses) {
+-        if (other_address == masked_address) {
+-            other_address = INVALID_EXCLUSIVE_ADDRESS;
+-        }
+-    }
++    __atomic_store_n(&exclusive_addresses[processor_id], INVALID_EXCLUSIVE_ADDRESS,
++                     __ATOMIC_RELAXED);
+     return true;
+ }
+ 

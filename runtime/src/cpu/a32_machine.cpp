@@ -1,4 +1,4 @@
-// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs.
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build).
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -29,6 +29,14 @@
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+
+// The memory callbacks' guest-memory accessors stay uninstrumented under
+// ThreadSanitizer (see Callbacks::Read).
+#if defined(__SANITIZE_THREAD__)
+#define ARMBAT_GUEST_MEMORY_ACCESS __attribute__((no_sanitize("thread")))
+#else
+#define ARMBAT_GUEST_MEMORY_ACCESS
+#endif
 
 namespace armbat {
 namespace {
@@ -542,8 +550,13 @@ private:
     // the instruction that caused it instead of inventing a zero. A run that
     // carries on with a zero dies somewhere else entirely, which is a game that
     // quits and a stack that names nothing.
+    // Guest memory is the guest's own shared memory: guest threads that race
+    // on it race on the real CPU too, and the JIT's fastmem accesses are
+    // generated code no sanitizer sees. ThreadSanitizer (tools/host) would
+    // report every such guest race through this slow path, so it is left
+    // uninstrumented there; the STREX compare-exchange below stays visible.
     template <typename T>
-    T Read(VAddr addr) {
+    ARMBAT_GUEST_MEMORY_ACCESS T Read(VAddr addr) {
         ++reads_;
         if (!arena_.IsMapped(addr, sizeof(T))) {
             NoteFault(addr, sizeof(T), false);
@@ -555,7 +568,7 @@ private:
     }
 
     template <typename T>
-    void Write(VAddr addr, T value) {
+    ARMBAT_GUEST_MEMORY_ACCESS void Write(VAddr addr, T value) {
         ++writes_;
         if (!arena_.IsMapped(addr, sizeof(T))) {
             NoteFault(addr, sizeof(T), true);

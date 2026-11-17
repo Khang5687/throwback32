@@ -1,5 +1,5 @@
 // Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge; SetWindowFlagsMethod for ANativeActivity_setWindowFlags; the camera and platform (configuration, choreographer, trace, window lock) forwarders; PumpThreadLooperOnHost for platform callbacks on a guest looper; HleRegistry::AddAlias.
-// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork; AcquireHostWindow/ReleaseHostWindow.
+// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork; AcquireHostWindow/ReleaseHostWindow; the recent-call ring's fields are relaxed atomics (ThreadSanitizer, host build).
 #pragma once
 
 #include <cstddef>
@@ -199,14 +199,28 @@ private:
     std::atomic<std::uint32_t> last_index_{0xFFFFFFFFu};
     std::array<std::atomic<std::uint32_t>, 4> last_args_{};
     static constexpr std::size_t kRecentCount = 512;
-    struct RecentCall {        std::int32_t thread = 0;
+    struct RecentCall {
+        std::int32_t thread = 0;
         std::uint32_t pc = 0;
         std::uint32_t index = 0;
         bool jni = false;
     };
-    // A ring of plain records: formatting a name per call would allocate on the
-    // guest's thread, and the hang report is the only reader.
-    mutable std::array<RecentCall, kRecentCount> recent_{};
+    // A ring of records without a lock: formatting a name per call would
+    // allocate on the guest's thread, and the hang report is the only reader.
+    // Threads that wrap onto one slot, and a report read during a call, may
+    // mix two calls in one record; relaxed atomics keep that a stale record
+    // and not a data race.
+    struct RecentSlot {
+        std::atomic<std::int32_t> thread{0};
+        std::atomic<std::uint32_t> pc{0};
+        std::atomic<std::uint32_t> index{0};
+        std::atomic<bool> jni{false};
+        RecentCall Load() const {
+            return {thread.load(std::memory_order_relaxed), pc.load(std::memory_order_relaxed),
+                    index.load(std::memory_order_relaxed), jni.load(std::memory_order_relaxed)};
+        }
+    };
+    mutable std::array<RecentSlot, kRecentCount> recent_{};
     mutable std::atomic<std::uint64_t> recent_index_{0};
     // Per-function call counts. Allocated when the table is complete; a function
     // added later simply is not counted.

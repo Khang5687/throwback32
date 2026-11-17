@@ -1,0 +1,127 @@
+# Host test build (x86_64 Linux)
+
+The runtime also builds for the x86_64 Linux build machine, on Dynarmic's x64
+backend, so the headless native tests run there at full speed and under
+sanitizers, with no phone.
+
+```bash
+tools/host/run-tests.sh            # both flavours, every test
+tools/host/run-tests.sh tsan icu   # one flavour, one test
+```
+
+It prints one `PASS` or `FAIL` line per test and flavour and exits non-zero
+when any failed. A run fails when the test exits non-zero or its sanitizer
+reports anything. Each run's full output is in
+`build/host-x64-<flavour>/host-tests/<test>.log`.
+
+## Thread ids above 65535
+
+32-bit bionic stores a mutex owner's thread id in 16 bits (bionic
+`docs/32-bit-abi.md`, "pthread_mutex_t is too small for large pids"). A
+guest thread whose host tid is 65536 or more hangs in its first recursive
+mutex: on the build machine (`pid_max` 4194304) the guest hung in
+`jemalloc_constructor` before `main`. Phones keep `pid_max` small, so this is
+a host-only limit.
+
+So when `/proc/sys/kernel/pid_max` is above 65535, `run-tests.sh` runs each
+test in a Docker container: its own PID namespace (tids start at 1), the
+host's `/usr` mounted read-only over `ubuntu:24.04` (`ARMBAT_HOST_IMAGE`), the
+repo mounted at the same path, your uid. `ARMBAT_HOST_PIDNS=docker|none`
+forces the choice. A test run by hand outside the script needs the same.
+
+## Flavours
+
+| Preset | Sanitizers | Build dir |
+| --- | --- | --- |
+| `host-x64-asan` | AddressSanitizer + UndefinedBehaviorSanitizer | `build/host-x64-asan` |
+| `host-x64-tsan` | ThreadSanitizer | `build/host-x64-tsan` |
+
+Both instrument Dynarmic too. By hand:
+
+```bash
+export ANDROID_NDK_ROOT=~/Android/Sdk/ndk/29.0.13113456
+export ARMBAT_NINJA=~/Android/Sdk/cmake/3.31.6/bin/ninja
+~/Android/Sdk/cmake/3.31.6/bin/cmake --preset host-x64-asan
+~/Android/Sdk/cmake/3.31.6/bin/cmake --build --preset host-x64-asan
+```
+
+## Tests
+
+| Name | What runs |
+| --- | --- |
+| `selftest` | `armbat-selftest`: the JIT and loader suites |
+| `t32hard` | `throwback32-run bench/tb32-t32hard.apk` |
+| `thread-churn` | `tb32-thread-churn bench/tb32-threadchurn.apk` (2000 threads; `ARMBAT_HOST_THREADS`) |
+| `guest-file` | `tb32-guest-file` on `bench/sysload` |
+| `icu` | `throwback32-run bench/tb32-icu.apk` |
+| `exclusive-aba` | `tb32-exclusive-aba 8 20000 8` |
+
+Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine
+of freed memory otherwise fills over the 2000 threads and reads as RSS growth
+to the test's `rss_flat` check. Expect about 10 minutes for it under ASan and
+5 under TSan (30 s plain).
+
+## Known failures
+
+- Teardown with live guest threads. `thread-churn`, `guest-file` and
+  `t32hard` destroy the container while the platform threads (96 of them,
+  parked in `libarmbat_attach.so`) are still in guest code. Their next
+  syscall or HLE call reaches the freed `GuestKernel` or `HleRegistry`:
+  ASan reports a heap-use-after-free, TSan a race with `operator delete` and
+  then a SIGSEGV. The OnePlus 13 shows the same in `tb32-thread-churn` as
+  `FORTIFY: pthread_mutex_lock called on a destroyed mutex`. Until the
+  teardown stops those threads, these tests can fail after their last PASS
+  line.
+
+## TSan suppressions
+
+`tools/host/tsan.supp` hides one thing: the container's watchdog thread reads
+running machines (pc, busy flag, halt reason, JIT sample) without a lock, on
+purpose. Every other report counts.
+
+## How it is built
+
+- Host side: the system gcc/g++ (it ships the sanitizer runtimes; the NDK's
+  clang has none for x86_64 Linux). `ARMBAT_HOST_BUILD` is on when CMake
+  configures for x86_64 Linux without the NDK toolchain file.
+- Guest side: unchanged. The ARMv7 libraries, the sysroot
+  (`runtime/sysroot`), ICU and the test APKs are built by the NDK's clang
+  (`ARMBAT_GUEST_CC`/`ARMBAT_GUEST_CXX`), so `ANDROID_NDK` must be set.
+- Android-only calls go to `runtime/host`: liblog writes to stderr
+  (`ARMBAT_HOST_LOGCAT=V|D|I|W|E` sets the level), fdsan owns no
+  descriptor, the system properties are a small fixed table, and `jni.h` is
+  the NDK's own.
+- Left out: the forwarders to Android's own libraries (GLES core, Vulkan,
+  camera, media, OpenSL ES, looper and sensors, configuration and
+  choreographer, hardware buffers), and the app's JNI libraries.
+- Dynarmic: patch `0023` gives the x64 backend the arm64 backend's exclusive
+  monitor (a STREX ends every other core's reservation, so ABA is caught) and
+  the undefined-instruction trap for an uninstalled coprocessor (`0015`).
+- Signals: the runtime and Dynarmic own SIGSEGV and SIGBUS (fastmem, guest
+  faults), so the default `ASAN_OPTIONS` hand them over
+  (`handle_segv=0:handle_sigbus=0:allow_user_segv_handler=1`). Dynarmic's x64
+  fault handler installs its own 2 MiB `sigaltstack`; without
+  `use_sigaltstack=0` ASan tries to unmap it at thread exit and aborts.
+- Each test runs with `TMPDIR` set to its own cache folder; the selftest's
+  file syscalls need it (on the phone they use `/data/local/tmp`).
+- ICU data: the guest's ICU reads `icudt76l.dat` from the phone's
+  `/apex/com.android.i18n/etc/icu`. The container mounts the upstream ICU
+  source's own copy there (`build/host-x64-*/runtime/icu4c_source-prefix/
+  src/icu4c_source/source/data/in`).
+- TSan: runs under `setarch -R` (gcc 13's TSan fails with "unexpected memory
+  mapping" under the kernel's full mmap randomisation). The memory callbacks'
+  guest-memory accessors (`A32Machine` `Read`/`Write`, and the same in
+  `tb32-exclusive-aba`) are built without TSan instrumentation: a race
+  between guest threads on guest memory is the guest's own, races on the
+  phone too, and the JIT's fastmem accesses are invisible to TSan anyway.
+
+## What it cannot test
+
+- The arm64 JIT backend. The host runs Dynarmic's x64 backend: the same A32
+  frontend and IR, other code generation, fastmem and exclusive monitor
+  code. A bug in `backend/arm64` shows only on the device.
+- The GPU, audio, camera, media and input paths: their forwarders are not
+  built.
+- The Java side (the app, the guest's Java framework, JNI from Java).
+- Android's own behaviour: bionic as the host libc, seccomp, SELinux,
+  fdsan, the device's page size and memory pressure.

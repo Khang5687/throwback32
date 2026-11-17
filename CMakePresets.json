@@ -19,12 +19,56 @@
         "ARMBAT_VERSION_NAME": "0.0.0-dev",
         "ARMBAT_VERSION_CODE": "0"
       }
+    },
+    {
+      "name": "host-x64",
+      "hidden": true,
+      "description": "x86_64 Linux host build of the runtime on Dynarmic's x64 backend, for the headless tests (tools/host/README.md); the guest side still comes from the NDK",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_MAKE_PROGRAM": "$env{ARMBAT_NINJA}",
+        "ANDROID_NDK": "$env{ANDROID_NDK_ROOT}",
+        "ARMBAT_GUEST_RUNTIME_BIONIC": "ON",
+        "ARMBAT_VERSION_NAME": "0.0.0-host",
+        "ARMBAT_VERSION_CODE": "0"
+      }
+    },
+    {
+      "name": "host-x64-asan",
+      "inherits": "host-x64",
+      "displayName": "x86_64 host, ASan+UBSan",
+      "binaryDir": "${sourceDir}/build/host-x64-asan",
+      "cacheVariables": {
+        "ARMBAT_HOST_SANITIZE": "address"
+      }
+    },
+    {
+      "name": "host-x64-tsan",
+      "inherits": "host-x64",
+      "displayName": "x86_64 host, TSan",
+      "binaryDir": "${sourceDir}/build/host-x64-tsan",
+      "cacheVariables": {
+        "ARMBAT_HOST_SANITIZE": "thread"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "arm64",
       "configurePreset": "arm64",
+      "jobs": 8
+    },
+    {
+      "name": "host-x64-asan",
+      "configurePreset": "host-x64-asan",
+      "jobs": 8
+    },
+    {
+      "name": "host-x64-tsan",
+      "configurePreset": "host-x64-tsan",
       "jobs": 8
     }
   ]

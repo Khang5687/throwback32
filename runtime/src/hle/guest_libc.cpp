@@ -1,3 +1,4 @@
+// Modified for Throwback32: includes <sys/ioctl.h> for ::ioctl, which bionic's headers bring in on their own and glibc's (the x86_64 host build) do not.
 #include "armbat/guest_libc.h"
 
 #include <android/log.h>
@@ -20,6 +21,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <locale.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sendfile.h>
 #include <sys/statvfs.h>

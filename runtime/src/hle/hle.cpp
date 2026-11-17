@@ -1,4 +1,4 @@
-// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps; LiveDataBase finds the data block holding an interior address.
+// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps; LiveDataBase finds the data block holding an interior address; the recent-call ring is written and read through relaxed atomics.
 #include "armbat/hle.h"
 
 #include <algorithm>
@@ -451,11 +451,11 @@ bool HleRegistry::Prepare(std::string* error) {
 void HleRegistry::Record(std::uint32_t index, std::uint32_t pc, bool jni) const {
     static thread_local const std::int32_t thread = ::gettid();
     const std::uint64_t slot = recent_index_.fetch_add(1, std::memory_order_relaxed);
-    RecentCall& entry = recent_[slot % kRecentCount];
-    entry.thread = thread;
-    entry.pc = pc;
-    entry.index = index;
-    entry.jni = jni;
+    RecentSlot& entry = recent_[slot % kRecentCount];
+    entry.thread.store(thread, std::memory_order_relaxed);
+    entry.pc.store(pc, std::memory_order_relaxed);
+    entry.index.store(index, std::memory_order_relaxed);
+    entry.jni.store(jni, std::memory_order_relaxed);
 }
 
 void HleRegistry::RecordJniCall(std::uint32_t index, std::uint32_t pc) {
@@ -480,7 +480,7 @@ std::vector<std::string> HleRegistry::RecentFunctions(std::int32_t thread) const
     const std::uint64_t start = total - count;
     std::vector<std::string> out;
     for (std::uint64_t i = start; i < total; ++i) {
-        const RecentCall& entry = recent_[i % kRecentCount];
+        const RecentCall entry = recent_[i % kRecentCount].Load();
         if (entry.thread != thread) {
             continue;
         }
@@ -496,7 +496,7 @@ std::vector<std::string> HleRegistry::RecentFunctions() const {
     std::vector<std::string> out;
     out.reserve(static_cast<std::size_t>(count));
     for (std::uint64_t i = start; i < total; ++i) {
-        out.push_back(DescribeRecent(recent_[i % kRecentCount]));
+        out.push_back(DescribeRecent(recent_[i % kRecentCount].Load()));
     }
     return out;
 }
@@ -510,7 +510,7 @@ std::vector<std::string> HleRegistry::ThreadTails(std::size_t per_thread) const 
     };
     std::vector<std::pair<std::int32_t, Tail>> tails;
     for (std::uint64_t i = count; i > 0; --i) {
-        const RecentCall& entry = recent_[(total - i) % kRecentCount];
+        const RecentCall entry = recent_[(total - i) % kRecentCount].Load();
         Tail* tail = nullptr;
         for (auto& candidate : tails) {
             if (candidate.first == entry.thread) {

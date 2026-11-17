@@ -1,4 +1,4 @@
-// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread.
+// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread; the resend thread's mutex and condition variable are never destroyed (exit used to destroy them under the waiting thread, which hangs glibc).
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -188,8 +188,12 @@ std::uint64_t SteadyNanos() {
 // after this long is woken again. Only threads in guest code or a guest svc:
 // one inside a host call would get EINTR in library code that never expects it.
 constexpr std::uint64_t kResendNanos = 50'000'000ull;
-std::mutex g_resend_mutex;
-std::condition_variable g_resend_cv;
+// Never destroyed: the resend thread waits on them for the process's life, and
+// destroying a condition variable with a waiter is undefined. glibc's
+// pthread_cond_destroy blocks until the waiter leaves, so exit() hung in this
+// object's static destructor (the x86_64 host build; bionic returns at once).
+std::mutex& g_resend_mutex = *new std::mutex;
+std::condition_variable& g_resend_cv = *new std::condition_variable;
 std::uint64_t g_resend_generation = 0;  // bumped by every wakeup sent
 bool g_resend_armed = false;
 

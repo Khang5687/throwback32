@@ -19,7 +19,10 @@
 # (tools/clear_df1_pie.py), which the guest's linker warns about. The sysroot
 # also serves ICU 76 (libicuuc, libicui18n), built from upstream icu4c source
 # (third_party/icu, an ExternalProject), and the tb32-icu guest test
-# (tests/hard/icu.c) uses it.
+# (tests/hard/icu.c) uses it. The x86_64 host build (ARMBAT_HOST_BUILD, see
+# the top-level file) leaves out the forwarders to Android's own libraries and
+# the JNI libraries, answers the Android-only calls in runtime/host, and builds
+# the guest side with the NDK's clang (ARMBAT_GUEST_CC/CXX).
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -76,8 +79,35 @@ target_include_directories(armbat_core PUBLIC include "${CMAKE_BINARY_DIR}/gener
 # Dynarmic's headers are part of our own public headers; z/log/OpenSLES are
 # implementation details and must not leak into every consumer.
 target_link_libraries(armbat_core PUBLIC dynarmic)
-target_link_libraries(armbat_core PRIVATE z log OpenSLES mediandk android camera2ndk
-    armbat_warnings)
+if(ARMBAT_HOST_BUILD)
+    # The forwarders to Android's own libraries (GLES core, Vulkan, camera,
+    # media, OpenSL ES, looper and sensors, configuration and choreographer,
+    # hardware buffers) have nothing to forward to here; runtime/host/
+    # host_platform.cpp stands in for the few entry points the rest calls. A
+    # guest call into those APIs finds no registry entry.
+    set_source_files_properties(
+        src/hle/guest_android.cpp
+        src/hle/guest_opensles.cpp
+        src/hle/guest_mediandk.cpp
+        src/hle/guest_camera.cpp
+        src/hle/guest_platform.cpp
+        src/hle/guest_vulkan.cpp
+        src/hle/guest_gles3.cpp
+        src/hle/guest_hardware_buffer.cpp
+        PROPERTIES HEADER_FILE_ONLY ON)
+    target_sources(armbat_core PRIVATE
+        "${PROJECT_SOURCE_DIR}/runtime/host/host_android.cpp"
+        "${PROJECT_SOURCE_DIR}/runtime/host/host_platform.cpp")
+    # liblog, fdsan, system properties and jni.h, as runtime/host provides them.
+    target_include_directories(armbat_core PUBLIC "${PROJECT_SOURCE_DIR}/runtime/host/include")
+    target_compile_definitions(armbat_core PUBLIC ARMBAT_HOST_BUILD=1
+        "ARMBAT_NDK_JNI_H=\"${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h\"")
+    find_package(Threads REQUIRED)
+    target_link_libraries(armbat_core PRIVATE z ${CMAKE_DL_LIBS} Threads::Threads armbat_warnings)
+else()
+    target_link_libraries(armbat_core PRIVATE z log OpenSLES mediandk android camera2ndk
+        armbat_warnings)
+endif()
 target_compile_features(armbat_core PUBLIC cxx_std_20)
 # The container is linked into one image whose only dynamic entry points are the
 # JNI functions, so dead code and the symbol table can be trimmed at link time.
@@ -93,21 +123,33 @@ endif()
 
 # --- Guest toolchain ---------------------------------------------------------
 # The container and the ARMv7 images it loads come from one NDK: the guest code
-# is built by the same clang, driven with an explicit --target.
+# is built by the same clang, driven with an explicit --target. The host build
+# compiles the container with the host's compiler and still takes the guest's
+# from the NDK.
 find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
 
-get_filename_component(_tool_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+if(ARMBAT_HOST_BUILD)
+    set(ARMBAT_GUEST_CC "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang")
+    set(ARMBAT_GUEST_CXX "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++")
+else()
+    set(ARMBAT_GUEST_CC "${CMAKE_C_COMPILER}")
+    set(ARMBAT_GUEST_CXX "${CMAKE_CXX_COMPILER}")
+endif()
+get_filename_component(_tool_dir "${ARMBAT_GUEST_CC}" DIRECTORY)
 set(_objcopy "${_tool_dir}/llvm-objcopy${CMAKE_EXECUTABLE_SUFFIX}")
 set(_nm "${_tool_dir}/llvm-nm${CMAKE_EXECUTABLE_SUFFIX}")
 set(_strip "${_tool_dir}/llvm-strip${CMAKE_EXECUTABLE_SUFFIX}")
-if(CMAKE_OBJCOPY)
-    set(_objcopy "${CMAKE_OBJCOPY}")
-endif()
-if(CMAKE_NM)
-    set(_nm "${CMAKE_NM}")
-endif()
-if(CMAKE_STRIP)
-    set(_strip "${CMAKE_STRIP}")
+# The host's binutils cannot read ARM objects; only the NDK's own tools here.
+if(NOT ARMBAT_HOST_BUILD)
+    if(CMAKE_OBJCOPY)
+        set(_objcopy "${CMAKE_OBJCOPY}")
+    endif()
+    if(CMAKE_NM)
+        set(_nm "${CMAKE_NM}")
+    endif()
+    if(CMAKE_STRIP)
+        set(_strip "${CMAKE_STRIP}")
+    endif()
 endif()
 
 # API 21 matches the ARMv7 sysroot the guest runs on (see runtime/sysroot).
@@ -177,7 +219,7 @@ set(_guest_blob "${CMAKE_BINARY_DIR}/generated/guest_blob.h")
 add_custom_command(
     OUTPUT "${_guest_blob}"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_guest_blob.py"
-            --clang "${CMAKE_C_COMPILER}"
+            --clang "${ARMBAT_GUEST_CC}"
             --objcopy "${_objcopy}"
             --nm "${_nm}"
             --source "${PROJECT_SOURCE_DIR}/tests/guest/guest_functions.c"
@@ -209,9 +251,14 @@ add_dependencies(armbat_selftest guest_blob)
 
 # The native baseline must differ from the guest only in ISA, not in
 # auto-vectorization, otherwise the ratio measures the compiler.
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    set(_baseline_no_vectorize "-fno-tree-vectorize")
+else()
+    set(_baseline_no_vectorize "-fno-vectorize;-fno-slp-vectorize")
+endif()
 set_source_files_properties(
     "${PROJECT_SOURCE_DIR}/tests/guest/host_baseline.c"
-    PROPERTIES COMPILE_OPTIONS "-fno-vectorize;-fno-slp-vectorize"
+    PROPERTIES COMPILE_OPTIONS "${_baseline_no_vectorize}"
 )
 
 # --- JNI surface (APK harness) -----------------------------------------------
@@ -220,20 +267,24 @@ set_source_files_properties(
 # runSelfTest(); keep them out of the APK unless asked.
 option(ARMBAT_SELFTEST_IN_APK "Embed the selftest suites and fixtures in the APK" OFF)
 
-add_library(armbat_jni SHARED src/jni/armbat_jni.cpp src/jni/armbat_container.cpp)
-target_link_libraries(armbat_jni PRIVATE armbat_core log armbat_warnings)
-target_compile_options(armbat_jni PRIVATE
-    -ffunction-sections -fdata-sections -fvisibility=hidden)
-target_link_options(armbat_jni PRIVATE -Wl,--gc-sections)
-if(ARMBAT_SELFTEST_IN_APK)
-    target_link_libraries(armbat_jni PRIVATE armbat_selftest)
-    target_compile_definitions(armbat_jni PRIVATE ARMBAT_SELFTEST_IN_APK=1)
-endif()
+# The app's libraries; the host build has no app.
+if(NOT ARMBAT_HOST_BUILD)
+    add_library(armbat_jni SHARED src/jni/armbat_jni.cpp src/jni/armbat_container.cpp)
+    target_link_libraries(armbat_jni PRIVATE armbat_core log armbat_warnings)
+    target_compile_options(armbat_jni PRIVATE
+        -ffunction-sections -fdata-sections -fvisibility=hidden)
+    target_link_options(armbat_jni PRIVATE -Wl,--gc-sections)
+    if(ARMBAT_SELFTEST_IN_APK)
+        target_link_libraries(armbat_jni PRIVATE armbat_selftest)
+        target_compile_definitions(armbat_jni PRIVATE ARMBAT_SELFTEST_IN_APK=1)
+    endif()
 
-# An archive that only ships armeabi-v7a still calls System.loadLibrary, and the
-# loader has to find a file for the name. This is that file: empty on purpose.
-add_library(guestsdk SHARED src/jni/guestsdk.cpp)
-target_link_libraries(guestsdk PRIVATE armbat_warnings)
+    # An archive that only ships armeabi-v7a still calls System.loadLibrary, and
+    # the loader has to find a file for the name. This is that file: empty on
+    # purpose.
+    add_library(guestsdk SHARED src/jni/guestsdk.cpp)
+    target_link_libraries(guestsdk PRIVATE armbat_warnings)
+endif()
 
 # --- ARMv7 unwinder ----------------------------------------------------------
 # ARM EHABI needs a real `_Unwind_*` implementation for C++ exceptions. bionic
@@ -256,7 +307,7 @@ add_custom_command(
     OUTPUT "${_guest_unwind_so}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/build_unwind.py"
-            --clang "${CMAKE_C_COMPILER}"
+            --clang "${ARMBAT_GUEST_CC}"
             --objcopy "${_objcopy}"
             --nm "${_nm}"
             --archive "${_ndk_unwind}"
@@ -282,7 +333,7 @@ set(_guest_net_so "${_guest_lib_dir}/libarmbat_net.so")
 set(_guest_net_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-z,global")
 armbat_guest_module("${_guest_net_so}" "libarmbat_net.so"
     "${PROJECT_SOURCE_DIR}/runtime/guest/net.c"
-    "${CMAKE_C_COMPILER}" "${_guest_net_flags}")
+    "${ARMBAT_GUEST_CC}" "${_guest_net_flags}")
 
 set(_guest_net_header "${CMAKE_BINARY_DIR}/generated/guest_net.h")
 armbat_embed_binary("${_guest_net_so}" "${_guest_net_header}" guest_net kNet)
@@ -298,7 +349,7 @@ add_dependencies(armbat_core guest_net)
 set(_guest_props_so "${_guest_lib_dir}/libthrowback32_props.so")
 armbat_guest_module("${_guest_props_so}" "libthrowback32_props.so"
     "${PROJECT_SOURCE_DIR}/runtime/guest/props.c"
-    "${CMAKE_C_COMPILER}" "${_guest_net_flags}")
+    "${ARMBAT_GUEST_CC}" "${_guest_net_flags}")
 
 set(_guest_props_header "${CMAKE_BINARY_DIR}/generated/guest_props.h")
 armbat_embed_binary("${_guest_props_so}" "${_guest_props_header}" guest_props kProps)
@@ -313,7 +364,7 @@ add_dependencies(armbat_core guest_props)
 set(_guest_compat_so "${_guest_lib_dir}/libthrowback32_compat.so")
 armbat_guest_module("${_guest_compat_so}" "libthrowback32_compat.so"
     "${PROJECT_SOURCE_DIR}/runtime/guest/compat.c"
-    "${CMAKE_C_COMPILER}" "${_guest_net_flags}")
+    "${ARMBAT_GUEST_CC}" "${_guest_net_flags}")
 
 set(_guest_compat_header "${CMAKE_BINARY_DIR}/generated/guest_compat.h")
 armbat_embed_binary("${_guest_compat_so}" "${_guest_compat_header}" guest_compat kCompat)
@@ -333,7 +384,7 @@ foreach(_tb32_fast mem math)
     set(_tb32_fast_header "${CMAKE_BINARY_DIR}/generated/guest_fast${_tb32_fast}.h")
     armbat_guest_module("${_tb32_fast_so}" "libthrowback32_${_tb32_fast}.so"
         "${PROJECT_SOURCE_DIR}/runtime/guest/fast${_tb32_fast}.c"
-        "${CMAKE_C_COMPILER}" "${_tb32_fast_flags}")
+        "${ARMBAT_GUEST_CC}" "${_tb32_fast_flags}")
     armbat_embed_binary("${_tb32_fast_so}" "${_tb32_fast_header}"
         guest_fast${_tb32_fast} kFast)
     add_custom_target(guest_fast${_tb32_fast} DEPENDS "${_tb32_fast_header}")
@@ -353,7 +404,7 @@ set(_crt_dir "${_tool_dir}/../sysroot/usr/lib/arm-linux-androideabi/21")
 add_custom_command(
     OUTPUT "${_sysroot_boot}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
-    COMMAND "${CMAKE_C_COMPILER}" ${ARMBAT_GUEST_ARCH_FLAGS}
+    COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_ARCH_FLAGS}
             "-O2"
             "-fPIE"
             "-nostdlib"
@@ -580,7 +631,7 @@ add_custom_command(
 )
 add_custom_command(
     OUTPUT "${_vk_layout_obj}"
-    COMMAND "${CMAKE_C_COMPILER}" ${ARMBAT_GUEST_ARCH_FLAGS} -c "${_vk_layout}"
+    COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_ARCH_FLAGS} -c "${_vk_layout}"
             -o "${_vk_layout_obj}"
     DEPENDS "${_vk_layout}"
     COMMENT "Checking the Vulkan bridge's 32-bit structure layouts"
@@ -618,7 +669,7 @@ set(_guest_attach_header "${CMAKE_BINARY_DIR}/generated/guest_attach.h")
 
 armbat_guest_module("${_guest_attach_so}" libarmbat_attach.so
     "${PROJECT_SOURCE_DIR}/runtime/guest/attach.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_LINKED_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_LINKED_FLAGS}")
 armbat_embed_binary("${_guest_attach_so}" "${_guest_attach_header}"
     guest_attach kAttach)
 
@@ -666,64 +717,64 @@ set(_ndk_libcxx
 # pthreads, and a library that depends on another one from the same APK.
 armbat_guest_module("${_guest_lib_so}" libguesttest.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_BARE_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_BARE_FLAGS}")
 armbat_embed_binary("${_guest_lib_so}" "${_guest_lib_header}" guest_lib kGuestLib)
 
 armbat_guest_module("${_guest_lib_missing_so}" libguesttest_missing.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_missing.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_BARE_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_BARE_FLAGS}")
 armbat_embed_binary("${_guest_lib_missing_so}" "${_guest_lib_missing_header}"
     guest_lib_missing kMissingLib)
 
 armbat_guest_module("${_guest_lib_imports_so}" libguesttest_imports.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_imports.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_BARE_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_BARE_FLAGS}")
 armbat_embed_binary("${_guest_lib_imports_so}" "${_guest_lib_imports_header}"
     guest_lib_imports kImportsLib)
 
 armbat_guest_module("${_guest_lib_syscalls_so}" libguesttest_syscalls.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_syscalls.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_BARE_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_BARE_FLAGS}")
 armbat_embed_binary("${_guest_lib_syscalls_so}" "${_guest_lib_syscalls_header}"
     guest_lib_syscalls kSyscallsLib)
 
 armbat_guest_module("${_guest_stub_so}" libc.so
     "${PROJECT_SOURCE_DIR}/tests/guest/libc_stub.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_BARE_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_BARE_FLAGS}")
 
 armbat_guest_module("${_guest_lib_needed_so}" libguesttest_needed.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_needed.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_BARE_FLAGS}" "${_guest_stub_so}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_BARE_FLAGS}" "${_guest_stub_so}")
 armbat_embed_binary("${_guest_lib_needed_so}" "${_guest_lib_needed_header}"
     guest_lib_needed kNeededLib)
 
 armbat_guest_module("${_guest_lib_real_so}" libguesttest_real.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_real.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_LINKED_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_LINKED_FLAGS}")
 armbat_embed_binary("${_guest_lib_real_so}" "${_guest_lib_real_header}"
     guest_lib_real kRealLib)
 
 armbat_guest_module("${_guest_lib_cpp_so}" libguesttest_cpp.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_cpp.cpp"
-    "${CMAKE_CXX_COMPILER}" "${ARMBAT_GUEST_LINKED_CXX_FLAGS}")
+    "${ARMBAT_GUEST_CXX}" "${ARMBAT_GUEST_LINKED_CXX_FLAGS}")
 armbat_embed_binary("${_guest_lib_cpp_so}" "${_guest_lib_cpp_header}"
     guest_lib_cpp kCppLib)
 
 armbat_guest_module("${_guest_lib_stdio_so}" libguesttest_stdio.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_stdio.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_LINKED_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_LINKED_FLAGS}")
 armbat_embed_binary("${_guest_lib_stdio_so}" "${_guest_lib_stdio_header}"
     guest_lib_stdio kStdioLib)
 
 armbat_guest_module("${_guest_lib_pthread_so}" libguesttest_pthread.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_pthread.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_LINKED_FLAGS}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_LINKED_FLAGS}")
 armbat_embed_binary("${_guest_lib_pthread_so}" "${_guest_lib_pthread_header}"
     guest_lib_pthread kPthreadLib)
 
 armbat_guest_module("${_guest_lib_cppstdlib_so}" libguesttest_cppstdlib.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_cppstdlib.cpp"
-    "${CMAKE_CXX_COMPILER}" "${ARMBAT_GUEST_LINKED_STD_FLAGS}")
+    "${ARMBAT_GUEST_CXX}" "${ARMBAT_GUEST_LINKED_STD_FLAGS}")
 armbat_embed_binary("${_guest_lib_cppstdlib_so}" "${_guest_lib_cppstdlib_header}"
     guest_lib_cppstdlib kCppStdLib)
 
@@ -744,7 +795,7 @@ armbat_embed_binary("${_guest_libcxx_so}" "${_guest_libcxx_header}"
 # An application library that depends on another library from the same APK.
 armbat_guest_module("${_guest_lib_dep_so}" libguesttest_dep.so
     "${PROJECT_SOURCE_DIR}/tests/guest/native_lib_dep.c"
-    "${CMAKE_C_COMPILER}" "${ARMBAT_GUEST_BARE_FLAGS}" "${_guest_lib_so}")
+    "${ARMBAT_GUEST_CC}" "${ARMBAT_GUEST_BARE_FLAGS}" "${_guest_lib_so}")
 
 add_custom_command(
     OUTPUT "${_guest_test_apk}"
@@ -832,7 +883,7 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
     set(_tb32_apk "${_tb32_bench_dir}/tb32-${_tb32_name}.apk")
     set(_tb32_exe "${_tb32_bench_dir}/tb32-arm32-${_tb32_name}")
     armbat_guest_module("${_tb32_so}" "libtb32_${_tb32_name}.so" "${_tb32_source}"
-        "${CMAKE_C_COMPILER}" "${_tb32_bench_flags}")
+        "${ARMBAT_GUEST_CC}" "${_tb32_bench_flags}")
     add_custom_command(
         OUTPUT "${_tb32_apk}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
@@ -846,7 +897,7 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
     add_custom_command(
         OUTPUT "${_tb32_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
-        COMMAND "${CMAKE_C_COMPILER}" ${_tb32_bench_exe_flags} "${_tb32_source}" -o "${_tb32_exe}"
+        COMMAND "${ARMBAT_GUEST_CC}" ${_tb32_bench_exe_flags} "${_tb32_source}" -o "${_tb32_exe}"
         COMMAND "${_strip}" --strip-debug "${_tb32_exe}"
         DEPENDS "${_tb32_source}"
         COMMENT "Building tb32-arm32-${_tb32_name}"
@@ -866,7 +917,7 @@ set(_tb32_sysload_outputs "${_tb32_sysload_dep}")
 add_custom_command(
     OUTPUT "${_tb32_sysload_dep}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_sysload_dir}"
-    COMMAND "${CMAKE_C_COMPILER}" ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-soname,libtb32_sysload_dep.so"
+    COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-soname,libtb32_sysload_dep.so"
             "${PROJECT_SOURCE_DIR}/tests/hard/sysload_dep.c" -o "${_tb32_sysload_dep}"
     DEPENDS "${PROJECT_SOURCE_DIR}/tests/hard/sysload_dep.c"
     COMMENT "Building libtb32_sysload_dep.so"
@@ -876,7 +927,7 @@ foreach(_tb32_sysload_name IN ITEMS sysload sysload_orphan)
     set(_tb32_sysload_so "${_tb32_sysload_dir}/libtb32_${_tb32_sysload_name}.so")
     add_custom_command(
         OUTPUT "${_tb32_sysload_so}"
-        COMMAND "${CMAKE_C_COMPILER}" ${ARMBAT_GUEST_LINKED_FLAGS}
+        COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS}
                 "-Wl,-soname,libtb32_${_tb32_sysload_name}.so"
                 "${PROJECT_SOURCE_DIR}/tests/hard/${_tb32_sysload_name}.c" "${_tb32_sysload_dep}"
                 -o "${_tb32_sysload_so}"
@@ -893,7 +944,7 @@ add_custom_target(tb32_sysload_guests ALL DEPENDS ${_tb32_sysload_outputs})
 set(_tb32_icu_so "${_guest_lib_dir}/libtb32_icu.so")
 set(_tb32_icu_apk "${_tb32_bench_dir}/tb32-icu.apk")
 armbat_guest_module("${_tb32_icu_so}" "libtb32_icu.so"
-    "${PROJECT_SOURCE_DIR}/tests/hard/icu.c" "${CMAKE_C_COMPILER}"
+    "${PROJECT_SOURCE_DIR}/tests/hard/icu.c" "${ARMBAT_GUEST_CC}"
     "${ARMBAT_GUEST_LINKED_FLAGS};-ldl")
 add_custom_command(
     OUTPUT "${_tb32_icu_apk}"
@@ -914,7 +965,7 @@ add_custom_target(tb32_icu_guest ALL DEPENDS "${_tb32_icu_apk}")
 set(_tb32_vk_so "${_guest_lib_dir}/libtb32_vkclear.so")
 set(_tb32_vk_apk "${_tb32_bench_dir}/tb32-vkclear.apk")
 armbat_guest_module("${_tb32_vk_so}" "libtb32_vkclear.so"
-    "${PROJECT_SOURCE_DIR}/tests/vulkan/tb32vk.c" "${CMAKE_C_COMPILER}"
+    "${PROJECT_SOURCE_DIR}/tests/vulkan/tb32vk.c" "${ARMBAT_GUEST_CC}"
     "${ARMBAT_GUEST_LINKED_FLAGS};-ldl;-llog;-landroid")
 add_custom_command(
     OUTPUT "${_tb32_vk_apk}"
@@ -932,7 +983,7 @@ add_custom_target(tb32_vulkan_guests ALL DEPENDS "${_tb32_vk_apk}")
 set(_tb32_gl_so "${_guest_lib_dir}/libtb32_gl.so")
 set(_tb32_gl_apk "${_tb32_bench_dir}/tb32-gl.apk")
 armbat_guest_module("${_tb32_gl_so}" "libtb32_gl.so"
-    "${PROJECT_SOURCE_DIR}/tests/gles/tb32gl.c" "${CMAKE_C_COMPILER}"
+    "${PROJECT_SOURCE_DIR}/tests/gles/tb32gl.c" "${ARMBAT_GUEST_CC}"
     "${ARMBAT_GUEST_LINKED_FLAGS};-llog;-lEGL;-lGLESv3")
 add_custom_command(
     OUTPUT "${_tb32_gl_apk}"

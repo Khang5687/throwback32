@@ -1,4 +1,4 @@
-// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones; checks the A32 unprivileged loads/stores and the CPS / STM-user-registers forms in User mode; checks that UQADD8 leaves FPSCR.QC alone and that MRS in Thumb state reads T as zero; checks that VCVT to 16-bit fixed point sets FPSCR.IXC when it drops a fraction.
+// Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones; checks the A32 unprivileged loads/stores and the CPS / STM-user-registers forms in User mode; checks that UQADD8 leaves FPSCR.QC alone and that MRS in Thumb state reads T as zero; checks that VCVT to 16-bit fixed point sets FPSCR.IXC when it drops a fraction. The host fills the unaligned buffer with memcpy (a misaligned uint32_t store is undefined in C++; UBSan flagged it).
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -218,11 +218,12 @@ SuiteReport RunJitSelftest() {
                  Format("guest=%u host=%u", guest_sum, host_sum));
 
     // Unaligned base: ARMv7 permits unaligned LDR, so the sum must be identical.
-    auto* unaligned = reinterpret_cast<std::uint32_t*>(arena.Ptr(kBufferA + 0x1001));
+    std::byte* const unaligned = arena.Ptr(kBufferA + 0x1001);
     std::uint32_t unaligned_host = 0;
     for (std::uint32_t i = 0; i < kWords; ++i) {
-        unaligned[i] = i ^ 0xA5A5A5A5u;
-        unaligned_host += unaligned[i];
+        const std::uint32_t word = i ^ 0xA5A5A5A5u;
+        std::memcpy(unaligned + 4 * i, &word, sizeof(word));
+        unaligned_host += word;
     }
     const std::uint32_t unaligned_guest =
         machine.Call(GuestSym(generated::sym::mem_sum), {kBufferA + 0x1001, kWords});

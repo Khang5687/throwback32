@@ -1,8 +1,9 @@
 // Throwback32 file, GPL-3; see COPYING.
 //
 // tb32-exclusive-aba: guest LDREX/STREX across threads, run through Dynarmic's
-// arm64 backend with one shared ExclusiveMonitor and the STREX callback
-// A32Machine uses (an atomic compare-exchange of the guest word).
+// arm64 backend (the x64 one in the host build, tools/host) with one shared
+// ExclusiveMonitor and the STREX callback A32Machine uses (an atomic
+// compare-exchange of the guest word).
 //
 // The stack test is a lock-free free list with no ABA tag, the shape of Unity's
 // block allocator: pop is `ldrex head; ldr next,[head]; strex next`, push is
@@ -40,6 +41,12 @@
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+
+#if defined(__SANITIZE_THREAD__)
+#define ARMBAT_GUEST_MEMORY_ACCESS __attribute__((no_sanitize("thread")))
+#else
+#define ARMBAT_GUEST_MEMORY_ACCESS
+#endif
 
 namespace {
 
@@ -129,8 +136,10 @@ private:
         return a >= kDataAddr && a + n <= kDataAddr + kDataSize;
     }
 
+    // Uninstrumented under ThreadSanitizer, as in A32Machine: the guest's own
+    // races on its memory are the test's subject, not host bugs.
     template <typename T>
-    T Read(std::uint32_t a) {
+    ARMBAT_GUEST_MEMORY_ACCESS T Read(std::uint32_t a) {
         if (!InRange(a, sizeof(T))) {
             Fail();
             return 0;
@@ -141,7 +150,7 @@ private:
     }
 
     template <typename T>
-    void Write(std::uint32_t a, T value) {
+    ARMBAT_GUEST_MEMORY_ACCESS void Write(std::uint32_t a, T value) {
         if (!InRange(a, sizeof(T))) {
             Fail();
             return;
@@ -196,7 +205,11 @@ std::vector<Result> RunThreads(std::uint8_t* base, unsigned threads, std::uint32
             config.processor_id = i;
             config.arch_version = Dynarmic::A32::ArchVersion::v7;
             config.always_little_endian = true;
-            config.code_cache_size = 4 * 1024 * 1024;
+            // A32Machine's nested-call size: the x64 backend (the host build)
+            // keeps 2 MiB of the cache for constants and empties the whole
+            // cache before every compile once less than 1 MiB is left, so 4 MiB
+            // recompiled the loop on every pass.
+            config.code_cache_size = 16 * 1024 * 1024;
             config.check_halt_on_memory_access = true;
             config.enable_cycle_counting = false;  // runs until the SVC or the watchdog
             config.fastmem_pointer = reinterpret_cast<std::uintptr_t>(base);

@@ -1,4 +1,4 @@
-# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such.
+# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such. Also configures as an x86_64 Linux host build (tools/host/README.md).
 cmake_minimum_required(VERSION 3.22)
 project(armbat LANGUAGES C CXX ASM)
 
@@ -15,8 +15,35 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS_DEBUG "-O2 -g")
 endif()
 
-if(NOT ANDROID)
-    message(FATAL_ERROR "armbat targets Android arm64 only; configure with the NDK toolchain file.")
+# Throwback32: besides Android arm64, an x86_64 Linux host build runs the
+# headless tests on the build machine at full speed, on Dynarmic's x64 backend
+# and under ASan+UBSan or TSan (presets host-x64-asan and host-x64-tsan,
+# tools/host/run-tests.sh, tools/host/README.md). The guest side (the ARMv7
+# libraries, the sysroot, the test APKs) still comes from the NDK, which
+# ANDROID_NDK names; the Android-only calls go to runtime/host.
+if(ANDROID)
+    set(ARMBAT_HOST_BUILD OFF)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(ARMBAT_HOST_BUILD ON)
+    if(NOT ANDROID_NDK OR NOT EXISTS "${ANDROID_NDK}/build/cmake/android.toolchain.cmake")
+        message(FATAL_ERROR "The host build builds its guest side with the NDK: set ANDROID_NDK.")
+    endif()
+    set(ARMBAT_HOST_SANITIZE "address" CACHE STRING
+        "Host build sanitizers: address (ASan+UBSan), thread (TSan) or none")
+    set_property(CACHE ARMBAT_HOST_SANITIZE PROPERTY STRINGS address thread none)
+    # Every target, Dynarmic included, so a report can point into the JIT too.
+    if(ARMBAT_HOST_SANITIZE STREQUAL "address")
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    elseif(ARMBAT_HOST_SANITIZE STREQUAL "thread")
+        add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=thread)
+    elseif(NOT ARMBAT_HOST_SANITIZE STREQUAL "none")
+        message(FATAL_ERROR "ARMBAT_HOST_SANITIZE must be address, thread or none")
+    endif()
+else()
+    message(FATAL_ERROR "armbat targets Android arm64 (configure with the NDK toolchain file) "
+        "or, for the host test build, x86_64 Linux.")
 endif()
 
 # --- Shared warning set ------------------------------------------------------
