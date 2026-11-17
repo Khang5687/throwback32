@@ -1,0 +1,17 @@
+# Throwback32 file, GPL-3; see COPYING.
+# soak.sh tap file: Helix Jump 6.10.4 (Unity 6 il2cpp, GLES). 0.5,0.6 starts
+# play from the tower screen (the phone runs' Helix step). Play is turning the
+# tower: short sideways swipes across its middle, both ways, so the ball drops
+# through a gap now and then. The swipes stay between 0.3 and 0.7 across at
+# 0.45 down, clear of the round ADS (no-ads purchase) button at the left edge
+# around 0.1,0.5, the skins/leaderboard buttons near 0.77 down, the banner
+# ad at the bottom and the settings gear at the top right. A tap at 0.5,0.35
+# every 10 s restarts after a fall ("tap to play"); it is above the tower
+# screen's buttons. [Not seen on the phone yet: the fall screen. Check the
+# 5-minute trial's shots before the hour; the ad guard sends BACK to any ad.]
+#   PHONE_LOCK=... soak.sh <apk-dir>/helixjump-6.10.4 com.h8games.helixjump 60 soak/com.h8games.helixjump.taps
+at 30 screen 0.5 0.6
+wait 40
+every 4 swipe 0.3 0.45 0.7 0.45
+every 4+2 swipe 0.7 0.45 0.3 0.45
+every 10+5 screen 0.5 0.35

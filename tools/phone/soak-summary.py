@@ -212,6 +212,15 @@ def main():
     w(f"- PSS: {fmt(first_val(pss))} MB at the first sample, {fmt(last_val(pss))} MB at the last, peak {fmt(max((v for v in pss if v is not None), default=None))} MB; slope {fmt(pss_slope)} MB/hour (least squares, minutes 5 on), {fmt(pss_slope_all)} MB/hour over all minutes.")
     w(f"- RSS: {fmt(first_val(rss))} -> {fmt(last_val(rss))} MB; slope {fmt(rss_slope)} MB/hour.")
     w(f"- Threads {fmt(first_val(thr), 0)} -> {fmt(last_val(thr), 0)}; open fds {fmt(first_val(fds), 0)} -> {fmt(last_val(fds), 0)}.")
+    # fd_kinds ("sock=3 pipe=8 ..."; older runs have no such column): the
+    # kinds that grew name what leaks.
+    kinds = [dict(p.split("=", 1) for p in (r.get("fd_kinds") or "").split() if "=" in p) for r in rows]
+    kinds = [k for k in kinds if k]
+    if kinds:
+        first, last = kinds[0], kinds[-1]
+        parts = [f"{k} {first.get(k, '0')} -> {v}" for k, v in last.items()]
+        grew = [k for k, v in last.items() if int(v) > int(first.get(k, "0"))]
+        w(f"- fds by kind: {', '.join(parts)}. Grew: {', '.join(grew) if grew else 'none'}.")
     w("")
     w("## Crash lines")
     w("")

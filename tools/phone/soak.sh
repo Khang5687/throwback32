@@ -61,7 +61,9 @@
 # Java side swaps buffers, where the counter sees nothing; every layer of our
 # app is tried and the busiest wins, the layer list goes to sf-layers.txt),
 # PSS/RSS from `dumpsys meminfo` of the main process and all its slot
-# processes, threads and open fds, thermal status and temperatures from
+# processes, threads and open fds of the main process with the fds counted
+# by kind (fd_kinds: socket, pipe, sync_file fence, dmabuf, other anon_inode,
+# memfd, /dev, file), thermal status and temperatures from
 # `dumpsys thermalservice`, battery temperature, crash lines new in logcat,
 # guest-handled faults, the taps done/refused, and the guest activity in
 # front (game:<name> or other:<name>). Logcat streams to
@@ -317,10 +319,37 @@ meminfo() {
         END { if (pss == "") pss = tpss; print pss + 0, rss + 0, sw + 0 }'
 }
 
-# "threads fds" of one of our processes (run-as reads the app's own /proc).
+# "threads fds kinds" of one of our processes (run-as reads the app's own
+# /proc). kinds counts the fd links by what they point at, so a growing fd
+# count names its leak: sock (socket:), pipe (pipe:), sync (anon_inode:
+# sync_file, a GPU fence), dmabuf (a graphics or camera buffer), anon (other
+# anon_inode: eventfd, epoll, timerfd...), memfd, dev (/dev/*), file (a path)
+# and other. One space-separated "kind=n" list, every kind always present.
 procstat() {
-    A shell "run-as $PKG sh -c 'grep ^Threads: /proc/$1/status; ls /proc/$1/fd | wc -l'" 2>/dev/null | tr -d '\r' |
-        awk '/^Threads:/ { t = $2; next } /^[0-9]+$/ { f = $1 } END { print (t == "" ? "" : t), (f == "" ? "" : f) }'
+    A shell "run-as $PKG sh -c 'grep ^Threads: /proc/$1/status; ls -l /proc/$1/fd'" 2>/dev/null | tr -d '\r' |
+        awk '
+            /^Threads:/ { t = $2; next }
+            / -> / {
+                f++; l = $0; sub(/.* -> /, "", l)
+                if (l ~ /^socket:/) k = "sock"
+                else if (l ~ /^pipe:/) k = "pipe"
+                else if (l ~ /sync_file/) k = "sync"
+                else if (l ~ /dmabuf/) k = "dmabuf"
+                else if (l ~ /^anon_inode:/) k = "anon"
+                else if (l ~ /^\/memfd:/) k = "memfd"
+                else if (l ~ /^\/dev\//) k = "dev"
+                else if (l ~ /^\//) k = "file"
+                else k = "other"
+                n[k]++
+            }
+            END {
+                s = ""
+                if (f != "") {
+                    split("sock pipe sync dmabuf anon memfd dev file other", ks, " ")
+                    for (i = 1; i <= 9; i++) s = s (i > 1 ? " " : "") ks[i] "=" (n[ks[i]] + 0)
+                }
+                print (t == "" ? "-" : t), (f == "" ? "-" : f), s
+            }'
 }
 
 # "status,cpu_max,gpu_max,skin" from dumpsys thermalservice: the HAL's current
@@ -540,11 +569,11 @@ for i in "${!T_KIND[@]}"; do
     if [ "${T_KIND[i]}" = at ]; then T_DUE[i]=$((START + T_OFF[i])); else T_DUE[i]=$((START + TAPWAIT + T_OFF[i])); fi
 done
 
-echo 'minute,host_time,phone_time,main_pids,pid_changed,front,screen,fps,fps_counter,sf_fps,pss_kb,rss_kb,swap_pss_kb,slot_pss_kb,procs,threads,fds,thermal_status,cpu_max_c,gpu_max_c,skin_c,battery_c,battery_pct,crash_new,guest_faults_new,taps_ok,taps_refused,guest_activity,note' > "$CSV"
+echo 'minute,host_time,phone_time,main_pids,pid_changed,front,screen,fps,fps_counter,sf_fps,pss_kb,rss_kb,swap_pss_kb,slot_pss_kb,procs,threads,fds,fd_kinds,thermal_status,cpu_max_c,gpu_max_c,skin_c,battery_c,battery_pct,crash_new,guest_faults_new,taps_ok,taps_refused,guest_activity,note' > "$CSV"
 
 PID0=""; LASTPIDS=""; GONE=0; PREV_TS=$T0LOG
 sample() {
-    local m=$1 phone pids changed=no front=no screen fps fpsk sf pss=0 rss=0 swp=0 slotpss=0 procs=0 thr="" fds="" th bat p a b c
+    local m=$1 phone pids changed=no front=no screen fps fpsk sf pss=0 rss=0 swp=0 slotpss=0 procs=0 thr="" fds="" kinds="" th bat p a b c
     NOTE=${NOTE:-}
     screen=$(wake); [ $? = 5 ] && { ENDED="PIN lock showing at minute $m"; }
     [ "$screen" = asleep ] && note "screen was asleep, woke it"
@@ -569,7 +598,11 @@ sample() {
         pss=$((pss + a)); rss=$((rss + b)); swp=$((swp + c))
     done
     [ -n "$pids" ] || { pss=""; rss=""; swp=""; }
-    [ -n "$pids" ] && read -r thr fds <<< "$(procstat "${pids%% *}")"
+    if [ -n "$pids" ]; then
+        read -r thr fds kinds <<< "$(procstat "${pids%% *}")"
+        [ "$thr" = - ] && thr=""
+        [ "$fds" = - ] && fds=""
+    fi
     while read -r p a; do
         [ -n "$p" ] || continue
         procs=$((procs + 1))
@@ -579,10 +612,10 @@ sample() {
     th=$(thermal); bat=$(battery)
     crash_scan
     if [ "$m" = 1 ] || [ $((m % 10)) = 0 ]; then shot "$(printf 'm%03d' "$m")"; fi
-    # 25 values; thermal (4 fields) and battery (2) come comma-joined: 29 columns.
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"%s"\n' \
+    # 26 values; thermal (4 fields) and battery (2) come comma-joined: 30 columns.
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"%s"\n' \
         "$m" "$(date '+%F %T')" "$phone" "$pids" "$changed" "$front" "$screen" "${fps:-}" "${fpsk:-}" "$sf" \
-        "$pss" "$rss" "$swp" "$slotpss" "$procs" "$thr" "$fds" "${th:-,,,}" "${bat:-,}" "$CR_NEW" "$CR_FAULTS" \
+        "$pss" "$rss" "$swp" "$slotpss" "$procs" "$thr" "$fds" "$kinds" "${th:-,,,}" "${bat:-,}" "$CR_NEW" "$CR_FAULTS" \
         "$TAPS_OK" "$TAPS_NO" "${G_KIND:+$G_KIND:}${G_TOP##*.}" "${NOTE//\"/}" >> "$CSV"
     echo "$(date +%T) min $m: pid ${pids:-none} front=$front guest=${G_TOP##*.} fps=${fps:--} sf=${sf:--} pss=${pss:--} kB threads=${thr:--} thermal=${th%%,*} crash=$CR_NEW taps=$TAPS_OK/$TAPS_NO"
     TAPS_OK=0; TAPS_NO=0; NOTE=""
