@@ -1,4 +1,4 @@
-// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch.
+// Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch; the guest's ApplicationInfo.nativeLibraryDir is the host directory holding the extracted armv7 libraries (guestLibraryDir), and its name is the archive's Application class; GuestDex learns the running archive at launch for the dex its code loads later (attachDynamic); a 0-byte .so entry is a placeholder and not one of the archive's library names; an activity that finished in onCreate gets no decor, as on the platform; the archive's requested permissions (archivePermissions) are recorded at launch for GuestAlarms too; a dev launch's data URI and dev.armbat.action extra become the first guest intent's data and action.
 package dev.armbat
 
 import android.app.Activity
@@ -359,6 +359,11 @@ class GuestLauncher(private val host: Activity) {
                     info.metaData = android.os.Bundle(archive.metaData)
                 }
                 info.className = archive.className
+                // The Application class name. Play services' own dialog text
+                // names the app by it before trying the label (YouTube's
+                // ify.a), so the container's dev.armbat.ArmbatApp showed up
+                // in a guest's "relies on Google Play services" dialog.
+                info.name = archive.name
                 info.packageName = archive.packageName
                 info.labelRes = archive.labelRes
                 info.nonLocalizedLabel = archive.nonLocalizedLabel
@@ -1404,6 +1409,12 @@ class GuestLauncher(private val host: Activity) {
         if (dexFiles.isEmpty()) {
             throw IllegalStateException(host.getString(R.string.error_no_dex))
         }
+        GuestDex.attachDynamic(
+            host,
+            archivePackage,
+            GuestStorage.dataDir(archivePackage),
+            GuestStorage.obbDir(archivePackage),
+        )
         ArmbatLog.i(
             TAG,
             "launch: dex ready, ${dexFiles.size} files" +
@@ -1414,6 +1425,7 @@ class GuestLauncher(private val host: Activity) {
         // against.
         val targetSdk = activity.applicationInfo?.targetSdkVersion ?: 0
         GuestAlarms.targetSdk = targetSdk
+        GuestAlarms.requestedPermissions = archivePermissions(host, apkPath)
         stage(LaunchStage.NATIVE)
         val nativeDir = nativeLibraries(host, apkPath)
         val loader = GuestClassLoader(
@@ -1550,7 +1562,7 @@ class GuestLauncher(private val host: Activity) {
             prepared.loader,
             prepared.apkPath,
             prepared.archiveInfo,
-            GUEST_LIBRARY_DIR,
+            guestLibraryDir(host),
             screen.display.display,
             prepared.packageName,
             startGuest = { startGuestActivity(it, -1) },
@@ -1604,11 +1616,17 @@ class GuestLauncher(private val host: Activity) {
         // Dev hook: `-e dev.armbat.activity <class>` starts one of the
         // archive's other activities first, as `am start -n` reaches any
         // exported activity of an installed application (RetroArch's
-        // RetroActivityFuture takes its core and content as extras).
+        // RetroActivityFuture takes its core and content as extras). The
+        // launch's data URI and `-e dev.armbat.action <action>` become the
+        // intent's data and action, as a file manager opening a file with
+        // the application would send them (VLC plays the file it is given).
         val first = extras?.getString(DEV_ACTIVITY_EXTRA) ?: prepared.name
         if (first != prepared.name) {
             ArmbatLog.i(TAG, "dev launch: first activity $first")
         }
+        @Suppress("DEPRECATION")
+        val data = extras?.getParcelable<android.net.Uri>(DEV_DATA_EXTRA)
+        val action = extras?.getString(DEV_ACTION_EXTRA)
         request(
             Action.Start(
                 first,
@@ -1616,7 +1634,14 @@ class GuestLauncher(private val host: Activity) {
                 // the component it was started with sees the package its
                 // PackageManager knows, not the container's.
                 Intent().setClassName(prepared.packageName, first)
-                    .apply { extras?.let { putExtras(it) }; removeExtra(DEV_ACTIVITY_EXTRA) },
+                    .apply {
+                        extras?.let { putExtras(it) }
+                        removeExtra(DEV_ACTIVITY_EXTRA)
+                        removeExtra(DEV_DATA_EXTRA)
+                        removeExtra(DEV_ACTION_EXTRA)
+                        data?.let { setData(it) }
+                        action?.let { setAction(it) }
+                    },
                 -1,
             ),
         )
@@ -1982,6 +2007,15 @@ class GuestLauncher(private val host: Activity) {
         }
         ArmbatLog.i(TAG, "lifecycle: onCreate returned")
         followRequestedOrientation(session, hosted)
+        // An activity that finished inside onCreate never gets a decor from the
+        // platform: it is not resumed, so nothing asks its window for one.
+        // Building it anyway inflates the window layout against a theme the
+        // trampoline never needed: Chrome's ChromeLauncherActivity hands the
+        // intent on, finishes, and its LauncherTheme decor then failed with
+        // "Unable to find resource ID #0x7f130105", which ended the launch.
+        if (hosted.finished) {
+            return hosted
+        }
         // A WebView built in onCreate has its first page requested but not yet
         // loaded: what is added to it now is there before that page's scripts.
         GuestWebView.prepare(window.decorView)
@@ -3112,11 +3146,7 @@ class GuestLauncher(private val host: Activity) {
      * and the guest's own checks then see the platform's real answer.
      */
     fun requestablePermissions(apkPath: String): Set<String> {
-        @Suppress("DEPRECATION")
-        val archive = runCatching {
-            host.packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_PERMISSIONS)
-                ?.requestedPermissions?.toSet().orEmpty()
-        }.getOrDefault(emptySet())
+        val archive = archivePermissions(host, apkPath)
         @Suppress("DEPRECATION")
         val carried = runCatching {
             host.packageManager.getPackageInfo(host.packageName, PackageManager.GET_PERMISSIONS)
@@ -3206,15 +3236,30 @@ class GuestLauncher(private val host: Activity) {
         const val TAG = "Armbat"
         const val NATIVE_ACTIVITY = "android.app.NativeActivity"
         const val DEV_ACTIVITY_EXTRA = "dev.armbat.activity"
+        const val DEV_DATA_EXTRA = "dev.armbat.data"
+        const val DEV_ACTION_EXTRA = "dev.armbat.action"
         const val TELEPHONY_MANAGER = "android.telephony.TelephonyManager"
         const val STUB_LIBRARY = "libguestsdk.so"
         const val GUEST_ABI = "armeabi-v7a"
         const val GUEST_ABI2 = "armeabi"
-        // Where the guest's own linker found the archive's libraries. An
-        // application that dlopens from ApplicationInfo.nativeLibraryDir has to
-        // land on the copies the container already loaded, not on the 64-bit
-        // stand-ins the host class loader needs.
-        const val GUEST_LIBRARY_DIR = "/armbat/app-libs"
+        /**
+         * The guest's ApplicationInfo.nativeLibraryDir: the host directory the
+         * container extracts the archive's libraries to and the guest's linker
+         * loads them from (the native side's app_lib_dir, `<codeCacheDir>/armbat/app-libs`).
+         *
+         * An application that dlopens from it has to land on the copies the
+         * container already loaded, not on the 64-bit stand-ins the host class
+         * loader needs. Both halves reach the same files through this path: the
+         * guest's path mapper leaves the container's own data directory alone,
+         * and Java code finds real files there. SoLoader (Facebook, Instagram)
+         * stats `nativeLibraryDir/libfoo.so` from Java before it loads it. The
+         * guest-only spelling `/armbat/app-libs` did not exist for Java, so
+         * SoLoader extracted its own copies, resolved their dependencies
+         * against /system/lib (absent on a 64-bit-only phone) and reported
+         * "couldn't find DSO to load: libm.so" or a library of the archive.
+         */
+        fun guestLibraryDir(context: Context): String =
+            File(context.codeCacheDir, "armbat/app-libs").absolutePath
         // The frame rate the guest's era assumes. Every archive the container
         // can run is 32-bit, so none of them was written for a faster panel: the
         // engine advances its simulation once per presented frame and counts on
@@ -3365,11 +3410,13 @@ class GuestLauncher(private val host: Activity) {
             // libraries in the ABI config split, so every APK of the install is
             // read.
             val byAbi = LinkedHashMap<String, MutableList<String>>()
+            val empty = HashSet<String>()
             for (path in ApkSplits.all(apkPath)) {
                 ZipFile(path).use { zip ->
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
-                        val entry = entries.nextElement().name
+                        val zipEntry = entries.nextElement()
+                        val entry = zipEntry.name
                         val abi = when {
                             entry.startsWith("lib/armeabi-v7a/") -> "lib/armeabi-v7a/"
                             entry.startsWith("lib/armeabi/") -> "lib/armeabi/"
@@ -3377,17 +3424,24 @@ class GuestLauncher(private val host: Activity) {
                         }
                         if (entry.endsWith(".so")) {
                             byAbi.getOrPut(abi) { mutableListOf() } += entry.substringAfterLast('/')
+                            if (zipEntry.size == 0L) {
+                                empty += abi + entry.substringAfterLast('/')
+                            }
                         }
                     }
                 }
             }
-            val names = byAbi["lib/armeabi-v7a/"] ?: byAbi["lib/armeabi/"] ?: return null
+            val abi = if ("lib/armeabi-v7a/" in byAbi) "lib/armeabi-v7a/" else "lib/armeabi/"
+            val names = byAbi[abi] ?: return null
             if (names.isEmpty()) {
                 return null
             }
             // The same names tell a guest's System.load of the archive's own
-            // library from a file the platform has to load.
-            GuestLibraries.archive = names.toSet()
+            // library from a file the platform has to load. A 0-byte entry is a
+            // placeholder, not a library: ScummVM ships an empty
+            // lib/armeabi/libscummvm.so, copies the real one out of
+            // mylib/armeabi/ and System.loads that copy, which must load.
+            GuestLibraries.archive = names.filterTo(HashSet()) { abi + it !in empty }
 
             // The container's own APK stores native libraries uncompressed and
             // does not extract them to nativeLibraryDir, so the stand-in is read
@@ -3535,5 +3589,12 @@ class GuestLauncher(private val host: Activity) {
         internal fun optional(target: Any, name: String, value: Any?) {
             runCatching { field(target, name, value) }
         }
+
+        /** The permissions the archive's manifest asks for, split ones included. */
+        internal fun archivePermissions(context: Context, apkPath: String): Set<String> = runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_PERMISSIONS)
+                ?.requestedPermissions?.toSet().orEmpty()
+        }.getOrDefault(emptySet())
     }
 }

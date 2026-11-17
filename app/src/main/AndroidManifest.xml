@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps. -->
+<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps; KILL_BACKGROUND_PROCESSES for archives that declare it; the optional android.test.base library (junit.framework) for archives that target below 29; the normal permissions the top-50 archives declare; USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API 32) for the exact alarms GuestAlarms lets an archive set. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -27,6 +27,12 @@
         NFC is a normal permission, granted at install.
     -->
     <uses-permission android:name="android.permission.NFC" />
+    <!--
+        Roblox declares it and calls ActivityManager.killBackgroundProcesses in
+        its main activity's onResume; without it the SecurityException ends the
+        activity. A normal permission, granted at install.
+    -->
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
     <!--
         Location is what the map and advertising SDKs of that era ask for first;
         without it getLastKnownLocation raises SecurityException inside a
@@ -92,6 +98,79 @@
         only sends the downloaded APK to that installer.
     -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!--
+        Normal (install-time) permissions the 97 archives of the top-50 survey
+        declare, checked against the protection levels in the Android 16
+        framework manifest. The platform grants them at install without asking,
+        so a guest that declares one holds it on a real phone; without it here
+        the call raises SecurityException in the container. Examples:
+        HIGH_SAMPLING_RATE_SENSORS (a debuggable process targeting 31+ that
+        asks a sensor for more than 200 Hz is refused without it, and old games
+        ask for SENSOR_DELAY_FASTEST), DOWNLOAD_WITHOUT_NOTIFICATION (hidden
+        DownloadManager downloads; defined by the download provider),
+        QUERY_ALL_PACKAGES (every package was visible to an app below API 30).
+        Foreground-service-type permissions are left out: guest services run
+        in the container's specialUse service.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_LOCATION_EXTRA_COMMANDS" />
+    <uses-permission android:name="android.permission.AUTHENTICATE_ACCOUNTS" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <uses-permission android:name="android.permission.BROADCAST_STICKY" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CREDENTIAL_MANAGER_QUERY_CANDIDATE_CREDENTIALS" />
+    <uses-permission android:name="android.permission.CREDENTIAL_MANAGER_SET_ALLOWED_PROVIDERS" />
+    <uses-permission android:name="android.permission.CREDENTIAL_MANAGER_SET_ORIGIN" />
+    <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
+    <uses-permission android:name="android.permission.DOWNLOAD_WITHOUT_NOTIFICATION" />
+    <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+    <uses-permission android:name="android.permission.FLASHLIGHT" />
+    <uses-permission android:name="android.permission.GET_PACKAGE_SIZE" />
+    <uses-permission android:name="android.permission.GET_TASKS" />
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+    <uses-permission android:name="android.permission.MANAGE_ACCOUNTS" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-permission android:name="android.permission.PERSISTENT_ACTIVITY" />
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission android:name="android.permission.READ_BASIC_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_PROFILE" />
+    <uses-permission android:name="android.permission.READ_SOCIAL_STREAM" />
+    <uses-permission android:name="android.permission.READ_SYNC_SETTINGS" />
+    <uses-permission android:name="android.permission.READ_SYNC_STATS" />
+    <uses-permission android:name="android.permission.READ_USER_DICTIONARY" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REORDER_TASKS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <uses-permission android:name="android.permission.SET_WALLPAPER_HINTS" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.USE_CREDENTIALS" />
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.WRITE_SMS" />
+    <uses-permission android:name="android.permission.WRITE_SOCIAL_STREAM" />
+    <uses-permission android:name="android.permission.WRITE_SYNC_SETTINGS" />
+    <uses-permission android:name="android.permission.WRITE_USER_DICTIONARY" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-permission android:name="com.android.browser.permission.READ_HISTORY_BOOKMARKS" />
+    <uses-permission android:name="com.android.browser.permission.WRITE_HISTORY_BOOKMARKS" />
+    <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
+    <uses-permission android:name="com.android.launcher.permission.UNINSTALL_SHORTCUT" />
+    <!--
+        Exact alarms. An archive that targets below 31 sets them without any
+        permission on a phone, but the platform judges the process, which
+        targets 36, and throws SecurityException. GuestAlarms decides for the
+        archive by its own target and manifest; these let the container then
+        carry out what it allowed. USE_EXACT_ALARM is granted at install from
+        API 33; SCHEDULE_EXACT_ALARM is granted by default on 31 and 32.
+    -->
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
     <application
         android:name=".ArmbatApp"
@@ -117,6 +196,15 @@
             letting old guests die on ClassNotFoundException.
         -->
         <uses-library android:name="org.apache.http.legacy" android:required="false" />
+        <!--
+            junit.framework (Assert and friends) was in the boot class path
+            until API 28. The platform still adds android.test.base to the class
+            loader of every application that targets below 29, so an old
+            archive's call reaches it there: Picsart (target 19) calls
+            junit.framework.Assert from its profile fragment. The container
+            targets 36 and gets the library only by asking.
+        -->
+        <uses-library android:name="android.test.base" android:required="false" />
 
         <!--
             A guest reads its manifest meta-data through the container's

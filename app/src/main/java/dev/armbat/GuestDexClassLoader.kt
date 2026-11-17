@@ -1,3 +1,4 @@
+// Modified for Throwback32: a staged dex, or each classesN.dex of a staged jar or apk, gets GuestDex's rewrite as a patch dex ahead of it on the class path (GuestDex.rewriteDynamic), and GuestInMemoryDexClassLoader stages a guest's in-memory dex the same way.
 package dev.armbat
 
 import android.content.Context
@@ -7,7 +8,9 @@ import dalvik.system.DexClassLoader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 /**
  * A DexClassLoader used by guest code on current Android releases.
@@ -34,6 +37,28 @@ class GuestDexClassLoader(
     parent,
 )
 
+/**
+ * What guest code gets for `new InMemoryDexClassLoader(...)`, where
+ * [GuestDex] can substitute it (only where the code never names the
+ * platform type otherwise: that class is final, so this is a DexClassLoader
+ * and has to be used as a plain ClassLoader).
+ *
+ * The dex never passed through the launch-time rewrite. Its buffers are
+ * staged as files like a DexClassLoader's, with their rewrite ahead of them
+ * on the class path ([GuestDexRuntime.stageBuffers]). The three constructors
+ * take the platform's arguments, so the rewritten call sites match.
+ */
+class GuestInMemoryDexClassLoader : DexClassLoader {
+    constructor(dexBuffer: ByteBuffer, parent: ClassLoader?) :
+        super(GuestDexRuntime.stageBuffers(arrayOf(dexBuffer)), null, null, parent)
+
+    constructor(dexBuffers: Array<ByteBuffer>, parent: ClassLoader?) :
+        super(GuestDexRuntime.stageBuffers(dexBuffers), null, null, parent)
+
+    constructor(dexBuffers: Array<ByteBuffer>, librarySearchPath: String?, parent: ClassLoader?) :
+        super(GuestDexRuntime.stageBuffers(dexBuffers), null, librarySearchPath, parent)
+}
+
 /** Host-side state and staging for [GuestDexClassLoader]. */
 internal object GuestDexRuntime {
     @Volatile
@@ -58,11 +83,86 @@ internal object GuestDexRuntime {
                 if (entry.isEmpty()) {
                     entry
                 } else {
-                    stageEntry(File(entry), root).absolutePath
+                    val staged = stageEntry(File(entry), root)
+                    // The loader takes a class from the first entry that
+                    // defines it, so the patches shadow the original.
+                    (patchesFor(staged, root) + staged)
+                        .joinToString(File.pathSeparator) { it.absolutePath }
                 }
             }
         }
     }
+
+    /**
+     * A class path for dex buffers: each buffer staged as a read-only file,
+     * its rewrite ([patchFor]) first.
+     */
+    fun stageBuffers(buffers: Array<ByteBuffer>): String {
+        val context = hostContext
+            ?: throw IllegalStateException("Armbat DEX runtime was not initialized")
+        val root = File(context.codeCacheDir, "guest-dex")
+        if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) {
+            throw IOException("Cannot create Armbat DEX cache: ${root.absolutePath}")
+        }
+        return synchronized(lock) {
+            buffers.joinToString(File.pathSeparator) { buffer ->
+                // duplicate(): the guest keeps its buffer's position.
+                val bytes = ByteArray(buffer.remaining())
+                buffer.duplicate().get(bytes)
+                val staged = stageBytes(bytes, root)
+                (patchesFor(staged, root) + staged).joinToString(File.pathSeparator) { it.absolutePath }
+            }
+        }
+    }
+
+    /**
+     * The rewrites of a staged dex, or of each classesN.dex in a staged jar or
+     * apk (Picsart loads assets/ads_dex.jar, ES File Explorer a plugin jar).
+     * A file that is neither, or whose rewrite fails, gets none.
+     */
+    private fun patchesFor(staged: File, root: File): List<File> {
+        if (!staged.isFile) {
+            return emptyList()
+        }
+        val magic = staged.inputStream().use { it.readNBytes(4) }
+        val dexFiles = when {
+            isDex(magic) -> listOf(staged)
+            magic.contentEquals(ZIP_MAGIC) -> runCatching {
+                ZipFile(staged).use { zip ->
+                    zip.entries().asSequence()
+                        .filter { CLASSES_DEX.matches(it.name) }
+                        .sortedBy { it.name.removePrefix("classes").removeSuffix(".dex").toIntOrNull() ?: 1 }
+                        .map { entry -> stageBytes(zip.getInputStream(entry).use { it.readBytes() }, root) }
+                        .toList()
+                }
+            }.onFailure {
+                ArmbatLog.w("Armbat", "dynamic dex: cannot read ${staged.name}: $it")
+            }.getOrDefault(emptyList())
+            else -> emptyList()
+        }
+        return dexFiles.mapNotNull { dex ->
+            runCatching { GuestDex.rewriteDynamic(dex) }
+                .onFailure { ArmbatLog.w("Armbat", "dynamic dex rewrite failed for ${dex.name}: $it") }
+                .getOrNull()
+        }
+    }
+
+    private fun stageBytes(bytes: ByteArray, root: File): File {
+        val source = File.createTempFile("memory-", ".dex", root)
+        try {
+            source.writeBytes(bytes)
+            return stageEntry(source, root)
+        } finally {
+            source.delete()
+        }
+    }
+
+    private val ZIP_MAGIC = byteArrayOf(0x50, 0x4b, 0x03, 0x04)
+    private val CLASSES_DEX = Regex("classes\\d*\\.dex")
+
+    private fun isDex(bytes: ByteArray): Boolean =
+        bytes.size >= 4 && bytes[0] == 'd'.code.toByte() && bytes[1] == 'e'.code.toByte() &&
+            bytes[2] == 'x'.code.toByte() && bytes[3] == '\n'.code.toByte()
 
     private fun stageEntry(source: File, root: File): File {
         // Keep directories and missing entries as-is. DexClassLoader accepts

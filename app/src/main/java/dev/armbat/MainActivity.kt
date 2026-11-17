@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too.
 package dev.armbat
 
 import android.app.Activity
@@ -765,7 +765,8 @@ class MainActivity : ComponentActivity() {
             // Dev hook: `am start -e launch <package>` starts an application
             // without a tap, which is how the launcher is checked over adb.
             // Every other extra of that intent reaches the archive's activity,
-            // e.g. `--ez autorun_exit true`.
+            // e.g. `--ez autorun_exit true`, and so does its data URI (`-d`,
+            // VLC's file to play), carried as an extra to the guest's intent.
             val target = intent?.getStringExtra("launch") ?: return@LaunchedEffect
             val app = apps.firstOrNull { it.packageName == target } ?: run {
                 ArmbatLog.w("Armbat", "dev launch: $target is not in the library (${apps.size} apk)")
@@ -774,6 +775,11 @@ class MainActivity : ComponentActivity() {
             ArmbatLog.i("Armbat", "dev launch: $target")
             devLaunchExtras = intent?.extras?.let {
                 Bundle(it).apply { remove("launch"); remove("import"); remove("import-obb") }
+            }
+            intent?.data?.let { data ->
+                devLaunchExtras = (devLaunchExtras ?: Bundle()).apply {
+                    putParcelable(GuestLauncher.DEV_DATA_EXTRA, data)
+                }
             }
             run(app, ask = false)
         }

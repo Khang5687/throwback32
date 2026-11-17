@@ -10,12 +10,11 @@ package dev.armbat
  * System.loadLibrary(name). An archive that names the file instead never
  * reaches it, so the library's JNI_OnLoad never runs. The host runtime cannot
  * load the 32-bit file either:
- * - Netflix calls System.load(nativeLibraryDir + "/libnetflixmp_jni.so"), a
- *   guest-only path, and stops with "Native libraries are missing!".
- * - Instagram's SoLoader extracts libscrambler.so and System.loads the copy.
- *   libscrambler fills its string table in JNI_OnLoad, so
- *   Scrambler::getString answers NULL, and libstrings' getSignatureString
- *   dies in strlen(NULL).
+ * - Netflix calls System.load(nativeLibraryDir + "/libnetflixmp_jni.so") and
+ *   stops with "Native libraries are missing!" when it throws.
+ * - Instagram's SoLoader System.loads libscrambler.so by path. libscrambler
+ *   fills its string table in JNI_OnLoad, so Scrambler::getString answers
+ *   NULL, and libstrings' getSignatureString dies in strlen(NULL).
  *
  * A file named like one of the archive's libraries is that library. The
  * container already mapped it, so only its JNI_OnLoad is left to run, as for

@@ -24,7 +24,9 @@
 // borrower's thread data cleared (ClearLentThreadData) before the next one;
 // libthrowback32_compat.so (the libc calls newer than the guest's Android 7
 // libc) goes into the global group the same way; libarmbat_net.so's
-// android_getaddrinfofornetwork is handed to the HLE libandroid entry.
+// android_getaddrinfofornetwork is handed to the HLE libandroid entry; the
+// native activity's window reference is given back after
+// onNativeWindowDestroyed, as NativeActivity does.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1470,7 +1472,12 @@ std::string GuestContainer::SetNativeWindow(void* window) {
         if (impl_->native_window != 0) {
             const std::uint32_t previous = impl_->native_window;
             impl_->native_window = 0;
-            return NotifyNative(10, previous, true);  // onNativeWindowDestroyed
+            std::string report = NotifyNative(10, previous, true);  // onNativeWindowDestroyed
+            // windowCreated took this reference with ANativeWindow_fromSurface;
+            // the platform's NativeActivity drops its own once the callback has
+            // returned, and the guest never releases a window it was handed.
+            ReleaseHostWindow(LookupHostHandle(previous));
+            return report;
         }
         return std::string();
     }

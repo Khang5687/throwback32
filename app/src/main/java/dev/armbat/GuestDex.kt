@@ -1,4 +1,4 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications.
 package dev.armbat
 
 import android.content.Context
@@ -83,12 +83,14 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 11
+    private const val CACHE_VERSION = 13
 
     private const val CACHE_MARKER = ".ok"
     private const val PATCH_PREFIX = "patch-"
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
     private const val GUEST_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestDexClassLoader;"
+    private const val IN_MEMORY_DEX_CLASS_LOADER_CLASS = "Ldalvik/system/InMemoryDexClassLoader;"
+    private const val GUEST_IN_MEMORY_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestInMemoryDexClassLoader;"
     private const val REMOTE_VIEWS_CLASS = "Landroid/widget/RemoteViews;"
     private const val GUEST_REMOTE_VIEWS_CLASS = "Ldev/armbat/GuestRemoteViews;"
 
@@ -99,6 +101,7 @@ object GuestDex {
      */
     private val CONSTRUCTOR_SUBSTITUTES = mapOf(
         DEX_CLASS_LOADER_CLASS to GUEST_DEX_CLASS_LOADER_CLASS,
+        IN_MEMORY_DEX_CLASS_LOADER_CLASS to GUEST_IN_MEMORY_DEX_CLASS_LOADER_CLASS,
         REMOTE_VIEWS_CLASS to GUEST_REMOTE_VIEWS_CLASS,
     )
 
@@ -160,9 +163,28 @@ object GuestDex {
     private fun isLoad(reference: MethodReference): Boolean =
         reference.name == "load" && reference.parameterTypes.map { it.toString() } == listOf(STRING_CLASS)
 
-    // cancel(null) answers by the archive's target SDK ([GuestAlarms]).
+    // cancel(null) and the exact alarms with a PendingIntent answer by the
+    // archive's target SDK ([GuestAlarms]); the methods by their parameters.
     private const val ALARM_MANAGER_CLASS = "Landroid/app/AlarmManager;"
     private const val GUEST_ALARMS = "Ldev/armbat/GuestAlarms;"
+    private const val PENDING_INTENT = "Landroid/app/PendingIntent;"
+    private val ALARM_MANAGER_METHODS = mapOf(
+        "cancel" to listOf(PENDING_INTENT),
+        "canScheduleExactAlarms" to emptyList(),
+        "setExact" to listOf("I", "J", PENDING_INTENT),
+        "setExactAndAllowWhileIdle" to listOf("I", "J", PENDING_INTENT),
+        "setAlarmClock" to listOf("Landroid/app/AlarmManager\$AlarmClockInfo;", PENDING_INTENT),
+    )
+
+    // A notification posted without a channel by an archive that targets
+    // below 26 goes to the platform's default channel on a phone ([GuestNotifications]).
+    private const val NOTIFICATION_MANAGER_CLASS = "Landroid/app/NotificationManager;"
+    private const val GUEST_NOTIFICATIONS = "Ldev/armbat/GuestNotifications;"
+    private const val NOTIFICATION = "Landroid/app/Notification;"
+    private val NOTIFICATION_MANAGER_METHODS = setOf(
+        listOf("I", NOTIFICATION),
+        listOf(STRING_CLASS, "I", NOTIFICATION),
+    )
 
     // The page console a WebView client passes to its base class.
     private const val WEB_CHROME_CLIENT_CLASS = "Landroid/webkit/WebChromeClient;"
@@ -241,6 +263,81 @@ object GuestDex {
         }
     }
 
+    /** What [rewriteDynamic] rewrites against: the running archive's inputs. */
+    private class DynamicInputs(
+        val packageName: String,
+        val data: File,
+        val obb: File,
+        val cpuInfo: String,
+        val key: String,
+    )
+
+    @Volatile
+    private var dynamic: DynamicInputs? = null
+    private val dynamicLock = Any()
+    private const val DYNAMIC_PREFIX = "rewrite-"
+
+    /**
+     * Records the archive this process runs, for the dex its code loads later
+     * ([rewriteDynamic]). Called at launch, not from [prepare]: the launcher
+     * also prepares archives it only imports.
+     */
+    fun attachDynamic(host: Context, packageName: String, data: File, obb: File) {
+        val cpuInfo = File(host.codeCacheDir, "cpuinfo").absolutePath
+        val key = cacheKey(host, packageName, data, obb, cpuInfo, emptyList())
+        dynamic = DynamicInputs(packageName, data, obb, cpuInfo, key)
+    }
+
+    /**
+     * The patch for a dex the guest loads at run time, or null when nothing in
+     * it changes. Such a dex never passed through [prepare], so its calls reach
+     * the framework as the container's: Facebook Audience Network keeps its SDK
+     * in assets/audience_network.dex, loads it with InMemoryDexClassLoader, and
+     * its PendingIntent.getActivity without a mutability flag threw (My Talking
+     * Tom, target SDK 28).
+     *
+     * `file` is a staged, content-addressed copy (GuestDexRuntime). The result
+     * is kept beside it per rewrite inputs, so the next launch reuses it. Only
+     * the dex's own classes are in the lineage; a class that extends one of the
+     * archive's falls back to the container's class loader, which does not know
+     * it, and its instance calls stay unredirected.
+     */
+    internal fun rewriteDynamic(file: File): File? {
+        val inputs = dynamic ?: return null
+        val root = file.parentFile ?: return null
+        val directory = File(root, DYNAMIC_PREFIX + inputs.key)
+        val patch = File(directory, PATCH_PREFIX + file.name)
+        val unchanged = File(directory, file.name + CACHE_MARKER)
+        return synchronized(dynamicLock) {
+            if (patch.isFile) {
+                return@synchronized patch
+            }
+            if (unchanged.isFile) {
+                return@synchronized null
+            }
+            // Rewrites from an older container build or another archive.
+            root.listFiles { sibling -> sibling.name.startsWith(DYNAMIC_PREFIX) && sibling != directory }
+                ?.forEach { it.deleteRecursively() }
+            if (!directory.isDirectory && !directory.mkdirs()) {
+                throw IOException("Cannot create ${directory.absolutePath}")
+            }
+            // rewrite() writes the patch next to its input.
+            val input = File(directory, file.name)
+            file.copyTo(input, overwrite = true)
+            val result = try {
+                rewrite(input, inputs.packageName, inputs.data, inputs.obb, inputs.cpuInfo, Lineage(listOf(input)))
+            } finally {
+                input.delete()
+            }
+            if (result == null) {
+                unchanged.writeText("")
+            } else {
+                result.setReadOnly()
+            }
+            result
+        }
+    }
+
     /**
      * Rewrites every string constant that names one of the guest's paths, and
      * the framework calls in [redirect]. `data` and `obb` are the guest's
@@ -269,6 +366,7 @@ object GuestDex {
                         PENDING_INTENT_CLASS,
                         ENVIRONMENT_CLASS,
                         DEX_CLASS_LOADER_CLASS,
+                        IN_MEMORY_DEX_CLASS_LOADER_CLASS,
                         REMOTE_VIEWS_CLASS,
                         VIDEO_VIEW_CLASS,
                         PROCESS_CLASS,
@@ -295,7 +393,7 @@ object GuestDex {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
             return null
         }
-        val rewriter = DexRewriter(object : RewriterModule() {
+        fun rewriter(substitutes: Map<String, String>) = DexRewriter(object : RewriterModule() {
             override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
                 // Track uninitialized allocations of a substituted class
                 // (CONSTRUCTOR_SUBSTITUTES) by register. Constructor arguments
@@ -308,7 +406,7 @@ object GuestDex {
                     override fun rewrite(instruction: Instruction): Instruction {
                         if (instruction is Instruction21c && instruction.opcode == Opcode.NEW_INSTANCE) {
                             pendingDexLoaderObjects.remove(instruction.registerA)
-                            val substitute = CONSTRUCTOR_SUBSTITUTES[(instruction.reference as? TypeReference)?.type]
+                            val substitute = substitutes[(instruction.reference as? TypeReference)?.type]
                             if (substitute != null) {
                                 val objectId = nextDexLoaderObjectId++
                                 pendingDexLoaderObjects[instruction.registerA] = objectId
@@ -350,7 +448,7 @@ object GuestDex {
                             }
                             val objectId = receiver?.let { pendingDexLoaderObjects[it] }
                             if (objectId != null) {
-                                val rewrittenConstructor = rewriteDexLoaderConstructor(instruction, receiver)
+                                val rewrittenConstructor = rewriteDexLoaderConstructor(instruction, receiver, substitutes)
                                 if (rewrittenConstructor != null) {
                                     pendingDexLoaderObjects.entries.removeAll { it.value == objectId }
                                     return rewrittenConstructor
@@ -394,7 +492,16 @@ object GuestDex {
             }
         })
         onStage?.invoke(LaunchStage.DEX_REWRITE)
-        val rewritten = rewriter.dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, changed))
+        // GuestInMemoryDexClassLoader cannot extend the final platform class,
+        // so a class that names InMemoryDexClassLoader anywhere but its `new`
+        // keeps the platform's: the verifier would reject it otherwise.
+        val (keepsInMemory, rest) = changed.partition(::namesInMemoryLoader)
+        val rewritten = ImmutableDexFile(
+            dex.opcodes,
+            rewriter(CONSTRUCTOR_SUBSTITUTES).dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, rest)).classes +
+                rewriter(CONSTRUCTOR_SUBSTITUTES - IN_MEMORY_DEX_CLASS_LOADER_CLASS)
+                    .dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, keepsInMemory)).classes,
+        )
         val patch = File(file.parentFile, PATCH_PREFIX + file.name)
         patch.delete()
         // The rewriter is lazy: the actual walk and the file write both happen
@@ -407,6 +514,42 @@ object GuestDex {
                 "in ${patch.name} (${patch.length() / 1024} KB)",
         )
         return patch
+    }
+
+    /**
+     * Whether `type` uses InMemoryDexClassLoader as a type anywhere but in
+     * `new` and its constructor call: a field, a signature, a cast or a call
+     * on it. Such code needs the platform's class, which is final.
+     */
+    private fun namesInMemoryLoader(type: com.android.tools.smali.dexlib2.iface.ClassDef): Boolean {
+        fun names(descriptor: String?) = descriptor?.trimStart('[') == IN_MEMORY_DEX_CLASS_LOADER_CLASS
+        if (names(type.superclass) || type.interfaces.any(::names) || type.fields.any { names(it.type) }) {
+            return true
+        }
+        for (method in type.methods) {
+            if (names(method.returnType) || method.parameterTypes.any { names(it.toString()) }) {
+                return true
+            }
+            for (instruction in method.implementation?.instructions ?: continue) {
+                when (val reference = (instruction as? ReferenceInstruction)?.reference) {
+                    is TypeReference -> if (names(reference.type) && instruction.opcode != Opcode.NEW_INSTANCE) {
+                        return true
+                    }
+                    is MethodReference -> if (
+                        (names(reference.definingClass) && reference.name != "<init>") ||
+                        names(reference.returnType) ||
+                        reference.parameterTypes.any { names(it.toString()) }
+                    ) {
+                        return true
+                    }
+                    is com.android.tools.smali.dexlib2.iface.reference.FieldReference ->
+                        if (names(reference.type) || names(reference.definingClass)) {
+                            return true
+                        }
+                }
+            }
+        }
+        return false
     }
 
     /**
@@ -587,10 +730,11 @@ object GuestDex {
     private fun rewriteDexLoaderConstructor(
         instruction: Instruction,
         receiverRegister: Int,
+        substitutes: Map<String, String>,
     ): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
             ?: return null
-        val substitute = CONSTRUCTOR_SUBSTITUTES[reference.definingClass]
+        val substitute = substitutes[reference.definingClass]
         if (substitute == null || reference.name != "<init>") {
             return null
         }
@@ -686,11 +830,19 @@ object GuestDex {
      *   layout make a notification the shade cannot inflate, and the system
      *   kills the app that posts one; [GuestRemoteViews] drops them.
      *
+     * AlarmManager.cancel(PendingIntent), canScheduleExactAlarms and the exact
+     *   PendingIntent alarms: the platform answers by the process's target
+     *   SDK; [GuestAlarms] answers by the archive's.
+     *
+     * NotificationManager.notify: a notification without a channel from an
+     *   archive that targets below 26 goes to a default channel on a phone and
+     *   is dropped for the container; [GuestNotifications] gives it one.
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
-     * ActivityManager, WebChromeClient, Notification.Builder) take the
-     * receiver as their first argument and become a static call on the same
-     * registers.
+     * AlarmManager, ActivityManager, NotificationManager, WebChromeClient,
+     * Notification.Builder) take the receiver as their first argument and
+     * become a static call on the same registers.
      */
     internal fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
@@ -716,8 +868,7 @@ object GuestDex {
             )
             ALARM_MANAGER_CLASS -> Triple(
                 GUEST_ALARMS.takeIf {
-                    reference.name == "cancel" &&
-                        reference.parameterTypes.map { it.toString() } == listOf("Landroid/app/PendingIntent;")
+                    reference.parameterTypes.map { it.toString() } == ALARM_MANAGER_METHODS[reference.name]
                 },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
@@ -731,6 +882,14 @@ object GuestDex {
                 GUEST_REMOTE_VIEWS_CLASS.takeIf {
                     reference.name in NOTIFICATION_BUILDER_METHODS &&
                         reference.parameterTypes.map { it.toString() } == listOf(REMOTE_VIEWS_CLASS)
+                },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            NOTIFICATION_MANAGER_CLASS -> Triple(
+                GUEST_NOTIFICATIONS.takeIf {
+                    reference.name == "notify" &&
+                        reference.parameterTypes.map { it.toString() } in NOTIFICATION_MANAGER_METHODS
                 },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,

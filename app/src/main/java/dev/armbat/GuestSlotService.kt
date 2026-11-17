@@ -326,6 +326,7 @@ internal object GuestSlotWorld {
             context.packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_META_DATA)?.applicationInfo
         }.getOrNull()
         GuestAlarms.targetSdk = archiveInfo?.targetSdkVersion ?: 0
+        GuestAlarms.requestedPermissions = GuestLauncher.archivePermissions(context, apkPath)
         val dexFiles = GuestDex.prepare(
             context,
             apkPath,
@@ -334,6 +335,12 @@ internal object GuestSlotWorld {
             GuestStorage.obbDir(packageName),
         )
         check(dexFiles.isNotEmpty()) { "the archive has no dex" }
+        GuestDex.attachDynamic(
+            context,
+            packageName,
+            GuestStorage.dataDir(packageName),
+            GuestStorage.obbDir(packageName),
+        )
         val loader = GuestLauncher.GuestClassLoader(
             dexFiles.joinToString(File.pathSeparator) { it.absolutePath },
             context.codeCacheDir.absolutePath,
@@ -427,7 +434,7 @@ internal object GuestSlotWorld {
             loader,
             apkPath,
             prepared.archiveInfo,
-            GuestLauncher.GUEST_LIBRARY_DIR,
+            GuestLauncher.guestLibraryDir(context),
             display,
             packageName,
             // A slot has no window: an activity it starts goes to the platform.

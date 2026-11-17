@@ -130,4 +130,73 @@ class GuestDexRedirectTest {
         )
         assertTrue(java.lang.reflect.Modifier.isStatic(helper.modifiers))
     }
+
+    /**
+     * Each exact-alarm and notify call the rewrite moves must land on a static
+     * helper with the receiver first and the same parameters; a missing one is
+     * a NoSuchMethodError in the archive's first alarm or notification. The
+     * listener form of setExact needs no permission and stays where it is.
+     */
+    @Test
+    fun exactAlarmAndNotifyCallsReachStaticHelpers() {
+        val calls = listOf(
+            Triple("Landroid/app/AlarmManager;", "canScheduleExactAlarms", emptyList<String>()) to "Z",
+            Triple("Landroid/app/AlarmManager;", "setExact", listOf("I", "J", "Landroid/app/PendingIntent;")) to "V",
+            Triple("Landroid/app/AlarmManager;", "setExactAndAllowWhileIdle", listOf("I", "J", "Landroid/app/PendingIntent;")) to "V",
+            Triple(
+                "Landroid/app/AlarmManager;",
+                "setAlarmClock",
+                listOf("Landroid/app/AlarmManager\$AlarmClockInfo;", "Landroid/app/PendingIntent;"),
+            ) to "V",
+            Triple("Landroid/app/NotificationManager;", "notify", listOf("I", "Landroid/app/Notification;")) to "V",
+            Triple(
+                "Landroid/app/NotificationManager;",
+                "notify",
+                listOf("Ljava/lang/String;", "I", "Landroid/app/Notification;"),
+            ) to "V",
+        )
+        for ((call, returnType) in calls) {
+            val (owner, name, parameters) = call
+            val instruction = ImmutableInstruction3rc(
+                Opcode.INVOKE_VIRTUAL_RANGE,
+                10,
+                parameters.sumOf { if (it == "J") 2 else 1 } + 1,
+                ImmutableMethodReference(owner, name, parameters, returnType),
+            )
+
+            val moved = GuestDex.redirect(instruction, lineage) as Instruction3rc
+            val target = moved.reference as MethodReference
+
+            assertEquals(Opcode.INVOKE_STATIC_RANGE, moved.opcode)
+            assertEquals(10, moved.startRegister)
+            val helperClass = Class.forName(target.definingClass.removePrefix("L").removeSuffix(";").replace('/', '.'))
+            val helper = helperClass.methods.single { method ->
+                method.name == name &&
+                    method.parameterTypes.map { descriptor(it) } == target.parameterTypes.map { it.toString() }
+            }
+            assertTrue(java.lang.reflect.Modifier.isStatic(helper.modifiers))
+            assertEquals(returnType, descriptor(helper.returnType))
+        }
+
+        val listener = ImmutableInstruction3rc(
+            Opcode.INVOKE_VIRTUAL_RANGE,
+            10,
+            7,
+            ImmutableMethodReference(
+                "Landroid/app/AlarmManager;",
+                "setExact",
+                listOf("I", "J", "Ljava/lang/String;", "Landroid/app/AlarmManager\$OnAlarmListener;", "Landroid/os/Handler;"),
+                "V",
+            ),
+        )
+        assertNull(GuestDex.redirect(listener, lineage))
+    }
+
+    private fun descriptor(type: Class<*>): String = when {
+        type == Void.TYPE -> "V"
+        type == Integer.TYPE -> "I"
+        type == java.lang.Long.TYPE -> "J"
+        type == java.lang.Boolean.TYPE -> "Z"
+        else -> "L" + type.name.replace('.', '/') + ";"
+    }
 }

@@ -1,5 +1,5 @@
 // Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge; SetWindowFlagsMethod for ANativeActivity_setWindowFlags; the camera and platform (configuration, choreographer, trace, window lock) forwarders; PumpThreadLooperOnHost for platform callbacks on a guest looper; HleRegistry::AddAlias.
-// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork.
+// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork; AcquireHostWindow/ReleaseHostWindow.
 #pragma once
 
 #include <cstddef>
@@ -360,6 +360,11 @@ void RegisterFastCalls(HleRegistry& registry);
 // Throwback32: how many EGL window surfaces the guest created. The Java side
 // reads it to tell whether an engine took the window it was handed.
 std::uint32_t GuestWindowSurfaceCount();
+
+// Throwback32: one platform window reference more or less
+// (ANativeWindow_acquire/_release). Null is ignored.
+void AcquireHostWindow(void* window);
+void ReleaseHostWindow(void* window);
 
 // logd drops a process's own lines once it logs faster than its share allows,
 // and the lines it drops are the ones that explain a startup problem. A

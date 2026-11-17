@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree; an implicit queryIntentServices or resolveService for the archive's package (or for no package) finds the archive's services through their manifest intent filters.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree; an implicit queryIntentServices or resolveService for the archive's package (or for no package) finds the archive's services through their manifest intent filters; the archive's ApplicationInfo name and className are its Application class; checkPermission for the archive's package answers from its manifest: a permission it requests has the container's grant, any other is denied, and the all files access answer covers only the storage permissions.
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -87,6 +87,10 @@ final class GuestPackageManager extends PackageManager {
             if (!archive.packageName.equals(info.packageName)) {
                 return copy;
             }
+            // The Application class, which Play services' dialogs print as the
+            // application's name (the container's was dev.armbat.ArmbatApp).
+            copy.name = archive.name;
+            copy.className = archive.className;
             copy.labelRes = archive.labelRes;
             copy.nonLocalizedLabel = archive.nonLocalizedLabel;
             copy.icon = archive.icon;
@@ -738,7 +742,7 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public int checkPermission(java.lang.String arg0, java.lang.String arg1) {
-        if (holdsLegacyStorage(arg1)) {
+        if (holdsLegacyStorage(arg0, arg1)) {
             return PackageManager.PERMISSION_GRANTED;
         }
         // Firebase asks whether Play services holds the C2DM send permission
@@ -747,7 +751,26 @@ final class GuestPackageManager extends PackageManager {
         if (isAbsentPackage(arg1)) {
             return PackageManager.PERMISSION_DENIED;
         }
+        // The archive is not installed, so the platform denies everything for
+        // its name (or answers for an installed copy of it). Ad SDKs ask this
+        // way before they use the network: Google Mobile Ads in Hill Climb
+        // Racing showed "Missing internet permission". This process holds what
+        // the archive asks for, so the archive's own manifest decides.
+        if (isArchivePackage(arg1) && requestedPermissions != null) {
+            return requests(arg0)
+                    ? base.checkPermission(arg0, hostPackage)
+                    : PackageManager.PERMISSION_DENIED;
+        }
         return base.checkPermission(arg0, arg1);
+    }
+
+    private boolean requests(String permission) {
+        for (String requested : requestedPermissions) {
+            if (requested.equals(permission)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -763,7 +786,17 @@ final class GuestPackageManager extends PackageManager {
      * superset of what those permissions ever gave, so it is that grant the
      * guest is answered from.
      */
-    private boolean holdsLegacyStorage(String packageName) {
+    private boolean holdsLegacyStorage(String permission, String packageName) {
+        // Only the storage permissions all files access covers, the same set
+        // as GuestLauncher.STORAGE_FROM_ALL_FILES for Context.checkPermission:
+        // any other one keeps its own answer (this used to answer every
+        // permission "granted" under all files access, so an archive saw a
+        // camera or location grant it never had).
+        if (!android.Manifest.permission.READ_EXTERNAL_STORAGE.equals(permission)
+                && !android.Manifest.permission.WRITE_EXTERNAL_STORAGE.equals(permission)
+                && !android.Manifest.permission.ACCESS_MEDIA_LOCATION.equals(permission)) {
+            return false;
+        }
         // The guest asks for its own package, which is the archive's name; the
         // container's name is accepted as well because some libraries query the
         // process they run in.

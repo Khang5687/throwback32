@@ -1,4 +1,4 @@
-// Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split; Extract replaces a file by rename instead of truncating it in place.
+// Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split; Extract replaces a file by rename instead of truncating it in place; an empty deflated entry reads as an empty file.
 #include "armbat/guest_apk.h"
 
 #include <zlib.h>
@@ -146,6 +146,14 @@ bool GuestApk::ExtractEntry(const Entry& entry, const std::string& name,
                      std::to_string(entry.method);
         }
         return false;
+    }
+    // An empty file stored deflated: zlib refuses a null output buffer, and
+    // there is nothing to inflate into. MX Player ships empty placeholders
+    // (lib/armeabi-v7a/libmxsysdec.9.so is 0 bytes), and a refusal here failed
+    // the whole extraction, so none of its libraries loaded.
+    if (entry.size == 0) {
+        out->clear();
+        return true;
     }
 
     out->assign(static_cast<std::size_t>(entry.size), 0);
