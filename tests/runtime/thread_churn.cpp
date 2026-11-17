@@ -160,5 +160,8 @@ int main(int argc, char** argv) {
     std::printf("CHURN DONE fails=%d\n", fails);
     std::fflush(stdout);
     armbat::LogFlush();
-    return fails == 0 ? 0 : 1;
+    // _Exit, not return: destroying the container would free its kernel and
+    // HLE table under the platform threads still parked in guest code (see
+    // tests/run_tool.cpp).
+    std::_Exit(fails == 0 ? 0 : 1);
 }

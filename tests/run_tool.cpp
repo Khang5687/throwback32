@@ -8,8 +8,9 @@
 // everything the runner says itself goes to stderr, so a caller can parse the
 // guest's output.
 //
-// A finished run destroys the container and returns from main, so every run
-// also checks that teardown is safe.
+// A run ends with _Exit, never by destroying the container: the platform
+// threads stay parked in guest code, and a destroyed container under them is
+// a use-after-free (the app never destroys its container either).
 //
 // A guest run that the machine stopped (a fault nobody handled, a nested
 // signal it gave up on) is reported as `error: guest stopped: <reason>` on
@@ -79,11 +80,9 @@ int main(int argc, char** argv) {
         std::_Exit(125);
     }
     armbat::LogFlush();
-    // The container's teardown waits for the host threads of exited guest
-    // threads (they used to finish on a freed arena and kernel: SIGSEGV at
-    // addr 0x38 after the signals test's last PASS), so a finished run takes
-    // that path every time instead of ending the process at once. A stopped
-    // guest above still ends at once: its threads may still be in guest code.
-    std::fprintf(stderr, "teardown: destroying the container\n");
-    return static_cast<int>(result & 0xff);
+    // Not `return`: that destroys the container while its platform threads
+    // (parked in libarmbat_attach.so) still make syscalls and HLE calls into
+    // it. ASan saw the use-after-free, TSan the race with operator delete, the
+    // phone a FORTIFY "destroyed mutex" abort.
+    std::_Exit(static_cast<int>(result & 0xff));
 }

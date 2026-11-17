@@ -61,17 +61,15 @@ of freed memory otherwise fills over the 2000 threads and reads as RSS growth
 to the test's `rss_flat` check. Expect about 10 minutes for it under ASan and
 5 under TSan (30 s plain).
 
-## Known failures
+## Teardown
 
-- Teardown with live guest threads. `thread-churn`, `guest-file` and
-  `t32hard` destroy the container while the platform threads (96 of them,
-  parked in `libarmbat_attach.so`) are still in guest code. Their next
-  syscall or HLE call reaches the freed `GuestKernel` or `HleRegistry`:
-  ASan reports a heap-use-after-free, TSan a race with `operator delete` and
-  then a SIGSEGV. The OnePlus 13 shows the same in `tb32-thread-churn` as
-  `FORTIFY: pthread_mutex_lock called on a destroyed mutex`. Until the
-  teardown stops those threads, these tests can fail after their last PASS
-  line.
+The test tools end with `_Exit` after their last line and never destroy their
+container: its platform threads (96, parked in `libarmbat_attach.so`) are
+still in guest code, and a destroyed container under them is a
+use-after-free (ASan), a race with `operator delete` (TSan), or the phone's
+`FORTIFY: pthread_mutex_lock called on a destroyed mutex`. The app never
+destroys its container either. So these tests do not check container
+teardown.
 
 ## TSan suppressions
 

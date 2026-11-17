@@ -9,7 +9,7 @@
 # A lock would stall the guest for a diagnostic, and a stale value only makes
 # one log line stale. Those reads are listed here so a run stays readable.
 #
-# Known exception, reported and not fixed (job 47 report): SampleNow reads
-# A32Machine's JIT stack vector while CallNested may grow it. Any other race
-# with the watchdog is hidden by this line too; take it out to look again.
+# The JIT stack itself is not one of them: A32Machine publishes its top in an
+# atomic for these readers. Any other race with the watchdog is hidden by this
+# line too; take it out to look again.
 race:armbat::GuestContainer::Impl::Start*{lambda()#2}

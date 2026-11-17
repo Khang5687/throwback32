@@ -15,11 +15,13 @@
 // fails=N"; the exit status is 0 only when nothing failed.
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <thread>
 
 #include "armbat/guest_container.h"
+#include "armbat/log.h"
 
 namespace {
 
@@ -124,5 +126,10 @@ int main(int argc, char** argv) {
     java_thread.join();
 
     std::printf("GUESTFILE DONE fails=%d\n", fails);
-    return fails == 0 ? 0 : 1;
+    std::fflush(stdout);
+    armbat::LogFlush();
+    // _Exit, not return: destroying the container would free its kernel and
+    // HLE table under the platform threads still parked in guest code (see
+    // tests/run_tool.cpp).
+    std::_Exit(fails == 0 ? 0 : 1);
 }

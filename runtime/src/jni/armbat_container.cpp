@@ -1,5 +1,5 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
-// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack).
+// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running).
 #include <jni.h>
 
 #include <android/log.h>
@@ -31,14 +31,20 @@
 
 namespace {
 
-std::mutex g_mutex;
-std::unique_ptr<armbat::GuestContainer> g_container;
+// Never destroyed: the process's exit() (a guest's System.exit or
+// Runtime.exit goes to the real one) runs static destructors while guest
+// threads still run on the container's kernel, HLE table and arena. A
+// destroyed container there is a use-after-free, and a destroyed mutex a
+// FORTIFY abort; the process ends a moment later anyway.
+std::mutex& g_mutex = *new std::mutex;
+std::unique_ptr<armbat::GuestContainer>& g_container =
+    *new std::unique_ptr<armbat::GuestContainer>;
 
 // Held while the guest's Java side loads a library (libraryLoaded,
 // loadGuestFile). Recursive: a JNI_OnLoad may load another library from the
 // same thread, which the platform allows. Never g_mutex: the load is reached
 // from inside a guest Java call that may already hold it.
-std::recursive_mutex g_library_mutex;
+std::recursive_mutex& g_library_mutex = *new std::recursive_mutex;  // see g_mutex
 // The files loadGuestFile finished, by real path: the platform loads a file
 // once per process, and a second System.load of it does nothing.
 std::set<std::string> g_guest_files;

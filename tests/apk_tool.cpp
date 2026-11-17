@@ -32,9 +32,12 @@ int main(int argc, char** argv) {
     const std::string report = container.LoadApk(argv[1], cache, target_sdk, &error);
     std::fputs(report.c_str(), stdout);
     std::fflush(stdout);
+    // _Exit, not return: destroying the container would free it under the
+    // platform threads still parked in guest code (see tests/run_tool.cpp).
     if (!error.empty()) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
-        return 1;
+        std::fflush(stderr);
+        std::_Exit(1);
     }
-    return 0;
+    std::_Exit(0);
 }

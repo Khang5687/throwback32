@@ -1,4 +1,4 @@
-// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build).
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop).
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -30,8 +30,9 @@
 #include <dynarmic/interface/A32/coprocessor.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 
-// The memory callbacks' guest-memory accessors stay uninstrumented under
-// ThreadSanitizer (see Callbacks::Read).
+// The memory callbacks' guest-memory accessors, and ReadGuestWord (a thread's
+// exit log scans its stack, which other guest threads may be storing to),
+// stay uninstrumented under ThreadSanitizer (see Callbacks::Read).
 #if defined(__SANITIZE_THREAD__)
 #define ARMBAT_GUEST_MEMORY_ACCESS __attribute__((no_sanitize("thread")))
 #else
@@ -758,7 +759,7 @@ struct A32Machine::Impl {
             config.exclusive_monitor =
                 std::make_shared<Dynarmic::ExclusiveMonitor>(Config::kProcessorLimit);
         }
-        stack.push_back(AddJit(kMainCodeCache));
+        PushJit(AddJit(kMainCodeCache));
         // jits.front() is never replaced, so another thread may halt it without
         // walking the vector that nested calls grow.
         base_jit = jits.front().get();
@@ -818,6 +819,20 @@ struct A32Machine::Impl {
     }
 
     Dynarmic::A32::Jit& Current() { return *stack.back(); }
+
+    // `stack` is the owner thread's alone. Other threads (the watchdog's
+    // SampleNow and Reg, a hang report) read the top through `top_jit`: a
+    // push_back that reallocates frees the buffer they would read.
+    void PushJit(Dynarmic::A32::Jit* jit) {
+        stack.push_back(jit);
+        top_depth.store(stack.size(), std::memory_order_relaxed);
+        top_jit.store(jit, std::memory_order_release);
+    }
+    void PopJit() {
+        stack.pop_back();
+        top_depth.store(stack.size(), std::memory_order_relaxed);
+        top_jit.store(stack.back(), std::memory_order_release);
+    }
 
     // Runs guest code at `entry` with the given AAPCS arguments. `lr` is the
     // address the callee returns to: either the SVC sentinel (blob routines that
@@ -1125,7 +1140,9 @@ struct A32Machine::Impl {
     std::vector<A32Machine::SvcHandler> svc_handlers;
     std::vector<std::unique_ptr<Callbacks>> callback_set;
     std::vector<std::unique_ptr<Dynarmic::A32::Jit>> jits;
-    std::vector<Dynarmic::A32::Jit*> stack;
+    std::vector<Dynarmic::A32::Jit*> stack;  // owner thread only; see PushJit
+    std::atomic<Dynarmic::A32::Jit*> top_jit{nullptr};
+    std::atomic<std::size_t> top_depth{0};
     HaltReason halt_reason{};
 };
 
@@ -1175,7 +1192,9 @@ void A32Machine::SetReturnTrap(std::uint32_t addr) {
 }
 
 void A32Machine::Stop() {
-    impl_->Current().HaltExecution(HaltReason::UserDefined1);
+    // top_jit, not Current(): the HLE pthread teardown stops other threads'
+    // machines.
+    impl_->top_jit.load(std::memory_order_acquire)->HaltExecution(HaltReason::UserDefined1);
 }
 
 void A32Machine::AddSvcHandler(SvcHandler handler) {
@@ -1221,11 +1240,11 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     // Start below the outer frame: the stack grows down, so reusing the base
     // pointer would overwrite the caller's locals.
     const std::uint32_t nested_sp = (nested.Regs()[13] - 64u) & ~7u;
-    impl_->stack.push_back(&nested);
+    impl_->PushJit(&nested);
     const std::uint32_t result =
         impl_->Invoke(nested, impl_->return_trap, entry, std::vector<std::uint32_t>(args),
                       nested_sp);
-    impl_->stack.pop_back();
+    impl_->PopJit();
 
     nested.ClearHalt(HaltReason::UserDefined1);
     nested.ClearHalt(HaltReason::CacheInvalidation);
@@ -1239,7 +1258,9 @@ bool A32Machine::Executing() const {
 }
 
 bool A32Machine::Busy() const {
-    return !impl_->stack.empty() && impl_->stack.front()->IsExecuting();
+    // base_jit, not stack.front(): another thread asks, and the vector may be
+    // reallocating.
+    return impl_->base_jit->IsExecuting();
 }
 
 std::uint32_t A32Machine::BusyThread() const {
@@ -1300,9 +1321,9 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     nested.SetCpsr(outer.Cpsr());
 
     const std::uint32_t nested_sp = (nested.Regs()[13] - 64u) & ~7u;
-    impl_->stack.push_back(&nested);
+    impl_->PushJit(&nested);
     const std::uint32_t result = impl_->Invoke(nested, impl_->return_trap, entry, args, nested_sp);
-    impl_->stack.pop_back();
+    impl_->PopJit();
 
     nested.ClearHalt(HaltReason::UserDefined1);
     nested.ClearHalt(HaltReason::CacheInvalidation);
@@ -1351,11 +1372,11 @@ A32Machine::ContextEnd A32Machine::RunGuestContext(GuestContext& context,
     nested.ClearHalt(HaltReason::UserDefined1);
 
     impl_->contexts.push_back(Impl::ContextRun{depth, stack_low, stack_high});
-    impl_->stack.push_back(&nested);
+    impl_->PushJit(&nested);
     impl_->fault.pending = false;
     impl_->trap.pending = false;
     impl_->RunJit(nested);
-    impl_->stack.pop_back();
+    impl_->PopJit();
     const Impl::ContextRun run = impl_->contexts.back();
     impl_->contexts.pop_back();
 
@@ -1713,21 +1734,19 @@ std::uint32_t A32Machine::EnterClonedThread(const std::array<std::uint32_t, 16>&
 }
 
 void A32Machine::SampleNow() {
-    if (impl_->stack.empty()) {
-        return;
-    }
-    Dynarmic::A32::Jit* running = impl_->stack.back();
+    Dynarmic::A32::Jit* running = impl_->top_jit.load(std::memory_order_acquire);
     ARMBAT_LOG_INFO("Armbat", "sample: depth=%zu jit=%p pc=0x%08x sp=0x%08x",
-                        impl_->stack.size(), static_cast<void*>(running), running->Regs()[15],
-                        running->Regs()[13]);
+                        impl_->top_depth.load(std::memory_order_relaxed),
+                        static_cast<void*>(running), running->Regs()[15], running->Regs()[13]);
     running->ClearCache();
 }
 
 std::uint32_t A32Machine::Reg(std::size_t index) const {
-    return impl_->stack.back()->Regs().at(index);
+    return impl_->top_jit.load(std::memory_order_acquire)->Regs().at(index);
 }
 
-bool A32Machine::ReadGuestWord(std::uint32_t address, std::uint32_t* value) const {
+ARMBAT_GUEST_MEMORY_ACCESS bool A32Machine::ReadGuestWord(std::uint32_t address,
+                                                          std::uint32_t* value) const {
     if (!impl_->arena.IsMapped(address, sizeof(*value))) {
         return false;
     }
