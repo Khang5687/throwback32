@@ -350,6 +350,7 @@ internal object GuestSlotWorld {
             apkPath,
             GuestLauncher.apacheHttpLegacy(context.applicationInfo.sharedLibraryFiles, archiveInfo?.targetSdkVersion ?: 0),
         )
+        GuestLauncher.applyReadOnlyDexRule(archiveInfo?.targetSdkVersion ?: 0)
         GuestNatives.loadArchive(
             apkPath,
             ApkSplits.paths(apkPath).toTypedArray(),

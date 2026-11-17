@@ -1,5 +1,5 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
-// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread.
+// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread. GuestNatives.setReadOnlyDexEnforced turns the platform's read-only rule for dynamically loaded dex files off for an archive that targets below API 34, as a device has it.
 #include <jni.h>
 
 #include <android/log.h>
@@ -834,6 +834,89 @@ Java_dev_armbat_GuestNatives_trustedDeclaredField(JNIEnv* env, jobject /*self*/,
     jobject local = env->NewLocalRef(found);
     env->DeleteGlobalRef(found);
     return local;
+}
+
+// The platform's rule that a dex file loaded at run time be read-only (compat
+// change ENFORCE_READ_ONLY_JAVA_DCL, 218865702) holds for an application that
+// targets API 34 or later; ART asks Compatibility.isChangeEnabled at every
+// DexFile open. This process targets the current SDK, so the rule held for
+// every archive, while on a device an archive with an older target loads its
+// writable files: Facebook (target 29) merges its secondary dex zips into its
+// class loader, and ART refused them ("Writable dex file ... is not allowed").
+// The guest's files live in shared storage, where it could not make them
+// read-only anyway. Compatibility.setOverrides is the per-process override the
+// platform's own tests use; it is hidden from this application's classes, so it
+// is called from a thread without Java frames, like WriteTrustedField.
+// Overrides only this one change; every other one keeps the process's answer.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_armbat_GuestNatives_setReadOnlyDexEnforced(JNIEnv* env, jobject /*self*/, jboolean enforced) {
+    static constexpr jlong kEnforceReadOnlyJavaDcl = 218865702;
+    static std::mutex mutex;
+    static bool overridden = false;
+    const std::lock_guard lock(mutex);
+    const bool want_override = enforced == JNI_FALSE;
+    if (want_override == overridden) {
+        return JNI_TRUE;
+    }
+    JavaVM* vm = nullptr;
+    if (env->GetJavaVM(&vm) != JNI_OK) {
+        return JNI_FALSE;
+    }
+    bool done = false;
+    std::thread worker([&] {
+        JNIEnv* w = nullptr;
+        if (vm->AttachCurrentThreadAsDaemon(&w, nullptr) != JNI_OK) {
+            return;
+        }
+        jclass compat = w->FindClass("android/compat/Compatibility");
+        if (compat != nullptr && !want_override) {
+            const jmethodID clear = w->GetStaticMethodID(compat, "clearOverrides", "()V");
+            if (clear != nullptr) {
+                w->CallStaticVoidMethod(compat, clear);
+                done = w->ExceptionCheck() == JNI_FALSE;
+            }
+        } else if (compat != nullptr) {
+            jclass config_class = w->FindClass("android/compat/Compatibility$ChangeConfig");
+            jclass set_class = w->FindClass("java/util/HashSet");
+            jclass long_class = w->FindClass("java/lang/Long");
+            if (config_class != nullptr && set_class != nullptr && long_class != nullptr) {
+                const jmethodID set_init = w->GetMethodID(set_class, "<init>", "()V");
+                const jmethodID set_add = w->GetMethodID(set_class, "add", "(Ljava/lang/Object;)Z");
+                const jmethodID box = w->GetStaticMethodID(long_class, "valueOf", "(J)Ljava/lang/Long;");
+                const jmethodID config_init =
+                    w->GetMethodID(config_class, "<init>", "(Ljava/util/Set;Ljava/util/Set;)V");
+                const jmethodID set_overrides = w->GetStaticMethodID(
+                    compat, "setOverrides", "(Landroid/compat/Compatibility$ChangeConfig;)V");
+                if (set_init != nullptr && set_add != nullptr && box != nullptr && config_init != nullptr &&
+                    set_overrides != nullptr) {
+                    jobject enabled = w->NewObject(set_class, set_init);
+                    jobject disabled = w->NewObject(set_class, set_init);
+                    jobject id = w->CallStaticObjectMethod(long_class, box, kEnforceReadOnlyJavaDcl);
+                    if (w->ExceptionCheck() == JNI_FALSE) {
+                        w->CallBooleanMethod(disabled, set_add, id);
+                    }
+                    jobject config = w->ExceptionCheck() == JNI_FALSE
+                                         ? w->NewObject(config_class, config_init, enabled, disabled)
+                                         : nullptr;
+                    if (config != nullptr && w->ExceptionCheck() == JNI_FALSE) {
+                        // Throws when overrides are already in place (not ours).
+                        w->CallStaticVoidMethod(compat, set_overrides, config);
+                        done = w->ExceptionCheck() == JNI_FALSE;
+                    }
+                }
+            }
+        }
+        if (w->ExceptionCheck()) {
+            w->ExceptionDescribe();
+            w->ExceptionClear();
+        }
+        vm->DetachCurrentThread();
+    });
+    worker.join();
+    if (done) {
+        overridden = want_override;
+    }
+    return done ? JNI_TRUE : JNI_FALSE;
 }
 
 // Calls Activity.dispatchActivityResult(who, requestCode, resultCode, data,

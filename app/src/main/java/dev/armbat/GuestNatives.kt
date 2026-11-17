@@ -1,4 +1,4 @@
-// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection).
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection); setReadOnlyDexEnforced() applies the platform's read-only rule for dynamically loaded dex files by the archive's target SDK.
 package dev.armbat
 
 import android.app.Activity
@@ -178,6 +178,14 @@ internal object GuestNatives {
      * thread. Null when the class has no such field. [GuestReflection] asks.
      */
     external fun trustedDeclaredField(type: Class<*>, name: String): java.lang.reflect.Field?
+
+    /**
+     * Whether ART refuses a writable dex file loaded at run time, as it does
+     * for an application that targets API 34 or later
+     * ([GuestLauncher.enforcesReadOnlyDex]). False when the platform's
+     * override could not be set or cleared.
+     */
+    external fun setReadOnlyDexEnforced(enforced: Boolean): Boolean
 
     /**
      * Calls the guest Activity's dispatchActivityResult(who, requestCode,
