@@ -27,7 +27,9 @@
 // libc) goes into the global group the same way; libarmbat_net.so's
 // android_getaddrinfofornetwork is handed to the HLE libandroid entry; the
 // native activity's window reference is given back after
-// onNativeWindowDestroyed, as NativeActivity does.
+// onNativeWindowDestroyed, as NativeActivity does; OpenGuestFile loads an
+// ARMv7 library file by path at run time (SoLoader's unpacked superpack), on
+// the calling thread through CallHere.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1713,26 +1715,10 @@ bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* versi
     if (file.size() < 3 || file.compare(file.size() - 3, 3, ".so") != 0) {
         file += ".so";
     }
-    // Guest code runs on the thread that is loading the library, the way an
-    // imported native does: JNI_OnLoad (and a constructor) is guest code
-    // reached from Java, and a platform thread has no ARM stack or TLS of its
-    // own. The boot machine cannot stand in for it -- that thread may still be
-    // parked in the boot program, and its registers and TLS belong to it alone.
+    // Guest code runs on the thread that is loading the library (CallHere).
     auto run_here = [this](std::uint32_t function, std::uint32_t first, std::uint32_t second,
                            std::uint32_t* value) {
-        if (A32Machine* current = CurrentGuestMachine(); current != nullptr) {
-            // A load issued by guest code that this call already runs: it nests
-            // on that thread's machine, where the Java frame above it lives.
-            if (current->Executing()) {
-                current->CallNested(function, {first, second});
-            } else {
-                current->CallFunction(function, {first, second});
-            }
-            *value = current->Reg(0);
-            return true;
-        }
-        std::uint32_t high = 0;
-        return RunOnGuestThread(function, {first, second}, value, &high);
+        return CallHere(function, first, second, value);
     };
     // A library left unloaded at launch is loaded now, as the platform does on
     // System.loadLibrary; its constructors run on this thread.
@@ -1776,6 +1762,193 @@ bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* versi
         return true;
     }
     return false;
+}
+
+bool GuestContainer::CallHere(std::uint32_t function, std::uint32_t first, std::uint32_t second,
+                              std::uint32_t* value) {
+    // Guest code runs on the thread that asked for it, the way an imported
+    // native does: JNI_OnLoad (and a constructor) is guest code reached from
+    // Java, and a platform thread has no ARM stack or TLS of its own. The boot
+    // machine cannot stand in for it -- that thread may still be parked in the
+    // boot program, and its registers and TLS belong to it alone.
+    if (A32Machine* current = CurrentGuestMachine(); current != nullptr) {
+        // A load issued by guest code that this call already runs: it nests
+        // on that thread's machine, where the Java frame above it lives.
+        if (current->Executing()) {
+            current->CallNested(function, {first, second});
+        } else {
+            current->CallFunction(function, {first, second});
+        }
+        *value = current->Reg(0);
+        return true;
+    }
+    std::uint32_t high = 0;
+    return RunOnGuestThread(function, {first, second}, value, &high);
+}
+
+namespace {
+
+// A 32-bit little-endian ARM ELF file. Anything else -- an arm64 copy, the
+// container's own stand-in, a truncated download -- is not the guest's.
+bool IsArmElf(const std::vector<unsigned char>& image) {
+    return image.size() >= 20 && image[0] == 0x7f && image[1] == 'E' && image[2] == 'L' &&
+           image[3] == 'F' && image[4] == 1 /*ELFCLASS32*/ && image[5] == 1 /*ELFDATA2LSB*/ &&
+           (image[18] | (image[19] << 8)) == 40 /*EM_ARM*/;
+}
+
+// How deep OpenGuestFile follows DT_NEEDED names into the file's folder. Two
+// files that need each other would otherwise open each other forever.
+constexpr int kGuestFileDepth = 16;
+thread_local int g_guest_file_depth = 0;
+
+}  // namespace
+
+bool GuestContainer::OpenGuestFile(const std::string& requested, GuestFile* out, std::string* error) {
+    Impl& impl = *impl_;
+    *out = GuestFile{};
+    if (impl.bionic == nullptr || !impl.bionic->Booted()) {
+        *error = "no guest linker";
+        return false;
+    }
+    // The host reads the file against the process's working directory; the
+    // guest's linker resolves a relative name against the guest's own, which
+    // starts at "/". Both have to open the same file, so the guest gets the
+    // absolute name. (Java's System.load already insists on one.)
+    std::error_code absolute_error;
+    const std::filesystem::path absolute = std::filesystem::absolute(requested, absolute_error);
+    const std::string path =
+        absolute_error ? requested : absolute.lexically_normal().string();
+    const std::vector<unsigned char> image = ReadWholeFile(path);
+    if (!IsArmElf(image)) {
+        *error = path + " is not an ARMv7 ELF file";
+        return false;
+    }
+    if (g_guest_file_depth >= kGuestFileDepth) {
+        *error = path + ": dependencies nest deeper than " + std::to_string(kGuestFileDepth);
+        return false;
+    }
+    // Strings for the guest's linker live in the guest's heap for the length of
+    // the call: the boot machine's scratch page is not this thread's to use.
+    auto guest_string = [&](const std::string& text) -> std::uint32_t {
+        const auto size = static_cast<std::uint32_t>(text.size() + 1);
+        std::uint32_t address = 0;
+        if (!CallHere(impl.bionic->MallocEntry(), size, 0, &address) || address == 0 ||
+            !impl.arena.IsMapped(address, size)) {
+            return 0;
+        }
+        std::memcpy(impl.arena.Ptr(address), text.c_str(), size);
+        return address;
+    };
+    auto release = [&](std::uint32_t address) {
+        std::uint32_t ignored = 0;
+        if (address != 0) {
+            CallHere(impl.bionic->FreeEntry(), address, 0, &ignored);
+        }
+    };
+    auto linker_error = [&]() -> std::string {
+        std::uint32_t message = 0;
+        if (!CallHere(impl.bionic->DlerrorEntry(), 0, 0, &message) || message == 0) {
+            return "the linker gave no reason";
+        }
+        std::string text;
+        for (std::uint32_t offset = 0; offset < 512 && impl.arena.IsMapped(message + offset, 1);
+             ++offset) {
+            const char ch = static_cast<char>(*impl.arena.Ptr(message + offset));
+            if (ch == '\0') {
+                break;
+            }
+            text.push_back(ch);
+        }
+        return text;
+    };
+
+    const std::uint32_t guest_path = guest_string(path);
+    if (guest_path == 0) {
+        *error = path + ": no guest context or guest memory on this thread";
+        return false;
+    }
+    const std::size_t slash = path.find_last_of('/');
+    const std::string folder = slash == std::string::npos ? std::string() : path.substr(0, slash);
+    // The linker resolves a DT_NEEDED name against the libraries it already
+    // has (the archive's, opened at launch) and its own search path. A name it
+    // cannot find there is a sibling in the file's folder: SoLoader unpacks a
+    // library and its dependencies side by side. Opening the sibling first,
+    // by path, and trying again resolves the name the way that folder does on
+    // a device. Only a name the linker reports missing is opened, so a library
+    // the archive already loaded is never mapped a second time.
+    std::uint32_t handle = 0;
+    std::string reason;
+    std::vector<std::string> opened_siblings;
+    ++g_guest_file_depth;
+    for (;;) {
+        if (!CallHere(impl.bionic->DlopenEntry(), guest_path, 2 /*RTLD_NOW*/, &handle)) {
+            reason = "no guest context on this thread";
+            break;
+        }
+        if (handle != 0) {
+            break;
+        }
+        reason = linker_error();
+        // bionic: dlopen failed: library "libfoo.so" not found
+        static constexpr std::string_view kMarker = "library \"";
+        const std::size_t start = reason.find(kMarker);
+        const std::size_t end =
+            start == std::string::npos ? std::string::npos : reason.find('"', start + kMarker.size());
+        if (end == std::string::npos || reason.find("not found", end) == std::string::npos) {
+            break;
+        }
+        const std::string needed = reason.substr(start + kMarker.size(), end - start - kMarker.size());
+        if (folder.empty() || needed.empty() || needed.find('/') != std::string::npos ||
+            std::find(opened_siblings.begin(), opened_siblings.end(), needed) !=
+                opened_siblings.end()) {
+            break;
+        }
+        const std::string sibling = folder + "/" + needed;
+        if (::access(sibling.c_str(), R_OK) != 0) {
+            break;
+        }
+        GuestFile dependency;
+        std::string dependency_error;
+        if (!OpenGuestFile(sibling, &dependency, &dependency_error)) {
+            reason = dependency_error;
+            break;
+        }
+        opened_siblings.push_back(needed);
+        ARMBAT_LOG_INFO("Armbat", "guest file: %s needs %s, opened from its folder", path.c_str(),
+                        needed.c_str());
+    }
+    --g_guest_file_depth;
+    release(guest_path);
+    if (handle == 0) {
+        *error = path + ": " + reason;
+        return false;
+    }
+    out->handle = handle;
+
+    // The entry points are looked up the way the platform does it: by name,
+    // through the guest's dlsym on this handle. The names come from the file.
+    auto lookup = [&](const std::string& name) -> std::uint32_t {
+        const std::uint32_t guest_name = guest_string(name);
+        std::uint32_t address = 0;
+        if (guest_name != 0 &&
+            !CallHere(impl.bionic->DlsymEntry(), handle, guest_name, &address)) {
+            address = 0;
+        }
+        release(guest_name);
+        return address;
+    };
+    out->on_load = lookup("JNI_OnLoad");
+    for (const std::string& name : ReadDynamicFunctionNames(image.data(), image.size())) {
+        if (name.rfind("Java_", 0) != 0) {
+            continue;
+        }
+        if (const std::uint32_t address = lookup(name); address != 0) {
+            out->exports.push_back(GuestExport{name, address});
+        }
+    }
+    ARMBAT_LOG_INFO("Armbat", "guest file: %s handle=0x%08x %s natives=%zu", path.c_str(), handle,
+                    out->on_load != 0 ? "JNI_OnLoad" : "-", out->exports.size());
+    return true;
 }
 
 std::string GuestContainer::LoadApk(const std::string& apk_path, const std::string& cache_argument,

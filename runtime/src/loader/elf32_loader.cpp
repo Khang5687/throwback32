@@ -1,3 +1,4 @@
+// Modified for Throwback32: ReadDynamicFunctionNames also lists a defined NOTYPE name (a label exported as an entry point, such as an aliased JNI_OnLoad).
 #include "armbat/elf32_loader.h"
 
 #include <algorithm>
@@ -840,7 +841,12 @@ std::vector<std::string> ReadDynamicFunctionNames(const void* image, std::size_t
             if (bind != STB_GLOBAL && bind != STB_WEAK) {
                 continue;
             }
-            if (ELF32_ST_TYPE(symbol.st_info) != STT_FUNC) {
+            // A defined NOTYPE name is a label in the image: libsuperpackmerged.so
+            // (Facebook) exports JNI_OnLoad only as one, an alias of
+            // JNI_OnLoad_Weak. Missing it left the library deferred, and its
+            // JNI_OnLoad never ran.
+            const unsigned type = ELF32_ST_TYPE(symbol.st_info);
+            if (type != STT_FUNC && !(type == STT_NOTYPE && symbol.st_shndx != SHN_ABS)) {
                 continue;
             }
             const char* name = strings + symbol.st_name;

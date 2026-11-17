@@ -1,4 +1,4 @@
-// Modified for Throwback32: DlopenEntry() and CopyString() let a library be dlopened later from any guest thread.
+// Modified for Throwback32: DlopenEntry() and CopyString() let a library be dlopened later from any guest thread; DlsymEntry(), DlerrorEntry(), MallocEntry() and FreeEntry() let a platform thread load a library file at run time.
 #pragma once
 
 #include <cstdint>
@@ -62,6 +62,13 @@ public:
     // The guest's own dlopen, for a caller that runs it on another thread's
     // machine instead of through Call().
     std::uint32_t DlopenEntry() const { return api_.dlopen; }
+    // The guest's dlsym, dlerror, malloc and free, for the same kind of caller:
+    // a platform thread that loads a library file at run time on its own
+    // machine (GuestContainer::OpenGuestFile).
+    std::uint32_t DlsymEntry() const { return api_.dlsym; }
+    std::uint32_t DlerrorEntry() const { return api_.dlerror; }
+    std::uint32_t MallocEntry() const { return api_.malloc; }
+    std::uint32_t FreeEntry() const { return api_.free; }
 
     std::string LastError() const;
     std::string Describe() const;

@@ -1,4 +1,4 @@
-// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive.
+// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time.
 #pragma once
 
 #include <cstdint>
@@ -77,6 +77,33 @@ public:
         std::uint32_t address;
     };
     const std::vector<GuestExport>& BionicExports() const;
+
+    // Runs a guest function on the calling platform thread and stores r0 in
+    // `value`: nested on the guest machine this thread is already running
+    // (guest code that called back into Java, which loads a library), else on
+    // the guest context lent to the thread (RunOnGuestThread). False when no
+    // context is available.
+    bool CallHere(std::uint32_t function, std::uint32_t first, std::uint32_t second,
+                  std::uint32_t* value);
+
+    // An ARMv7 library file the guest's Java side loads by path at run time,
+    // outside the archive's lib/ folder: Facebook's SoLoader unpacks a
+    // superpack (assets/lib/libs.spk.xz) into its own folder and System.loads
+    // each file there. The guest's linker opens the file on the calling
+    // thread. A DT_NEEDED name the linker cannot find among the libraries it
+    // already has is opened from the file's own folder first, the way
+    // SoLoader's folder works on a device. `exports` are the file's Java_*
+    // entry points with their guest addresses and `on_load` its JNI_OnLoad
+    // (zero when it has none); binding the first and running the second is
+    // the JNI side's part. Opening the same file again answers the same
+    // handle, as dlopen does. False with `error` set when the file is not an
+    // ARMv7 ELF library or the linker refuses it.
+    struct GuestFile {
+        std::uint32_t handle = 0;
+        std::uint32_t on_load = 0;
+        std::vector<GuestExport> exports;
+    };
+    bool OpenGuestFile(const std::string& path, GuestFile* out, std::string* error);
 
     // The address of an exported symbol of the libraries LoadApk opened on the
     // bionic path, as the guest's own dlsym answers it for each library in load

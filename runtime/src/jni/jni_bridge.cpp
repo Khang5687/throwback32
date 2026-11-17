@@ -1,6 +1,6 @@
 ﻿// Modified for Throwback32: Java_* symbols decode the _0xxxx escape, so nested classes (FreeType$Library) bind; NewDirectByteBuffer reads its 64-bit capacity and cuts a claim past the mapping instead of returning null; the first call of each guest native is logged by name; FatalError logs the guest's message and aborts like ART; the JNI calls allowed with an exception pending keep it instead of dropping it; natives of a class reflection cannot list (a missing type) are bound from the dex, and registration never returns to Java with an exception pending; a pending exception is named with it held off the thread; weak global references and GetObjectRefType are served; CallGuest runs a guest function on the calling thread for platform callbacks; only the newest 64 references the guest deletes inside a native call wait for the call's end; inside a guest JNI_OnLoad a field or method lookup the hidden-API check refuses is retried from a trusted native thread (LibraryEntryScope); a `__` before `_1` or `_0xxxx` in a Java_* symbol is a separator, not the signature, so a method named with a leading `_` (JNA's Native._getPointer) binds; the trampolines are one memfd mapped twice, written through a writable view and run from an executable one, so registering natives never makes running trampolines non-executable, and each new one is flushed to the instruction cache; NewLocalRef answers a handle of its own (it answered the same handle, so deleting the original killed the copy); a released handle the guest still uses is logged, and the null-object sample is kept per JNI function; GetStringCritical/ReleaseStringCritical are served as a copy, and DefineClass answers null with ART's warning; the debug switch debug.armbat.jnicalls logs the Java methods guest code calls, their String, boolean and integer arguments and their answers.
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
-// Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block.
+// Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block. BindExports binds the Java_* entry points of a library file loaded at run time (System.load of an unpacked superpack library).
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -3669,6 +3669,23 @@ struct JniBridge::Impl {
         this->loader = env->NewGlobalRef(class_loader);
         env->GetJavaVM(&g_vm);
 
+        std::vector<GuestContainer::GuestExport> exports;
+        for (const LoadedLibrary& library : container.Modules().Libraries()) {
+            for (const auto& [symbol, address] : container.Loader().Exports(library)) {
+                exports.push_back(GuestContainer::GuestExport{symbol, address});
+            }
+        }
+        // The bionic path maps libraries with the guest's own linker, so they
+        // never appear in the HLE module list. The container resolved their
+        // Java_* entry points with dlsym and hands them over here.
+        const std::vector<GuestContainer::GuestExport>& bionic = container.BionicExports();
+        exports.insert(exports.end(), bionic.begin(), bionic.end());
+        return BindExports(env, exports);
+    }
+
+    // Binds each Java_* entry point to the native method of the archive's
+    // class it names, through the class loader RegisterExports was given.
+    std::string BindExports(JNIEnv* env, const std::vector<GuestContainer::GuestExport>& exports) {
         jclass class_class = env->FindClass("java/lang/Class");
         jclass method_class = env->FindClass("java/lang/reflect/Method");
         jmethodID get_methods = env->GetMethodID(class_class, "getDeclaredMethods",
@@ -3863,15 +3880,7 @@ struct JniBridge::Impl {
             (void)type_name;
         };
 
-        for (const LoadedLibrary& library : container.Modules().Libraries()) {
-            for (const auto& [symbol, address] : container.Loader().Exports(library)) {
-                consider(symbol, address);
-            }
-        }
-        // The bionic path maps libraries with the guest's own linker, so they
-        // never appear in the HLE module list. The container resolved their
-        // Java_* entry points with dlsym and hands them over here.
-        for (const GuestContainer::GuestExport& entry : container.BionicExports()) {
+        for (const GuestContainer::GuestExport& entry : exports) {
             consider(entry.symbol, entry.address);
         }
 
@@ -4244,6 +4253,18 @@ std::string JniBridge::RegisterExports(JNIEnv* env, jobject loader) {
     }
     const std::lock_guard lock(impl_->mutex);
     return impl_->RegisterExports(env, loader);
+}
+
+std::string JniBridge::BindExports(JNIEnv* env,
+                                   const std::vector<GuestContainer::GuestExport>& exports) {
+    if (env == nullptr) {
+        return "natives: no JNIEnv\n";
+    }
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->loader == nullptr) {
+        return "natives: the archive's class loader is not known yet\n";
+    }
+    return impl_->BindExports(env, exports);
 }
 
 std::uint32_t JniBridge::GuestEnv() const { return impl_->env_pointer; }

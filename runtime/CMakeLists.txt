@@ -1,7 +1,8 @@
 # Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests, the
 # fast-call shims, the Throwback32 speed tests, the signal test, the Tango
 # hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
-# mapshared.c), the thread-churn guest (tests/hard/threadchurn.c), the AAudio
+# mapshared.c), the thread-churn guest (tests/hard/threadchurn.c), the
+# load-by-path guests (tests/hard/sysload*.c, bench/sysload), the AAudio
 # shim, the libGLESv3 and libmediandk shims, the dex native-signature reader,
 # the ES 3.x core GL forwarders and the NdkMedia forwarders (linked against the
 # platform's libmediandk), the Vulkan bridge (generated thunks, the libvulkan
@@ -801,6 +802,38 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
     list(APPEND _tb32_bench_outputs "${_tb32_apk}" "${_tb32_exe}")
 endforeach()
 add_custom_target(tb32_bench_guests ALL DEPENDS ${_tb32_bench_outputs})
+
+# The libraries tb32-guest-file loads by path from a folder outside any
+# archive (tests/hard/sysload.c): libtb32_sysload.so needs
+# libtb32_sysload_dep.so, and so does libtb32_sysload_orphan.so, which the test
+# loads from a folder without it.
+set(_tb32_sysload_dir "${_tb32_bench_dir}/sysload")
+set(_tb32_sysload_dep "${_tb32_sysload_dir}/libtb32_sysload_dep.so")
+set(_tb32_sysload_outputs "${_tb32_sysload_dep}")
+add_custom_command(
+    OUTPUT "${_tb32_sysload_dep}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_sysload_dir}"
+    COMMAND "${CMAKE_C_COMPILER}" ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-soname,libtb32_sysload_dep.so"
+            "${PROJECT_SOURCE_DIR}/tests/hard/sysload_dep.c" -o "${_tb32_sysload_dep}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tests/hard/sysload_dep.c"
+    COMMENT "Building libtb32_sysload_dep.so"
+    VERBATIM
+)
+foreach(_tb32_sysload_name IN ITEMS sysload sysload_orphan)
+    set(_tb32_sysload_so "${_tb32_sysload_dir}/libtb32_${_tb32_sysload_name}.so")
+    add_custom_command(
+        OUTPUT "${_tb32_sysload_so}"
+        COMMAND "${CMAKE_C_COMPILER}" ${ARMBAT_GUEST_LINKED_FLAGS}
+                "-Wl,-soname,libtb32_${_tb32_sysload_name}.so"
+                "${PROJECT_SOURCE_DIR}/tests/hard/${_tb32_sysload_name}.c" "${_tb32_sysload_dep}"
+                -o "${_tb32_sysload_so}"
+        DEPENDS "${PROJECT_SOURCE_DIR}/tests/hard/${_tb32_sysload_name}.c" "${_tb32_sysload_dep}"
+        COMMENT "Building libtb32_${_tb32_sysload_name}.so"
+        VERBATIM
+    )
+    list(APPEND _tb32_sysload_outputs "${_tb32_sysload_so}")
+endforeach()
+add_custom_target(tb32_sysload_guests ALL DEPENDS ${_tb32_sysload_outputs})
 
 # tb32-vkclear (tests/vulkan/tb32vk.c): the Vulkan bridge's end-to-end test.
 # One library: its main() runs headless under throwback32-run, and its

@@ -1,6 +1,9 @@
 // Throwback32 file, GPL-3; see COPYING.
 package dev.armbat
 
+import java.io.File
+import java.io.RandomAccessFile
+
 /**
  * Where a guest's System.load and Runtime.load of a file path land.
  *
@@ -18,7 +21,14 @@ package dev.armbat
  *
  * A file named like one of the archive's libraries is that library. The
  * container already mapped it, so only its JNI_OnLoad is left to run, as for
- * System.loadLibrary. Any other file goes to the platform unchanged.
+ * System.loadLibrary.
+ *
+ * Any other ARMv7 file is a library the archive brought along some other
+ * way: Facebook (katana) unpacks a superpack (assets/lib/libs.spk.xz) to its
+ * own folder and System.loads libbreakpad.so and the rest from there. The
+ * container loads it into the guest (GuestNatives.loadGuestFile). A file that
+ * is not ARMv7 (an arm64 library, a missing path) goes to the platform
+ * unchanged, which also gives it the platform's own error.
  *
  * [GuestDex] redirects the archive's call sites here. System.load keeps its
  * prototype. Runtime.load takes the receiver first.
@@ -36,14 +46,14 @@ object GuestLibraries {
 
     @JvmStatic
     fun load(path: String) {
-        if (!archiveLoad(path)) {
+        if (!archiveLoad(path) && !guestFileLoad(path)) {
             System.load(path)
         }
     }
 
     @JvmStatic
     fun load(runtime: Runtime, path: String) {
-        if (!archiveLoad(path)) {
+        if (!archiveLoad(path) && !guestFileLoad(path)) {
             runtime.load(path)
         }
     }
@@ -62,5 +72,47 @@ object GuestLibraries {
         ArmbatLog.i(TAG, "launch: guest System.load($path) is the archive's $file")
         GuestNatives.libraryLoaded(file)
         return true
+    }
+
+    /**
+     * Loads [path] into the guest when it is an ARMv7 file. False when it is
+     * not, and the platform loads the file. A file the container cannot load
+     * fails the way the platform fails one: [UnsatisfiedLinkError].
+     */
+    private fun guestFileLoad(path: String): Boolean {
+        if (!isArmElf(File(path))) {
+            return false
+        }
+        ArmbatLog.i(TAG, "launch: guest System.load($path) is an ARMv7 file")
+        GuestNatives.loadGuestFile(path)?.let { throw UnsatisfiedLinkError(it) }
+        return true
+    }
+
+    /**
+     * Whether [file] starts with the header of a 32-bit little-endian ARM ELF
+     * file: the magic, ELFCLASS32, ELFDATA2LSB and e_machine EM_ARM (40).
+     * False for anything shorter or unreadable.
+     */
+    @JvmStatic
+    fun isArmElf(file: File): Boolean {
+        val header = ByteArray(20)
+        val read = runCatching {
+            RandomAccessFile(file, "r").use { input ->
+                var total = 0
+                while (total < header.size) {
+                    val count = input.read(header, total, header.size - total)
+                    if (count < 0) break
+                    total += count
+                }
+                total
+            }
+        }.getOrDefault(0)
+        if (read < header.size) {
+            return false
+        }
+        val machine = (header[18].toInt() and 0xff) or ((header[19].toInt() and 0xff) shl 8)
+        return header[0] == 0x7f.toByte() && header[1] == 'E'.code.toByte() &&
+            header[2] == 'L'.code.toByte() && header[3] == 'F'.code.toByte() &&
+            header[4] == 1.toByte() && header[5] == 1.toByte() && machine == 40
     }
 }

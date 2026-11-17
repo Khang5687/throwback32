@@ -1,3 +1,4 @@
+// Modified for Throwback32: ReadDynamicFunctionNames also counts a defined NOTYPE label.
 #pragma once
 
 #include <cstddef>
@@ -126,7 +127,8 @@ struct ImageIdentity {
 
 bool ReadImageIdentity(const void* image, std::size_t size, ImageIdentity* out);
 
-// Every function the image declares as defined and exported, without loading or
+// Every function the image declares as defined and exported (a defined NOTYPE
+// label counts: an entry point can be exported as one), without loading or
 // mapping it. The bionic path needs this to find a library's Java_* entry points:
 // the guest's linker owns the mappings, so the file is the only place a name can
 // be read from.

@@ -1,4 +1,4 @@
-// Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access; GuestObject hands a platform call's Java result to the guest.
+// Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access; GuestObject hands a platform call's Java result to the guest; BindExports binds the entry points of a library file loaded at run time.
 #pragma once
 
 #include <jni.h>
@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "armbat/guest_container.h"
 
 namespace armbat {
 
@@ -37,6 +39,11 @@ public:
     // Problems with individual classes are reported, not fatal: an archive may
     // carry code for SDKs the container does not have.
     std::string RegisterExports(JNIEnv* env, jobject loader);
+
+    // Binds the Java_* entry points of one library file the guest's Java side
+    // loaded at run time (GuestContainer::OpenGuestFile), the same way and
+    // through the same class loader RegisterExports used. Must follow it.
+    std::string BindExports(JNIEnv* env, const std::vector<GuestContainer::GuestExport>& exports);
 
     // The JNIEnv a guest native method sees, and a JavaVM for JNI_OnLoad.
     std::uint32_t GuestEnv() const;

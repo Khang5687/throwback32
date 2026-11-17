@@ -1,4 +1,4 @@
-// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch.
+// Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path.
 package dev.armbat
 
 import android.app.Activity
@@ -62,6 +62,17 @@ internal object GuestNatives {
      * way a failed load fails on the platform.
      */
     external fun libraryLoaded(name: String): Int
+
+    /**
+     * Loads an ARMv7 library file the archive's Java side System.loads by
+     * path, outside the archive's lib/ folder (Facebook's SoLoader unpacks a
+     * superpack to its own folder): the guest's linker opens it, its Java_*
+     * entry points are bound to the archive's classes and its JNI_OnLoad runs
+     * on this thread. A file loaded before is not loaded again.
+     *
+     * Answers null when the file is loaded, else the reason it is not.
+     */
+    external fun loadGuestFile(path: String): String?
 
     /**
      * Starts the archive's native activity. Mirrors what android.app.NativeActivity
