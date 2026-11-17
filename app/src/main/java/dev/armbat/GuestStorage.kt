@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over); the debug tree is checked before the all-files grant.
+// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over); the debug tree is checked before the all-files grant; a tagged build (BuildConfig.BUILD_TAG) keeps its shared tree in its own armbat-<tag> folder.
 package dev.armbat
 
 import android.content.Context
@@ -46,8 +46,19 @@ import androidx.core.net.toUri
  */
 object GuestStorage {
 
-    /** The folder under the shared storage root. */
-    private const val FOLDER = "armbat"
+    /**
+     * The folder under the shared storage root. A tagged debug build (see
+     * app/build.gradle.kts) is a second install of the container, and the
+     * tree holds the guests' private data: two installs sharing one folder
+     * would run the same game's saves from two builds at once. Each tag gets
+     * its own folder; the debug-only tree is inside the install already.
+     */
+    private val FOLDER = sharedFolder(BuildConfig.BUILD_TAG)
+
+    internal fun sharedFolder(tag: String): String = if (tag.isEmpty()) "armbat" else "armbat-$tag"
+
+    /** The debug-only tree's folder name inside the install's own files dir. */
+    private const val PRIVATE_FOLDER = "armbat"
 
     /** The debug-only tree in the container's external files dir, see [init]. */
     @Volatile
@@ -61,7 +72,7 @@ object GuestStorage {
         if (!BuildConfig.DEBUG) {
             return
         }
-        privateTree = runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let { File(it, FOLDER) }
+        privateTree = runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let { File(it, PRIVATE_FOLDER) }
     }
 
     /**

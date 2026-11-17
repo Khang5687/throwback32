@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps; KILL_BACKGROUND_PROCESSES for archives that declare it; the optional android.test.base library (junit.framework) for archives that target below 29; the normal permissions the top-50 archives declare; USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API 32) for the exact alarms GuestAlarms lets an archive set. -->
+<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps; KILL_BACKGROUND_PROCESSES for archives that declare it; the optional android.test.base library (junit.framework) for archives that target below 29; the normal permissions the top-50 archives declare; USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API 32) for the exact alarms GuestAlarms lets an archive set; GuestDexStoreProvider serves stored dex rewrites to same-key builds. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -241,6 +241,19 @@
             android:authorities="${applicationId}.guest"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!--
+            The dex rewrites this install stores (GuestDexStore), read by the
+            other builds of the container signed with the same key, so a second
+            build or tag does not rewrite a guest's code again. Read only. It is
+            exported without a permission and checks the caller's signature
+            itself; its own process keeps a peer's read away from a guest.
+        -->
+        <provider
+            android:name=".GuestDexStoreProvider"
+            android:authorities="${applicationId}.dexstore"
+            android:exported="true"
+            android:process=":dexstore" />
 
         <activity
             android:name=".MainActivity"

@@ -14,6 +14,9 @@
 #                  the middle. adb's server is started before the lock is taken
 #                  (a server started under the lock would keep it forever).
 #   SERIAL         default <serial>
+#   APP_ID         the container build to drive (default dev.armbat.debug; a
+#                  tagged build is dev.armbat.debug.<tag>); passed on with
+#                  SERIAL to import-apks.sh and tap.sh
 #   OUT            result folder (default ./soak-<package>-<date>-<time>)
 #   NO_IMPORT=1    the game is already in the app's library: launch only
 #   LAUNCH_EXTRAS  more `am start` arguments, e.g. RetroArch's core and ROM
@@ -26,7 +29,7 @@
 #
 # Tap file: one entry per line, `#` starts a comment. Only points given as
 # fractions 0..1 of the screen or of the guest's canvas; no text taps, no
-# permission answers. tap.sh taps only while dev.armbat.debug is in front and
+# permission answers. tap.sh taps only while the container build is in front and
 # holds the focus, so nothing outside our app is ever touched. Pick points on
 # the play field only: never a purchase, ad, sign-in or confirm button.
 #   wait <s>                    periodic taps start <s> s after the launch
@@ -88,7 +91,11 @@
 
 set -u
 SERIAL=${SERIAL:-<serial>}
-PKG=dev.armbat.debug
+PKG=${APP_ID:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "soak: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "soak: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
+# The run under the lock, import-apks.sh and tap.sh drive the same phone and build.
+export SERIAL APP_ID=$PKG
 D=$(cd "$(dirname "$0")" && pwd)
 SELF="$D/$(basename "$0")"
 IMPORT_APKS=${IMPORT_APKS:-$D/import-apks.sh}

@@ -1,7 +1,8 @@
-// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts.
+// Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts; rewrites are made against path stand-ins and kept by content and rewriter (GuestDexStore), so a rebuilt container or another build reuses them, and the launch cache key no longer names the container APK.
 package dev.armbat
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcode
@@ -63,8 +64,11 @@ import java.util.zip.ZipFile
  * 40 MB of them, so only the classes the rewrite actually changes are rebuilt:
  * they go to a small `patch-<dex>` file that sits ahead of the archive's
  * untouched dex on the class path, and the loader takes a class from the first
- * file that defines it. The result is cached by the archive's dex checksums and
- * the rewrite inputs. The cache path stays the same across launches, which also
+ * file that defines it. The rewrite itself is made against stand-ins for the
+ * container's own paths and kept by the dex bytes and the rewriter
+ * ([GuestDexStore]), so a rebuilt container, or a second build installed beside
+ * it, reuses it and only fills in its own paths. The class path a launch loads
+ * is then cached under a path that stays the same across launches, which also
  * lets ART keep its profile and oat data next to the file.
  *
  * The same pass also redirects a few framework calls whose answer belongs to
@@ -82,11 +86,48 @@ import java.util.zip.ZipFile
  */
 object GuestDex {
 
-    /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 14
+    /**
+     * Bump when the cache layout changes. A change to the rewrite rules needs
+     * no bump: BuildConfig.DEX_REWRITER is a digest of this file.
+     */
+    private const val CACHE_VERSION = 15
 
     private const val CACHE_MARKER = ".ok"
     private const val PATCH_PREFIX = "patch-"
+    private const val TEMPORARY_PREFIX = ".tmp-"
+
+    /**
+     * Stand-ins for this install's own paths in a stored rewrite. A path rule
+     * writes these instead of the real folders, and [instantiate] puts in the
+     * folders of the install that loads the rewrite: the real ones name the
+     * container's package (its tree, its code cache), so a second build would
+     * otherwise need a rewrite of its own. Nothing an archive ships starts
+     * with them.
+     */
+    private const val CPU_INFO_TOKEN = "@@tb32-cpuinfo@@"
+    private const val DATA_TOKEN = "@@tb32-data@@"
+    private const val OBB_TOKEN = "@@tb32-obb@@"
+    private const val EXTERNAL_TOKEN = "@@tb32-external@@"
+
+    /** The folders a rewrite writes into a guest's code, as this install has them. */
+    private class Paths(val data: String, val obb: String, val cpuInfo: String, val external: String) {
+        val byToken: Map<String, String>
+            get() = mapOf(
+                CPU_INFO_TOKEN to cpuInfo,
+                DATA_TOKEN to data,
+                OBB_TOKEN to obb,
+                EXTERNAL_TOKEN to external,
+            )
+    }
+
+    private fun paths(host: Context, data: File, obb: File) = Paths(
+        data.absolutePath,
+        obb.absolutePath,
+        // The runtime writes the description of the emulated core here for
+        // native readers; Java readers get the same file (see rules).
+        File(host.codeCacheDir, "cpuinfo").absolutePath,
+        GuestStorage.root().absolutePath,
+    )
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
     private const val GUEST_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestDexClassLoader;"
     private const val IN_MEMORY_DEX_CLASS_LOADER_CLASS = "Ldalvik/system/InMemoryDexClassLoader;"
@@ -230,7 +271,10 @@ object GuestDex {
      *
      * The result is cached under `files/dex/<apk>/<key>/`; `guestplatform.dex`
      * is part of the same directory because it is loaded through the same
-     * class loader and changes with the container build.
+     * class loader and changes with the container build. The key names the
+     * rewriter and the platform dex, not the container APK, so a rebuilt
+     * container that changed neither loads the same directory. A new
+     * directory takes its rewrite from [GuestDexStore] when one exists.
      */
     fun prepare(
         host: Context,
@@ -251,10 +295,8 @@ object GuestDex {
         }
         onStage?.invoke(LaunchStage.DEX)
         val root = File(host.filesDir, "dex/${apk.nameWithoutExtension}")
-        // The runtime writes the description of the emulated core here for
-        // native readers; Java readers get the same file (see rules).
-        val cpuInfo = File(host.codeCacheDir, "cpuinfo").absolutePath
-        val key = cacheKey(host, packageName, data, obb, cpuInfo, entries)
+        val paths = paths(host, data, obb)
+        val key = cacheKey(packageName, paths, platformDexDigest(host), entries)
         val lock = locks.computeIfAbsent(root.absolutePath) { Any() }
         return synchronized(lock) {
             val directory = File(root, key)
@@ -273,9 +315,7 @@ object GuestDex {
                 )
                 return@synchronized files
             }
-            val files = build(
-                host, apk, packageName, data, obb, cpuInfo, root, directory, entries, onStage,
-            )
+            val files = build(host, apk, packageName, paths, root, directory, entries, onStage)
             ArmbatLog.i(
                 "Armbat",
                 "dex cache: built ${entries.size} files in ${SystemClock.elapsedRealtime() - started} ms",
@@ -286,10 +326,9 @@ object GuestDex {
 
     /** What [rewriteDynamic] rewrites against: the running archive's inputs. */
     private class DynamicInputs(
+        val host: Context,
         val packageName: String,
-        val data: File,
-        val obb: File,
-        val cpuInfo: String,
+        val paths: Paths,
         val key: String,
     )
 
@@ -304,9 +343,10 @@ object GuestDex {
      * also prepares archives it only imports.
      */
     fun attachDynamic(host: Context, packageName: String, data: File, obb: File) {
-        val cpuInfo = File(host.codeCacheDir, "cpuinfo").absolutePath
-        val key = cacheKey(host, packageName, data, obb, cpuInfo, emptyList())
-        dynamic = DynamicInputs(packageName, data, obb, cpuInfo, key)
+        val paths = paths(host, data, obb)
+        // A run-time dex's class path holds no platform dex.
+        val key = cacheKey(packageName, paths, "", emptyList())
+        dynamic = DynamicInputs(host.applicationContext ?: host, packageName, paths, key)
     }
 
     /**
@@ -318,7 +358,8 @@ object GuestDex {
      * Tom, target SDK 28).
      *
      * `file` is a staged, content-addressed copy (GuestDexRuntime). The result
-     * is kept beside it per rewrite inputs, so the next launch reuses it. Only
+     * is kept beside it per rewrite inputs, so the next launch reuses it, and
+     * the rewrite itself goes through [GuestDexStore] like an archive's. Only
      * the dex's own classes are in the lineage; a class that extends one of the
      * archive's falls back to the container's class loader, which does not know
      * it, and its instance calls stay unredirected.
@@ -342,43 +383,146 @@ object GuestDex {
             if (!directory.isDirectory && !directory.mkdirs()) {
                 throw IOException("Cannot create ${directory.absolutePath}")
             }
-            // rewrite() writes the patch next to its input.
-            val input = File(directory, file.name)
-            file.copyTo(input, overwrite = true)
-            val result = try {
-                rewrite(input, inputs.packageName, inputs.data, inputs.obb, inputs.cpuInfo, Lineage(listOf(input)))
-            } finally {
-                input.delete()
-            }
-            if (result == null) {
+            val stored = storedRewrite(inputs.host, inputs.packageName, inputs.paths, listOf(file), null)
+            if (stored.isEmpty()) {
                 unchanged.writeText("")
-            } else {
-                result.setReadOnly()
+                return@synchronized null
             }
-            result
+            instantiate(stored.single(), patch, inputs.paths)
+            patch
         }
     }
 
     /**
-     * Rewrites every string constant that names one of the guest's paths, and
-     * the framework calls in [redirect]. `data` and `obb` are the guest's
-     * folders on the shared storage. `file` itself is left as it is; the
-     * classes that change are written to `patch-<name>` next to it, which is
-     * returned, or null when no class changes.
+     * The stored rewrite of `files` (one archive's dex set, or one dex loaded
+     * at run time): the patch files, with stand-ins for this install's paths,
+     * named `patch-<name>` after the dex each one shadows. Taken from
+     * [GuestDexStore] when this install or another build made it already;
+     * made and stored otherwise.
+     */
+    private fun storedRewrite(
+        host: Context,
+        packageName: String,
+        paths: Paths,
+        files: List<File>,
+        onStage: ((LaunchStage) -> Unit)?,
+    ): List<File> {
+        if (packageName.isEmpty() || files.isEmpty()) {
+            return emptyList()
+        }
+        val name = GuestDexStore.name(packageName, contentKey(packageName, paths.external, files))
+        GuestDexStore.find(host, name)?.let { stored ->
+            ArmbatLog.i("Armbat", "dex store: $name reused, ${stored.size} patches")
+            return stored
+        }
+        val rules = rules(packageName, paths.external, DATA_TOKEN, OBB_TOKEN, CPU_INFO_TOKEN, EXTERNAL_TOKEN)
+        // A class in one dex may extend a class in another, and the lineage
+        // reads them all.
+        val lineage = Lineage(files)
+        return GuestDexStore.publish(host, name) { staging ->
+            for (file in files) {
+                rewrite(file, packageName, rules, lineage, File(staging, PATCH_PREFIX + file.name), onStage)
+            }
+        }
+    }
+
+    /**
+     * What a stored rewrite of `files` depends on: the rewriter, the dex bytes
+     * of the whole set (the lineage of one reads the others), the guest's
+     * package (its path rules), the switch-chosen log tags, and the platform
+     * the lineage asks about a framework class. Not this install's paths,
+     * which the rewrite holds as stand-ins, except where a dex already names a
+     * path inside this install's tree: that rule keeps the path as it is.
+     */
+    private fun contentKey(packageName: String, external: String, files: List<File>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun add(text: String) = digest.update("$text|".toByteArray(Charsets.UTF_8))
+        add("v$CACHE_VERSION")
+        add(BuildConfig.DEX_REWRITER)
+        add(Build.FINGERPRINT)
+        add(packageName)
+        add(GuestLog.tags.sorted().joinToString(","))
+        for (file in files) {
+            add(file.name)
+            add(GuestDexStore.sha256(file))
+            if (GuestDexScan.containsAny(file, listOf(external))) {
+                add("external=$external")
+            }
+        }
+        return hex(digest.digest())
+    }
+
+    /**
+     * Writes `stored` to `target` with this install's folders in place of the
+     * stand-ins, read-only. Only the const-string instructions a path rule
+     * wrote can hold one, and a patch without any is copied as it is.
+     */
+    private fun instantiate(stored: File, target: File, paths: Paths) {
+        val values = paths.byToken
+        target.delete()
+        if (!GuestDexScan.containsAny(stored, values.keys.toList())) {
+            stored.copyTo(target)
+        } else {
+            fun fillIn(value: String): String {
+                for ((token, path) in values) {
+                    if (value.startsWith(token)) {
+                        return path + value.substring(token.length)
+                    }
+                }
+                return value
+            }
+            val dex = DexFileFactory.loadDexFile(stored, Opcodes.getDefault())
+            val rewriter = DexRewriter(object : RewriterModule() {
+                override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> =
+                    object : InstructionRewriter(rewriters) {
+                        override fun rewrite(instruction: Instruction): Instruction {
+                            val value = pathOf(instruction) ?: return super.rewrite(instruction)
+                            val filled = fillIn(value)
+                            return when {
+                                filled == value -> super.rewrite(instruction)
+                                instruction is Instruction21c -> ImmutableInstruction21c(
+                                    Opcode.CONST_STRING,
+                                    instruction.registerA,
+                                    ImmutableStringReference(filled),
+                                )
+                                instruction is Instruction31c -> ImmutableInstruction31c(
+                                    Opcode.CONST_STRING_JUMBO,
+                                    instruction.registerA,
+                                    ImmutableStringReference(filled),
+                                )
+                                else -> super.rewrite(instruction)
+                            }
+                        }
+                    }
+            })
+            DexFileFactory.writeDexFile(target.absolutePath, rewriter.dexFileRewriter.rewrite(dex))
+        }
+        target.setReadOnly()
+    }
+
+    private fun hex(bytes: ByteArray): String = buildString(bytes.size * 2) {
+        for (byte in bytes) {
+            append("%02x".format(byte.toInt() and 0xFF))
+        }
+    }
+
+    /**
+     * Rewrites every string constant that names one of the guest's paths
+     * (`rules`, see [rules]), and the framework calls in [redirect]. `file`
+     * itself is left as it is; the classes that change are written to `patch`,
+     * which is returned, or null when no class changes.
      */
     private fun rewrite(
         file: File,
         packageName: String,
-        data: File,
-        obb: File,
-        cpuInfo: String,
+        rules: List<Pair<String, String>>,
         lineage: Lineage,
+        patch: File,
         onStage: ((LaunchStage) -> Unit)? = null,
     ): File? {
         if (packageName.isEmpty()) {
             return null
         }
-        val rules = rules(packageName, data.absolutePath, obb.absolutePath, cpuInfo)
         onStage?.invoke(LaunchStage.DEX_READ)
         if (!GuestDexScan.containsAny(
                 file,
@@ -523,7 +667,6 @@ object GuestDex {
                 rewriter(CONSTRUCTOR_SUBSTITUTES - IN_MEMORY_DEX_CLASS_LOADER_CLASS)
                     .dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, keepsInMemory)).classes,
         )
-        val patch = File(file.parentFile, PATCH_PREFIX + file.name)
         patch.delete()
         // The rewriter is lazy: the actual walk and the file write both happen
         // inside writeDexFile.
@@ -624,34 +767,47 @@ object GuestDex {
             .toList()
     }
 
+    /**
+     * The launch directory's key: what the class path a launch loads depends
+     * on. That is the stored rewrite's inputs (rewriter, platform, archive dex,
+     * package, log tags) plus this install's own paths, which the class path
+     * holds filled in, and the digest of the container's platform dex, which it
+     * holds a copy of. The archive's dex is named by the CRCs in its ZIP
+     * directory here, so a launch that hits reads no dex bytes; the stored
+     * rewrite hashes them.
+     */
     private fun cacheKey(
-        host: Context,
         packageName: String,
-        data: File,
-        obb: File,
-        cpuInfo: String,
+        paths: Paths,
+        platformDex: String,
         entries: List<DexEntry>,
     ): String {
-        val hostApk = File(host.applicationInfo.sourceDir)
         val raw = buildString {
             append(CACHE_VERSION).append('|')
+            append(BuildConfig.DEX_REWRITER).append('|')
+            append(Build.FINGERPRINT).append('|')
+            append(platformDex).append('|')
             append(packageName).append('|')
-            append(data.absolutePath).append('|')
-            append(obb.absolutePath).append('|')
-            append(cpuInfo).append('|')
+            append(paths.data).append('|')
+            append(paths.obb).append('|')
+            append(paths.cpuInfo).append('|')
+            append(paths.external).append('|')
             append(GuestLog.tags.sorted().joinToString(",")).append('|')
-            append(hostApk.length()).append('|')
-            append(hostApk.lastModified()).append('|')
             for (entry in entries) {
                 append(entry.name).append(':').append(entry.crc).append(':').append(entry.size).append('|')
             }
         }
-        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
-        return buildString {
-            for (byte in digest) {
-                append("%02x".format(byte.toInt() and 0xFF))
-            }
-        }.take(32)
+        return hex(MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))).take(32)
+    }
+
+    @Volatile
+    private var platformDex: String? = null
+
+    /** The digest of the container's guestplatform.dex, read once per process. */
+    private fun platformDexDigest(host: Context): String = platformDex ?: run {
+        val digest = MessageDigest.getInstance("SHA-256")
+        host.assets.open(PLATFORM_DEX).use { digest.update(it.readBytes()) }
+        hex(digest.digest()).also { platformDex = it }
     }
 
     private fun isComplete(directory: File, names: List<String>): Boolean =
@@ -663,15 +819,13 @@ object GuestDex {
         host: Context,
         apk: File,
         packageName: String,
-        data: File,
-        obb: File,
-        cpuInfo: String,
+        paths: Paths,
         root: File,
         directory: File,
         entries: List<DexEntry>,
         onStage: ((LaunchStage) -> Unit)?,
     ): List<File> {
-        val temporary = File(root, ".tmp-${System.nanoTime()}")
+        val temporary = File(root, "$TEMPORARY_PREFIX${System.nanoTime()}-${android.os.Process.myPid()}")
         temporary.deleteRecursively()
         if (!temporary.mkdirs()) {
             throw IOException(host.getString(R.string.error_dex_create, temporary.path))
@@ -689,12 +843,11 @@ object GuestDex {
             }
             // Every dex is out before the first rewrite: a class in one may
             // extend a class in another, and the lineage reads them all.
-            val lineage = Lineage(entries.map { File(temporary, it.name) })
-            for (entry in entries) {
-                val target = File(temporary, entry.name)
-                rewrite(target, packageName, data, obb, cpuInfo, lineage, onStage)?.setReadOnly()
-                target.setReadOnly()
+            val dexFiles = entries.map { File(temporary, it.name) }
+            for (stored in storedRewrite(host, packageName, paths, dexFiles, onStage)) {
+                instantiate(stored, File(temporary, stored.name), paths)
             }
+            dexFiles.forEach { it.setReadOnly() }
             val platform = File(temporary, PLATFORM_DEX)
             host.assets.open(PLATFORM_DEX).use { input ->
                 platform.outputStream().use { output -> input.copyTo(output) }
@@ -703,15 +856,25 @@ object GuestDex {
             // The marker is written last: a crash in the middle leaves a
             // directory that the next launch deletes instead of loading.
             File(temporary, CACHE_MARKER).writeText("")
-            directory.deleteRecursively()
-            if (!temporary.renameTo(directory)) {
+            val names = entries.map { it.name } + PLATFORM_DEX
+            if (isComplete(directory, names)) {
+                // A guest service slot's process built the same directory
+                // meanwhile; it may already be loading from it.
+                temporary.deleteRecursively()
+            } else {
                 directory.deleteRecursively()
-                if (!temporary.renameTo(directory)) {
+                if (!temporary.renameTo(directory) && !isComplete(directory, names)) {
                     throw IOException(host.getString(R.string.error_dex_publish, directory.path))
                 }
+                temporary.deleteRecursively()
             }
+            val now = System.currentTimeMillis()
             root.listFiles()?.forEach { sibling ->
-                if (sibling != directory) {
+                // Another process's build in progress is left alone; one that
+                // died long ago is not.
+                val building = sibling.name.startsWith(TEMPORARY_PREFIX) &&
+                    now - sibling.lastModified() < STALE_BUILD_MS
+                if (sibling != directory && !building) {
                     sibling.deleteRecursively()
                 }
             }
@@ -721,6 +884,8 @@ object GuestDex {
             throw error
         }
     }
+
+    private const val STALE_BUILD_MS = 60 * 60 * 1000L
 	
     /** Register operands carried by an instruction, including output registers. */
     private fun registersOf(instruction: Instruction): List<Int> =
@@ -1129,18 +1294,24 @@ object GuestDex {
         return value
     }
 
+    /**
+     * The path rules: each literal prefix and what it becomes. `root` is this
+     * install's tree as it really is; `data`, `obb`, `cpuInfo` and `external`
+     * are what the rules write, the stand-ins for a stored rewrite.
+     */
     private fun rules(
         packageName: String,
+        root: String,
         data: String,
         obb: String,
         cpuInfo: String,
+        external: String,
     ): List<Pair<String, String>> {
         // Every spelling of the shared storage root names the container's folder:
         // the same path the framework's answer is redirected to (GuestEnvironment),
         // so a literal and a composed path reach the same files. A path already
-        // inside the folder is matched first and left alone, or it would end up
+        // inside the folder is matched first and kept, or it would end up
         // nested inside itself.
-        val external = GuestStorage.root().absolutePath
         return listOf(
             // A guest that asks the kernel what its CPU can do from Java reads
             // this process's /proc/cpuinfo, which describes the phone's AArch64
@@ -1150,7 +1321,7 @@ object GuestDex {
             // the JIT emulates for native readers, and this is the same file, so
             // both halves of a guest describe one CPU.
             "/proc/cpuinfo" to cpuInfo,
-            external to external,
+            root to external,
             "/storage/emulated/0/Android/data/$packageName" to data,
             "/mnt/sdcard/Android/data/$packageName" to data,
             "/sdcard/Android/data/$packageName" to data,

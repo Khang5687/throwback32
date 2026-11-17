@@ -25,9 +25,10 @@
 # frame can miss an `input tap`, whose down and up come within one frame);
 # --dry-run finds and prints the point but does not tap.
 #
-# Env: SERIAL (default <serial>).
+# Env: SERIAL (default <serial>), APP_ID the container build to drive
+# (default dev.armbat.debug; a tagged build is dev.armbat.debug.<tag>).
 #
-# It taps only while dev.armbat.debug is the resumed activity and holds the
+# It taps only while that build is the resumed activity and holds the
 # focus (no lock screen, shade or other app on top), and in `text` mode only a
 # view of that package. Exit codes: 0 tapped (or found, with --dry-run),
 # 2 the app is not in front, 3 not found, 4 usage.
@@ -42,7 +43,9 @@
 
 set -u
 SERIAL=${SERIAL:-<serial>}
-PKG=dev.armbat.debug
+PKG=${APP_ID:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "tap: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "tap: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
 LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 DUMP=/data/local/tmp/open-tango32/ui.xml
 

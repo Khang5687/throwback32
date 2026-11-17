@@ -1,7 +1,34 @@
-// Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests.
+// Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests; -Ptb32.buildTag=<tag> gives a debug build its own applicationId (dev.armbat.debug.<tag>) so builds install side by side; BuildConfig.DEX_REWRITER names the dex rewriter for its cache.
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// -Ptb32.buildTag=<tag> makes a debug build that installs beside every other
+// one: applicationId dev.armbat.debug.<tag>, and with it every authority,
+// process name and data folder, which all derive from the applicationId (the
+// guest tree on the shared storage follows BuildConfig.BUILD_TAG). Two builds
+// under test then never replace each other or the build a sweep runs on.
+// Without a tag the debug build stays dev.armbat.debug.
+val buildTag = (findProperty("tb32.buildTag") as String?)?.trim().orEmpty()
+if (buildTag.isNotEmpty() && !Regex("[a-z][a-z0-9_]{0,31}").matches(buildTag)) {
+    throw GradleException("tb32.buildTag must be a lower-case package name segment, got \"$buildTag\"")
+}
+
+// The dex rewrite cache (GuestDex, GuestDexStore) is keyed by the rewriter, not
+// by the container build, so a build that leaves the rewriter alone reuses the
+// rewrites an earlier build or another tag made. The rewriter is these sources
+// and the dex library they drive; any edit to them, comments included, makes
+// every archive rewrite once more, which is the safe direction.
+val dexlib2 = "com.android.tools.smali:smali-dexlib2:3.0.3"
+val dexRewriter: String = MessageDigest.getInstance("SHA-256").run {
+    update(dexlib2.toByteArray())
+    for (name in listOf("GuestDex.kt", "GuestDexScan.kt")) {
+        update(file("src/main/java/dev/armbat/$name").readBytes())
+    }
+    digest().joinToString("") { "%02x".format(it) }.take(16)
 }
 
 android {
@@ -27,6 +54,7 @@ android {
         val buildId = (project.findProperty("armbatBuildId") as String?) ?: ""
         buildConfigField("String", "CHANNEL", "\"$channel\"")
         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
+        buildConfigField("String", "DEX_REWRITER", "\"$dexRewriter\"")
         externalNativeBuild {
             cmake {
                 targets += listOf("armbat_jni", "guestsdk")
@@ -86,12 +114,18 @@ android {
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
+            buildConfigField("String", "BUILD_TAG", "\"\"")
         }
         // A debug build installs beside the release one instead of replacing it:
         // its own package means its own data directory and its own library, so a
-        // guest imported for testing never touches the real library.
+        // guest imported for testing never touches the real library. A tagged
+        // one (see buildTag) installs beside the untagged debug build as well.
         debug {
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = if (buildTag.isEmpty()) ".debug" else ".debug.$buildTag"
+            if (buildTag.isNotEmpty()) {
+                versionNameSuffix = "-$buildTag"
+            }
+            buildConfigField("String", "BUILD_TAG", "\"$buildTag\"")
         }
     }
 
@@ -136,7 +170,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     // Rebuilds an archive's dex with its hardcoded storage paths replaced;
     // see GuestDex for why a byte patch is not enough.
-    implementation("com.android.tools.smali:smali-dexlib2:3.0.3")
+    implementation(dexlib2)
     implementation("com.google.guava:guava:32.0.1-android")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.17")

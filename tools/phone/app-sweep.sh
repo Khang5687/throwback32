@@ -31,6 +31,9 @@
 #                runs under `flock -o PHONE_LOCK`, so other phone jobs wait
 #                between apps, never in the middle of one
 #   SERIAL       default <serial>
+#   APP_ID       the container build to drive (default dev.armbat.debug; a
+#                tagged build is dev.armbat.debug.<tag>); passed on with
+#                SERIAL to import-apks.sh and import-obb.sh
 #   IMPORT_APKS  default import-apks.sh next to this script
 #   IMPORT_OBB   default import-obb.sh next to this script
 #   TIMEOUT      seconds import-apks.sh and import-obb.sh wait for the app's
@@ -52,8 +55,8 @@
 #      own logs, force-stops the app, and appends one row to <out>/sweep.csv
 #
 # Safe taps. A view is tapped only when all of these hold:
-#   - dev.armbat.debug is the resumed activity and holds the focus
-#   - the view belongs to dev.armbat.debug
+#   - the container build is the resumed activity and holds the focus
+#   - the view belongs to the container build
 #   - its whole text or description, trimmed and lower-cased, is one of the
 #     labels in SAFE below (exact, never a part)
 #   - neither its own text nor any text on the screen names a payment (DENY)
@@ -82,7 +85,11 @@
 
 set -u
 SERIAL=${SERIAL:-<serial>}
-PKG=dev.armbat.debug
+PKG=${APP_ID:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "app-sweep: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "app-sweep: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
+# Each app's run under the lock and the import helpers drive the same phone and build.
+export SERIAL APP_ID=$PKG
 D=$(cd "$(dirname "$0")" && pwd)
 SELF="$D/$(basename "$0")"
 IMPORT_APKS=${IMPORT_APKS:-$D/import-apks.sh}

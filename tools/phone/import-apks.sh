@@ -11,7 +11,9 @@
 #   import-apks.sh <package> --undo                     remove the staged copies
 #
 # Env: SERIAL (default <serial>), TIMEOUT seconds to wait for the app's
-# "dev import" log line (default 900; a 500 MB set takes a while).
+# "dev import" log line (default 900; a 500 MB set takes a while), APP_ID the
+# container build to import into (default dev.armbat.debug; a tagged build is
+# dev.armbat.debug.<tag>).
 #
 # The app finds the base itself (the one APK the platform parses as a
 # package) and keeps the splits next to it in its library as <stem>.splits/.
@@ -22,14 +24,16 @@
 #     copies them into the app's files/dev-import/<package>/ with `run-as`
 #     (the app's SELinux domain may not read /data/local/tmp); both staged
 #     copies are removed afterwards (or by --undo)
-#   - force-stops dev.armbat.debug and starts it once with the extra
+#   - force-stops the container build and starts it once with the extra
 # It never installs a package, never uses su, never clears logcat, never sets
 # a prop.
 
 set -u
 SERIAL=${SERIAL:-<serial>}
 TIMEOUT=${TIMEOUT:-900}
-PKG=dev.armbat.debug
+PKG=${APP_ID:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "import-apks: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "import-apks: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
 LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 
 A() { adb -s "$SERIAL" "$@"; }
