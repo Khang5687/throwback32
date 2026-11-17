@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test and the load-by-path test.
+# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test, the load-by-path test and the exclusive-monitor ABA test.
 # The binaries below are cross-compiled for the device and run over adb (see
 # README), so they are deliberately not registered with ctest: a host-side
 # `ctest` could only ever report "exec format error".
@@ -50,6 +50,16 @@ add_executable(tb32-a32-difftest difftest/a32_difftest.cpp)
 target_link_libraries(tb32-a32-difftest PRIVATE dynarmic)
 target_link_options(tb32-a32-difftest PRIVATE -static)
 target_compile_features(tb32-a32-difftest PRIVATE cxx_std_20)
+
+# Throwback32: `tb32-exclusive-aba [threads] [rounds] [delay]`: guest
+# LDREX/STREX on many threads through the arm64 JIT with one shared exclusive
+# monitor; a tagless lock-free stack must lose no update, and the exclusive
+# add loops give the cost of one LDREX/STREX pair. Static, so it runs under
+# qemu-aarch64 on the build host as well as on the device.
+add_executable(tb32-exclusive-aba runtime/exclusive_aba.cpp)
+target_link_libraries(tb32-exclusive-aba PRIVATE dynarmic)
+target_link_options(tb32-exclusive-aba PRIVATE -static)
+target_compile_features(tb32-exclusive-aba PRIVATE cxx_std_20)
 
 # --- Speed tests (Throwback32) -------------------------------------------------
 # Native arm64 builds of the ZettaBridge 38620dc `bench` and `fpmicro` and of

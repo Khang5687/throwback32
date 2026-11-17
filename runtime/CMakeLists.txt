@@ -2,6 +2,7 @@
 # fast-call shims, the Throwback32 speed tests, the signal test, the Tango
 # hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
 # mapshared.c), the thread-churn guest (tests/hard/threadchurn.c), the
+# lock-free stack ABA guest (tests/hard/abastack.c), the
 # load-by-path guests (tests/hard/sysload*.c, bench/sysload), the AAudio
 # shim, the libGLESv3 and libmediandk shims, the dex native-signature reader,
 # the ES 3.x core GL forwarders and the NdkMedia forwarders (linked against the
@@ -808,10 +809,10 @@ set(_tb32_bench_exe_flags ${ARMBAT_GUEST_ARCH_FLAGS}
 set(_tb32_bench_dir "${CMAKE_BINARY_DIR}/bench")
 set(_tb32_bench_outputs)
 # tests/signals/signals.c, the Tango hard-case probes in tests/hard (rows H1
-# and H2), the SQLite-WAL/MMKV mapping test (mapshared) and the thread-churn
-# guest (threadchurn, driven by tb32-thread-churn) are not speed tests but are
-# built the same way: the library runs under throwback32-run, the executable
-# is the native reference.
+# and H2), the SQLite-WAL/MMKV mapping test (mapshared), the thread-churn
+# guest (threadchurn, driven by tb32-thread-churn) and the lock-free stack ABA
+# guest (abastack) are not speed tests but are built the same way: the library
+# runs under throwback32-run, the executable is the native reference.
 set(_tb32_bench_list
     "bench=${TB32_ZB_DIR}/bench_dynamic.c"
     "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
@@ -821,7 +822,8 @@ set(_tb32_bench_list
     "t32hard=${PROJECT_SOURCE_DIR}/tests/hard/t32hard.c"
     "toppage=${PROJECT_SOURCE_DIR}/tests/hard/toppage.c"
     "mapshared=${PROJECT_SOURCE_DIR}/tests/hard/mapshared.c"
-    "threadchurn=${PROJECT_SOURCE_DIR}/tests/hard/threadchurn.c")
+    "threadchurn=${PROJECT_SOURCE_DIR}/tests/hard/threadchurn.c"
+    "abastack=${PROJECT_SOURCE_DIR}/tests/hard/abastack.c")
 foreach(_tb32_entry IN LISTS _tb32_bench_list)
     string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
     list(GET _tb32_parts 0 _tb32_name)

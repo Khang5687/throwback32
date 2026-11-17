@@ -1,4 +1,4 @@
-// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it, and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code.
+// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -127,6 +128,42 @@ thread_local std::optional<std::uint64_t> t_suspend_mask;
 // The ucontext each handler running on this thread returned through, innermost
 // last; 0 until its sigreturn.
 thread_local std::vector<std::uint32_t> t_returns;
+
+// Where each handler running now interrupted its thread, innermost last, for
+// the thread dump (DescribeGuestSignalFrames). A thread a collector stopped
+// sits in sigsuspend inside its handler, and its own pc only names that; a
+// lock it held when the signal came is what the rest of the process waits on.
+struct HandlerFrame {
+    const A32Machine* machine;
+    int signal;
+    std::uint32_t pc;
+    std::uint32_t lr;
+};
+std::mutex g_frames_mutex;
+std::vector<HandlerFrame> g_frames;
+
+class HandlerFrameNote {
+public:
+    HandlerFrameNote(const A32Machine& machine, int signal, std::uint32_t pc, std::uint32_t lr)
+        : machine_(&machine) {
+        const std::lock_guard lock(g_frames_mutex);
+        g_frames.push_back(HandlerFrame{&machine, signal, pc, lr});
+    }
+    ~HandlerFrameNote() {
+        const std::lock_guard lock(g_frames_mutex);
+        for (auto it = g_frames.rbegin(); it != g_frames.rend(); ++it) {
+            if (it->machine == machine_) {
+                g_frames.erase(std::next(it).base());
+                return;
+            }
+        }
+    }
+    HandlerFrameNote(const HandlerFrameNote&) = delete;
+    HandlerFrameNote& operator=(const HandlerFrameNote&) = delete;
+
+private:
+    const A32Machine* machine_;
+};
 
 void WakeupHandler(int) {
     // The syscall that was interrupted returns EINTR by itself. The guest signal
@@ -482,6 +519,7 @@ Outcome RunHandler(A32Machine& machine, int signal, const GuestSigaction& action
     machine.ClearExclusiveState();
 
     t_returns.push_back(0);
+    const HandlerFrameNote note(machine, signal, interrupted.regs[15], interrupted.regs[14]);
     const A32Machine::ContextEnd end = machine.RunGuestContext(
         entry, frame_on_alt ? alt.sp : 0u, frame + size);
     const std::uint32_t returned_uc = t_returns.back();
@@ -630,6 +668,24 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
 }
 
 }  // namespace
+
+std::string DescribeGuestSignalFrames(const A32Machine& machine) {
+    std::vector<HandlerFrame> frames;
+    {
+        const std::lock_guard lock(g_frames_mutex);
+        for (const HandlerFrame& frame : g_frames) {
+            if (frame.machine == &machine) {
+                frames.push_back(frame);
+            }
+        }
+    }
+    std::string out;
+    for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
+        out += " in handler " + std::to_string(it->signal) + " from pc=" +
+               DescribeGuestAddress(it->pc) + " lr=" + DescribeGuestAddress(it->lr);
+    }
+    return out;
+}
 
 void SetGuestSignalRedirect(GuestSignalRedirect redirect) {
     const std::lock_guard lock(g_redirect_mutex);
@@ -902,13 +958,20 @@ int SendGuestThreadSignal(std::uint32_t tid, int signal) {
             result = 0;
         } else if (A32Machine* const borrower = Redirected(machine)) {
             // The lender's identity is the borrower's now: the code a
-            // collector means to stop runs there.
+            // collector means to stop runs there. A borrower that is the
+            // sender itself stops its own thread, which a collector never
+            // asks for: that case has its own log budget, so the common case
+            // cannot use it up.
+            const std::uint32_t busy = borrower->BusyThread();
             static std::atomic<int> logged{0};
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+            static std::atomic<int> logged_self{0};
+            if (busy == sender ? logged_self.fetch_add(1, std::memory_order_relaxed) < 20
+                               : logged.fetch_add(1, std::memory_order_relaxed) < 20) {
                 ARMBAT_LOG_INFO("Armbat",
-                                "signal: %d for tid %u (a context lender) goes to the thread "
-                                "borrowing its context (tid %u)",
-                                signal, tid, borrower->BusyThread());
+                                "signal: %d from tid %u for tid %u (a context lender) goes to "
+                                "the thread borrowing its context (tid %u%s)",
+                                signal, sender, tid, busy,
+                                busy == sender ? ", the sender itself" : "");
             }
             result = QueueSignal(*borrower, borrower->BusyThread(), signal, sender);
         } else {

@@ -1,8 +1,9 @@
-// Modified for Throwback32: kernel-style signal frames on the guest stack, sigreturn, masks, sigaltstack, SA_RESTART and SIG_DFL actions; pselect6/ppoll wait with the guest's temporary mask; DeliverGuestTrap (SIGILL/SIGTRAP from an instruction); signals for a context lender go to its borrower, and a proxy thread takes them while the borrower is out of guest code.
+// Modified for Throwback32: kernel-style signal frames on the guest stack, sigreturn, masks, sigaltstack, SA_RESTART and SIG_DFL actions; pselect6/ppoll wait with the guest's temporary mask; DeliverGuestTrap (SIGILL/SIGTRAP from an instruction); signals for a context lender go to its borrower, and a proxy thread takes them while the borrower is out of guest code; DescribeGuestSignalFrames for the thread dump.
 #pragma once
 
 #include <cstdint>
 #include <functional>
+#include <string>
 
 namespace armbat {
 
@@ -84,6 +85,10 @@ int SendGuestProcessSignal(int signal);
 // the machine borrowing its context, or null.
 using GuestSignalRedirect = std::function<A32Machine*(A32Machine& machine)>;
 void SetGuestSignalRedirect(GuestSignalRedirect redirect);
+
+// For the thread dump: " in handler <signal> from pc=<where> lr=<where>" for
+// each handler running on the machine now, innermost first, or "".
+std::string DescribeGuestSignalFrames(const A32Machine& machine);
 
 // For a machine with an entry gate (A32Machine::EnableEntryGate) whose thread
 // is out of guest code: holds the gate and takes its deliverable signals on a

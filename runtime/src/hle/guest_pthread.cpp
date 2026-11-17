@@ -1,4 +1,4 @@
-// Modified for Throwback32: VisitLiveGuestThreads replaces FindLiveGuestThread.
+// Modified for Throwback32: VisitLiveGuestThreads replaces FindLiveGuestThread; the thread dump names where each running signal handler interrupted its thread.
 #include "armbat/guest_pthread.h"
 
 #include <linux/futex.h>
@@ -1128,7 +1128,9 @@ std::vector<std::string> GuestThreadLocations() {    const std::lock_guard lock(
                       DescribeGuestAddress(entry.machine->Reg(15)).c_str(),
                       hle != nullptr ? hle : "-", entry.machine->Busy() ? 1 : 0,
                       entry.machine->LastSyscall(), blocked ? " (blocked)" : "");
-        out.emplace_back(line);
+        // A thread stopped by a collector's signal sits in its handler; the
+        // place it was stopped at is the useful part.
+        out.emplace_back(line + DescribeGuestSignalFrames(*entry.machine));
     }
     char total[64];
     std::snprintf(total, sizeof(total), "(%zu live, %u blocked)", g_live.size(), parked);

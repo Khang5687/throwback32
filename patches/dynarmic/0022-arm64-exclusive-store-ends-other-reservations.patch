@@ -1,0 +1,169 @@
+diff --git a/src/dynarmic/backend/arm64/exclusive_monitor.cpp b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
+index 3025daeb92bae6d98c900ad5eb12c9e1e02451a0..97cb5a5469e16b0d4812971fc6e3f34172e4c1ab 100644
+--- a/src/dynarmic/backend/arm64/exclusive_monitor.cpp
++++ b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
+@@ -6,13 +6,17 @@
+ #include "dynarmic/interface/exclusive_monitor.h"
+ 
+ #include <algorithm>
++#include <thread>
+ 
+ #include <mcl/assert.hpp>
+ 
+ namespace Dynarmic {
+ 
+ ExclusiveMonitor::ExclusiveMonitor(size_t processor_count)
+-        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS), exclusive_values(processor_count) {}
++        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS)
++        , exclusive_values(processor_count)
++        , exclusive_generations(processor_count, 0)
++        , stripes(std::make_unique<Stripe[]>(kStripeCount)) {}
+ 
+ size_t ExclusiveMonitor::GetProcessorCount() const {
+     return exclusive_addresses.size();
+@@ -26,17 +30,19 @@ void ExclusiveMonitor::Unlock() {
+     lock.Unlock();
+ }
+ 
++void ExclusiveMonitor::Yield() {
++    std::this_thread::yield();
++}
++
+ bool ExclusiveMonitor::CheckAndClear(size_t processor_id, VAddr address) {
+     const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
+ 
+     // Only this processor's own slot is examined. Invalidating every other
+     // processor's reservation - and taking a process-wide lock to do it - is
+-    // how upstream models a store to the granule, but the host's
+-    // MemoryWriteExclusive* callbacks already perform that store as an atomic
+-    // compare-exchange of the guest word, so a reservation that should be lost
+-    // fails there instead. What is left for the monitor is the part the guest
+-    // cannot get from a compare-exchange: a store with no matching load of the
+-    // same address has to fail.
++    // how upstream models a store to the granule; here a successful exclusive
++    // store bumps its stripe's generation instead, and the other processors'
++    // STREX fail on that (DoExclusiveOperation). What is left for this check:
++    // a store with no matching load of the same address has to fail.
+     const VAddr reserved =
+         __atomic_load_n(&exclusive_addresses[processor_id], __ATOMIC_RELAXED);
+     if (reserved != masked_address) {
+diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
+index 89fd44c9c4acdbf8d38642b15b106455709911e0..655dbe352b24f49e5ff11f819e59d57f167c5e33 100644
+--- a/src/dynarmic/interface/exclusive_monitor.h
++++ b/src/dynarmic/interface/exclusive_monitor.h
+@@ -10,6 +10,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <memory>
+ #include <vector>
+ 
+ #include <dynarmic/common/spin_lock.h>
+@@ -36,10 +37,15 @@ public:
+         const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
+ 
+         // The guest's LDREX, and no lock. Each processor owns its slot in these
+-        // arrays, so nothing here is shared, and the reservation only has to
+-        // record what this processor read. See CheckAndClear() for why no other
+-        // processor's slot has to be looked at.
++        // arrays, so nothing here is shared. Besides the value it read, the
++        // reservation records the generation of the address's stripe, which
++        // every successful exclusive store to that stripe bumps (see
++        // DoExclusiveOperation). The generation is read before the value: a
++        // store that lands in between then fails this processor's STREX, which
++        // the guest retries, and never lets a stale value through.
+         __atomic_store_n(&exclusive_addresses[processor_id], masked_address, __ATOMIC_RELAXED);
++        exclusive_generations[processor_id] =
++            StripeFor(masked_address).generation.load(std::memory_order_acquire);
+         const T value = op();
+         std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
+         return value;
+@@ -48,13 +54,22 @@ public:
+     /// Checks to see if processor processor_id has exclusive access to the
+     /// specified region and, if it does, executes the operation.
+     ///
+-    /// The store behind `op` is an atomic compare-exchange of the guest word
+-    /// (the host's MemoryWriteExclusive* callbacks), so a reservation is lost
+-    /// exactly when that word changed -- the condition the guest's lock-free
+-    /// code depends on. Upstream walked every processor slot here and held a
+-    /// process-wide spinlock around both this and ReadAndMark, so with dozens of
+-    /// guest threads every atomic increment waited for every other thread's
+-    /// atomics.
++    /// Throwback32: STREX fails when any processor stored exclusively to the
++    /// address since this one's LDREX, even if the value is back to what it
++    /// was. The store behind `op` is an atomic compare-exchange of the guest
++    /// word (the host's MemoryWriteExclusive* callbacks); a compare alone is
++    /// not enough for a lock-free list with no ABA tag: thread A reads head X
++    /// and X->next Y, B pops X and Y and pushes X back, and A's STREX would
++    /// set the head to Y, which B still owns. Hardware fails that STREX.
++    ///
++    /// Upstream walked every processor slot here under one process-wide
++    /// spinlock, so with dozens of guest threads every atomic waited for every
++    /// other thread's atomics. Here the lock and the generation belong to one
++    /// of kStripeCount stripes, picked by address: exclusive stores to
++    /// different addresses do not meet, and those to the same address are
++    /// serialized, as the hardware does too. A plain store that puts the same
++    /// value back is not seen (upstream does not see it either): catching it
++    /// would cost a check on every guest store.
+     template<typename T, typename Function>
+     bool DoExclusiveOperation(size_t processor_id, VAddr address, Function op) {
+         static_assert(std::is_trivially_copyable_v<T>);
+@@ -64,7 +79,15 @@ public:
+ 
+         T saved_value;
+         std::memcpy(&saved_value, exclusive_values[processor_id].data(), sizeof(T));
+-        return op(saved_value);
++        Stripe& stripe = StripeFor(address & RESERVATION_GRANULE_MASK);
++        stripe.Lock();
++        const std::uint64_t generation = stripe.generation.load(std::memory_order_relaxed);
++        const bool stored = generation == exclusive_generations[processor_id] && op(saved_value);
++        if (stored) {
++            stripe.generation.store(generation + 1, std::memory_order_release);
++        }
++        stripe.Unlock();
++        return stored;
+     }
+ 
+     /// Unmark everything.
+@@ -73,6 +96,32 @@ public:
+     void ClearProcessor(size_t processor_id);
+ 
+ private:
++    // A lock and a generation per group of addresses; alignas keeps two
++    // stripes off one cache line. 16-byte groups, so the LDREXD/STREXD pair
++    // and the narrower exclusives inside it share a stripe.
++    struct alignas(64) Stripe {
++        std::atomic<std::uint64_t> generation{0};
++        std::atomic<std::uint32_t> lock{0};
++
++        void Lock() {
++            for (unsigned spins = 0; lock.exchange(1, std::memory_order_acquire) != 0;) {
++                while (lock.load(std::memory_order_relaxed) != 0) {
++                    if (++spins > 64) {
++                        // The holder's host thread may be descheduled.
++                        Yield();
++                    }
++                }
++            }
++        }
++        void Unlock() { lock.store(0, std::memory_order_release); }
++    };
++    static constexpr size_t kStripeCount = 1024;  // the top 10 bits of the hash below
++    static void Yield();
++    Stripe& StripeFor(VAddr masked_address) {
++        const std::uint64_t group = masked_address >> 4;
++        return stripes[(group * 0x9E37'79B9'7F4A'7C15ull) >> 54];  // top 10 bits
++    }
++
+     bool CheckAndClear(size_t processor_id, VAddr address);
+ 
+     void Lock();
+@@ -88,6 +137,8 @@ private:
+     SpinLock lock;
+     std::vector<VAddr> exclusive_addresses;
+     std::vector<Vector> exclusive_values;
++    std::vector<std::uint64_t> exclusive_generations;
++    std::unique_ptr<Stripe[]> stripes;
+ };
+ 
+ }  // namespace Dynarmic
