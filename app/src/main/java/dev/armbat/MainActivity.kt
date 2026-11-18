@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
 package dev.armbat
 
 import android.app.Activity
@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -118,6 +119,11 @@ class MainActivity : ComponentActivity() {
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
     }
+
+    // A guest activity is this activity's child, and the platform builds a
+    // child's theme from its parent's getTheme(); see GuestLauncher.childTheme.
+    override fun getTheme(): Resources.Theme =
+        (if (::guest.isInitialized) guest.childTheme() else null) ?: super.getTheme()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

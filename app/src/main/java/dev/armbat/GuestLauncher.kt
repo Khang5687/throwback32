@@ -1,5 +1,5 @@
 // Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch; the guest's ApplicationInfo.nativeLibraryDir is the host directory holding the extracted armv7 libraries (guestLibraryDir), and its name is the archive's Application class; GuestDex learns the running archive at launch for the dex its code loads later (attachDynamic); a 0-byte .so entry is a placeholder and not one of the archive's library names; an activity that finished in onCreate gets no decor, as on the platform; the archive's requested permissions (archivePermissions) are recorded at launch for GuestAlarms too; a dev launch's data URI and dev.armbat.action extra become the first guest intent's data and action; GuestAccounts learns the archive at launch; presentGuestAbi also gives GuestProcess the guest's 32-bit system library folder (the runtime's sysroot), for its LD_LIBRARY_PATH.
-// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground). An archive with an Application has no class of its activity loaded before that Application ran, so a superclass the Application provides is in place (Facebook's dex stores).
+// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground). An archive with an Application has no class of its activity loaded before that Application ran, so a superclass the Application provides is in place (Facebook's dex stores). A guest activity's setTheme keeps its own theme and applies the new style with force, as for a top-level activity (childTheme), and the guest context's theme starts from the platform default for the archive's target SDK.
 package dev.armbat
 
 import android.app.Activity
@@ -1061,6 +1061,14 @@ class GuestLauncher(private val host: Activity) {
             var current = guestTheme
             if (current == null) {
                 current = guestResources.newTheme()
+                // ContextImpl starts a context's theme from the platform's
+                // default for the application's target SDK, and every activity
+                // theme is built on top of it: a guest style without a
+                // platform parent still gets the platform's attributes.
+                current.applyStyle(
+                    defaultTheme(guestArchive?.targetSdkVersion ?: android.os.Build.VERSION.SDK_INT),
+                    true,
+                )
                 guestTheme = current
             }
             return current
@@ -1929,6 +1937,36 @@ class GuestLauncher(private val host: Activity) {
         return type
     }
 
+    // The guest activity createHosted is theming before it joins the stack.
+    private var theming: Activity? = null
+
+    /**
+     * What the container's activity answers getTheme() with while the platform
+     * applies a guest activity's theme; null for every other caller.
+     *
+     * A guest activity is the container's child (see setActivityParent), and
+     * Activity.onApplyThemeResource builds a child's theme differently from a
+     * top-level one: theme.setTo(parent.getTheme()), then the child's style
+     * without force. Each setTheme therefore threw away everything the
+     * activity's theme held -- the manifest theme included -- and copied in the
+     * container's theme, whose style ids mean other styles in the archive's
+     * resource table (the container's Theme.Armbat is Skype's
+     * LinkingErrorContainer). Skype's SplashActivity calls setTheme with its
+     * main theme in onCreate, lost the Splash theme's ?SignInLogoStyle, and
+     * failed its first layout ("You must supply a layout_width attribute").
+     */
+    fun childTheme(): Resources.Theme? {
+        val session = session ?: return null
+        if (Looper.myLooper() !== Looper.getMainLooper() || !applyingChildTheme()) {
+            return null
+        }
+        // [INFERENCE] The platform does not say which child asks. A guest sets
+        // its theme while it is being created (on top of the stack) or on the
+        // activity in front; createHosted names the one it themes itself.
+        val child = theming ?: session.stack.lastOrNull()?.activity ?: return null
+        return childThemeOf(child)
+    }
+
     /**
      * Instantiates one archive activity and gives it everything attach() would
      * normally provide. onCreate is already run; the caller drives the rest.
@@ -2054,7 +2092,14 @@ class GuestLauncher(private val host: Activity) {
         // bar; without it the guest gets the platform default and its content
         // is laid out below a strip that the guest does not account for.
         if (theme != 0) {
-            activity.setTheme(theme)
+            // Not on the stack yet: childTheme has to be told which activity
+            // the platform is theming.
+            theming = activity
+            try {
+                activity.setTheme(theme)
+            } finally {
+                theming = null
+            }
         }
         activity.setIntent(request.intent)
 
@@ -3338,6 +3383,81 @@ class GuestLauncher(private val host: Activity) {
         const val STUB_LIBRARY = "libguestsdk.so"
         const val GUEST_ABI = "armeabi-v7a"
         const val GUEST_ABI2 = "armeabi"
+
+        // Frames between childTheme and Activity.onApplyThemeResource: the
+        // container activity's getTheme, and room for a guest override that
+        // calls super.
+        private const val CHILD_THEME_DEPTH = 8
+
+        /** Whether the platform's Activity.onApplyThemeResource is asking. */
+        internal fun applyingChildTheme(): Boolean =
+            Throwable().stackTrace.take(CHILD_THEME_DEPTH).any {
+                it.className == "android.app.Activity" && it.methodName == "onApplyThemeResource"
+            }
+
+        // Set while childThemeOf reads an activity's own theme, which may
+        // itself be initialised through the same path. Main thread only.
+        private var answeringChild = false
+
+        /**
+         * The parent theme that turns the platform's child theming of [child]
+         * into a top-level activity's: [child]'s own theme with the style
+         * setTheme just recorded applied with force. The platform copies it
+         * over the child's theme and then applies the same style without
+         * force, which changes nothing. Null when it cannot be built.
+         *
+         * The platform's NoTitleBar is not applied again: it is a whole theme
+         * (its parent is Theme), and on top it would put the oldest platform
+         * look back over every android:* attribute the archive's style set.
+         * The window's FEATURE_NO_TITLE keeps the bar off (see createHosted).
+         */
+        internal fun childThemeOf(child: Activity): Resources.Theme? {
+            if (answeringChild) {
+                return null
+            }
+            answeringChild = true
+            try {
+                val own = child.theme
+                val answer = own.resources.newTheme()
+                answer.setTo(own)
+                val style = themeResource(child)
+                if (style != 0) {
+                    answer.applyStyle(style, true)
+                }
+                return answer
+            } catch (error: RuntimeException) {
+                ArmbatLog.w(TAG, "guest theme: ${child.javaClass.name} keeps the platform's child theme", error)
+                return null
+            } finally {
+                answeringChild = false
+            }
+        }
+
+        // The style setTheme just recorded (ContextThemeWrapper.mThemeResource):
+        // onApplyThemeResource is handed it, the parent is not.
+        private fun themeResource(activity: Activity): Int = runCatching {
+            themeResourceField?.getInt(activity) ?: 0
+        }.getOrDefault(0)
+
+        private val themeResourceField: java.lang.reflect.Field? by lazy {
+            runCatching {
+                GuestReflection.getDeclaredField(android.view.ContextThemeWrapper::class.java, "mThemeResource")
+                    .apply { isAccessible = true }
+            }.onFailure { ArmbatLog.w(TAG, "guest theme: mThemeResource not readable", it) }.getOrNull()
+        }
+
+        /**
+         * The platform's default theme for an application's target SDK, the
+         * one Resources.selectDefaultTheme gives a context with no theme of
+         * its own.
+         */
+        internal fun defaultTheme(targetSdk: Int): Int = when {
+            targetSdk < android.os.Build.VERSION_CODES.HONEYCOMB -> android.R.style.Theme
+            targetSdk < android.os.Build.VERSION_CODES.ICE_CREAM_SANDWICH -> android.R.style.Theme_Holo
+            targetSdk < android.os.Build.VERSION_CODES.N -> android.R.style.Theme_DeviceDefault
+            else -> android.R.style.Theme_DeviceDefault_Light_DarkActionBar
+        }
+
         /**
          * The guest's ApplicationInfo.nativeLibraryDir: the host directory the
          * container extracts the archive's libraries to and the guest's linker
