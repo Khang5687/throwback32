@@ -1,4 +1,4 @@
-// Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests; -Ptb32.buildTag=<tag> gives a debug build its own applicationId (dev.armbat.debug.<tag>) so builds install side by side; BuildConfig.DEX_REWRITER names the dex rewriter for its cache.
+// Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests; -Ptb32.buildTag=<tag> gives a debug build its own applicationId (dev.armbat.debug.<tag>) so builds install side by side; BuildConfig.DEX_REWRITER names the dex rewriter for its cache; the Material icons (core set) for the Material 3 shell.
 import java.security.MessageDigest
 
 plugins {
@@ -166,6 +166,9 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    // Material 3 no longer brings the icon set along; the core set holds every
+    // glyph the shell draws (back, search, add, settings, share, play).
+    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.core:core-ktx:1.13.1")
     // Rebuilds an archive's dex with its hardcoded storage paths replaced;

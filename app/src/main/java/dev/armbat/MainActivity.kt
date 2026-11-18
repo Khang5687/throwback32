@@ -1,4 +1,5 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
+// Also: the shell is Material 3 inside AppTheme (light or dark as the system is) with the platform's own navigation bar; the system bars are hidden only while a guest runs.
 package dev.armbat
 
 import android.app.Activity
@@ -21,12 +22,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBars
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -47,11 +44,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * The launcher: imported archives on a page grid, a dock, and the three soft
- * keys of the platform the reference comes from.
- *
- * A tap starts an application, a long press opens its details, the dock holds
- * the container's own actions, and Settings carries the language choice.
+ * The shell: the imported games in a list, their details, Settings and
+ * About. A guest started from here runs inside this activity.
  */
 class MainActivity : ComponentActivity() {
 
@@ -62,7 +56,6 @@ class MainActivity : ComponentActivity() {
         data class Details(val app: ApkInfo) : Screen
         data object Settings : Screen
         data object About : Screen
-        data object Apps : Screen
     }
 
     private lateinit var guest: GuestLauncher
@@ -170,9 +163,12 @@ class MainActivity : ComponentActivity() {
             }
         }
         storageReady = GuestStorage.isAvailable()
+        // The bar colours follow the shell's light or dark theme; a running
+        // guest hides both bars itself (GuestLauncher) and onResume keeps them
+        // hidden while it runs.
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK),
+            statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
         )
         // A close request that reaches a process with no guest is the remains of
         // an earlier one: the shell simply comes up, and the archive the activity
@@ -260,7 +256,9 @@ class MainActivity : ComponentActivity() {
         storageReady = GuestStorage.isAvailable()
         guest.resume()
         keepScreenOn()
-        hideSystemNav()
+        if (guest.isRunning()) {
+            hideSystemNav()
+        }
         onResumed?.invoke()
     }
 
@@ -278,8 +276,9 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * The launcher draws its own navigation bar, so the platform's has to stay
-     * out of the way; it comes back with a swipe from the edge, as expected.
+     * A guest draws full screen: its activity hid the bars when it started
+     * (GuestLauncher), and coming back from another application must not
+     * bring them back over it. They return with a swipe from the edge.
      */
     private fun hideSystemNav() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -461,6 +460,8 @@ class MainActivity : ComponentActivity() {
      */
     private fun showLibrary() {
         intent?.removeExtra("launch")
+        // The guest hid the system bars; the shell lays itself out around them.
+        WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
         setContent { Shell() }
     }
 
@@ -856,9 +857,8 @@ class MainActivity : ComponentActivity() {
             pendingImport = null
         }
 
-        val filtering = query.isNotBlank()
         val visible = remember(apps, query) {
-            if (!filtering) {
+            if (query.isBlank()) {
                 apps
             } else {
                 apps.filter {
@@ -868,128 +868,115 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        BackHandler(enabled = screen != Screen.Home) { screen = Screen.Home }
+        // About is reached from Settings, so back from it returns there.
+        fun back() {
+            screen = if (screen == Screen.About) Screen.Settings else Screen.Home
+        }
+
+        BackHandler(enabled = screen != Screen.Home) { back() }
         BackHandler(enabled = notice != null) { notice = null }
 
-        // Test tags as view ids: the phone sweep reads the launch error
-        // (LAUNCH_ERROR_TAG) from a uiautomator dump.
-        Box(Modifier.fillMaxSize().background(HoloBlack).semantics { testTagsAsResourceId = true }) {
-            Column(
+        AppTheme {
+            // Test tags as view ids: the phone sweep reads the launch error
+            // (LAUNCH_ERROR_TAG) from a uiautomator dump.
+            Box(
                 Modifier
                     .fillMaxSize()
-                    .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()),
+                    .background(MaterialTheme.colorScheme.background)
+                    .semantics { testTagsAsResourceId = true },
             ) {
-                Box(Modifier.weight(1f)) {
-                    when (val current = screen) {
-                        Screen.Home -> HomeScreen(
-                            apps = visible,
-                            filtering = filtering,
-                            query = query,
-                            onQueryChange = { query = it },
-                            running = running,
-                            busy = busy,
-                            message = launchError,
-                            onLaunch = { run(it) },
-                            onDetails = { screen = Screen.Details(it) },
-                            onAddApk = { picker.launch(arrayOf("*/*")) },
-                            onSettings = { screen = Screen.Settings },
-                            onApps = { screen = Screen.Apps },
-                        )
+                when (val current = screen) {
+                    Screen.Home -> HomeScreen(
+                        apps = visible,
+                        query = query,
+                        onQueryChange = { query = it },
+                        running = running,
+                        busy = busy,
+                        message = launchError,
+                        onLaunch = { run(it) },
+                        onDetails = { screen = Screen.Details(it) },
+                        onAddApk = { picker.launch(arrayOf("*/*")) },
+                        onSettings = { screen = Screen.Settings },
+                    )
 
-                        is Screen.Details -> DetailsScreen(
-                            app = current.app,
-                            launching = running == current.app.path,
-                            launchError = launchError,
-                            onLaunch = { run(current.app) },
-                            onDelete = {
-                                scope.launch {
-                                    busy = true
-                                    withContext(Dispatchers.IO) { library.delete(current.app) }
-                                    busy = false
-                                    screen = Screen.Home
-                                    refresh()
-                                }
-                            },
-                        )
+                    is Screen.Details -> DetailsScreen(
+                        app = current.app,
+                        launching = running == current.app.path,
+                        launchError = launchError,
+                        onLaunch = { run(current.app) },
+                        onDelete = {
+                            scope.launch {
+                                busy = true
+                                withContext(Dispatchers.IO) { library.delete(current.app) }
+                                busy = false
+                                screen = Screen.Home
+                                refresh()
+                            }
+                        },
+                        onBack = ::back,
+                    )
 
-                        Screen.Settings -> SettingsScreen(
-                            localeTag = localeTag,
-                            logLevel = logLevel,
-                            widescreen = widescreen,
-                            version = version,
-                            updateStatus = updateStatus,
-                            onLocale = { tag ->
-                                localeTag = tag
-                                AppLocale.set(this@MainActivity, tag)
-                            },
-                            onLogLevel = { level ->
-                                logLevel = level
-                                ArmbatLog.setLevel(level)
-                            },
-                            onWidescreen = { on ->
-                                widescreen = on
-                                GuestScreen.setWidescreen(this@MainActivity, on)
-                            },
-                            onCheckUpdates = { scope.launch { checkUpdates(manual = true) } },
-                            onAbout = { screen = Screen.About },
-                        )
+                    Screen.Settings -> SettingsScreen(
+                        localeTag = localeTag,
+                        logLevel = logLevel,
+                        widescreen = widescreen,
+                        version = version,
+                        updateStatus = updateStatus,
+                        onLocale = { tag ->
+                            localeTag = tag
+                            AppLocale.set(this@MainActivity, tag)
+                        },
+                        onLogLevel = { level ->
+                            logLevel = level
+                            ArmbatLog.setLevel(level)
+                        },
+                        onWidescreen = { on ->
+                            widescreen = on
+                            GuestScreen.setWidescreen(this@MainActivity, on)
+                        },
+                        onCheckUpdates = { scope.launch { checkUpdates(manual = true) } },
+                        onAbout = { screen = Screen.About },
+                        onBack = ::back,
+                    )
 
-                        Screen.About -> AboutScreen(
-                            appCount = apps.size,
-                            version = version,
-                        )
-
-                        Screen.Apps -> AppsScreen(
-                            apps = apps,
-                            running = running,
-                            onLaunch = { run(it) },
-                            onDetails = { screen = Screen.Details(it) },
-                        )
-                    }
-
-                    updateOffer?.let { offer ->
-                        UpdateDialog(
-                            version = offer.version,
-                            download = updateDownload,
-                            onInstall = { installUpdate(offer) },
-                            onDismiss = {
-                                if (updateDownload < 0) {
-                                    updateOffer = null
-                                    Updates.dismiss(offer)
-                                }
-                            },
-                        )
-                    }
-
-                    // An alert of the updater (a failed download, a missing
-                    // install permission) has to be readable over the offer that
-                    // caused it, so it is drawn last.
-                    notice?.let { current ->
-                        MessageDialog(
-                            title = current.title,
-                            text = current.text,
-                            onDismiss = { notice = null },
-                        )
-                    }
+                    Screen.About -> AboutScreen(
+                        appCount = apps.size,
+                        version = version,
+                        onBack = ::back,
+                    )
                 }
 
-                NavBar(
-                    onBack = {
-                        when (screen) {
-                            Screen.Home -> finish()
-                            else -> screen = Screen.Home
-                        }
-                    },
-                    onHome = { screen = Screen.Home },
-                    onRecents = { screen = Screen.Apps },
-                )
-            }
+                updateOffer?.let { offer ->
+                    UpdateDialog(
+                        version = offer.version,
+                        download = updateDownload,
+                        onInstall = { installUpdate(offer) },
+                        onDismiss = {
+                            if (updateDownload < 0) {
+                                updateOffer = null
+                                Updates.dismiss(offer)
+                            }
+                        },
+                    )
+                }
 
-            if (running != null) {
-                LaunchScreen(
-                    app = apps.firstOrNull { it.path == running },
-                    stage = launchStage,
-                )
+                // An alert of the updater (a failed download, a missing
+                // install permission) has to be readable over the offer that
+                // caused it, so it is drawn last.
+                notice?.let { current ->
+                    MessageDialog(
+                        title = current.title,
+                        text = current.text,
+                        onDismiss = { notice = null },
+                    )
+                }
+
+                if (running != null) {
+                    LaunchScreen(
+                        app = apps.firstOrNull { it.path == running },
+                        stage = launchStage,
+                    )
+                }
             }
         }
     }

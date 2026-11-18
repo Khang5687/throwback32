@@ -1,10 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified for Throwback32: sentence case for the Material 3 shell; home, search, back and About credit strings. -->
 <resources>
     <string name="app_name">Armbat</string>
 
     <string name="search_hint">Search</string>
-    <string name="empty_title">NO APPS</string>
-    <string name="empty_hint">Add an APK to start.</string>
+    <string name="clear_search">Clear search</string>
+    <string name="close_search">Close search</string>
+    <string name="search_empty">No game matches.</string>
+    <string name="empty_title">No games yet</string>
+    <string name="empty_hint">Tap Add game and pick an APK.</string>
+    <string name="add_game">Add game</string>
+    <string name="back">Back</string>
 
     <string name="settings">Settings</string>
     <string name="language">Language</string>
@@ -13,10 +19,17 @@
     <string name="about">About</string>
     <string name="version_label">Version</string>
     <string name="about_description">Runs 32-bit ARM applications on 64-bit Android.</string>
-    <string name="cancel">CANCEL</string>
+    <string name="about_credits">Credits</string>
+    <string name="about_credit_armbat">Throwback32 is based on armbat by dima-xd.</string>
+    <string name="about_credit_dynarmic">The A32/T32 to arm64 JIT (0BSD).</string>
+    <string name="about_credit_thumb">By whodfisbane: another in-app 32-bit runner on Dynarmic.</string>
+    <string name="about_credit_thanks">Thanks for showing this can be done.</string>
+    <string name="about_licence">Licence</string>
+    <string name="about_licence_text">GPL-3.0-or-later for the combined work and every Throwback32 change; the original armbat code stays Apache-2.0.</string>
+    <string name="cancel">Cancel</string>
 
-    <string name="launch">LAUNCH</string>
-    <string name="launching">LAUNCHING…</string>
+    <string name="launch">Play</string>
+    <string name="launching">Starting…</string>
     <string name="launch_preparing">Preparing…</string>
     <string name="launch_loading">Loading…</string>
     <string name="launch_starting">Starting…</string>
@@ -27,15 +40,15 @@
     <string name="launch_resources">Loading resources…</string>
     <string name="guest_channel_name">Running apps</string>
     <string name="guest_notification_text">An app is running in the background</string>
-    <string name="guest_notification_close">CLOSE</string>
-    <string name="delete">DELETE</string>
+    <string name="guest_notification_close">Close</string>
+    <string name="delete">Delete</string>
 
-    <string name="size">SIZE</string>
-    <string name="version">VERSION</string>
-    <string name="libraries">LIBRARIES</string>
-    <string name="none">NONE</string>
-    <string name="arm32_none_arm64">NONE (ARM64 ONLY)</string>
-    <string name="arm32_none_java">NONE (JAVA ONLY)</string>
+    <string name="size">Size</string>
+    <string name="version">Version</string>
+    <string name="libraries">Libraries</string>
+    <string name="none">None</string>
+    <string name="arm32_none_arm64">None (ARM64 only)</string>
+    <string name="arm32_none_java">None (Java only)</string>
 
     <string name="error_read_apk">Could not read APK</string>
     <string name="error_already_added">Already added</string>
@@ -57,8 +70,8 @@
     <string name="unit_kb">KB</string>
 
     <plurals name="app_count">
-        <item quantity="one">%d APP</item>
-        <item quantity="other">%d APPS</item>
+        <item quantity="one">%d game</item>
+        <item quantity="other">%d games</item>
     </plurals>
     <string name="log_level">Log level</string>
     <string name="log_level_off">Off</string>
@@ -83,8 +96,8 @@
     <string name="update_title">Update available</string>
     <string name="update_detail">A newer build is available: %1$s.</string>
     <string name="update_downloading">Downloading… %1$d%%</string>
-    <string name="update_now">UPDATE</string>
-    <string name="update_later">LATER</string>
+    <string name="update_now">Update</string>
+    <string name="update_later">Later</string>
     <string name="install_permission_title">Allow installing updates</string>
-    <string name="install_permission_detail">Allow Armbat to install unknown apps in the system settings, then choose UPDATE again.</string>
+    <string name="install_permission_detail">Allow Armbat to install unknown apps in the system settings, then choose Update again.</string>
 </resources>
