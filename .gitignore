@@ -20,3 +20,5 @@ armeabi-v7a-*.zip
 # tools/fetch-sysroot.ps1 recreates the binaries from the Android SDK.
 third_party/guest-sysroot/img24/
 third_party/guest-sysroot/extracted/
+# Local test runs, builds and phone logs; never part of the repository.
+/scratch/
