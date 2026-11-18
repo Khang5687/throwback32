@@ -61,7 +61,12 @@
 # launcher icon (bnds=) that neither the shell (uid 2000) nor our app sent,
 # and for another app in front (not ours, not the permission box, not the
 # home screen) that our app did not open (itself, or through an app it
-# opened, like the chooser opening a browser). On
+# opened, like the chooser opening a browser). An app in front after our
+# app's launched process ended (gone or replaced by a restart) or after its
+# last activity closed is no owner: the platform brought back the task that
+# was behind ours, often the app the phone showed before the sweep. That row
+# stops with screen "exited" and alive_end no. Only with our process and
+# activity still there does another app in front mean the owner. On
 # either, the row stops at once, captures nothing more and is written with
 # screen "owner-busy"; the sweep then waits (a look every 30 s, at most 20
 # min) until the screen is off or our app or the home screen is back with no
@@ -106,7 +111,8 @@
 #   - screen: what the last view dump shows: guest, picker (the container's
 #     own UI), launcher, other (another app's window, or a note that it was
 #     not dumped) or none (app_sweep_screen.py); owner-busy when the owner's
-#     use of the phone stopped the row
+#     use of the phone stopped the row; exited when our app ended and the
+#     platform put another app in front (alive_end is then no)
 #
 # What it changes on the phone: what import-apks.sh changes, the app's
 # launches and force-stops, screenshots and view dumps under
@@ -240,13 +246,18 @@ user_start() {
 }
 
 # Prints why and returns 0 when the owner is using the phone by hand since
-# phone time $1 (see "The owner at the phone" above). No package names: the
-# row's files must not say which of the owner's apps he opened.
+# phone time $1 (see "The owner at the phone" above); prints why and returns
+# 2 when another app is in front because ours ended: the launched main
+# process $2 is no longer the one running ($3 is the main process now), or
+# no activity of ours is left. No package names: the row's files must not
+# say which of the owner's apps he opened.
 owner_busy() {
-    local starts top opened p uid
+    local starts acts top opened p uid
     starts=$(starts_since "$1")
     if printf '%s\n' "$starts" | user_start; then echo "an app was started from the home screen"; return 0; fi
-    top=$(top_activity); top=${top%%/*}
+    acts=$(A shell dumpsys activity activities | tr -d '\r')
+    top=$(printf '%s\n' "$acts" | grep -m1 -E 'topResumedActivity=|mResumedActivity=' | sed -E 's/.* ([^ ]+\/[^ }]+).*/\1/')
+    top=${top%%/*}
     [ -z "$top" ] && return 1
     allowed_pkg "$top" && return 1
     # A guest may open an outside app itself (a browser, the Play Store from
@@ -260,6 +271,19 @@ owner_busy() {
         uid=$(pkg_uid "$p")
         [ -n "$uid" ] && printf '%s\n' "$starts" | grep -E "from uid $uid[ )]" | grep -qF "cmp=$top/" && return 1
     done
+    # Our app ended (crash, its own exit, a kill): the task behind it comes
+    # forward by itself. run145 marked three such rows owner-busy, each time
+    # with the app the phone showed before the sweep in front.
+    if [ -z "$3" ] || [ "$3" != "$2" ]; then
+        echo "our app's process ended and another app came forward"; return 2
+    fi
+    # The tasks' activities are the "* Hist #N: ActivityRecord{...}" lines
+    # (other lines may still name a finished record). A dump without such
+    # lines proves nothing, and the owner gets the benefit of the doubt.
+    if printf '%s\n' "$acts" | grep -qE 'Hist +#[0-9]+: ActivityRecord\{' &&
+       ! printf '%s\n' "$acts" | grep -E 'Hist +#[0-9]+: ActivityRecord\{' | grep -qF " u0 $PKG/"; then
+        echo "our app closed its last activity and another app came forward"; return 2
+    fi
     echo "another app is in front and our app did not open it"
     return 0
 }
@@ -487,7 +511,7 @@ run_one() {
     mkdir -p "$OUT"
     exec 3>&1 > "$OUT/run.log" 2>&1
     echo "== $gpkg from $dir ($(date '+%F %T'))"
-    local import=ok pid0="" pid pids="" t next shots s1 s2 s3 t0 started now busy=""
+    local import=ok pid0="" pid pids="" t next shots s1 s2 s3 t0 started now busy="" gone="" why rc watch
     A shell am force-stop "$PKG"
     if A shell dumpsys power | grep -q 'mWakefulness=Asleep'; then A shell input keyevent KEYCODE_WAKEUP; sleep 1; echo "== woke screen"; fi
     if A shell dumpsys window | grep -q 'isKeyguardShowing=true'; then
@@ -534,8 +558,18 @@ run_one() {
         pid=$(main_pid)
         echo "== $t s: pid ${pid:-none}"
         [ -n "$pid" ] && case " $pids " in *" $pid "*) ;; *) pids="$pids $pid" ;; esac
-        if busy=$(owner_busy "$t0"); then
+        # The process whose end means "our app ended": the launched one, or
+        # the first one seen when it was slow to show.
+        watch=${pid0:-${watch:-$pid}}
+        why=$(owner_busy "$t0" "$watch" "$pid"); rc=$?
+        if [ $rc -eq 0 ]; then
+            busy=$why
             echo "== $t s: owner-busy: $busy; row stopped, nothing more captured"
+            break
+        fi
+        if [ $rc -eq 2 ]; then
+            gone=$why
+            echo "== $t s: exited: $gone; row stopped, nothing more captured"
             break
         fi
         case "$shots" in *" $t "*) shot "$t" ;; esac
@@ -605,6 +639,7 @@ run_one() {
     IFS=$'\t' read -r screen pickerr < <(python3 "$D/app_sweep_screen.py" "$OUT" "$PKG")
     case "$screen" in picker|launcher) alive=no ;; esac
     [ -n "$pickerr" ] && firsterr="picker: $(printf '%s' "$pickerr" | cut -c1-232)"
+    [ -n "$gone" ] && { alive=no; screen=exited; NOTES="$NOTES exited:$gone"; }
     [ -n "$busy" ] && { screen=owner-busy; NOTES="$NOTES owner-busy:$busy"; }
     csv "$gpkg" "$import" "$alive" "$same" "$crash" "$killed" "$avg" "$med" "$unimpl" "$missing" "$anr" \
         "$firsterr" "${TAPS# }" "${NOTES# }" "$OUT" "$screen" >> "$csvfile"
