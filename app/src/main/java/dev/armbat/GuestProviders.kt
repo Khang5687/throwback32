@@ -6,6 +6,7 @@ import android.content.ContentProvider
 import android.content.ContentResolver
 import android.content.Context
 import android.content.IContentProvider
+import android.content.pm.PackageManager
 import android.content.pm.ProviderInfo
 import android.os.IBinder
 import java.util.concurrent.ConcurrentHashMap
@@ -112,7 +113,13 @@ internal object GuestProviders {
     /** Creates and attaches the archive's providers whose process is [process]. */
     fun install(application: Application, loader: ClassLoader, process: String) {
         val manager = application.packageManager as? GuestPackageManager ?: return
-        val all = manager.archiveProviders()
+        // Only the providers the platform would start: a manifest that turns
+        // one off (android:enabled="false") keeps it out of the process and
+        // out of authority resolution, unless the guest turned it on again.
+        // Opera Mini disables WorkManager's initializer to start WorkManager
+        // itself, and installing it anyway threw "WorkManager is already
+        // initialized" from Opera's own call.
+        val all = manager.archiveProviders().filter { enabled(manager, it) }
         local.clear()
         remote.clear()
         ownProcess = process
@@ -144,4 +151,11 @@ internal object GuestProviders {
             }
         }
     }
+
+    private fun enabled(manager: GuestPackageManager, info: ProviderInfo): Boolean =
+        when (manager.getComponentEnabledSetting(android.content.ComponentName(info.packageName, info.name))) {
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+            PackageManager.COMPONENT_ENABLED_STATE_DEFAULT -> info.isEnabled
+            else -> false
+        }
 }

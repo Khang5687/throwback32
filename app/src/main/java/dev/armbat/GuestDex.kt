@@ -1,5 +1,5 @@
 // Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts; rewrites are made against path stand-ins and kept by content and rewriter (GuestDexStore), so a rebuilt container or another build reuses them, and the launch cache key no longer names the container APK; Process.is64Bit and System.getenv(String) go through GuestProcess, which answers as the 32-bit process the guest is.
-// Also: Class.getDeclaredField goes through GuestReflection.
+// Also: Class.getDeclaredField goes through GuestReflection; UserManager.getApplicationRestrictions(String) and RestrictionsManager.getManifestRestrictions go through GuestRestrictions.
 package dev.armbat
 
 import android.content.Context
@@ -257,6 +257,9 @@ object GuestDex {
     // SDK but not from the archive's ([GuestReflection]).
     private const val CLASS_CLASS = "Ljava/lang/Class;"
     private const val GUEST_REFLECTION = "Ldev/armbat/GuestReflection;"
+    private const val USER_MANAGER_CLASS = "Landroid/os/UserManager;"
+    private const val RESTRICTIONS_MANAGER_CLASS = "Landroid/content/RestrictionsManager;"
+    private const val GUEST_RESTRICTIONS = "Ldev/armbat/GuestRestrictions;"
 
     // UI a guest shows from a thread whose Looper never loops ([GuestUi]).
     // Instance calls on whatever subclass the call site names, so the class
@@ -1046,10 +1049,16 @@ object GuestDex {
      *   could still see (Adobe Reader's Calligraphy: LayoutInflater's
      *   mConstructorArgs).
      *
+     * UserManager.getApplicationRestrictions(String),
+     *   RestrictionsManager.getManifestRestrictions: the platform answers by
+     *   package name and the archive's is not the process's, so asking about
+     *   itself throws (Dropbox, Adobe Reader); [GuestRestrictions] answers.
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
      * AlarmManager, ActivityManager, NotificationManager, AccountManager,
-     * WebChromeClient, Notification.Builder, Class) take the receiver as their
+     * WebChromeClient, Notification.Builder, Class, UserManager,
+     * RestrictionsManager) take the receiver as their
      * first argument and become a static call on the same registers.
      */
     internal fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
@@ -1119,6 +1128,19 @@ object GuestDex {
                     reference.name == "getDeclaredField" &&
                         reference.parameterTypes.map { it.toString() } == listOf(STRING_CLASS)
                 },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            USER_MANAGER_CLASS -> Triple(
+                GUEST_RESTRICTIONS.takeIf {
+                    reference.name == "getApplicationRestrictions" &&
+                        reference.parameterTypes.map { it.toString() } == listOf(STRING_CLASS)
+                },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            RESTRICTIONS_MANAGER_CLASS -> Triple(
+                GUEST_RESTRICTIONS.takeIf { reference.name == "getManifestRestrictions" },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )

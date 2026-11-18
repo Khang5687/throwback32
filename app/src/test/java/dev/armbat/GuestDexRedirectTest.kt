@@ -183,6 +183,60 @@ class GuestDexRedirectTest {
         assertNull(GuestDex.redirect(ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 2, 3, 0, 0, method), lineage))
     }
 
+    /**
+     * A guest asking the platform for its own managed configuration throws
+     * (SecurityException from UserManager, "No such package" from
+     * RestrictionsManager), so both calls must become static calls on the same
+     * registers to GuestRestrictions helpers whose prototype the verifier
+     * accepts. The no-argument getApplicationRestrictions forms stay the
+     * platform's: they name the process's own package.
+     */
+    @Test
+    fun ownRestrictionLookupsReachGuestRestrictions() {
+        val user = ImmutableMethodReference(
+            "Landroid/os/UserManager;", "getApplicationRestrictions",
+            listOf("Ljava/lang/String;"), "Landroid/os/Bundle;",
+        )
+        val manifest = ImmutableMethodReference(
+            "Landroid/content/RestrictionsManager;", "getManifestRestrictions",
+            listOf("Ljava/lang/String;"), "Ljava/util/List;",
+        )
+        val short = GuestDex.redirect(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, user),
+            lineage,
+        ) as Instruction35c
+        val range = GuestDex.redirect(
+            ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 10, 2, manifest),
+            lineage,
+        ) as Instruction3rc
+
+        assertEquals(Opcode.INVOKE_STATIC, short.opcode)
+        assertEquals(0, short.registerC)
+        assertEquals(1, short.registerD)
+        assertEquals(Opcode.INVOKE_STATIC_RANGE, range.opcode)
+        assertEquals(10, range.startRegister)
+        assertEquals(2, range.registerCount)
+        val userTarget = short.reference as MethodReference
+        val manifestTarget = range.reference as MethodReference
+        assertEquals("Ldev/armbat/GuestRestrictions;", userTarget.definingClass)
+        assertEquals("Ldev/armbat/GuestRestrictions;", manifestTarget.definingClass)
+        val userHelper = GuestRestrictions::class.java.getMethod(
+            userTarget.name, android.os.UserManager::class.java, String::class.java,
+        )
+        val manifestHelper = GuestRestrictions::class.java.getMethod(
+            manifestTarget.name, android.content.RestrictionsManager::class.java, String::class.java,
+        )
+        assertTrue(java.lang.reflect.Modifier.isStatic(userHelper.modifiers))
+        assertTrue(java.lang.reflect.Modifier.isStatic(manifestHelper.modifiers))
+        assertEquals(android.os.Bundle::class.java, userHelper.returnType)
+        assertEquals(java.util.List::class.java, manifestHelper.returnType)
+
+        val ownForm = ImmutableMethodReference(
+            "Landroid/os/UserManager;", "getApplicationRestrictions", emptyList(), "Landroid/os/Bundle;",
+        )
+        assertNull(GuestDex.redirect(ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, ownForm), lineage))
+    }
+
     @Test
     fun alarmCancelReachesGuestAlarms() {
         val call = ImmutableInstruction35c(
