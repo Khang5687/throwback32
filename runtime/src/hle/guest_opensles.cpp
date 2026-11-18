@@ -1,5 +1,5 @@
 // Modified for Throwback32: the host player opens in the guest player's own play state (was always playing), so buffers an engine queues before it plays are not consumed, and no queue callback runs, until it does; the host queue holds as many buffers as the guest's buffer-queue locator asks for (at least 2, at most 32), so a stopped player can be primed in full.
-// Also: slQueryNumSupportedEngineInterfaces and slQuerySupportedEngineInterfaces answer the engine's own QueryNumSupportedInterfaces list (empty).
+// Also: slQueryNumSupportedEngineInterfaces and slQuerySupportedEngineInterfaces answer the engine's own QueryNumSupportedInterfaces list (empty); SL_IID_ANDROIDEFFECTCAPABILITIES has its own table (no effects, every index out of range) instead of no-op stubs that leave the count unwritten.
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 #include <android/log.h>
@@ -256,6 +256,11 @@ std::string InterfaceKey(const std::string& name) {
     if (name == "SL_IID_VOLUME") return "volume";
     if (name == "SL_IID_ANDROIDCONFIGURATION") return "configuration";
     if (name == "SL_IID_OUTPUTMIX") return "outputmix";
+    // The platform hands every engine this interface. A no-op table would
+    // answer QueryNumEffects with success and leave the count as the caller's
+    // stack had it; Skype then loops over that many "effects" for as long as
+    // it has to.
+    if (name == "SL_IID_ANDROIDEFFECTCAPABILITIES") return "effectcapabilities";
     // Everything else the platform exports is optional for an output engine:
     // reverb, effects, recording, prefetch. Refusing them is what an engine
     // without those features does, and callers fall back. They still get a
@@ -346,6 +351,9 @@ std::uint32_t VtableFor(const std::string& key) {
     } else if (key == "outputmix") {
         place(0, "sl.outputmix.GetDestinationOutputDeviceIDs");
         place(1, "sl.outputmix.RegisterDeviceChangeCallback");
+    } else if (key == "effectcapabilities") {
+        place(0, "sl.effectcapabilities.QueryNumEffects");
+        place(1, "sl.effectcapabilities.QueryEffect");
     }
 
     const std::uint32_t table_address = g_registry->AllocateData(sizeof(words));
@@ -1049,6 +1057,26 @@ void MixRegisterDeviceChangeCallback(HleCall& call) {
     call.Return(kSlSuccess);
 }
 
+// ---- Android effect capabilities --------------------------------------------
+
+// The container's engine has no audio effects (no echo canceller, noise
+// suppressor or equalizer of its own), so the list is empty, as on a device
+// whose audio HAL offers none.
+void EffectsQueryNum(HleCall& call) {
+    if (call.Arg(1) == 0) {
+        call.Return(kSlParameterInvalid);
+        return;
+    }
+    WriteU32(call, call.Arg(1), 0);
+    call.Return(kSlSuccess);
+}
+
+// QueryEffect(self, index, pEffectType, pEffectImplementation, pName,
+// pNameSize): with no effects every index is out of range.
+void EffectsQuery(HleCall& call) {
+    call.Return(kSlParameterInvalid);
+}
+
 // ---- entry point ----------------------------------------------------------
 
 void SlCreateEngine(HleCall& call) {
@@ -1176,6 +1204,9 @@ void RegisterOpenslesFunctions(HleRegistry& registry) {
 
     registry.Add("sl.outputmix.GetDestinationOutputDeviceIDs", MixGetDestinationOutputDeviceIDs);
     registry.Add("sl.outputmix.RegisterDeviceChangeCallback", MixRegisterDeviceChangeCallback);
+
+    registry.Add("sl.effectcapabilities.QueryNumEffects", EffectsQueryNum);
+    registry.Add("sl.effectcapabilities.QueryEffect", EffectsQuery);
 }
 
 }  // namespace armbat
