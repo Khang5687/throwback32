@@ -1,5 +1,6 @@
 // Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames; ptrace-style trace stops (RequestTraceStop, host call tracking); NoteInstructionTrap (UDF/BKPT become guest signals); the entry gate of a borrowed machine; a library call lends the thread's signals to a proxy's stand-in machine.
 // Also: kSignalFromTimer origins (a POSIX timer's signal), TakePendingSignalIn and WaitForSignalFor for rt_sigtimedwait.
+// Also: Executing() covers every run of the machine on the calling thread (between slices and inside a signal handler's level too).
 #pragma once
 
 #include <array>
@@ -326,9 +327,11 @@ public:
     // in the same one, so clone() has to tell the caller.
     bool Thumb() const;
 
-    // True while guest code is running on this machine, i.e. while the caller is
-    // inside one of its callbacks. A call back into a guest image from there has
-    // to go through CallNested: dynarmic refuses to re-enter a running Jit.
+    // True while the calling thread is inside a run of this machine: inside one
+    // of its callbacks, at a safe point between slices, or in a signal handler
+    // run there. A call back into a guest image from there has to go through
+    // CallNested: dynarmic refuses to re-enter a running Jit, and an outer
+    // level that is only suspended still owns its registers and its stack.
     bool Executing() const;
 
     // Whether the JIT of this machine is running anywhere, on any thread. Only

@@ -1,5 +1,6 @@
 // Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again.
 // Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
+// Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -863,14 +864,25 @@ struct A32Machine::Impl {
         fault.pending = false;
         trap.pending = false;
 
+        // Arguments past the fourth go on the stack, at the callee's sp and
+        // up: the area is reserved below `stack_pointer`, which is the bottom
+        // of whatever frame is live there (a nested call's caller).
+        std::uint32_t sp = stack_pointer;
+        if (args.size() > 4) {
+            sp = (stack_pointer - static_cast<std::uint32_t>(4 * (args.size() - 4))) & ~7u;
+            regs[13] = sp;
+        }
         std::size_t index = 0;
         for (std::uint32_t arg : args) {
             if (index < 4) {
                 regs[index] = arg;
             } else {
-                const std::uint32_t slot = stack_pointer + static_cast<std::uint32_t>(4 * (index - 4));
+                const std::uint32_t slot = sp + static_cast<std::uint32_t>(4 * (index - 4));
                 if (arena.IsMapped(slot, 4)) {
                     std::memcpy(arena.Ptr(slot), &arg, sizeof(arg));
+                } else {
+                    ARMBAT_LOG_ERROR("Armbat", "call: stack argument %zu at 0x%08x is not mapped",
+                                     index, slot);
                 }
             }
             ++index;
@@ -1321,7 +1333,11 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
 }
 
 bool A32Machine::Executing() const {
-    return t_current_machine == this && !impl_->stack.empty() && impl_->stack.front()->IsExecuting();
+    // Any run of this machine on this thread, not only one whose outermost Jit
+    // is inside Run(): between slices, and in a signal handler RunGuestContext
+    // started there, the outer levels are suspended with live registers and a
+    // live stack, and a CallFunction would reuse both.
+    return t_current_machine == this;
 }
 
 bool A32Machine::Busy() const {

@@ -1,7 +1,9 @@
 // Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones; checks the A32 unprivileged loads/stores and the CPS / STM-user-registers forms in User mode; checks that UQADD8 leaves FPSCR.QC alone and that MRS in Thumb state reads T as zero; checks that VCVT to 16-bit fixed point sets FPSCR.IXC when it drops a fraction. The host fills the unaligned buffer with memcpy (a misaligned uint32_t store is undefined in C++; UBSan flagged it).
+// Also: call.stack_args_below_sp (a call's stack arguments leave the caller's frame alone) and call.nested_at_safe_point (a call made at a safe point between slices nests and keeps the suspended run's registers).
 #include "armbat/selftest.h"
 
 #include <chrono>
+#include <csignal>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -131,6 +133,112 @@ SuiteReport RunJitSelftest() {
                         after_coproc));
     // The trap's error is the expected one; jit.error at the end is for others.
     machine.ClearError();
+
+    // --- Host calls into the guest ------------------------------------------
+    // sum8(a..h): four arguments in r0-r3, four on the stack at sp. Its own
+    // machine, with a return trap, at the end of the code area.
+    {
+        const std::uint32_t trap = kCodeAddr + kCodeSize - 4;
+        const std::uint32_t sum8 = kCodeAddr + kCodeSize - 0x40;
+        static constexpr std::uint32_t kSum8[] = {
+            0xE0800001u,  // add r0, r0, r1
+            0xE0800002u,  // add r0, r0, r2
+            0xE0800003u,  // add r0, r0, r3
+            0xE59D1000u,  // ldr r1, [sp]
+            0xE0800001u,  // add r0, r0, r1
+            0xE59D1004u,  // ldr r1, [sp, #4]
+            0xE0800001u,  // add r0, r0, r1
+            0xE59D1008u,  // ldr r1, [sp, #8]
+            0xE0800001u,  // add r0, r0, r1
+            0xE59D100Cu,  // ldr r1, [sp, #12]
+            0xE0800001u,  // add r0, r0, r1
+            0xE12FFF1Eu,  // bx lr
+        };
+        static constexpr std::uint32_t kHalt = 0xEFFFFFFFu;  // svc #0xffffff
+        A32Machine calls(arena, strict_config);
+        const bool room = generated::kGuestBlobSize <= kCodeSize - 0x40 &&
+                          calls.LoadCode(sum8, kSum8, sizeof(kSum8)) &&
+                          calls.LoadCode(trap, &kHalt, sizeof(kHalt));
+        const std::uint32_t call_sp = kStackAddr + kStackSize / 2;
+        calls.SetSp(call_sp);
+        calls.SetReturnTrap(trap);
+        // The caller's frame: the words at its sp and up.
+        const auto plant = [&] {
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                const std::uint32_t word = 0xCAFE0000u + i;
+                std::memcpy(arena.Ptr(call_sp + 4 * i), &word, sizeof(word));
+            }
+        };
+        const auto intact = [&] {
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, arena.Ptr(call_sp + 4 * i), sizeof(word));
+                if (word != 0xCAFE0000u + i) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const std::vector<std::uint32_t> eight{1, 2, 3, 4, 5, 6, 7, 8};
+
+        plant();
+        const std::uint32_t sum = room ? calls.CallFunction(sum8, eight) : 0;
+        report.Check("call.stack_args_below_sp", room && sum == 36 && intact(),
+                     Format("sum8=%u caller frame %s, error=\"%s\"", sum,
+                            intact() ? "intact" : "overwritten", calls.LastError().c_str()));
+
+        // A signal handler runs at a safe point between slices, where the
+        // outer run is suspended (its Jit is not inside Run). A guest call made
+        // from that handler (its svc: JNI, a callback) has to nest on the
+        // handler's level, or it reuses the suspended run's registers and stack.
+        const std::uint32_t handler = kCodeAddr + kCodeSize - 0x10;
+        static constexpr std::uint32_t kHandler[] = {
+            0xEF000001u,  // svc #1: the host calls sum8
+            0xEF000002u,  // svc #2: the handler's sigreturn
+        };
+        const bool handler_loaded = room && calls.LoadCode(handler, kHandler, sizeof(kHandler));
+        bool sigreturned = false;
+        bool executing = false;
+        std::uint32_t inner = 0;
+        calls.AddSvcHandler([&](std::uint32_t svc, A32Machine& machine) {
+            if (svc == 1) {
+                executing = machine.Executing();
+                inner = executing ? machine.CallNested(sum8, eight)
+                                  : machine.CallFunction(sum8, eight);
+                return true;
+            }
+            if (svc == 2) {
+                sigreturned = machine.EndGuestContext();
+                return true;
+            }
+            return false;
+        });
+        A32Machine::ContextEnd ended = A32Machine::ContextEnd::kStopped;
+        calls.SetSafePointHandler([&](A32Machine& machine) {
+            machine.TakePendingSignal();
+            A32Machine::GuestContext context = machine.SaveContext();
+            // The handler's sp sits inside its stack range, below the top.
+            const std::uint32_t handler_top = call_sp - 0x4000;
+            const std::uint32_t handler_sp = handler_top - 64;
+            context.regs[13] = handler_sp;
+            context.regs[15] = handler;
+            context.cpsr = 0x10;  // User mode, ARM state
+            ended = machine.RunGuestContext(context, handler_top - 0x4000, handler_top);
+        });
+        plant();
+        calls.RequestSignal(SIGUSR1);
+        const std::uint32_t fib =
+            handler_loaded ? calls.CallFunction(GuestSym(generated::sym::fib), {20}) : 0;
+        calls.SetSafePointHandler({});
+        report.Check("call.nested_at_safe_point",
+                     handler_loaded && sigreturned && ended == A32Machine::ContextEnd::kReturned &&
+                         executing && inner == 36 && fib == 6765 && intact(),
+                     Format("handler %s, Executing()=%d sum8=%u fib(20)=%u caller frame %s, "
+                            "error=\"%s\"",
+                            ended == A32Machine::ContextEnd::kReturned ? "returned" : "did not return",
+                            executing ? 1 : 0, inner, fib, intact() ? "intact" : "overwritten",
+                            calls.LastError().c_str()));
+    }
 
     // LDRT, LDRBT, LDRSHT, STRT, STRBT and a register-offset LDRT (Dynarmic
     // patch 0017): in User mode each is the plain post-indexed access. They
