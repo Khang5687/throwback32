@@ -1,5 +1,5 @@
 // Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch; the guest's ApplicationInfo.nativeLibraryDir is the host directory holding the extracted armv7 libraries (guestLibraryDir), and its name is the archive's Application class; GuestDex learns the running archive at launch for the dex its code loads later (attachDynamic); a 0-byte .so entry is a placeholder and not one of the archive's library names; an activity that finished in onCreate gets no decor, as on the platform; the archive's requested permissions (archivePermissions) are recorded at launch for GuestAlarms too; a dev launch's data URI and dev.armbat.action extra become the first guest intent's data and action; GuestAccounts learns the archive at launch; presentGuestAbi also gives GuestProcess the guest's 32-bit system library folder (the runtime's sysroot), for its LD_LIBRARY_PATH.
-// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground).
+// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground). An archive with an Application has no class of its activity loaded before that Application ran, so a superclass the Application provides is in place (Facebook's dex stores).
 package dev.armbat
 
 import android.app.Activity
@@ -1505,27 +1505,24 @@ class GuestLauncher(private val host: Activity) {
         // The archive's native methods have to be bound before its Java part
         // calls any of them, which starts with onCreate.
         GuestNatives.registerNatives(loader)
-        ArmbatLog.i(TAG, "launch: natives registered, loading $name")
-        // A packed archive (Qihoo Jiagu, Bangcle and the like) ships only a
-        // stub dex: its Application decrypts the real classes from
-        // attachBaseContext, and the platform runs that before it ever loads an
-        // activity. Such an archive gets the same order here; createHosted
-        // loads the activity after the Application exists, and fails there if
-        // the stub never delivered it.
+        ArmbatLog.i(TAG, "launch: natives registered")
+        // The platform loads an activity only after the archive's Application
+        // ran, and an Application may be what makes the activity loadable: a
+        // packed archive (Qihoo Jiagu, Bangcle and the like) ships only a stub
+        // dex and decrypts the real classes in attachBaseContext, and Facebook
+        // keeps the activity in its dex but its superclass in a dex store its
+        // Application installs as the loader's parent. Loading the class any
+        // earlier is not just a failed check: ART keeps a class whose superclass
+        // did not resolve as erroneous, and every later load of that name fails
+        // the same way, after the Application put the superclass in place. So
+        // with an Application, createHosted is the first to load the activity,
+        // and fails there if it never became loadable.
         val applicationName = activity.applicationInfo?.className
-        val type = runCatching { loader.loadClass(name) }.getOrElse { missing ->
-            if (missing !is ClassNotFoundException || applicationName.isNullOrEmpty()) {
-                throw missing
-            }
-            ArmbatLog.w(
-                TAG,
-                "launch: $name is not in the archive dex; its Application " +
-                    "$applicationName has to provide it (packed archive?)",
-            )
-            null
-        }
-        if (type != null && !Activity::class.java.isAssignableFrom(type)) {
-            throw IllegalStateException(host.getString(R.string.error_not_activity, name))
+        if (applicationName.isNullOrEmpty()) {
+            ArmbatLog.i(TAG, "launch: loading $name")
+            requireActivity(loader.loadClass(name), name)
+        } else {
+            ArmbatLog.i(TAG, "launch: $name is loaded after its Application $applicationName runs")
         }
         // The screen the guest is going to draw on is fixed here, before its
         // resources exist: an archive layouts its interface from the screen the
@@ -1923,6 +1920,15 @@ class GuestLauncher(private val host: Activity) {
         return info
     }
 
+    // A manifest entry naming a class that is not an activity is refused with
+    // a readable reason, not a ClassCastException out of the instantiation.
+    private fun requireActivity(type: Class<*>, name: String): Class<*> {
+        if (!Activity::class.java.isAssignableFrom(type)) {
+            throw IllegalStateException(host.getString(R.string.error_not_activity, name))
+        }
+        return type
+    }
+
     /**
      * Instantiates one archive activity and gives it everything attach() would
      * normally provide. onCreate is already run; the caller drives the rest.
@@ -1933,7 +1939,7 @@ class GuestLauncher(private val host: Activity) {
             ?: throw IllegalStateException(
                 host.getString(R.string.error_activity_not_declared, request.className),
             )
-        val type = prepared.loader.loadClass(request.className)
+        val type = requireActivity(prepared.loader.loadClass(request.className), request.className)
         val activity = type.getDeclaredConstructor().newInstance() as Activity
         val context = session.context
         val theme = archiveTheme(archive)
