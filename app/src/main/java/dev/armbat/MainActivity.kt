@@ -1,5 +1,5 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
-// Also: the shell is Material 3 inside AppTheme (light or dark as the system is) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice.
+// Also: the shell is Material 3 inside AppTheme (light or dark as the system is) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start.
 package dev.armbat
 
 import android.app.Activity
@@ -729,6 +729,29 @@ class MainActivity : ComponentActivity() {
             startGuest(app)
         }
 
+        // Crash reports reach the user as a notification. The permission is
+        // asked when it matters, never at start: when a report was kept
+        // while notifications were off (below), or when the user turns crash
+        // reports on in Settings. A yes shows the report that waited.
+        val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            ArmbatLog.i("CrashReport", "notification permission ${if (granted) "granted" else "denied"}")
+            val waiting = CrashReports.takePending(context) ?: return@rememberLauncherForActivityResult
+            if (granted) {
+                CrashReports.load(context, waiting)?.let { CrashReports.notify(context, it) }
+            }
+        }
+
+        fun askForNotifications(): Boolean {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                return false
+            }
+            notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            return true
+        }
+
         LaunchedEffect(storageReady) {
             if (!storageReady) {
                 // Asked once the shell exists, so the answer comes back to a
@@ -782,6 +805,15 @@ class MainActivity : ComponentActivity() {
                 }
                 ArmbatLog.w("Armbat", "launch: $path to restore is not in the library")
                 guest.dropRestore()
+            }
+            // A crash report waits that the user could not be told about. Not
+            // for the dev hook: its runs have nobody to answer a dialog.
+            if (CrashReports.hasPending(context) && intent?.getStringExtra("launch") == null) {
+                // Notifications switched off in the system's settings, with
+                // the permission held, are the user's answer already.
+                if (!askForNotifications()) {
+                    CrashReports.takePending(context)
+                }
             }
             // Dev hook: `am start -e launch <package>` starts an application
             // without a tap, which is how the launcher is checked over adb.
@@ -946,6 +978,9 @@ class MainActivity : ComponentActivity() {
                         onCrashMode = { mode ->
                             crashMode = mode
                             CrashReports.setMode(this@MainActivity, mode)
+                            if (mode != CrashReports.Mode.OFF) {
+                                askForNotifications()
+                            }
                         },
                         onWidescreen = { on ->
                             widescreen = on

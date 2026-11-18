@@ -112,10 +112,12 @@
     <string name="crash_mode_off">Off</string>
     <string name="crash_channel_name">Crash reports</string>
     <string name="crash_notification_title">%1$s stopped</string>
-    <string name="crash_notification_text">Tap to see what happened and send a report</string>
+    <string name="crash_notification_title_service">%1$s: a background part stopped</string>
+    <string name="crash_notification_text">Tap to see what happened and report it</string>
     <string name="crash_notification_sent">Report #%1$s sent. Tap for details.</string>
     <string name="crash_title">Crash report</string>
     <string name="crash_headline">The game closed unexpectedly.</string>
+    <string name="crash_headline_service">A background part of the game stopped. The game may still be running.</string>
     <plurals name="crash_play_time">
         <item quantity="one">%1$s · after %2$d min of play</item>
         <item quantity="other">%1$s · after %2$d min of play</item>
@@ -127,7 +129,6 @@
     <string name="crash_private">No personal files. No account info.</string>
     <string name="crash_send">Send report</string>
     <string name="crash_sending">Sending…</string>
-    <string name="crash_send_unavailable">Sending is not set up in this build yet. Use GitHub or Share.</string>
     <string name="crash_send_failed">Could not send (%1$s). Try again, or use GitHub or Share.</string>
     <string name="crash_github">Open GitHub issue</string>
     <string name="crash_github_hint">GitHub opens in your browser with the report filled in.</string>

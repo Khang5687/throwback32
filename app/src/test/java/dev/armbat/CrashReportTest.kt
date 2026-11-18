@@ -140,6 +140,26 @@ class CrashReportTest {
         assertFalse(wire.has("icon"))
     }
 
+    /**
+     * A crash in a slot (one of the game's service processes) names that
+     * process on screen and in what is sent, and reads back from the phone;
+     * the game's own process is never named.
+     */
+    @Test
+    fun serviceProcessCrashIsNamed() {
+        val inService = CrashReportBuilder.build(
+            "B1C2D3E4", 361_000L, session.copy(process = "com.example.game:push"),
+            CrashReportBuilder.Exit("crash-native", 11, ""), nativeLog, app, phone,
+        )!!
+        assertTrue(inService.crash.inService)
+        assertEquals("com.example.game:push", inService.toJson().getJSONObject("crash").getString("process"))
+        assertTrue(inService.contents().first { it.key == "crash" }.value.contains("com.example.game:push"))
+        assertEquals(inService, CrashReport.fromJson(JSONObject(inService.toStored().toString())))
+        val inGame = build(nativeLog, null)!!
+        assertFalse(inGame.crash.inService)
+        assertFalse(inGame.toJson().getJSONObject("crash").has("process"))
+    }
+
     @Test
     fun serverAnswerIsOptional() {
         val answer = CrashReports.answerOf(

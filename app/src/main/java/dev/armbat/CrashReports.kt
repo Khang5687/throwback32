@@ -41,14 +41,17 @@ object CrashReports {
     /** How much of the end of the log is read to find the crash and its tail. */
     private const val LOG_TAIL_BYTES = 512 * 1024
 
-    private const val SESSION = "session.json"
+    private const val SESSION_PREFIX = "session-"
     private const val MODE = "mode"
+    private const val PENDING = "pending"
 
     fun dir(context: Context): File = File(context.filesDir, "crash-reports").apply { mkdirs() }
 
+    /** The user's choice; "send automatically" reads as "ask" in a build with no report server. */
     fun mode(context: Context): Mode {
         val text = runCatching { File(dir(context), MODE).readText().trim() }.getOrDefault("")
-        return Mode.entries.firstOrNull { it.file == text } ?: Mode.ASK
+        val mode = Mode.entries.firstOrNull { it.file == text } ?: Mode.ASK
+        return if (mode == Mode.AUTO && !canSend) Mode.ASK else mode
     }
 
     fun setMode(context: Context, mode: Mode) {
@@ -61,14 +64,25 @@ object CrashReports {
 
     // ---- the running game -------------------------------------------------
 
-    /** What the watcher needs to know about the game that runs now. */
+    /** The [Session.key] of the shell's own process, where a game's activities run. */
+    const val MAIN = "main"
+
+    /**
+     * What the watcher needs to know about one process of the game that runs
+     * now: the shell's ([MAIN]) or a slot that runs one of its services
+     * ("slot3"; [process] is then the game's own name for that process).
+     */
     data class Session(
+        val key: String,
         val pid: Int,
         val game: CrashReport.Game,
         val iconPath: String?,
         val startTime: Long,
         val logPath: String,
+        val process: String = "",
     )
+
+    private fun sessionFile(context: Context, key: String) = File(dir(context), "$SESSION_PREFIX$key.json")
 
     fun writeSession(context: Context, session: Session) {
         val json = JSONObject()
@@ -79,23 +93,50 @@ object CrashReports {
             .put("icon", session.iconPath ?: "")
             .put("start", session.startTime)
             .put("log", session.logPath)
-        File(dir(context), SESSION).writeText(json.toString())
+            .put("process", session.process)
+        sessionFile(context, session.key).writeText(json.toString())
     }
 
-    fun readSession(context: Context): Session? = runCatching {
-        val json = JSONObject(File(dir(context), SESSION).readText())
+    fun readSession(context: Context, key: String): Session? = runCatching {
+        val json = JSONObject(sessionFile(context, key).readText())
         Session(
+            key = key,
             pid = json.getInt("pid"),
             game = CrashReport.Game(json.getString("package"), json.getString("label"), json.getString("version")),
             iconPath = json.optString("icon").ifEmpty { null },
             startTime = json.getLong("start"),
             logPath = json.getString("log"),
+            process = json.optString("process"),
         )
     }.getOrNull()
 
-    fun clearSession(context: Context) {
-        File(dir(context), SESSION).delete()
+    fun clearSession(context: Context, key: String) {
+        sessionFile(context, key).delete()
     }
+
+    // ---- a report the user could not be told about -----------------------
+
+    /**
+     * Notifications were off when the watcher kept report [id], so the user
+     * never saw it; the shell asks for the permission the next time it is
+     * on screen ([takePending]). Only the newest such report is remembered.
+     */
+    fun markPending(context: Context, id: String) {
+        File(dir(context), PENDING).writeText(id)
+    }
+
+    /** The report [markPending] remembered, forgotten as it is read. */
+    fun takePending(context: Context): String? {
+        val file = File(dir(context), PENDING)
+        val id = runCatching { file.readText().trim() }.getOrNull()?.ifEmpty { null }
+        file.delete()
+        return id
+    }
+
+    fun hasPending(context: Context): Boolean = File(dir(context), PENDING).isFile
+
+    fun notificationsAllowed(context: Context): Boolean =
+        context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
 
     // ---- making a report --------------------------------------------------
 
@@ -108,7 +149,7 @@ object CrashReports {
         return CrashReportBuilder.build(
             id = newId(),
             time = time,
-            session = CrashReportBuilder.Session(session.game, session.startTime),
+            session = CrashReportBuilder.Session(session.game, session.startTime, session.process),
             exit = exit?.let { CrashReportBuilder.Exit(reasonName(it.reason), it.status, it.description.orEmpty()) },
             logLines = logTail(session.logPath),
             app = appBuild(),
@@ -191,7 +232,7 @@ object CrashReports {
         File(dir, "${report.id}.json").writeText(report.toStored().toString())
         File(dir, "${report.id}.txt").writeText(report.toText())
         // The oldest reports go once there are more than KEEP of them.
-        dir.listFiles { file -> file.name.endsWith(".json") && file.name != SESSION }
+        dir.listFiles { file -> file.name.endsWith(".json") && !file.name.startsWith(SESSION_PREFIX) }
             ?.sortedByDescending { it.lastModified() }
             ?.drop(KEEP)
             ?.forEach { old ->
@@ -233,7 +274,12 @@ object CrashReports {
         val sent = report.sent != null
         val notification = android.app.Notification.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification_mark)
-            .setContentTitle(context.getString(R.string.crash_notification_title, report.game.label))
+            .setContentTitle(
+                context.getString(
+                    if (report.crash.inService) R.string.crash_notification_title_service else R.string.crash_notification_title,
+                    report.game.label,
+                ),
+            )
             .setContentText(
                 if (sent) {
                     context.getString(R.string.crash_notification_sent, report.id)

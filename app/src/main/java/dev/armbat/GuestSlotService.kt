@@ -113,6 +113,8 @@ open class GuestSlotService : Service() {
 
     override fun onDestroy() {
         ArmbatLog.i(TAG, "slot: ${javaClass.simpleName} destroyed, ending its process")
+        // An end the platform asked for is no crash.
+        GuestSlotWorld.crashKey()?.let { CrashWatch.end(this, it) }
         // After the guest service's own unbind and onDestroy, which are queued
         // on this thread already.
         Handler(Looper.getMainLooper()).post {
@@ -288,6 +290,9 @@ internal object GuestSlotWorld {
         }
         building = wanted
         val application = context.applicationContext
+        // From here on the game runs code in this process; a crash in it is
+        // the game's, and gets a report like one in the shell.
+        crashKey()?.let { CrashWatch.beginSlot(application, it, packageName, process) }
         Thread({
             val prepared = runCatching { prepare(application, apkPath, packageName, process) }
                 .onFailure { ArmbatLog.e(TAG, "slot: $process did not boot", it) }
@@ -304,8 +309,12 @@ internal object GuestSlotWorld {
     private fun restart(wanted: Pair<String, String>) {
         ArmbatLog.w(TAG, "slot: holds ${building ?: world?.let { it.apkPath to it.process }}, asked for $wanted; restarting")
         ArmbatLog.flush()
+        service?.let { context -> crashKey()?.let { CrashWatch.end(context, it) } }
         android.os.Process.killProcess(android.os.Process.myPid())
     }
+
+    /** This slot's crash-watch key ("slot3"), the same as its log's name. */
+    fun crashKey(): String? = GuestSlotService.logStem(android.app.Application.getProcessName())
 
     private class Prepared(
         val loader: ClassLoader,

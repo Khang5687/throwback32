@@ -81,7 +81,16 @@ data class CrashReport(
         val point: String,
         /** The platform's own word for how the process ended (ApplicationExitInfo). */
         val exitReason: String,
-    )
+        /**
+         * The game's own name for the process that died when it was one of
+         * its service processes (run in a slot); empty for the process its
+         * activities run in.
+         */
+        val process: String = "",
+    ) {
+        /** True when a service process died and the game itself may still run. */
+        val inService: Boolean get() = process.isNotEmpty()
+    }
 
     data class Sent(val time: Long, val others: Int?, val known: KnownIssue?)
 
@@ -105,7 +114,12 @@ data class CrashReport(
             "crash",
             "crash",
             "Crash",
-            listOfNotNull(crash.kind.label, crash.signal?.let { "signal $it" }, "platform: ${crash.exitReason}")
+            listOfNotNull(
+                crash.kind.label,
+                crash.signal?.let { "signal $it" },
+                "platform: ${crash.exitReason}",
+                crash.process.ifEmpty { null }?.let { "service process $it" },
+            )
                 .joinToString(" · "),
         ),
         Item("point", "crash", "Crash point", crash.point),
@@ -156,7 +170,9 @@ data class CrashReport(
                 .put("point", crash.point)
                 .put("exit_reason", crash.exitReason)
                 .put("time", time)
-                .put("play_seconds", playMillis / 1000),
+                .put("play_seconds", playMillis / 1000)
+                // Only a service process is named; absent means the game's own.
+                .apply { if (crash.inService) put("process", crash.process) },
         )
         .put("frames", JSONArray(frames))
         .put("log", JSONArray(log))
@@ -229,6 +245,7 @@ data class CrashReport(
                     if (crash.isNull("signal")) null else crash.getInt("signal"),
                     crash.getString("point"),
                     crash.getString("exit_reason"),
+                    crash.optString("process"),
                 ),
                 frames = json.getJSONArray("frames").strings(),
                 log = json.getJSONArray("log").strings(),
@@ -364,6 +381,8 @@ object CrashReportBuilder {
     data class Session(
         val game: CrashReport.Game,
         val startTime: Long,
+        /** The game's name for the service process this was (see [CrashReport.Crash.process]); empty for its main one. */
+        val process: String = "",
     )
 
     private val NATIVE = Regex(
@@ -397,7 +416,7 @@ object CrashReportBuilder {
             game = session.game,
             app = app,
             phone = phone,
-            crash = crash.first.copy(exitReason = exit?.reason ?: "unknown"),
+            crash = crash.first.copy(exitReason = exit?.reason ?: "unknown", process = session.process),
             frames = CrashRedaction.lines(crash.second),
             log = CrashRedaction.lines(logLines).takeLast(LOG_LINES),
         )

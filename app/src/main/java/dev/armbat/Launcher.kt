@@ -510,9 +510,15 @@ fun SettingsScreen(
         ChoiceDialog(
             title = stringResource(R.string.crash_reports),
             description = stringResource(R.string.crash_reports_question),
-            options = listOf(
+            // "Send automatically" needs a report server; a build without
+            // one (the preview) offers only Ask and Off.
+            options = listOfNotNull(
                 Choice(CrashReports.Mode.ASK, stringResource(R.string.crash_mode_ask), stringResource(R.string.crash_mode_ask_detail)),
-                Choice(CrashReports.Mode.AUTO, stringResource(R.string.crash_mode_auto), stringResource(R.string.crash_mode_auto_detail)),
+                if (CrashReports.canSend) {
+                    Choice(CrashReports.Mode.AUTO, stringResource(R.string.crash_mode_auto), stringResource(R.string.crash_mode_auto_detail))
+                } else {
+                    null
+                },
                 Choice(CrashReports.Mode.OFF, stringResource(R.string.crash_mode_off)),
             ),
             selected = crashMode,

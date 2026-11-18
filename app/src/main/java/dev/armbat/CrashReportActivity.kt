@@ -312,26 +312,28 @@ internal fun CrashReviewScreen(
                             modifier = Modifier.padding(bottom = 8.dp),
                         )
                     }
-                    Button(onClick = onSend, enabled = canSend && !sending, modifier = Modifier.fillMaxWidth()) {
-                        if (sending) {
-                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(8.dp))
+                    // A build without a report server (the preview) has no
+                    // Send at all: GitHub and Share are the ways out, and
+                    // GitHub takes the main button's place.
+                    if (canSend) {
+                        Button(onClick = onSend, enabled = !sending, modifier = Modifier.fillMaxWidth()) {
+                            if (sending) {
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(stringResource(if (sending) R.string.crash_sending else R.string.crash_send))
                         }
-                        Text(stringResource(if (sending) R.string.crash_sending else R.string.crash_send))
+                        Spacer(Modifier.height(8.dp))
                     }
-                    if (!canSend) {
-                        Text(
-                            stringResource(R.string.crash_send_unavailable),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = onGitHub, modifier = Modifier.weight(1f)) {
-                            Text(stringResource(R.string.crash_github))
+                        if (canSend) {
+                            OutlinedButton(onClick = onGitHub, modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.crash_github))
+                            }
+                        } else {
+                            Button(onClick = onGitHub, modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.crash_github))
+                            }
                         }
                         OutlinedIconButton(onClick = onShare) {
                             Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.crash_share))
@@ -352,7 +354,7 @@ internal fun CrashReviewScreen(
             GameHeader(report)
             HorizontalDivider()
             Text(
-                stringResource(R.string.crash_headline),
+                stringResource(if (report.crash.inService) R.string.crash_headline_service else R.string.crash_headline),
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp),
             )
