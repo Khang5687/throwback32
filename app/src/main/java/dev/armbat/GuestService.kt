@@ -1,5 +1,5 @@
 // Modified for Throwback32: onBind hands a slot process one of the archive's content providers (GuestSlotService.EXTRA_PROVIDER).
-// Also: start() runs at launch, before any guest code, and whenForeground holds the guest's first code back until startForeground ran (or a timeout).
+// Also: start() runs at launch, before any guest code, and whenForeground holds the guest's first code back until startForeground ran (or a timeout); the notification carries the app's own name.
 package dev.armbat
 
 import android.app.Notification
@@ -63,7 +63,7 @@ class GuestService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_guest)
-            .setContentTitle("Armbat")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(getString(R.string.guest_notification_text))
             .setOngoing(true)
             .setShowWhen(false)

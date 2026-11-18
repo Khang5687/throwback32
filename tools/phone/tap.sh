@@ -16,7 +16,8 @@
 #                            a 250 ms swipe between two points given as
 #                            fractions of the whole screen (lane changes etc.)
 #   tap.sh allow-once x      "Only this time" on Android's permission box, only
-#                            when the box asks for our app ("Armbat Debug");
+#                            when the box asks for our app ("Throwback32 Debug",
+#                            or "Armbat Debug" for a build from before the rename);
 #                            owner decision permission-only-this-time (Q658)
 #
 # Options (before the mode): --wait <s> keeps looking for a `text` label up to
@@ -140,9 +141,12 @@ find_allow_once() {
             rest = substr(rec, p + length(name) + 3)
             return substr(rest, 1, index(rest, "\"") - 1)
         }
+        # Our debug app by its label: "Throwback32 Debug", or "Armbat Debug"
+        # for a build from before the rename (drop that one after a cycle).
+        function ours_text(t) { return index(t, "Throwback32 Debug") || index(t, "Armbat Debug") }
         BEGIN { RS = "<node " }
         NR > 1 && attr($0, "package") ~ /permissioncontroller/ {
-            if (attr($0, "resource-id") ~ /permission_message$/ && index(attr($0, "text"), "Armbat Debug")) ours = 1
+            if (attr($0, "resource-id") ~ /permission_message$/ && ours_text(attr($0, "text"))) ours = 1
             if (attr($0, "resource-id") ~ /permission_allow_one_time_button$/) b = attr($0, "bounds")
         }
         END {

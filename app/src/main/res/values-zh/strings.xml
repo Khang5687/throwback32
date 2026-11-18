@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified for Throwback32: the app is named Throwback32. -->
 <resources>
-    <string name="app_name">Armbat</string>
+    <string name="app_name">Throwback32</string>
 
     <string name="search_hint">搜索</string>
     <string name="empty_title">没有应用</string>
@@ -85,5 +86,5 @@
     <string name="update_now">更新</string>
     <string name="update_later">稍后</string>
     <string name="install_permission_title">允许安装更新</string>
-    <string name="install_permission_detail">请在系统设置中允许 Armbat 安装未知应用，然后再次点按“更新”。</string>
+    <string name="install_permission_detail">请在系统设置中允许 Throwback32 安装未知应用，然后再次点按“更新”。</string>
 </resources>
