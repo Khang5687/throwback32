@@ -1,5 +1,6 @@
 // Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread; the guest has its own working directory; a clone() without CLONE_VM (a crash dumper's fork) carries its fake process, which PrepareThread adopts; SetGuestAuxv records the guest's auxiliary vector for /proc/self/auxv; CreateAshmemRegion gives ASharedMemory_create a guest ashmem descriptor. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (FixCachedPid): the guest's getpid() answers the process, not the boot thread. The call counter and last call number are relaxed atomics (ThreadSanitizer, host build).
 // Also: SetSocketDirectory gives the guest's filesystem-named AF_UNIX sockets a short private host directory.
+// Also: SetFifoDirectory gives the guest's FIFOs a private host directory; MapPath sends their guest paths there.
 #pragma once
 
 #include <array>
@@ -68,6 +69,11 @@ public:
     // the 108-byte sun_path limit; bind, connect and sendto put a guest name's
     // node here instead, under a hash of the name. Unset, names pass through.
     void SetSocketDirectory(std::string directory);
+
+    // A private host directory for the guest's FIFOs (mkfifo, mknod S_IFIFO).
+    // Shared storage refuses them; the node is made here under a hash of the
+    // guest path, and MapPath sends that guest path here from then on.
+    void SetFifoDirectory(std::string directory);
 
     // What the kernel has to hand a new guest thread when the guest calls
     // clone(): the parent's register file exactly as the syscall left it, the
@@ -167,6 +173,7 @@ private:
     bool RedirectSocketName(sockaddr_storage& address, socklen_t& length);
     void RestoreSocketName(sockaddr_storage& address, socklen_t& length) const;
     bool StaleSocketNode(int fd, const sockaddr_storage& address, socklen_t length) const;
+    int MakeGuestFifo(const std::string& guest_path, mode_t mode);
 
     // Descriptor ownership. A guest descriptor is the host's descriptor number,
     // and the two spaces overlap: a guest that closes a number it was never
@@ -200,6 +207,10 @@ private:
     std::string socket_dir_;
     mutable std::mutex socket_names_mutex_;
     std::map<std::string, std::string> socket_names_;  // host node -> guest name
+    std::string fifo_dir_;
+    mutable std::mutex fifo_paths_mutex_;
+    std::map<std::string, std::string> fifo_paths_;  // guest path -> host node
+    std::atomic<bool> has_fifo_paths_{false};
     ThreadSpawner thread_spawner_;
     // Startup visibility: the first time each syscall number is used, and the
     // first few clone() attempts. A launch that stalls is almost always a

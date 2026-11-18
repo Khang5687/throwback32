@@ -5,6 +5,7 @@
 // Also: rt_sigtimedwait (177) and the POSIX timer calls timer_create/settime/gettime/getoverrun/delete (257-261), served by guest_signal.cpp.
 // Also: mknod/mknodat (14/324) cross the path mapping to the host's; Realm makes its notification FIFO with them.
 // Also: a filesystem-named AF_UNIX socket the guest binds, connects or sends to lives in a short private host directory (SetSocketDirectory), named by a hash of the guest's name, and getsockname/getpeername/accept answer the guest's name again; a stale node there (nobody listening) is replaced on bind. The guest's own folders are on shared storage, whose paths pass the 108-byte sun_path limit and where an app cannot make socket nodes: Opera Mini's turboproxy bind failed and it tore its proxy down. getsockname/getpeername/accept copy at most the guest's buffer.
+// Also: a FIFO the guest makes with mknod/mkfifo lives in a private host directory (SetFifoDirectory), named by a hash of the guest's path, and every later path call on that guest path reaches it (MapPath). Shared storage refuses FIFOs (EACCES): Netflix's Realm database could not make its notification pipe and the app never started.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -1538,6 +1539,13 @@ bool GuestKernel::WriteGuest(std::uint32_t address, const void* data, std::size_
 }
 
 std::string GuestKernel::MapPath(const std::string& guest_path) const {
+    if (has_fifo_paths_.load(std::memory_order_acquire)) {
+        const std::lock_guard lock(fifo_paths_mutex_);
+        const auto found = fifo_paths_.find(guest_path);
+        if (found != fifo_paths_.end()) {
+            return found->second;
+        }
+    }
     if (path_mapper_) {
         return path_mapper_(guest_path);
     }
@@ -1638,7 +1646,7 @@ std::string GuestKernel::GuestPathAt(int directory, std::string guest_path) cons
 
 namespace {
 
-std::string SocketNameHash(const std::string& name) {
+std::string NodeNameHash(const std::string& name) {
     std::uint64_t hash = 0xcbf29ce484222325ull;  // FNV-1a
     for (const unsigned char c : name) {
         hash = (hash ^ c) * 0x100000001b3ull;
@@ -1649,6 +1657,35 @@ std::string SocketNameHash(const std::string& name) {
 }
 
 }  // namespace
+
+void GuestKernel::SetFifoDirectory(std::string directory) {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    fifo_dir_ = std::move(directory);
+}
+
+// mkfifo of an absolute guest path outside /dev and /proc: the node goes to
+// the FIFO directory and the guest path maps there from now on. A FIFO an
+// earlier process made is found again by the guest's next mkfifo (EEXIST),
+// which is how Realm and other users of named pipes start.
+int GuestKernel::MakeGuestFifo(const std::string& guest_path, mode_t mode) {
+    const std::string host = fifo_dir_ + "/" + NodeNameHash(guest_path);
+    const int result = ::mknod(host.c_str(), mode, 0) == 0 ? 0 : -errno;
+    if (result == 0 || result == -EEXIST) {
+        bool first = false;
+        {
+            const std::lock_guard lock(fifo_paths_mutex_);
+            first = fifo_paths_.insert_or_assign(guest_path, host).second;
+            has_fifo_paths_.store(true, std::memory_order_release);
+        }
+        if (first) {
+            ARMBAT_LOG_INFO("Armbat", "fifo: guest path %s lives at %s", guest_path.c_str(),
+                            host.c_str());
+        }
+    }
+    TracePath(guest_path, host, result);
+    return result;
+}
 
 void GuestKernel::SetSocketDirectory(std::string directory) {
     // The node names are 16 hex digits; the whole path has to fit sun_path.
@@ -1676,7 +1713,7 @@ bool GuestKernel::RedirectSocketName(sockaddr_storage& address, socklen_t& lengt
         return false;
     }
     const std::string guest = GuestPathAt(AT_FDCWD, name);
-    const std::string host = socket_dir_ + "/" + SocketNameHash(guest);
+    const std::string host = socket_dir_ + "/" + NodeNameHash(guest);
     bool first = false;
     {
         const std::lock_guard lock(socket_names_mutex_);
@@ -2387,7 +2424,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     }
 
     // mkfifo, and Realm's notification pipe next to its database. Device nodes
-    // need privileges an app does not have, here as on the device.
+    // need privileges an app does not have, here as on the device. A FIFO goes
+    // to the FIFO directory (MakeGuestFifo): shared storage refuses them.
     case kSysMknod:
     case kSysMknodat: {
         const bool at = number == kSysMknodat;
@@ -2398,7 +2436,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         const auto mode = static_cast<mode_t>(args[at ? 2 : 1]);
         const auto device = static_cast<dev_t>(args[at ? 3 : 2]);
-        const std::string host_path = MapPath(GuestPathAt(directory, path));
+        const std::string guest_path = GuestPathAt(directory, path);
+        if (S_ISFIFO(mode) && !fifo_dir_.empty() && !guest_path.empty() && guest_path[0] == '/' &&
+            guest_path.compare(0, 5, "/dev/") != 0 && guest_path.compare(0, 6, "/proc/") != 0) {
+            return MakeGuestFifo(guest_path, mode);
+        }
+        const std::string host_path = MapPath(guest_path);
         const int result = ::mknodat(directory, host_path.c_str(), mode, device);
         TracePath(path, host_path, result == 0 ? 0 : -errno);
         return result == 0 ? 0 : -errno;
