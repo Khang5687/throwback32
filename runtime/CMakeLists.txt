@@ -19,7 +19,8 @@
 # the libnativewindow shim; armbat_boot loses lld's DF_1_PIE bit
 # (tools/clear_df1_pie.py), which the guest's linker warns about. The sysroot
 # also serves ICU 76 (libicuuc, libicui18n), built from upstream icu4c source
-# (third_party/icu, an ExternalProject), and the tb32-icu guest test
+# (third_party/icu, an ExternalProject, built on every build so a change there
+# reaches the libraries), and the tb32-icu guest test
 # (tests/hard/icu.c) uses it. The x86_64 host build (ARMBAT_HOST_BUILD, see
 # the top-level file) leaves out the forwarders to Android's own libraries and
 # the JNI libraries, answers the Android-only calls in runtime/host, and builds
@@ -485,6 +486,10 @@ ExternalProject_Add(icu_guest
         -DCMAKE_BUILD_TYPE=Release
         "-DICU_SOURCE_DIR=${_icu_source_dir}"
     INSTALL_COMMAND ""
+    # The source folder is in this tree, and ExternalProject does not watch
+    # it: without this an edit to third_party/icu never reaches a build tree
+    # that built ICU once. The inner ninja does nothing when nothing changed.
+    BUILD_ALWAYS TRUE
     BUILD_BYPRODUCTS "${_icu_build_dir}/libicuuc.so" "${_icu_build_dir}/libicui18n.so"
 )
 foreach(_icu_entry IN ITEMS "libicuuc:kLibicuuc" "libicui18n:kLibicui18n")

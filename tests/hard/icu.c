@@ -3,9 +3,10 @@
 // The platform ICU, used the way Viber's libsqliteX.so uses it: dlopen
 // /system/lib/libicuuc.so and libicui18n.so by path, find the version suffix
 // of the exported names, then open a collator, a word break iterator and a
-// regular expression and check what they answer. Prints "ICU <step> PASS|FAIL"
-// lines and "ICU DONE fails=N". Runs headless under throwback32-run
-// (bench/tb32-icu.apk).
+// regular expression and check what they answer. The names with an older
+// version's suffix ("ucnv_open_70", which MX Player's libmxvp.so probes first)
+// have to reach the same functions. Prints "ICU <step> PASS|FAIL" lines and
+// "ICU DONE fails=N". Runs headless under throwback32-run (bench/tb32-icu.apk).
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -56,8 +57,9 @@ int main(void) {
         printf("ICU DONE fails=%d\n", fails);
         return 1;
     }
+    // Newest first, as apps probe: the libraries answer to older suffixes too.
     if (dlsym(i18n, "ucol_open") == NULL) {
-        for (int version = 44; version < 100; version++) {
+        for (int version = 99; version >= 44; version--) {
             snprintf(suffix, sizeof(suffix), "_%d", version);
             if (find(i18n, "ucol_open") != NULL) {
                 break;
@@ -66,6 +68,9 @@ int main(void) {
         }
     }
     printf("ICU suffix \"%s\"\n", suffix);
+    check("older suffix", find(uc, "ucnv_open") != NULL &&
+                              dlsym(uc, "ucnv_open_70") == find(uc, "ucnv_open") &&
+                              dlsym(i18n, "ucol_open_70") == find(i18n, "ucol_open"));
 
     u_errorName_t error_name = (u_errorName_t)find(uc, "u_errorName");
     ucol_open_t col_open = (ucol_open_t)find(i18n, "ucol_open");

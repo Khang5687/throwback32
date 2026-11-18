@@ -108,9 +108,47 @@ class GuestPermissionCheckTest {
         assertEquals(PackageManager.PERMISSION_DENIED, packages.checkPermission(Manifest.permission.CAMERA, ARCHIVE))
     }
 
+    /**
+     * A phone grants an app the normal and signature permissions it defines
+     * itself; FIFA Mobile quit over its own C2D_MESSAGE being denied. A
+     * permission another package defines (the Play Store's licence check)
+     * keeps the container's answer, and the app's own dangerous one stays a
+     * runtime grant.
+     */
+    @Test
+    fun permissionsTheArchiveDefinesAreItsOwn() {
+        val own = "$ARCHIVE.permission.C2D_MESSAGE"
+        val ownDangerous = "$ARCHIVE.permission.READ_SAVES"
+        val licence = "com.android.vending.CHECK_LICENSE"
+        shadowOf(app.packageManager).setPackageArchiveInfo(
+            DEFINING_PATH,
+            PackageInfo().apply {
+                packageName = ARCHIVE
+                requestedPermissions = arrayOf(own, ownDangerous, licence)
+                permissions = arrayOf(
+                    android.content.pm.PermissionInfo().apply {
+                        name = own
+                        protectionLevel = android.content.pm.PermissionInfo.PROTECTION_SIGNATURE
+                    },
+                    android.content.pm.PermissionInfo().apply {
+                        name = ownDangerous
+                        protectionLevel = android.content.pm.PermissionInfo.PROTECTION_DANGEROUS
+                    },
+                )
+            },
+        )
+        val archive = ApplicationInfo().apply { packageName = ARCHIVE }
+        val defining = GuestPackageManager(app.packageManager, archive, DEFINING_PATH, null, HOST)
+
+        assertEquals(PackageManager.PERMISSION_GRANTED, defining.checkPermission(own, ARCHIVE))
+        assertEquals(PackageManager.PERMISSION_DENIED, defining.checkPermission(ownDangerous, ARCHIVE))
+        assertEquals(PackageManager.PERMISSION_DENIED, defining.checkPermission(licence, ARCHIVE))
+    }
+
     private companion object {
         const val HOST = "dev.armbat.host"
         const val ARCHIVE = "com.example.game"
         const val ARCHIVE_PATH = "/game.apk"
+        const val DEFINING_PATH = "/defining.apk"
     }
 }

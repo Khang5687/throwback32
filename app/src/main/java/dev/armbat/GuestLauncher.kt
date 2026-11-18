@@ -1,5 +1,5 @@
 // Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch; the guest's ApplicationInfo.nativeLibraryDir is the host directory holding the extracted armv7 libraries (guestLibraryDir), and its name is the archive's Application class; GuestDex learns the running archive at launch for the dex its code loads later (attachDynamic); a 0-byte .so entry is a placeholder and not one of the archive's library names; an activity that finished in onCreate gets no decor, as on the platform; the archive's requested permissions (archivePermissions) are recorded at launch for GuestAlarms too; a dev launch's data URI and dev.armbat.action extra become the first guest intent's data and action; GuestAccounts learns the archive at launch; presentGuestAbi also gives GuestProcess the guest's 32-bit system library folder (the runtime's sysroot), for its LD_LIBRARY_PATH.
-// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. The guest context's ApplicationInfo carries the archive's target SDK; guestApplication gives GuestRestrictions the guest context.
+// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. The guest context's ApplicationInfo carries the archive's target SDK; guestApplication gives GuestRestrictions the guest context. The guest context's permission checks and the guest's permission requests grant the permissions the archive defines for itself (GuestPackageManager.grantsOwnPermission).
 package dev.armbat
 
 import android.app.Activity
@@ -267,7 +267,7 @@ class GuestLauncher(private val host: Activity) {
          * an SDK reads its own <meta-data> and its own version through this, and
          * the platform would answer both from the container's manifest.
          */
-        private val guestPackageManager: android.content.pm.PackageManager by lazy {
+        private val guestPackageManager: GuestPackageManager by lazy {
             GuestPackageManager(
                 baseContext.packageManager,
                 guestArchive,
@@ -313,29 +313,37 @@ class GuestLauncher(private val host: Activity) {
             return super.createPackageContext(packageName, flags)
         }
 
+        /**
+         * Granted without the platform: storage under all files access, and the
+         * permissions the archive defines for itself, which a phone grants it
+         * at install and the container cannot declare.
+         */
+        private fun grantedHere(permission: String): Boolean =
+            grantedByAllFiles(permission) || guestPackageManager.grantsOwnPermission(permission)
+
         override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
-            if (grantedByAllFiles(permission)) {
+            if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             } else {
                 super.checkPermission(permission, pid, uid)
             }
 
         override fun checkCallingPermission(permission: String): Int =
-            if (grantedByAllFiles(permission)) {
+            if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             } else {
                 super.checkCallingPermission(permission)
             }
 
         override fun checkCallingOrSelfPermission(permission: String): Int =
-            if (grantedByAllFiles(permission)) {
+            if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             } else {
                 super.checkCallingOrSelfPermission(permission)
             }
 
         override fun checkSelfPermission(permission: String): Int =
-            if (grantedByAllFiles(permission)) {
+            if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             } else {
                 super.checkSelfPermission(permission)
@@ -347,19 +355,19 @@ class GuestLauncher(private val host: Activity) {
             uid: Int,
             message: String?,
         ) {
-            if (!grantedByAllFiles(permission)) {
+            if (!grantedHere(permission)) {
                 super.enforcePermission(permission, pid, uid, message)
             }
         }
 
         override fun enforceCallingPermission(permission: String, message: String?) {
-            if (!grantedByAllFiles(permission)) {
+            if (!grantedHere(permission)) {
                 super.enforceCallingPermission(permission, message)
             }
         }
 
         override fun enforceCallingOrSelfPermission(permission: String, message: String?) {
-            if (!grantedByAllFiles(permission)) {
+            if (!grantedHere(permission)) {
                 super.enforceCallingOrSelfPermission(permission, message)
             }
         }
@@ -2367,8 +2375,9 @@ class GuestLauncher(private val host: Activity) {
     /**
      * Asks the platform for the guest's permissions through the container's
      * activity, which holds every permission the guest can have. The storage
-     * ones are answered from all files access without asking, the same answer
-     * the guest's checkSelfPermission gives.
+     * ones are answered from all files access without asking, and the ones the
+     * archive defines for itself are granted, the same answers the guest's
+     * checkSelfPermission gives.
      */
     private fun requestGuestPermissions(activity: Activity, who: String, intent: Intent, requestCode: Int) {
         val permissions = intent.getStringArrayExtra(EXTRA_PERMISSION_NAMES) ?: emptyArray()
@@ -2376,7 +2385,7 @@ class GuestLauncher(private val host: Activity) {
             val code = nextPermissionCode
             nextPermissionCode = if (code >= LAST_PERMISSION_CODE) FIRST_PERMISSION_CODE else code + 1
             pendingPermissions[code] = PendingPermissions(activity, who, requestCode, permissions)
-            val asked = permissions.filterNot { grantedByAllFiles(it) }.toTypedArray()
+            val asked = permissions.filterNot { grantedWithoutAsking(activity, it) }.toTypedArray()
             ArmbatLog.i(TAG, "guest permission request $requestCode for ${permissions.joinToString()}")
             if (asked.isEmpty()) {
                 deliverGuestPermissions(code, emptyArray(), IntArray(0))
@@ -2385,6 +2394,10 @@ class GuestLauncher(private val host: Activity) {
             }
         }
     }
+
+    private fun grantedWithoutAsking(activity: Activity, permission: String): Boolean =
+        grantedByAllFiles(permission) ||
+            (activity.packageManager as? GuestPackageManager)?.grantsOwnPermission(permission) == true
 
     /**
      * The container's activity got an answer. If it is one the guest asked
@@ -2401,7 +2414,7 @@ class GuestLauncher(private val host: Activity) {
         val granted = IntArray(pending.permissions.size) { index ->
             val name = pending.permissions[index]
             when {
-                grantedByAllFiles(name) -> PackageManager.PERMISSION_GRANTED
+                grantedWithoutAsking(pending.activity, name) -> PackageManager.PERMISSION_GRANTED
                 else -> answers[name] ?: PackageManager.PERMISSION_DENIED
             }
         }

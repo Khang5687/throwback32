@@ -1,4 +1,4 @@
-// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too.
+// Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump.
 package dev.armbat
 
 import android.app.Activity
@@ -36,6 +36,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -863,7 +865,9 @@ class MainActivity : ComponentActivity() {
         BackHandler(enabled = screen != Screen.Home) { screen = Screen.Home }
         BackHandler(enabled = notice != null) { notice = null }
 
-        Box(Modifier.fillMaxSize().background(HoloBlack)) {
+        // Test tags as view ids: the phone sweep reads the launch error
+        // (LAUNCH_ERROR_TAG) from a uiautomator dump.
+        Box(Modifier.fillMaxSize().background(HoloBlack).semantics { testTagsAsResourceId = true }) {
             Column(
                 Modifier
                     .fillMaxSize()

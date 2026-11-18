@@ -1,4 +1,4 @@
-// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree; an implicit queryIntentServices or resolveService for the archive's package (or for no package) finds the archive's services through their manifest intent filters; the archive's ApplicationInfo name and className are its Application class; checkPermission for the archive's package answers from its manifest: a permission it requests has the container's grant, any other is denied, and the all files access answer covers only the storage permissions; an explicit queryIntentActivities answers the archive's own activity.
+// Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree; an implicit queryIntentServices or resolveService for the archive's package (or for no package) finds the archive's services through their manifest intent filters; the archive's ApplicationInfo name and className are its Application class; checkPermission for the archive's package answers from its manifest: a permission it requests has the container's grant, any other is denied, and the all files access answer covers only the storage permissions; an explicit queryIntentActivities answers the archive's own activity; the normal and signature permissions the archive defines and requests are granted to it (grantsOwnPermission).
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -26,6 +26,7 @@ final class GuestPackageManager extends PackageManager {
     private final String nativeLibraryDir;
     private final String hostPackage;
     private final String[] requestedPermissions;
+    private final java.util.Set<String> ownPermissions;
     private volatile java.util.Map<String, android.content.pm.ActivityInfo> archiveActivities;
     private volatile java.util.Map<String, android.content.pm.ServiceInfo> archiveServices;
     private volatile java.util.List<android.content.pm.ProviderInfo> archiveProviderList;
@@ -45,17 +46,40 @@ final class GuestPackageManager extends PackageManager {
         // package, however, has to see the manifest it was built with, or an SDK
         // takes a path for a permission the application never asked for.
         String[] permissions = null;
+        java.util.Set<String> own = new java.util.HashSet<>();
         try {
             @SuppressWarnings("deprecation")
             PackageInfo archived =
                     base.getPackageArchiveInfo(archivePath, PackageManager.GET_PERMISSIONS);
             if (archived != null) {
                 permissions = archived.requestedPermissions;
+                if (archived.permissions != null) {
+                    for (android.content.pm.PermissionInfo defined : archived.permissions) {
+                        // A dangerous one stays a runtime grant, on a phone too.
+                        if (defined.getProtection() != android.content.pm.PermissionInfo.PROTECTION_DANGEROUS) {
+                            own.add(defined.name);
+                        }
+                    }
+                }
             }
         } catch (RuntimeException ignored) {
             // An archive the platform cannot parse keeps the container's answer.
         }
         this.requestedPermissions = permissions;
+        this.ownPermissions = own;
+    }
+
+    /**
+     * Whether the archive holds a permission its own manifest defines.
+     *
+     * A phone grants an application the normal and signature permissions it
+     * defines and requests at install (the signature is its own). The container
+     * declares none of them, so the platform answers "denied" for its process.
+     * FIFA Mobile checks every permission it requests, its own C2D_MESSAGE
+     * among them, and closes itself over any one it lacks.
+     */
+    boolean grantsOwnPermission(String permission) {
+        return requestedPermissions != null && ownPermissions.contains(permission) && requests(permission);
     }
 
     /**
@@ -702,7 +726,8 @@ final class GuestPackageManager extends PackageManager {
     private int[] grantedFlags(String[] permissions, String packageName) {
         int[] granted = new int[permissions.length];
         for (int index = 0; index < permissions.length; ++index) {
-            if (base.checkPermission(permissions[index], packageName)
+            if (grantsOwnPermission(permissions[index])
+                    || base.checkPermission(permissions[index], packageName)
                     == PackageManager.PERMISSION_GRANTED) {
                 granted[index] = PackageInfo.REQUESTED_PERMISSION_GRANTED;
             }
@@ -757,9 +782,12 @@ final class GuestPackageManager extends PackageManager {
         // Racing showed "Missing internet permission". This process holds what
         // the archive asks for, so the archive's own manifest decides.
         if (isArchivePackage(arg1) && requestedPermissions != null) {
-            return requests(arg0)
-                    ? base.checkPermission(arg0, hostPackage)
-                    : PackageManager.PERMISSION_DENIED;
+            if (!requests(arg0)) {
+                return PackageManager.PERMISSION_DENIED;
+            }
+            return grantsOwnPermission(arg0)
+                    ? PackageManager.PERMISSION_GRANTED
+                    : base.checkPermission(arg0, hostPackage);
         }
         return base.checkPermission(arg0, arg1);
     }

@@ -4,14 +4,19 @@
     python3 app-sweep-summary.py sweep.csv [more.csv ...] [-o summary.md]
 
 A package that appears in several files (or twice in one) keeps its last row,
-so a re-run of a few apps can be passed after the full sweep.
+so a re-run of a few apps can be passed after the full sweep. A row from a
+sweep before the screen column gets it from its folder's view dumps
+(app_sweep_screen.py), with the same effect on alive_end and first_error.
 
 Verdicts, first match wins:
     timeout    the app's run passed app-sweep.sh's --row-timeout and was killed
     not run    the import (APK or obb) failed, no APK, or the phone was PIN-locked
     killed     a "guest killed" / "guest exited" line
+    picker     the container's own UI is on screen at the end: the guest did
+               not start or ended (its launch error is the first problem)
     crash      crash lines in logcat
-    gone       no crash lines, but the app is not running at the end
+    gone       no crash lines, but the app is not running at the end (or the
+               home screen is in front)
     anr        an ANR for our app
     restarted  alive at the end, but not the process that was launched
     runs       alive, same process, no crash lines: still needs a look at
@@ -22,9 +27,27 @@ Verdicts, first match wins:
 import argparse
 import collections
 import csv
+import os
 import sys
 
-ORDER = ["runs", "restarted", "anr", "gone", "crash", "killed", "timeout", "not run"]
+import app_sweep_screen
+
+ORDER = ["runs", "restarted", "anr", "gone", "crash", "picker", "killed", "timeout", "not run"]
+
+
+def fill_screen(row, csv_path):
+    """Gives a row from a sweep before the screen column what app-sweep.sh now records."""
+    if row.get("screen") or row.get("import") != "ok":
+        return
+    folder = row.get("out") or ""
+    if not os.path.isdir(folder):
+        folder = os.path.join(os.path.dirname(os.path.abspath(csv_path)), row["package"])
+    screen, error = app_sweep_screen.screen_of(folder)
+    row["screen"] = screen
+    if screen in ("picker", "launcher"):
+        row["alive_end"] = "no"
+    if error:
+        row["first_error"] = "picker: " + " ".join(error.split())
 
 
 def verdict(row):
@@ -34,6 +57,8 @@ def verdict(row):
         return "not run"
     if row.get("guest_killed"):
         return "killed"
+    if row.get("screen") == "picker":
+        return "picker"
     if row.get("crash_lines", "0") not in ("", "0"):
         return "crash"
     if row.get("alive_end") != "yes":
@@ -60,6 +85,7 @@ def main():
     for path in args.csv:
         with open(path, newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
+                fill_screen(row, path)
                 rows.pop(row["package"], None)
                 rows[row["package"]] = row
 
@@ -75,19 +101,21 @@ def main():
     out = []
     out.append("# App sweep summary\n")
     out.append(f"{len(rows)} apps: " + ", ".join(f"{counts[v]} {v}" for v in ORDER if counts[v]) + "\n")
-    out.append("| package | verdict | fps avg / median | taps | missing libraries | unimplemented | first problem |")
-    out.append("|---|---|---|---|---|---|---|")
+    out.append("| package | verdict | screen | fps avg / median | taps | missing libraries | unimplemented | first problem |")
+    out.append("|---|---|---|---|---|---|---|---|")
     for row in sorted(rows.values(), key=lambda r: (ORDER.index(r["verdict"]), r["package"])):
         fps = f"{row['fps_avg']} / {row['fps_median']}" if row.get("fps_avg") else "-"
         unimpl = (row.get("unimplemented") or "").split()
         unimpl_text = f"{len(unimpl)}: " + " ".join(unimpl[:4]) + (" …" if len(unimpl) > 4 else "") if unimpl else "-"
         if row["verdict"] in ("not run", "timeout"):
             problem = row.get("import", "")
+        elif row["verdict"] == "picker":
+            problem = row.get("first_error") or row.get("guest_killed") or row.get("notes") or ""
         else:
             problem = row.get("guest_killed") or row.get("first_error") or row.get("notes") or ""
         out.append(
             "| " + " | ".join([
-                row["package"], row["verdict"], fps, cell(row.get("taps"), 50) or "-",
+                row["package"], row["verdict"], row.get("screen") or "-", fps, cell(row.get("taps"), 50) or "-",
                 cell(row.get("missing_libs"), 60) or "-", cell(unimpl_text, 70), cell(problem) or "-",
             ]) + " |")
     if libs:

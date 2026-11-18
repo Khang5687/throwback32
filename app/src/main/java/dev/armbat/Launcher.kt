@@ -1,3 +1,4 @@
+// Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it.
 package dev.armbat
 
 import android.graphics.BitmapFactory
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
@@ -69,6 +71,13 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
+
+/**
+ * Test tag of the text that shows why a launch failed. MainActivity exposes
+ * test tags as view ids, so a uiautomator dump names it and the phone sweep
+ * reports the failure instead of counting the picker as the guest running.
+ */
+const val LAUNCH_ERROR_TAG = "armbat-launch-error"
 
 internal val HoloBlack = Color(0xFF000000)
 internal val HoloText = Color(0xFFF2F2F2)
@@ -302,7 +311,7 @@ fun HomeScreen(
                     color = HoloRust,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp).testTag(LAUNCH_ERROR_TAG),
                 )
             }
 
@@ -603,7 +612,8 @@ fun DetailsScreen(
                 if (launchError.isNotEmpty()) launchError else stringResource(R.string.launching),
                 color = if (launchError.isNotEmpty()) HoloRust else HoloDim,
                 fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    .then(if (launchError.isNotEmpty()) Modifier.testTag(LAUNCH_ERROR_TAG) else Modifier),
             )
         }
         Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

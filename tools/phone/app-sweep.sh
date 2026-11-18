@@ -66,8 +66,11 @@
 #
 # Columns of sweep.csv:
 #   package, import, alive_end, same_pid, crash_lines, guest_killed, fps_avg,
-#   fps_median, unimplemented, missing_libs, anr, first_error, taps, notes, out
-#   - alive_end: the app's main process runs at the end
+#   fps_median, unimplemented, missing_libs, anr, first_error, taps, notes, out,
+#   screen
+#   - alive_end: the app's main process runs at the end and the last view
+#     dump shows neither the container's own UI nor the home screen (the
+#     container process outlives a guest that failed to start)
 #   - same_pid: one main process from launch to end (no restart)
 #   - crash_lines: FATAL/SIGSEGV/SIGABRT/Abort message/backtrace/ANR lines of
 #     our processes in logcat (plus tombstone lines naming our app)
@@ -79,7 +82,11 @@
 #     drawing after its third frame. Empty means fewer than 120 frames.
 #   - unimplemented: "hle: unimplemented" names and JNIEnv entries
 #   - missing_libs: library "X" not found, and sym:S for cannot locate symbol
-#   - first_error: the first E/ line of this run's app log
+#   - first_error: the launch error the container's UI shows ("picker: ..."),
+#     else the first E/ line of this run's app log
+#   - screen: what the last view dump shows: guest, picker (the container's
+#     own UI), launcher, other (another app's window) or none
+#     (app_sweep_screen.py)
 #
 # What it changes on the phone: what import-apks.sh changes, the app's
 # launches and force-stops, screenshots and view dumps under
@@ -426,9 +433,13 @@ run_one() {
         END { if (!found && guest != "") print guest }' | cut -c1-240)
     # Two GL contexts in use at once: the GL binding cache is per container.
     printf '%s\n' "$own" | grep -q 'gles: multi-context' && NOTES="$NOTES multi-context"
+    local screen pickerr
+    IFS=$'\t' read -r screen pickerr < <(python3 "$D/app_sweep_screen.py" "$OUT" "$PKG")
+    case "$screen" in picker|launcher) alive=no ;; esac
+    [ -n "$pickerr" ] && firsterr="picker: $(printf '%s' "$pickerr" | cut -c1-232)"
     csv "$gpkg" "$import" "$alive" "$same" "$crash" "$killed" "$avg" "$med" "$unimpl" "$missing" "$anr" \
-        "$firsterr" "${TAPS# }" "${NOTES# }" "$OUT" >> "$csvfile"
-    echo "$gpkg: alive=$alive same_pid=$same crash=$crash anr=$anr fps=${avg:--} taps=[${TAPS# }] killed=${killed:--}"
+        "$firsterr" "${TAPS# }" "${NOTES# }" "$OUT" "$screen" >> "$csvfile"
+    echo "$gpkg: alive=$alive screen=${screen:--} same_pid=$same crash=$crash anr=$anr fps=${avg:--} taps=[${TAPS# }] killed=${killed:--}"
     return 0
 }
 
@@ -491,6 +502,7 @@ APKS=$(cd "$APKS" && pwd)
 [ -f "$IMPORT_APKS" ] || die "no $IMPORT_APKS"
 command -v flock >/dev/null || die "flock is missing"
 command -v timeout >/dev/null || die "timeout is missing"
+command -v python3 >/dev/null || die "python3 is missing (app_sweep_screen.py reads the view dumps)"
 ROWT=${ROWT:-$(( SECS + 1800 ))}
 OUTROOT=${OUTROOT:-./sweep-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUTROOT" || die "cannot make $OUTROOT"
@@ -513,7 +525,7 @@ fi
 [ ${#pkgs[@]} -gt 0 ] || die "no packages to run"
 
 CSV="$OUTROOT/sweep.csv"
-[ -f "$CSV" ] || echo 'package,import,alive_end,same_pid,crash_lines,guest_killed,fps_avg,fps_median,unimplemented,missing_libs,anr,first_error,taps,notes,out' > "$CSV"
+[ -f "$CSV" ] || echo 'package,import,alive_end,same_pid,crash_lines,guest_killed,fps_avg,fps_median,unimplemented,missing_libs,anr,first_error,taps,notes,out,screen' > "$CSV"
 already=0
 for gpkg in "${pkgs[@]}"; do
     [ "$(rows_done "$gpkg" "$CSV")" -gt 0 ] && already=$((already + 1))
