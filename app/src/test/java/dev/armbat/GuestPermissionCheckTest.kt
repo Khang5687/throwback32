@@ -109,22 +109,43 @@ class GuestPermissionCheckTest {
     }
 
     /**
-     * A phone grants an app the normal and signature permissions it defines
-     * itself; FIFA Mobile quit over its own C2D_MESSAGE being denied. A
-     * permission another package defines (the Play Store's licence check)
-     * keeps the container's answer, and the app's own dangerous one stays a
-     * runtime grant.
+     * A phone grants an app at install the normal and signature permissions
+     * it defines itself and the normal ones an installed package defines;
+     * FIFA Mobile quit over its own C2D_MESSAGE and the Play Store's
+     * CHECK_LICENSE being denied. Dangerous ones stay runtime grants, another
+     * package's signature permission is not granted, an undefined one is not
+     * granted, and a platform permission the container does not hold keeps
+     * its "denied" because the platform enforces it against the container.
      */
     @Test
-    fun permissionsTheArchiveDefinesAreItsOwn() {
+    fun permissionsAPhoneGrantsAtInstall() {
         val own = "$ARCHIVE.permission.C2D_MESSAGE"
         val ownDangerous = "$ARCHIVE.permission.READ_SAVES"
         val licence = "com.android.vending.CHECK_LICENSE"
-        shadowOf(app.packageManager).setPackageArchiveInfo(
+        val storeSignature = "com.android.vending.TB32_SIGNATURE"
+        val storeDangerous = "com.android.vending.TB32_DANGEROUS"
+        val platformNormal = "android.permission.TB32_NORMAL"
+        val undefined = "com.example.other.permission.UNDEFINED"
+        val manager = shadowOf(app.packageManager)
+        fun define(permission: String, owner: String, protection: Int) =
+            manager.addPermissionInfo(
+                android.content.pm.PermissionInfo().apply {
+                    name = permission
+                    packageName = owner
+                    protectionLevel = protection
+                },
+            )
+        define(licence, "com.android.vending", android.content.pm.PermissionInfo.PROTECTION_NORMAL)
+        define(storeSignature, "com.android.vending", android.content.pm.PermissionInfo.PROTECTION_SIGNATURE)
+        define(storeDangerous, "com.android.vending", android.content.pm.PermissionInfo.PROTECTION_DANGEROUS)
+        define(platformNormal, "android", android.content.pm.PermissionInfo.PROTECTION_NORMAL)
+        manager.setPackageArchiveInfo(
             DEFINING_PATH,
             PackageInfo().apply {
                 packageName = ARCHIVE
-                requestedPermissions = arrayOf(own, ownDangerous, licence)
+                requestedPermissions = arrayOf(
+                    own, ownDangerous, licence, storeSignature, storeDangerous, platformNormal, undefined,
+                )
                 permissions = arrayOf(
                     android.content.pm.PermissionInfo().apply {
                         name = own
@@ -141,8 +162,16 @@ class GuestPermissionCheckTest {
         val defining = GuestPackageManager(app.packageManager, archive, DEFINING_PATH, null, HOST)
 
         assertEquals(PackageManager.PERMISSION_GRANTED, defining.checkPermission(own, ARCHIVE))
-        assertEquals(PackageManager.PERMISSION_DENIED, defining.checkPermission(ownDangerous, ARCHIVE))
-        assertEquals(PackageManager.PERMISSION_DENIED, defining.checkPermission(licence, ARCHIVE))
+        assertEquals(PackageManager.PERMISSION_GRANTED, defining.checkPermission(licence, ARCHIVE))
+        for (denied in listOf(ownDangerous, storeSignature, storeDangerous, platformNormal, undefined)) {
+            assertEquals(denied, PackageManager.PERMISSION_DENIED, defining.checkPermission(denied, ARCHIVE))
+        }
+        // The archive's PackageInfo shows the same grants.
+        @Suppress("DEPRECATION")
+        val info = defining.getPackageInfo(ARCHIVE, PackageManager.GET_PERMISSIONS)
+        val flags = info.requestedPermissions!!.zip(info.requestedPermissionsFlags!!.toList()).toMap()
+        assertEquals(PackageInfo.REQUESTED_PERMISSION_GRANTED, flags.getValue(licence) and PackageInfo.REQUESTED_PERMISSION_GRANTED)
+        assertEquals(0, flags.getValue(storeDangerous) and PackageInfo.REQUESTED_PERMISSION_GRANTED)
     }
 
     private companion object {
