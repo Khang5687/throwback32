@@ -1,4 +1,5 @@
 // Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames; ptrace-style trace stops (RequestTraceStop, host call tracking); NoteInstructionTrap (UDF/BKPT become guest signals); the entry gate of a borrowed machine; a library call lends the thread's signals to a proxy's stand-in machine.
+// Also: kSignalFromTimer origins (a POSIX timer's signal), TakePendingSignalIn and WaitForSignalFor for rt_sigtimedwait.
 #pragma once
 
 #include <array>
@@ -164,6 +165,11 @@ public:
     // is halted, so a thread running guest code that a host call called back
     // notices the signal too, at its next slice boundary.
     static constexpr std::uint32_t kSignalFromProcess = 0x80000000u;
+    // A POSIX timer's signal (timer_create): the low bits are the timer id,
+    // and the delivery builds an SI_TIMER siginfo from that timer. Combined
+    // with kSignalFromProcess for a timer whose signal goes to the process.
+    static constexpr std::uint32_t kSignalFromTimer = 0x40000000u;
+    static constexpr std::uint32_t kSignalTimerIdMask = 0x3fffffffu;
     void RequestSignal(std::uint32_t signal, std::uint32_t origin = 0);
     std::uint32_t SignalOrigin(std::uint32_t signal) const;
 
@@ -187,6 +193,10 @@ public:
 
     // Clears and returns the lowest queued signal that is not blocked, or 0.
     std::uint32_t TakePendingSignal();
+
+    // rt_sigtimedwait: clears and returns the lowest queued signal in `set`,
+    // blocked or not, or 0.
+    std::uint32_t TakePendingSignalIn(std::uint64_t set);
 
     // True while a queued signal is not blocked.
     bool HasPendingSignal() const;
@@ -215,6 +225,9 @@ public:
     // two cannot be missed, which is what a collector's resume protocol needs.
     std::uint32_t SignalTicket() const;
     void WaitForSignal(std::uint32_t ticket);
+    // The same with a time limit: false when `timeout` passed and the ticket
+    // has not moved.
+    bool WaitForSignalFor(std::uint32_t ticket, std::chrono::nanoseconds timeout);
 
     // A syscall that a deliverable signal is waiting behind. The SVC returned
     // (its result is in r0) and the signal is delivered before the next guest

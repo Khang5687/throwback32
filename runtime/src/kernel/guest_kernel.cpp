@@ -2,6 +2,7 @@
 // Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority; debug.armbat.netio logs each Internet socket's connect, SO_ERROR, sends, receives and close. inotify_init (316), inotify_init1 (360), inotify_add_watch (317) and inotify_rm_watch (318) run on the host.
 // Also: epoll_wait/epoll_pwait serve a maxevents above 4096 as 4096 (the kernel may always return fewer) instead of refusing it, answer an unmapped event buffer with EFAULT, and log the first failures other than EINTR with what the descriptor is on the host.
 // Also: the guest's epoll descriptors carry an fdsan owner tag while it holds them, their creation and the guest's close are logged with the guest frames, and a failed epoll_wait says whether the guest still holds the descriptor; dup2/dup3 answer the new descriptor, not 0.
+// Also: rt_sigtimedwait (177) and the POSIX timer calls timer_create/settime/gettime/getoverrun/delete (257-261), served by guest_signal.cpp.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -204,6 +205,7 @@ enum SyscallNumber : std::uint32_t {
     kSysRtSigaction = 174,
     kSysRtSigprocmask = 175,
     kSysRtSigpending = 176,
+    kSysRtSigtimedwait = 177,
     kSysRtSigsuspend = 179,
     kSysPread64 = 180,
     kSysPwrite64 = 181,
@@ -225,6 +227,11 @@ enum SyscallNumber : std::uint32_t {
     kSysEpollCtl = 251,
     kSysEpollWait = 252,
     kSysSetTidAddress = 256,
+    kSysTimerCreate = 257,
+    kSysTimerSettime = 258,
+    kSysTimerGettime = 259,
+    kSysTimerGetoverrun = 260,
+    kSysTimerDelete = 261,
     kSysClockGettime = 263,
     kSysClockGetres = 264,
     kSysTgkill = 268,
@@ -3096,6 +3103,102 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         std::memcpy(&mask, arena_.Ptr(args[0]), sizeof(mask));
         return GuestSigsuspend(CallingMachine(machine_), mask);
     }
+
+    case kSysRtSigtimedwait: {
+        // sigwait and its kin, and the thread behind each of bionic's
+        // SIGEV_THREAD timers, which waits here for the timer's SI_TIMER signal.
+        if (args[3] != 8) {
+            return -EINVAL;
+        }
+        if (!arena_.IsMapped(args[0], 8) || (args[1] != 0 && !arena_.IsMapped(args[1], 128))) {
+            return -EFAULT;
+        }
+        std::optional<std::chrono::nanoseconds> timeout;
+        if (args[2] != 0) {
+            if (!arena_.IsMapped(args[2], sizeof(GuestTimespec))) {
+                return -EFAULT;
+            }
+            GuestTimespec guest{};
+            std::memcpy(&guest, arena_.Ptr(args[2]), sizeof(guest));
+            if (guest.seconds < 0 || guest.nanoseconds < 0 || guest.nanoseconds >= 1'000'000'000) {
+                return -EINVAL;
+            }
+            timeout = std::chrono::seconds(guest.seconds) + std::chrono::nanoseconds(guest.nanoseconds);
+        }
+        std::uint64_t set = 0;
+        std::memcpy(&set, arena_.Ptr(args[0]), sizeof(set));
+        std::array<std::uint32_t, 6> info{};
+        const int result = GuestSigtimedwait(CallingMachine(machine_), set, &info, timeout);
+        if (result > 0 && args[1] != 0) {
+            std::memset(arena_.Ptr(args[1]), 0, 128);
+            std::memcpy(arena_.Ptr(args[1]), info.data(), sizeof(info));
+        }
+        return result;
+    }
+
+    case kSysTimerCreate: {
+        // struct sigevent on ARM: value, signo, notify, then the thread id.
+        const std::uint32_t event_address = args[1];
+        const std::uint32_t id_address = args[2];
+        if ((event_address != 0 && !arena_.IsMapped(event_address, 16)) ||
+            !arena_.IsMapped(id_address, 4)) {
+            return -EFAULT;
+        }
+        GuestSigevent event;
+        if (event_address != 0) {
+            std::memcpy(&event, arena_.Ptr(event_address), sizeof(event));
+        }
+        std::int32_t id = 0;
+        const int result = GuestTimerCreate(static_cast<std::int32_t>(args[0]),
+                                            event_address != 0 ? &event : nullptr, &id);
+        if (result == 0) {
+            std::memcpy(arena_.Ptr(id_address), &id, sizeof(id));
+        }
+        return result;
+    }
+
+    case kSysTimerSettime: {
+        const std::uint32_t new_value = args[2];
+        const std::uint32_t old_value = args[3];
+        if (!arena_.IsMapped(new_value, sizeof(GuestItimerspec)) ||
+            (old_value != 0 && !arena_.IsMapped(old_value, sizeof(GuestItimerspec)))) {
+            return -EFAULT;
+        }
+        GuestItimerspec guest{};
+        std::memcpy(&guest, arena_.Ptr(new_value), sizeof(guest));
+        struct itimerspec host{};
+        host.it_interval = ToHostTimespec(guest.interval);
+        host.it_value = ToHostTimespec(guest.value);
+        struct itimerspec previous{};
+        const int result = GuestTimerSettime(static_cast<std::int32_t>(args[0]),
+                                             static_cast<int>(args[1]), host, &previous);
+        if (result == 0 && old_value != 0) {
+            const GuestItimerspec out{FromHostTimespec(previous.it_interval),
+                                      FromHostTimespec(previous.it_value)};
+            std::memcpy(arena_.Ptr(old_value), &out, sizeof(out));
+        }
+        return result;
+    }
+
+    case kSysTimerGettime: {
+        if (!arena_.IsMapped(args[1], sizeof(GuestItimerspec))) {
+            return -EFAULT;
+        }
+        struct itimerspec host{};
+        const int result = GuestTimerGettime(static_cast<std::int32_t>(args[0]), &host);
+        if (result == 0) {
+            const GuestItimerspec guest{FromHostTimespec(host.it_interval),
+                                        FromHostTimespec(host.it_value)};
+            std::memcpy(arena_.Ptr(args[1]), &guest, sizeof(guest));
+        }
+        return result;
+    }
+
+    case kSysTimerGetoverrun:
+        return GuestTimerGetoverrun(static_cast<std::int32_t>(args[0]));
+
+    case kSysTimerDelete:
+        return GuestTimerDelete(static_cast<std::int32_t>(args[0]));
 
     case kSysSigreturn:
     case kSysRtSigreturn:

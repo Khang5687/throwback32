@@ -1,8 +1,13 @@
 // Modified for Throwback32: kernel-style signal frames on the guest stack, sigreturn, masks, sigaltstack, SA_RESTART and SIG_DFL actions; pselect6/ppoll wait with the guest's temporary mask; DeliverGuestTrap (SIGILL/SIGTRAP from an instruction); signals for a context lender go to its borrower, and a proxy thread takes them while the borrower is out of guest code; DescribeGuestSignalFrames for the thread dump.
+// Also: rt_sigtimedwait (GuestSigtimedwait) and POSIX timers (GuestTimer*): a timer's signal carries an SI_TIMER siginfo.
 #pragma once
 
+#include <array>
+#include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace armbat {
@@ -106,6 +111,37 @@ int GuestSigprocmask(A32Machine& machine, std::uint32_t how, const std::uint64_t
 // with `mask` still in place; its frame saves the mask from before the call,
 // so the handler's return puts that one back.
 int GuestSigsuspend(A32Machine& machine, std::uint64_t mask);
+
+// rt_sigtimedwait: takes a signal in `set` (blocked or not; SIGKILL and
+// SIGSTOP are never taken) that is queued now or arrives within `timeout`
+// (none: no limit), and returns its number with its siginfo words in `info`:
+// signo, errno, code, then the code's fields (pid and uid for a kill,
+// timer id, overrun and value for a timer). -EAGAIN when the time ran out,
+// -EINTR when a signal outside `set` became deliverable first (its handler
+// runs on the way out, and the call is not restarted).
+int GuestSigtimedwait(A32Machine& machine, std::uint64_t set, std::array<std::uint32_t, 6>* info,
+                      std::optional<std::chrono::nanoseconds> timeout);
+
+// POSIX timers, as timer_create (257) and friends give them to the process.
+// Each is a host timer on the same clock (the clock ids are the host's: the
+// guest's tids and pid are host ones, so the CPU-time clocks name the same
+// threads), so the host kernel answers for the clock, the arming and the
+// overruns. An expiry queues the guest signal with an SI_TIMER siginfo;
+// while that signal is still queued, further expiries count as overruns.
+// The ARM struct sigevent fields that matter:
+struct GuestSigevent {
+    std::uint32_t value = 0;   // sigev_value
+    std::int32_t signo = 0;    // sigev_signo
+    std::int32_t notify = 0;   // SIGEV_SIGNAL 0, SIGEV_NONE 1, SIGEV_THREAD_ID 4
+    std::int32_t tid = 0;      // sigev_notify_thread_id
+};
+// `event` null is SIGEV_SIGNAL with SIGALRM and the timer id as the value.
+// Returns 0 with the id in `*id`, or -errno.
+int GuestTimerCreate(std::int32_t clock, const GuestSigevent* event, std::int32_t* id);
+int GuestTimerSettime(std::int32_t id, int flags, const itimerspec& value, itimerspec* old_value);
+int GuestTimerGettime(std::int32_t id, itimerspec* value);
+int GuestTimerGetoverrun(std::int32_t id);
+int GuestTimerDelete(std::int32_t id);
 
 // pselect6/ppoll with a sigset: `mask` replaces the calling thread's mask for
 // the wait, as rt_sigsuspend's does. Returns false when a signal the new mask

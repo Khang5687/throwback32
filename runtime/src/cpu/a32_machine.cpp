@@ -1,4 +1,5 @@
 // Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again.
+// Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -1726,6 +1727,25 @@ void A32Machine::WaitForSignal(std::uint32_t ticket) {
     }
 }
 
+bool A32Machine::WaitForSignalFor(std::uint32_t ticket, std::chrono::nanoseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        const std::uint32_t current = impl_->signal_ticket.load(std::memory_order_acquire);
+        if (current != ticket) {
+            return true;
+        }
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::nanoseconds::zero()) {
+            return false;
+        }
+        const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(left).count();
+        timespec relative{};
+        relative.tv_sec = static_cast<time_t>(nanos / 1'000'000'000);
+        relative.tv_nsec = static_cast<long>(nanos % 1'000'000'000);
+        ::syscall(SYS_futex, &impl_->signal_ticket, FUTEX_WAIT, current, &relative, nullptr, 0);
+    }
+}
+
 std::uint32_t A32Machine::TakePendingSignal() {
     const std::uint64_t blocked = impl_->blocked_signals.load(std::memory_order_acquire);
     std::uint64_t pending = impl_->pending_signals.load(std::memory_order_acquire);
@@ -1738,6 +1758,24 @@ std::uint32_t A32Machine::TakePendingSignal() {
                                                          std::memory_order_acquire)) {
             impl_->pending_since.store((rest & ~blocked) != 0 ? SteadyNanos() : 0,
                                        std::memory_order_relaxed);
+            return signal;
+        }
+    }
+    return 0;
+}
+
+std::uint32_t A32Machine::TakePendingSignalIn(std::uint64_t set) {
+    const std::uint64_t blocked = impl_->blocked_signals.load(std::memory_order_acquire);
+    std::uint64_t pending = impl_->pending_signals.load(std::memory_order_acquire);
+    while ((pending & set) != 0) {
+        const std::uint32_t signal = static_cast<std::uint32_t>(__builtin_ctzll(pending & set)) + 1;
+        const std::uint64_t rest = pending & ~(1ull << (signal - 1));
+        if (impl_->pending_signals.compare_exchange_weak(pending, rest,
+                                                         std::memory_order_acq_rel,
+                                                         std::memory_order_acquire)) {
+            if ((rest & ~blocked) == 0) {
+                impl_->pending_since.store(0, std::memory_order_relaxed);
+            }
             return signal;
         }
     }

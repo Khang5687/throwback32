@@ -1,5 +1,6 @@
 // Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread; the resend thread's mutex and condition variable are never destroyed (exit used to destroy them under the waiting thread, which hangs glibc). A thread inside a library call (an HLE or JNI svc) has its signals taken by a proxy thread on a stand-in machine (StartHostCallSignalProxy), so a collector's suspend signal no longer waits for a Java call to return.
 // Also: a SIGABRT a thread sends itself (abort) is logged with the guest frames above the call.
+// Also: rt_sigtimedwait; POSIX timers (timer_create and friends) on host timers, whose signals carry SI_TIMER siginfo and count overruns while queued (a fatal one names the timer as its sender); a process signal every thread blocks goes to a thread waiting for it in rt_sigtimedwait, or to any thread when no guest thread sent it.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -16,6 +17,7 @@
 #include <condition_variable>
 #include <ctime>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -65,6 +67,12 @@ constexpr std::uint32_t kSigIgn = 1;
 
 constexpr std::int32_t kSiUser = 0;
 constexpr std::int32_t kSiTkill = -6;
+constexpr std::int32_t kSiTimer = -2;
+
+// sigev_notify values the kernel accepts for timer_create.
+constexpr std::int32_t kSigevSignal = 0;
+constexpr std::int32_t kSigevNone = 1;
+constexpr std::int32_t kSigevThreadId = 4;
 constexpr std::int32_t kSegvMaperr = 1;  // the page is not mapped at all
 
 constexpr std::uint32_t kSsOnstack = 1;
@@ -294,12 +302,14 @@ bool Discarded(int signal, const GuestSigaction& action) {
             break;
         }
     }
+    const bool timer = (origin & A32Machine::kSignalFromTimer) != 0;
     ARMBAT_LOG_ERROR("Armbat",
-                     "signal: guest killed by signal %d (%s, SIG_DFL) on tid %d, sender tid %u%s, "
+                     "signal: guest killed by signal %d (%s, SIG_DFL) on tid %d, sender %s %u%s, "
                      "pc %s, frames:%s",
-                     signal, ::strsignal(signal), ::gettid(),
-                     origin & ~A32Machine::kSignalFromProcess,
-                     (origin & A32Machine::kSignalFromProcess) != 0 ? " (kill)" : "",
+                     signal, ::strsignal(signal), ::gettid(), timer ? "timer" : "tid",
+                     timer ? origin & A32Machine::kSignalTimerIdMask
+                           : origin & ~A32Machine::kSignalFromProcess,
+                     !timer && (origin & A32Machine::kSignalFromProcess) != 0 ? " (kill)" : "",
                      DescribeGuestAddress(machine.Reg(15)).c_str(), frames.c_str());
     // An abort is nearly always a failed check, and the frame that failed it is
     // just above the abort frames: enough of the stack to see what was written.
@@ -421,7 +431,7 @@ enum class Outcome {
 // Builds the kernel's frame for `signal` on this thread's stack, runs the
 // handler and applies what its sigreturn hands back.
 Outcome RunHandler(A32Machine& machine, int signal, const GuestSigaction& action,
-                   const std::array<std::uint32_t, 5>& info, const FaultDetail& fault) {
+                   const std::array<std::uint32_t, 6>& info, const FaultDetail& fault) {
     const A32Machine::GuestContext interrupted = machine.SaveContext();
     const std::uint64_t saved_mask = t_suspend_mask.value_or(machine.BlockedSignals());
     t_suspend_mask.reset();
@@ -661,8 +671,12 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
         const bool lender = where.rfind("libarmbat_attach.so", 0) == 0;
         static std::atomic<int> traced{0};
         static std::atomic<int> lenders{0};
-        if (lender ? lenders.fetch_add(1, std::memory_order_relaxed) < 40
-                   : traced.fetch_add(1, std::memory_order_relaxed) < 40) {
+        const bool timer = (origin & A32Machine::kSignalFromTimer) != 0;
+        if (timer) {
+            // A timer may fire every few milliseconds; its signals would use up
+            // the budget the rare ones need.
+        } else if (lender ? lenders.fetch_add(1, std::memory_order_relaxed) < 40
+                          : traced.fetch_add(1, std::memory_order_relaxed) < 40) {
             // abort() is a SIGABRT a thread sends itself; the pc is always
             // tgkill, and only the frames above it name the code that gave up.
             std::string frames;
@@ -732,6 +746,219 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
         ArmResend();
     }
     return 0;
+}
+
+// POSIX timers. A host timer on the guest's clock calls FireGuestTimer (on a
+// host thread) for each expiry, with the guest timer id as its value.
+struct GuestTimer {
+    timer_t host{};
+    std::int32_t notify = kSigevSignal;
+    int signo = SIGALRM;
+    std::uint32_t value = 0;
+    std::uint32_t tid = 0;
+    // Expiries since its signal was queued (the kernel's it_overrun), and the
+    // count the last delivered signal carried (timer_getoverrun).
+    std::uint32_t overrun = 0;
+    std::uint32_t overrun_last = 0;
+};
+std::mutex g_timers_mutex;
+std::map<std::int32_t, GuestTimer> g_timers;
+std::int32_t g_next_timer_id = 0;
+
+std::uint32_t AddOverrun(std::uint32_t total, std::uint32_t more) {
+    // DELAYTIMER_MAX is INT_MAX.
+    const std::uint64_t sum = static_cast<std::uint64_t>(total) + more;
+    return sum > 0x7fffffffu ? 0x7fffffffu : static_cast<std::uint32_t>(sum);
+}
+
+// The siginfo words of a signal being taken (delivered or waited for): an
+// SI_TIMER one for a timer's signal, which also takes the overruns counted
+// while it was queued; SI_USER (kill) or SI_TKILL otherwise. Empty for the
+// signal of a timer deleted since: the kernel drops it with the timer.
+std::optional<std::array<std::uint32_t, 6>> TakeSiginfo(int signal, std::uint32_t origin) {
+    if ((origin & A32Machine::kSignalFromTimer) != 0) {
+        const auto id = static_cast<std::int32_t>(origin & A32Machine::kSignalTimerIdMask);
+        const std::lock_guard lock(g_timers_mutex);
+        const auto it = g_timers.find(id);
+        if (it == g_timers.end()) {
+            return std::nullopt;
+        }
+        GuestTimer& timer = it->second;
+        timer.overrun_last = timer.overrun;
+        timer.overrun = 0;
+        return std::array<std::uint32_t, 6>{static_cast<std::uint32_t>(signal), 0,
+                                            static_cast<std::uint32_t>(kSiTimer),
+                                            static_cast<std::uint32_t>(id), timer.overrun_last,
+                                            timer.value};
+    }
+    return std::array<std::uint32_t, 6>{
+        static_cast<std::uint32_t>(signal), 0,
+        static_cast<std::uint32_t>((origin & A32Machine::kSignalFromProcess) != 0 ? kSiUser
+                                                                                  : kSiTkill),
+        static_cast<std::uint32_t>(::getpid()), static_cast<std::uint32_t>(::getuid()), 0};
+}
+
+// Threads inside rt_sigtimedwait and the sets they wait for. A process signal
+// that every thread blocks waits in the kernel's shared queue, where such a
+// thread takes it.
+std::mutex g_waiters_mutex;
+std::vector<std::pair<const A32Machine*, std::uint64_t>> g_waiters;
+
+bool WaitsFor(const A32Machine& machine, int signal) {
+    const std::lock_guard lock(g_waiters_mutex);
+    for (const auto& [waiter, set] : g_waiters) {
+        if (waiter == &machine && (set & Bit(signal)) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int SendThreadSignalFrom(std::uint32_t tid, int signal, std::uint32_t origin) {
+    if (signal < 0 || signal > 64) {
+        return -EINVAL;
+    }
+    const std::uint32_t sender = static_cast<std::uint32_t>(::gettid());
+    int result = -ESRCH;
+    VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t registered) {
+        // The machine records the thread that is actually running it, which is
+        // more reliable than the tid captured at registration.
+        const std::uint32_t busy = machine.BusyThread();
+        if (busy != tid && registered != tid) {
+            return false;
+        }
+        if (signal == 0) {
+            result = 0;
+        } else if (A32Machine* const borrower = Redirected(machine)) {
+            // The lender's identity is the borrower's now: the code a
+            // collector means to stop runs there. A borrower that is the
+            // sender itself stops its own thread, which a collector never
+            // asks for: that case has its own log budget, so the common case
+            // cannot use it up.
+            const std::uint32_t busy = borrower->BusyThread();
+            static std::atomic<int> logged{0};
+            static std::atomic<int> logged_self{0};
+            if (busy == sender ? logged_self.fetch_add(1, std::memory_order_relaxed) < 20
+                               : logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+                ARMBAT_LOG_INFO("Armbat",
+                                "signal: %d from tid %u for tid %u (a context lender) goes to "
+                                "the thread borrowing its context (tid %u%s)",
+                                signal, sender, tid, busy,
+                                busy == sender ? ", the sender itself" : "");
+            }
+            result = QueueSignal(*borrower, borrower->BusyThread(), signal, origin);
+        } else {
+            result = QueueSignal(machine, tid, signal, origin);
+        }
+        return true;
+    });
+    return result;
+}
+
+int SendProcessSignalFrom(int signal, std::uint32_t origin) {
+    if (signal < 0 || signal > 64) {
+        return -EINVAL;
+    }
+    if (signal == 0) {
+        return 0;
+    }
+    const std::uint32_t self = static_cast<std::uint32_t>(::gettid());
+    A32Machine* const caller = CurrentGuestMachine();
+    int result = 0;
+    const auto accepts = [&](A32Machine& machine) {
+        return (machine.BlockedSignals() & Bit(signal)) == 0;
+    };
+    const auto queue_on = [&](A32Machine& machine, std::uint32_t registered) {
+        A32Machine* const borrower = Redirected(machine);
+        A32Machine& target = borrower != nullptr ? *borrower : machine;
+        const std::uint32_t busy = target.BusyThread();
+        result = QueueSignal(target, busy != 0 ? busy : registered, signal, origin);
+    };
+    // The kernel prefers the thread that sent it, then any thread that does not
+    // block it. When all of them do, it waits in the process's queue: a thread
+    // in rt_sigtimedwait for it takes it, else it waits on the caller -- or,
+    // sent by no guest thread (a timer), on any thread.
+    bool sent =
+        (caller != nullptr && accepts(*caller) &&
+         VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t) {
+             if (&machine != caller) {
+                 return false;
+             }
+             result = QueueSignal(machine, self, signal, origin);
+             return true;
+         })) ||
+        VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t registered) {
+            if (!accepts(machine)) {
+                return false;
+            }
+            queue_on(machine, registered);
+            return true;
+        });
+    if (!sent) {
+        sent = VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t) {
+            if (!WaitsFor(machine, signal)) {
+                return false;
+            }
+            const std::uint32_t busy = machine.BusyThread();
+            result = QueueSignal(machine, busy != 0 ? busy : self, signal, origin);
+            return true;
+        });
+    }
+    if (!sent) {
+        VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t registered) {
+            if (caller == nullptr) {
+                queue_on(machine, registered);
+                return true;
+            }
+            if (&machine != caller) {
+                return false;
+            }
+            result = QueueSignal(machine, self, signal, origin);
+            return true;
+        });
+    }
+    return result;
+}
+
+// Whether a timer's signal is still queued on some thread.
+bool TimerSignalQueued(int signal, std::uint32_t origin) {
+    return VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t) {
+        return (machine.PendingSignals() & Bit(signal)) != 0 &&
+               machine.SignalOrigin(static_cast<std::uint32_t>(signal)) == origin;
+    });
+}
+
+void FireGuestTimer(sigval value) {
+    const std::int32_t id = value.sival_int;
+    int signo = 0;
+    std::uint32_t tid = 0;
+    std::uint32_t origin = 0;
+    {
+        const std::lock_guard lock(g_timers_mutex);
+        const auto it = g_timers.find(id);
+        if (it == g_timers.end()) {
+            return;  // deleted while this expiry was on its way
+        }
+        GuestTimer& timer = it->second;
+        const int missed = ::timer_getoverrun(timer.host);
+        if (missed > 0) {
+            timer.overrun = AddOverrun(timer.overrun, static_cast<std::uint32_t>(missed));
+        }
+        const bool thread = (timer.notify & kSigevThreadId) != 0;
+        origin = A32Machine::kSignalFromTimer | (thread ? 0u : A32Machine::kSignalFromProcess) |
+                 static_cast<std::uint32_t>(id);
+        if (TimerSignalQueued(timer.signo, origin)) {
+            timer.overrun = AddOverrun(timer.overrun, 1);
+            return;
+        }
+        signo = timer.signo;
+        tid = thread ? timer.tid : 0;
+    }
+    if (tid != 0) {
+        SendThreadSignalFrom(tid, signo, origin);
+    } else {
+        SendProcessSignalFrom(signo, origin);
+    }
 }
 
 }  // namespace
@@ -871,6 +1098,11 @@ void DeliverGuestSignals(A32Machine& machine) {
         if (signal == 0) {
             break;
         }
+        // A deleted timer's signal is dropped with the timer, whatever its action.
+        const auto info = TakeSiginfo(signal, machine.SignalOrigin(static_cast<std::uint32_t>(signal)));
+        if (!info.has_value()) {
+            continue;
+        }
         const GuestSigaction action = GetGuestSignalAction(signal);
         if (action.handler == kSigIgn) {
             continue;
@@ -891,13 +1123,7 @@ void DeliverGuestSignals(A32Machine& machine) {
             RestartIfDue(machine, call, &action);
             interrupted = false;
         }
-        const std::uint32_t origin = machine.SignalOrigin(static_cast<std::uint32_t>(signal));
-        const std::array<std::uint32_t, 5> info{
-            static_cast<std::uint32_t>(signal), 0,
-            static_cast<std::uint32_t>((origin & A32Machine::kSignalFromProcess) != 0 ? kSiUser
-                                                                                      : kSiTkill),
-            static_cast<std::uint32_t>(::getpid()), static_cast<std::uint32_t>(::getuid())};
-        RunHandler(machine, signal, action, info, FaultDetail{});
+        RunHandler(machine, signal, action, *info, FaultDetail{});
     }
     if (interrupted) {
         // Only ignored signals interrupted the call: the kernel restarts it.
@@ -945,8 +1171,8 @@ bool DeliverSynchronous(A32Machine& machine, int signal, std::uint32_t code,
         return false;
     }
     const std::uint32_t fault_pc = machine.Reg(15);
-    const std::array<std::uint32_t, 5> info{static_cast<std::uint32_t>(signal), 0, code, address,
-                                            0};
+    const std::array<std::uint32_t, 6> info{static_cast<std::uint32_t>(signal), 0, code, address,
+                                            0, 0};
 
     // One line for the first one a thread takes per signal: a runtime that
     // converts faults into exceptions does it often, and each one is normal there.
@@ -1009,91 +1235,12 @@ bool DeliverGuestTrap(A32Machine& machine, int signal, int code, std::uint32_t p
 }
 
 int SendGuestThreadSignal(std::uint32_t tid, int signal) {
-    if (signal < 0 || signal > 64) {
-        return -EINVAL;
-    }
-    const std::uint32_t sender = static_cast<std::uint32_t>(::gettid());
-    int result = -ESRCH;
-    VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t registered) {
-        // The machine records the thread that is actually running it, which is
-        // more reliable than the tid captured at registration.
-        const std::uint32_t busy = machine.BusyThread();
-        if (busy != tid && registered != tid) {
-            return false;
-        }
-        if (signal == 0) {
-            result = 0;
-        } else if (A32Machine* const borrower = Redirected(machine)) {
-            // The lender's identity is the borrower's now: the code a
-            // collector means to stop runs there. A borrower that is the
-            // sender itself stops its own thread, which a collector never
-            // asks for: that case has its own log budget, so the common case
-            // cannot use it up.
-            const std::uint32_t busy = borrower->BusyThread();
-            static std::atomic<int> logged{0};
-            static std::atomic<int> logged_self{0};
-            if (busy == sender ? logged_self.fetch_add(1, std::memory_order_relaxed) < 20
-                               : logged.fetch_add(1, std::memory_order_relaxed) < 20) {
-                ARMBAT_LOG_INFO("Armbat",
-                                "signal: %d from tid %u for tid %u (a context lender) goes to "
-                                "the thread borrowing its context (tid %u%s)",
-                                signal, sender, tid, busy,
-                                busy == sender ? ", the sender itself" : "");
-            }
-            result = QueueSignal(*borrower, borrower->BusyThread(), signal, sender);
-        } else {
-            result = QueueSignal(machine, tid, signal, sender);
-        }
-        return true;
-    });
-    return result;
+    return SendThreadSignalFrom(tid, signal, static_cast<std::uint32_t>(::gettid()));
 }
 
 int SendGuestProcessSignal(int signal) {
-    if (signal < 0 || signal > 64) {
-        return -EINVAL;
-    }
-    if (signal == 0) {
-        return 0;
-    }
-    const std::uint32_t self = static_cast<std::uint32_t>(::gettid());
-    const std::uint32_t origin = self | A32Machine::kSignalFromProcess;
-    A32Machine* const caller = CurrentGuestMachine();
-    int result = 0;
-    const auto accepts = [&](A32Machine& machine) {
-        return (machine.BlockedSignals() & Bit(signal)) == 0;
-    };
-    // The kernel prefers the thread that sent it, then any thread that does not
-    // block it; when all of them do, it waits on the process (here: the caller).
-    const bool sent =
-        (caller != nullptr && accepts(*caller) &&
-         VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t) {
-             if (&machine != caller) {
-                 return false;
-             }
-             result = QueueSignal(machine, self, signal, origin);
-             return true;
-         })) ||
-        VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t registered) {
-            if (!accepts(machine)) {
-                return false;
-            }
-            A32Machine* const borrower = Redirected(machine);
-            A32Machine& target = borrower != nullptr ? *borrower : machine;
-            const std::uint32_t busy = target.BusyThread();
-            result = QueueSignal(target, busy != 0 ? busy : registered, signal, origin);
-            return true;
-        });
-    if (!sent && caller != nullptr) {
-        VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t) {
-            if (&machine != caller) {
-                return false;
-            }
-            result = QueueSignal(machine, self, signal, origin);
-            return true;
-        });
-    }
-    return result;
+    return SendProcessSignalFrom(
+        signal, static_cast<std::uint32_t>(::gettid()) | A32Machine::kSignalFromProcess);
 }
 
 int GuestSigprocmask(A32Machine& machine, std::uint32_t how, const std::uint64_t* set,
@@ -1138,6 +1285,60 @@ int GuestSigsuspend(A32Machine& machine, std::uint64_t mask) {
         machine.WaitForSignal(ticket);
     }
     return -EINTR;
+}
+
+int GuestSigtimedwait(A32Machine& machine, std::uint64_t set, std::array<std::uint32_t, 6>* info,
+                      std::optional<std::chrono::nanoseconds> timeout) {
+    set &= ~(Bit(SIGKILL) | Bit(SIGSTOP));
+    const auto deadline = std::chrono::steady_clock::now() +
+                          timeout.value_or(std::chrono::nanoseconds::zero());
+    {
+        const std::lock_guard lock(g_waiters_mutex);
+        g_waiters.emplace_back(&machine, set);
+    }
+    int result = 0;
+    for (;;) {
+        // The ticket first: a signal queued after it is read moves it, so the
+        // wait below cannot sleep through it.
+        const std::uint32_t ticket = machine.SignalTicket();
+        if (const std::uint32_t signal = machine.TakePendingSignalIn(set); signal != 0) {
+            const auto taken = TakeSiginfo(static_cast<int>(signal), machine.SignalOrigin(signal));
+            if (!taken.has_value()) {
+                continue;  // a deleted timer's
+            }
+            if (info != nullptr) {
+                *info = *taken;
+            }
+            result = static_cast<int>(signal);
+            break;
+        }
+        if (machine.HasPendingSignal()) {
+            result = -EINTR;
+            break;
+        }
+        if (!timeout.has_value()) {
+            machine.WaitForSignal(ticket);
+            continue;
+        }
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::nanoseconds::zero() ||
+            (!machine.WaitForSignalFor(
+                 ticket, std::chrono::duration_cast<std::chrono::nanoseconds>(left)) &&
+             (machine.PendingSignals() & set) == 0 && !machine.HasPendingSignal())) {
+            result = -EAGAIN;
+            break;
+        }
+    }
+    {
+        const std::lock_guard lock(g_waiters_mutex);
+        for (auto it = g_waiters.begin(); it != g_waiters.end(); ++it) {
+            if (it->first == &machine && it->second == set) {
+                g_waiters.erase(it);
+                break;
+            }
+        }
+    }
+    return result;
 }
 
 bool GuestBeginMaskedWait(A32Machine& machine, std::uint64_t mask) {
@@ -1234,6 +1435,109 @@ int GuestSigaltstack(A32Machine& machine, std::uint32_t new_stack, std::uint32_t
                             machine.Reg(14));
         }
     }
+    return 0;
+}
+
+int GuestTimerCreate(std::int32_t clock, const GuestSigevent* event, std::int32_t* id) {
+    GuestTimer timer;
+    if (event != nullptr) {
+        timer.notify = event->notify;
+        timer.signo = event->signo;
+        timer.value = event->value;
+        switch (event->notify) {
+        case kSigevNone:
+            break;
+        case kSigevThreadId:
+            // The thread has to be one of this process's.
+            if (event->tid <= 0 ||
+                SendThreadSignalFrom(static_cast<std::uint32_t>(event->tid), 0, 0) != 0) {
+                return -EINVAL;
+            }
+            timer.tid = static_cast<std::uint32_t>(event->tid);
+            [[fallthrough]];
+        case kSigevSignal:
+            if (event->signo < 1 || event->signo > 64) {
+                return -EINVAL;
+            }
+            break;
+        default:
+            return -EINVAL;  // SIGEV_THREAD is the C library's, never the kernel's
+        }
+    }
+    const std::lock_guard lock(g_timers_mutex);
+    std::int32_t next = g_next_timer_id;
+    while (g_timers.count(next) != 0) {
+        next = next == static_cast<std::int32_t>(A32Machine::kSignalTimerIdMask) ? 0 : next + 1;
+    }
+    if (event == nullptr) {
+        timer.value = static_cast<std::uint32_t>(next);
+    }
+    sigevent host{};
+    if (timer.notify == kSigevNone) {
+        host.sigev_notify = SIGEV_NONE;
+    } else {
+        host.sigev_notify = SIGEV_THREAD;
+        host.sigev_notify_function = FireGuestTimer;
+        host.sigev_value.sival_int = next;
+    }
+    if (::timer_create(static_cast<clockid_t>(clock), &host, &timer.host) != 0) {
+        return -errno;
+    }
+    g_timers.emplace(next, timer);
+    g_next_timer_id =
+        next == static_cast<std::int32_t>(A32Machine::kSignalTimerIdMask) ? 0 : next + 1;
+    *id = next;
+    return 0;
+}
+
+int GuestTimerSettime(std::int32_t id, int flags, const itimerspec& value, itimerspec* old_value) {
+    const std::lock_guard lock(g_timers_mutex);
+    const auto it = g_timers.find(id);
+    if (it == g_timers.end()) {
+        return -EINVAL;
+    }
+    itimerspec old{};
+    if (::timer_settime(it->second.host, flags & TIMER_ABSTIME, &value, &old) != 0) {
+        return -errno;
+    }
+    if (old_value != nullptr) {
+        *old_value = old;
+    }
+    return 0;
+}
+
+int GuestTimerGettime(std::int32_t id, itimerspec* value) {
+    const std::lock_guard lock(g_timers_mutex);
+    const auto it = g_timers.find(id);
+    if (it == g_timers.end()) {
+        return -EINVAL;
+    }
+    return ::timer_gettime(it->second.host, value) == 0 ? 0 : -errno;
+}
+
+int GuestTimerGetoverrun(std::int32_t id) {
+    const std::lock_guard lock(g_timers_mutex);
+    const auto it = g_timers.find(id);
+    if (it == g_timers.end()) {
+        return -EINVAL;
+    }
+    return static_cast<int>(it->second.overrun_last);
+}
+
+int GuestTimerDelete(std::int32_t id) {
+    timer_t host{};
+    {
+        const std::lock_guard lock(g_timers_mutex);
+        const auto it = g_timers.find(id);
+        if (it == g_timers.end()) {
+            return -EINVAL;
+        }
+        host = it->second.host;
+        g_timers.erase(it);
+    }
+    // Outside the lock: an expiry already on its way waits for it, finds no
+    // timer and does nothing.
+    ::timer_delete(host);
     return 0;
 }
 
