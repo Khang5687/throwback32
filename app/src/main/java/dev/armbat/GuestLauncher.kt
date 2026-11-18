@@ -1684,6 +1684,17 @@ class GuestLauncher(private val host: Activity) {
         // AssetManager over the archive and the WebView APKs, so one is built
         // per configuration and kept.
         val configured = java.util.concurrent.ConcurrentHashMap<Configuration, Resources>()
+        val slots = GuestSlots(
+            host,
+            prepared.apkPath,
+            prepared.packageName,
+            GuestServiceProcesses.read(host, prepared.apkPath),
+            ownProcess = null,
+        )
+        // A context below the guest's reaches the platform directly; the
+        // archive's services and toasts are handled there too.
+        GuestActivityManager.install(prepared.packageName, slots, services)
+        GuestToasts.install(host)
         val context = GuestContext(
             host,
             prepared.resources,
@@ -1695,13 +1706,7 @@ class GuestLauncher(private val host: Activity) {
             prepared.packageName,
             startGuest = { startGuestActivity(it, -1) },
             services = services,
-            slots = GuestSlots(
-                host,
-                prepared.apkPath,
-                prepared.packageName,
-                GuestServiceProcesses.read(host, prepared.apkPath),
-                ownProcess = null,
-            ),
+            slots = slots,
             guestResourcesFor = { configuration ->
                 configured[configuration] ?: ApkResources.of(
                     host,

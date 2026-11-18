@@ -440,6 +440,9 @@ internal object GuestSlotWorld {
             // started service, and ends with its last binding.
             idle = { service?.stopSelf() },
         )
+        val slots = GuestSlots(context, apkPath, packageName, processes, process)
+        GuestActivityManager.install(packageName, slots, services)
+        GuestToasts.install(context)
         guestContext = GuestLauncher.GuestContext(
             context,
             prepared.resources,
@@ -452,7 +455,7 @@ internal object GuestSlotWorld {
             // A slot has no window: an activity it starts goes to the platform.
             startGuest = { false },
             services = services,
-            slots = GuestSlots(context, apkPath, packageName, processes, process),
+            slots = slots,
             guestResourcesFor = { configuration ->
                 configured[configuration] ?: ApkResources.of(
                     context,

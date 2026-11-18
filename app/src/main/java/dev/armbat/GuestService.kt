@@ -1,5 +1,5 @@
-// Modified for Throwback32: onBind hands a slot process one of the archive's content providers (GuestSlotService.EXTRA_PROVIDER).
-// Also: start() runs at launch, before any guest code, and whenForeground holds the guest's first code back until startForeground ran (or a timeout); the notification carries the app's own name.
+// Modified for Throwback32: start() runs at launch, before any guest code, and whenForeground holds the guest's first code back until startForeground ran (or a timeout); the notification carries the app's own name.
+// Also: onBind no longer hands slot processes the archive's content providers; onBind runs on the main thread, which a guest can hold, so slots ask GuestProviderBroker instead.
 package dev.armbat
 
 import android.app.Notification
@@ -30,22 +30,9 @@ import android.os.Looper
  *
  * Nothing here talks to the guest: the service exists only to give the process
  * the importance a running application has.
- *
- * A slot process (GuestSlots) binds it for one of the archive's content
- * providers: the main process answers with its own provider's transport, or
- * one it reaches in another slot.
  */
 class GuestService : Service() {
-    // Finding the provider can wait for another slot to boot, so the binder
-    // answers at once and forwards each call once the transport is known.
-    override fun onBind(intent: Intent?): IBinder? {
-        val authority = intent?.getStringExtra(GuestSlotService.EXTRA_PROVIDER) ?: return null
-        val forwarder = GuestSlotService.Forwarder("provider $authority")
-        Thread({
-            forwarder.deliver(GuestProviders.binder(authority), "no guest in this process declares it")
-        }, "armbat-provider").start()
-        return forwarder
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()

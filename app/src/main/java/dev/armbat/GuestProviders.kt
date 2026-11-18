@@ -34,7 +34,7 @@ import java.util.concurrent.ConcurrentHashMap
  * The installed providers are also what [GuestContentResolver] answers the
  * archive's authorities with: this process's own directly, another guest
  * process's through [connector] (the slots from the main process, the main
- * process's GuestService from a slot). Other applications still cannot reach
+ * process's GuestProviderBroker from a slot). Other applications still cannot reach
  * them: the platform does not know the authorities.
  */
 internal object GuestProviders {

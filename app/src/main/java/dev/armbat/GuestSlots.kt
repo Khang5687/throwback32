@@ -178,30 +178,30 @@ internal class GuestSlots(
      * keeps the slot for the rest of the run: the platform keeps a provider's
      * process alive while a client holds it, and a ContentResolver holds it
      * until it is released, which the guest cannot see. A slot allocates no
-     * slots; it asks the main process's GuestService, which answers from its
-     * own providers or from its slots. Blocks until the binder arrives, at most
-     * [PROVIDER_WAIT_SECONDS], as the platform's acquireProvider blocks while a
-     * provider's process starts.
+     * slots; it asks the main process's [GuestProviderBroker], which answers
+     * from its own providers or from its slots. Blocks until the binder
+     * arrives, at most [PROVIDER_WAIT_SECONDS] for a slot, as the platform's
+     * acquireProvider blocks while a provider's process starts.
      */
     fun provider(process: String, authority: String): IBinder? {
+        if (ownProcess != null) {
+            return fromMainProcess(authority)
+        }
         val (link, intent) = synchronized(this) {
             providerLinks[authority]?.let { return@synchronized it to null }
-            val target = if (ownProcess == null) {
-                val slot = allocate(process)?.also { it.providers += authority } ?: run {
-                    ArmbatLog.w(TAG, "slots: all ${slots.size} in use, provider $authority ($process) refused")
-                    return null
-                }
-                Intent()
-                    .setClassName(BuildConfig.APPLICATION_ID, GuestSlotService.className(slot.index))
-                    .putExtra(GuestSlotService.EXTRA_APK, apkPath)
-                    .putExtra(GuestSlotService.EXTRA_PACKAGE, guestPackage)
-                    .putExtra(GuestSlotService.EXTRA_PROCESS, process)
-            } else {
-                Intent().setClassName(BuildConfig.APPLICATION_ID, GuestService::class.java.name)
+            val slot = allocate(process)?.also { it.providers += authority } ?: run {
+                ArmbatLog.w(TAG, "slots: all ${slots.size} in use, provider $authority ($process) refused")
+                return null
             }
-            // One onBind per authority: the platform compares intents
-            // without their extras.
-            target.putExtra(GuestSlotService.EXTRA_PROVIDER, authority).setIdentifier("provider:$authority")
+            val target = Intent()
+                .setClassName(BuildConfig.APPLICATION_ID, GuestSlotService.className(slot.index))
+                .putExtra(GuestSlotService.EXTRA_APK, apkPath)
+                .putExtra(GuestSlotService.EXTRA_PACKAGE, guestPackage)
+                .putExtra(GuestSlotService.EXTRA_PROCESS, process)
+                // One onBind per authority: the platform compares intents
+                // without their extras.
+                .putExtra(GuestSlotService.EXTRA_PROVIDER, authority)
+                .setIdentifier("provider:$authority")
             ProviderLink(authority).also { providerLinks[authority] = it } to target
         }
         if (intent != null) {
@@ -219,6 +219,15 @@ internal class GuestSlots(
         }
         return link.binder
     }
+
+    // On the calling thread, whichever it is: the broker answers on a binder
+    // thread of the main process, never on its main thread.
+    private fun fromMainProcess(authority: String): IBinder? = runCatching {
+        platform.contentResolver.call(GuestProviderBroker.AUTHORITY, GuestProviderBroker.METHOD, authority, null)
+            ?.getBinder(GuestProviderBroker.BINDER)
+    }.onFailure { ArmbatLog.e(TAG, "slots: provider $authority from the main process", it) }
+        .getOrNull()
+        .also { ArmbatLog.i(TAG, "slots: provider $authority from the main process: ${if (it == null) "none" else "binder"}") }
 
     /**
      * Context.bindService and bindIsolatedService: null when the intent is not
