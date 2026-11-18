@@ -15,8 +15,8 @@
 #                   markdown tables both work); lines starting with # are skipped
 #   --out DIR       where the results go (default ./sweep-<date>-<time>); an
 #                   existing DIR resumes: a package that already has a row in
-#                   its sweep.csv is skipped (a "pin-locked" row does not
-#                   count; delete a package's rows to run it again)
+#                   its sweep.csv is skipped (a "pin-locked" or "owner-busy" row
+#                   does not count; delete a package's rows to run it again)
 #   --secs N        how long each app runs after launch (default 90)
 #   --row-timeout N seconds one app may hold the phone, imports included
 #                   (default --secs + 1800); past it the app's run is killed,
@@ -48,11 +48,28 @@
 #      import-obb.sh: they land in the guest's Android/obb/<package> under the
 #      app's tree, the folder the guest's Environment root and getObbDir lead
 #      to (a file already there with the same size is not copied again)
-#   3. launches it, then every 10 s: notes the pid, takes a screenshot at
-#      20, 50 and 90 s (scaled when --secs differs), dumps the view tree, and
-#      taps at most one safe first-run button (below)
+#   3. launches it, then every 10 s: notes the pid, checks the owner is not
+#      using the phone (below), takes a screenshot at 20, 50 and 90 s
+#      (scaled when --secs differs), dumps the view tree, and taps at most one
+#      safe first-run button (below)
 #   4. saves logcat since the launch (logcat -d -T, never -c) and the app's
 #      own logs, force-stops the app, and appends one row to <out>/sweep.csv
+#
+# The owner at the phone. The phone is the owner's own (a run on 2026-11-17
+# kept screenshotting his wallet and photos while he used it). Every 10 s the
+# row checks, from logcat since its launch, for an activity START from a
+# launcher icon (bnds=) that neither the shell (uid 2000) nor our app sent,
+# and for another app in front (not ours, not the permission box, not the
+# home screen) that our app did not open (itself, or through an app it
+# opened, like the chooser opening a browser). On
+# either, the row stops at once, captures nothing more and is written with
+# screen "owner-busy"; the sweep then waits (a look every 30 s, at most 20
+# min) until the screen is off or our app or the home screen is back with no
+# new launcher START, and runs that app once more. Whatever the reason, a
+# screenshot or view dump is only kept while our app, the permission box or
+# the home screen is in front before and after it (and the dump holds no
+# other app's view); otherwise s<N>.txt or ui-<N>.txt holds a one-line note
+# instead.
 #
 # Safe taps. A view is tapped only when all of these hold:
 #   - the container build is the resumed activity and holds the focus
@@ -72,8 +89,10 @@
 #     dump shows neither the container's own UI nor the home screen (the
 #     container process outlives a guest that failed to start)
 #   - same_pid: one main process from launch to end (no restart)
-#   - crash_lines: FATAL/SIGSEGV/SIGABRT/Abort message/backtrace/ANR lines of
-#     our processes in logcat (plus tombstone lines naming our app)
+#   - crash_lines: FATAL/SIGSEGV/SIGABRT/Abort message/ANR lines and a
+#     tombstone's " backtrace:" line of our processes in logcat (plus
+#     tombstone lines naming our app); a bare "backtrace" is no crash (Facebook
+#     apps load a libfbandroid_native_backtrace_backtrace.so)
 #   - guest_killed: the first "guest killed" or "guest exited" line
 #   - fps: from the app log's "gfx: eglSwapBuffers N" or "gfx: vkQueuePresentKHR
 #     N" lines (same math as fps.sh; the counter with more samples wins). Only
@@ -85,8 +104,9 @@
 #   - first_error: the launch error the container's UI shows ("picker: ..."),
 #     else the first E/ line of this run's app log
 #   - screen: what the last view dump shows: guest, picker (the container's
-#     own UI), launcher, other (another app's window) or none
-#     (app_sweep_screen.py)
+#     own UI), launcher, other (another app's window, or a note that it was
+#     not dumped) or none (app_sweep_screen.py); owner-busy when the owner's
+#     use of the phone stopped the row
 #
 # What it changes on the phone: what import-apks.sh changes, the app's
 # launches and force-stops, screenshots and view dumps under
@@ -169,12 +189,136 @@ main_pid() {
     A shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}'
 }
 
+phone_now() {
+    A shell "date '+%m-%d %H:%M:%S.000'" | tr -d '\r'
+}
+
+# The home screen's package (HOME_PKG) and our app's uid (OUR_UID), once per
+# process. A home screen that needs a chooser answers "android": then any
+# package with "launcher" in its name counts as the home screen.
+phone_ids() {
+    [ -n "${OUR_UID:-}" ] && return 0
+    HOME_PKG=$(A shell cmd package resolve-activity --brief -a android.intent.action.MAIN \
+                   -c android.intent.category.HOME 2>/dev/null | tr -d '\r' | tail -1)
+    HOME_PKG=${HOME_PKG%%/*}
+    case "$HOME_PKG" in android|*[!A-Za-z0-9._]*) HOME_PKG="" ;; esac
+    OUR_UID=$(pkg_uid "$PKG")
+    OUR_UID=${OUR_UID:-none}
+}
+
+pkg_uid() {
+    A shell cmd package list packages -U "$1" 2>/dev/null | tr -d '\r' |
+        sed -nE "s/^package:${1//./\\.} uid:([0-9]+).*/\1/p" | head -1
+}
+
+# Whether a screen of package $1 may be captured: ours, the permission box or
+# the home screen.
+allowed_pkg() {
+    case "$1" in dev.armbat|dev.armbat.*|*permissioncontroller*) return 0 ;; "") return 1 ;; esac
+    if [ -n "$HOME_PKG" ]; then [ "$1" = "$HOME_PKG" ]; else case "$1" in *launcher*) return 0 ;; esac; return 1; fi
+}
+
+# The package in front, or nothing while the notification shade or the lock
+# screen holds the focus (both show the owner's messages).
+front_pkg() {
+    local focus top
+    focus=$(A shell dumpsys window | tr -d '\r' | grep 'mCurrentFocus=' | tr '\n' ' ')
+    case "$focus" in *NotificationShade*|*StatusBar*|*Keyguard*) return 0 ;; esac
+    top=$(top_activity)
+    printf '%s\n' "${top%%/*}"
+}
+
+# ActivityTaskManager START lines since phone time $1.
+starts_since() {
+    A logcat -d -T "$1" -s ActivityTaskManager:I 2>/dev/null | tr -d '\r' | grep ' START u0 '
+}
+
+# Whether START lines on stdin hold a launcher icon tap: bnds= (the icon's
+# bounds) from a uid that is neither the shell's nor our app's.
+user_start() {
+    grep ' bnds=' | grep -vE "from uid (2000|$OUR_UID)[ )]" | grep -q .
+}
+
+# Prints why and returns 0 when the owner is using the phone by hand since
+# phone time $1 (see "The owner at the phone" above). No package names: the
+# row's files must not say which of the owner's apps he opened.
+owner_busy() {
+    local starts top opened p uid
+    starts=$(starts_since "$1")
+    if printf '%s\n' "$starts" | user_start; then echo "an app was started from the home screen"; return 0; fi
+    top=$(top_activity); top=${top%%/*}
+    [ -z "$top" ] && return 1
+    allowed_pkg "$top" && return 1
+    # A guest may open an outside app itself (a browser, the Play Store from
+    # an ad): the platform logs that START with our uid. Only the apps it
+    # opened, and what those opened in turn (the chooser, "android", opens the
+    # browser), count; the owner may switch to his own app from there.
+    opened=$(printf '%s\n' "$starts" | grep -E "from uid $OUR_UID[ )]|realCallingUid=$OUR_UID[ )]" |
+                 grep -oE 'cmp=[^/ }]+' | sed 's/^cmp=//' | grep -v '^dev\.armbat' | sort -u)
+    for p in $opened; do
+        [ "$p" = "$top" ] && return 1
+        uid=$(pkg_uid "$p")
+        [ -n "$uid" ] && printf '%s\n' "$starts" | grep -E "from uid $uid[ )]" | grep -qF "cmp=$top/" && return 1
+    done
+    echo "another app is in front and our app did not open it"
+    return 0
+}
+
+# Waits until the owner is done: the screen is off, or our app or the home
+# screen is in front with no launcher START since the previous look. A look
+# every 30 s, at most 20 min; returns 1 when he is still busy at the end.
+wait_owner() {
+    local since now i top back
+    phone_ids
+    since=$(phone_now)
+    for (( i = 1; i <= 40; i++ )); do
+        sleep 30
+        now=$(phone_now)
+        if A shell dumpsys power | grep -qE 'mWakefulness=(Asleep|Dozing)'; then
+            echo "app-sweep: the screen is off; going on"; return 0
+        fi
+        top=$(top_activity); top=${top%%/*}
+        case "$top" in
+            ""|*permissioncontroller*) back=0 ;;
+            *) back=0; allowed_pkg "$top" && back=1 ;;
+        esac
+        if [ "$back" = 1 ] && ! starts_since "$since" | user_start; then
+            echo "app-sweep: our app or the home screen is back; going on"; return 0
+        fi
+        since=$now
+    done
+    echo "app-sweep: the owner still uses the phone after 20 min; going on"
+    return 1
+}
+
 # Dumps the view tree to $1 on the computer; fails when uiautomator cannot.
 dump_ui() {
     A shell "mkdir -p $TMPDIR_PHONE && uiautomator dump $TMPDIR_PHONE/sweep-ui.xml" >/dev/null 2>&1 || return 1
     A exec-out cat "$TMPDIR_PHONE/sweep-ui.xml" > "$1" 2>/dev/null
     A shell rm -f "$TMPDIR_PHONE/sweep-ui.xml" >/dev/null 2>&1
     [ -s "$1" ]
+}
+
+# Whether every view in dump $1 belongs to a package that may be captured (or
+# to the system UI's bars).
+dump_ours() {
+    local p
+    for p in $(grep -oE ' package="[^"]*"' "$1" | sort -u | sed -E 's/ package="([^"]*)"/\1/'); do
+        [ "$p" = com.android.systemui ] || allowed_pkg "$p" || return 1
+    done
+}
+
+# Screenshot s$1.png, kept only when a screen that may be captured is in
+# front before and after it; else s$1.txt says why there is none.
+shot() {
+    local t=$1 f="$OUT/s$1.png"
+    if allowed_pkg "$(front_pkg)"; then
+        A exec-out screencap -p > "$f.part"
+        if allowed_pkg "$(front_pkg)"; then mv "$f.part" "$f"; return; fi
+        rm -f "$f.part"
+    fi
+    echo "== $t s: no screenshot: another app, the shade or the lock screen in front"
+    echo "not taken: another app, the shade or the lock screen was in front" > "$OUT/s$t.txt"
 }
 
 # Prints "x y label" for the first safe view of package $2 in dump $1.
@@ -240,13 +384,29 @@ pick_permission() {
         }' "$1"
 }
 
-# One look at the screen at second $1: dump it, maybe tap once.
+# One look at the screen at second $1: dump it, maybe tap once. Nothing is
+# dumped while a screen that may not be captured is in front.
 ui_pass() {
     local t=$1 xml="$OUT/ui-$1.xml" top pick rc x y
-    if ! dump_ui "$xml"; then
+    top=$(top_activity)
+    if ! allowed_pkg "$(front_pkg)"; then
+        echo "== $t s: another app, the shade or the lock screen in front (top ${top:-?}); no view dump"
+        echo "not dumped: another app, the shade or the lock screen was in front" > "$OUT/ui-$t.txt"
+        case "$top" in ""|*"$PKG/"*) ;; *) case " $NOTES " in *" left:$top "*) ;; *) NOTES="$NOTES left:$top" ;; esac ;; esac
+        return
+    fi
+    if ! dump_ui "$xml.part"; then
+        rm -f "$xml.part"
         echo "== $t s: no view dump (top $(top_activity))"
         return
     fi
+    if ! allowed_pkg "$(front_pkg)" || ! dump_ours "$xml.part"; then
+        rm -f "$xml.part"
+        echo "== $t s: view dump dropped: another app came in front"
+        echo "not kept: another app came in front during the dump" > "$OUT/ui-$t.txt"
+        return
+    fi
+    mv "$xml.part" "$xml"
     top=$(top_activity)
     case "$top" in
         *permissioncontroller*)
@@ -324,7 +484,7 @@ run_one() {
     mkdir -p "$OUT"
     exec 3>&1 > "$OUT/run.log" 2>&1
     echo "== $gpkg from $dir ($(date '+%F %T'))"
-    local import=ok pid0="" pid pids="" t next shots s1 s2 s3 t0 started now
+    local import=ok pid0="" pid pids="" t next shots s1 s2 s3 t0 started now busy=""
     A shell am force-stop "$PKG"
     if A shell dumpsys power | grep -q 'mWakefulness=Asleep'; then A shell input keyevent KEYCODE_WAKEUP; sleep 1; echo "== woke screen"; fi
     if A shell dumpsys window | grep -q 'isKeyguardShowing=true'; then
@@ -355,7 +515,8 @@ run_one() {
         tail -1 "$OUT/import-obb.log"
         NOTES="$NOTES obb:$(ls "$dir"/obb/*.obb | wc -l)"
     fi
-    t0=$(A shell "date '+%m-%d %H:%M:%S.000'" | tr -d '\r')
+    phone_ids
+    t0=$(phone_now)
     A shell am start -W -n "$PKG/dev.armbat.MainActivity" -e launch "$gpkg"
     started=$(date +%s)
     for _ in 1 2 3 4 5; do pid0=$(main_pid); [ -n "$pid0" ] && break; sleep 1; done
@@ -370,7 +531,11 @@ run_one() {
         pid=$(main_pid)
         echo "== $t s: pid ${pid:-none}"
         [ -n "$pid" ] && case " $pids " in *" $pid "*) ;; *) pids="$pids $pid" ;; esac
-        case "$shots" in *" $t "*) A exec-out screencap -p > "$OUT/s$t.png" ;; esac
+        if busy=$(owner_busy "$t0"); then
+            echo "== $t s: owner-busy: $busy; row stopped, nothing more captured"
+            break
+        fi
+        case "$shots" in *" $t "*) shot "$t" ;; esac
         ui_pass "$t"
     done
     pid=$(main_pid)
@@ -401,7 +566,7 @@ run_one() {
         { ours = index(pids, " " $3 " ") > 0 }
         / F DEBUG / && /dev\.armbat\.debug/ { tomb = 1 }
         /signals: SIG[A-Z]+ handler at/ { next }
-        /FATAL|SIGSEGV|SIGABRT|Abort message|backtrace|ANR in/ {
+        /FATAL|SIGSEGV|SIGABRT|Abort message| backtrace:|ANR in/ {
             if (ours || /dev\.armbat\.debug/) print
             else if ($5 == "F" && $6 ~ /^DEBUG/) d[++nd] = $0
         }
@@ -437,18 +602,23 @@ run_one() {
     IFS=$'\t' read -r screen pickerr < <(python3 "$D/app_sweep_screen.py" "$OUT" "$PKG")
     case "$screen" in picker|launcher) alive=no ;; esac
     [ -n "$pickerr" ] && firsterr="picker: $(printf '%s' "$pickerr" | cut -c1-232)"
+    [ -n "$busy" ] && { screen=owner-busy; NOTES="$NOTES owner-busy:$busy"; }
     csv "$gpkg" "$import" "$alive" "$same" "$crash" "$killed" "$avg" "$med" "$unimpl" "$missing" "$anr" \
         "$firsterr" "${TAPS# }" "${NOTES# }" "$OUT" "$screen" >> "$csvfile"
     echo "$gpkg: alive=$alive screen=${screen:--} same_pid=$same crash=$crash anr=$anr fps=${avg:--} taps=[${TAPS# }] killed=${killed:--}"
+    # 6: the owner's use of the phone spoiled the row; the sweep waits for him
+    # and runs the app again.
+    [ -n "$busy" ] && return 6
     return 0
 }
 
 # ------------------------------------------------------------- the sweep --
 
 # Rows of package $1 in CSV $2 that count as done: csv() quotes every field,
-# so the first one is exactly "<package>". A pin-locked row ran nothing.
+# so the first one is exactly "<package>" and the last one the screen. A
+# pin-locked row ran nothing; an owner-busy row was cut short by the owner.
 rows_done() {
-    awk -F, -v p="\"$1\"" '$1 == p && $2 != "\"pin-locked\"" { n++ } END { print n + 0 }' "$2"
+    awk -F, -v p="\"$1\"" '$1 == p && $2 != "\"pin-locked\"" && $NF != "\"owner-busy\"" { n++ } END { print n + 0 }' "$2"
 }
 
 if [ "${1:-}" = "--one" ]; then
@@ -480,6 +650,12 @@ if [ "${1:-}" = "--row" ]; then
         exit 0
     fi
     exit $rc
+fi
+
+if [ "${1:-}" = "--wait-owner" ]; then
+    # Internal: wait_owner under the lock.
+    wait_owner
+    exit 0
 fi
 
 APKS=""; LIST=""; OUTROOT=""; SECS=90; ROWT=""; NOTAPS=0; ONLY=()
@@ -543,10 +719,19 @@ for gpkg in "${pkgs[@]}"; do
         csv "$gpkg" "no apk" "" "" "" "" "" "" "" "" "" "" "" "" "" >> "$CSV"
         continue
     fi
-    out="$OUTROOT/$gpkg"
-    [ -e "$out" ] && out="$out-$(date +%H%M%S)"
-    flock -o "$PHONE_LOCK" bash "$SELF" --row "$ROWT" "$NOTAPS" "$gpkg" "$dir" "$CSV" "$SECS" "$out"
-    [ $? -eq 5 ] && die "the phone is PIN-locked; stopped before $gpkg"
+    # An owner-busy row (6): wait for the owner under the lock, so no other
+    # phone job starts while he holds the phone, then run the app once more.
+    for try in 1 2; do
+        out="$OUTROOT/$gpkg"
+        [ -e "$out" ] && out="$out-$(date +%H%M%S)"
+        flock -o "$PHONE_LOCK" bash "$SELF" --row "$ROWT" "$NOTAPS" "$gpkg" "$dir" "$CSV" "$SECS" "$out"
+        rc=$?
+        [ $rc -eq 5 ] && die "the phone is PIN-locked; stopped before $gpkg"
+        [ $rc -eq 6 ] || break
+        echo "$gpkg: the owner is using the phone; waiting (at most 20 min)"
+        flock -o "$PHONE_LOCK" bash "$SELF" --wait-owner
+        [ "$try" = 1 ] && echo "$gpkg: running it once more"
+    done
 done
 echo "app-sweep: done; $CSV"
 echo "summary: python3 $D/app-sweep-summary.py $CSV"

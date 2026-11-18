@@ -9,7 +9,9 @@ Prints "<screen>\t<launch error>" (the error may be empty). Screens:
               did not start or ended, whether or not the container process lives
     launcher  the phone's home screen is in front
     other     another app's window is in front (a system permission box, a
-              browser the guest opened)
+              browser the guest opened), or the last look is a note
+              (ui-<seconds>.txt) that app-sweep.sh did not dump the screen
+              because another app, the shade or the lock screen was in front
     none      no readable view dump
 
 The container hosts a guest by making the guest's frame its content view
@@ -31,10 +33,10 @@ ERROR_TEXT = re.compile(r"\b\w*(Exception|Error)\b|\bfailed\b")
 
 
 def last_dump(folder):
-    """The ui-<seconds>.xml with the largest seconds, or None."""
+    """The ui-<seconds>.xml or ui-<seconds>.txt note with the largest seconds, or None."""
     best = None
     for name in os.listdir(folder) if os.path.isdir(folder) else ():
-        match = re.fullmatch(r"ui-(\d+)\.xml", name)
+        match = re.fullmatch(r"ui-(\d+)\.(xml|txt)", name)
         if match and (best is None or int(match.group(1)) > best[0]):
             best = (int(match.group(1)), name)
     return os.path.join(folder, best[1]) if best else None
@@ -70,7 +72,11 @@ def classify(xml_path, container="dev.armbat.debug"):
 
 def screen_of(folder, container="dev.armbat.debug"):
     dump = last_dump(folder)
-    return classify(dump, container) if dump else ("none", "")
+    if dump is None:
+        return "none", ""
+    if dump.endswith(".txt"):
+        return "other", ""
+    return classify(dump, container)
 
 
 def main():

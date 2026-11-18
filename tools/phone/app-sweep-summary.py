@@ -11,6 +11,9 @@ sweep before the screen column gets it from its folder's view dumps
 Verdicts, first match wins:
     timeout    the app's run passed app-sweep.sh's --row-timeout and was killed
     not run    the import (APK or obb) failed, no APK, or the phone was PIN-locked
+    owner busy the owner used the phone by hand during the run, so it was cut
+               short (app-sweep.sh runs such an app once more; this shows
+               only when that run was cut short too)
     killed     a "guest killed" / "guest exited" line
     picker     the container's own UI is on screen at the end: the guest did
                not start or ended (its launch error is the first problem)
@@ -32,7 +35,7 @@ import sys
 
 import app_sweep_screen
 
-ORDER = ["runs", "restarted", "anr", "gone", "crash", "picker", "killed", "timeout", "not run"]
+ORDER = ["runs", "restarted", "anr", "gone", "crash", "picker", "killed", "timeout", "owner busy", "not run"]
 
 
 def fill_screen(row, csv_path):
@@ -55,6 +58,8 @@ def verdict(row):
         return "timeout"
     if row.get("import", "") != "ok":
         return "not run"
+    if row.get("screen") == "owner-busy":
+        return "owner busy"
     if row.get("guest_killed"):
         return "killed"
     if row.get("screen") == "picker":
@@ -109,6 +114,8 @@ def main():
         unimpl_text = f"{len(unimpl)}: " + " ".join(unimpl[:4]) + (" …" if len(unimpl) > 4 else "") if unimpl else "-"
         if row["verdict"] in ("not run", "timeout"):
             problem = row.get("import", "")
+        elif row["verdict"] == "owner busy":
+            problem = row.get("notes") or ""
         elif row["verdict"] == "picker":
             problem = row.get("first_error") or row.get("guest_killed") or row.get("notes") or ""
         else:
