@@ -134,9 +134,6 @@ internal object GuestProviders {
         for (info in here) {
             runCatching {
                 val type = loader.loadClass(info.name)
-                // A declaration whose class the archive does not carry would
-                // otherwise load the container's own copy of the library.
-                check(type.classLoader === loader) { "${info.name} is not in the archive" }
                 check(ContentProvider::class.java.isAssignableFrom(type)) { "${info.name} is not a ContentProvider" }
                 val provider = type.getDeclaredConstructor().newInstance() as ContentProvider
                 // attachInfo sets the authority and the permissions from the
