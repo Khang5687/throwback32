@@ -1,4 +1,4 @@
-// Modified for Throwback32: MAP_SHARED file mappings are the host file mapped into the arena, so two views of one file alias (ashmem/memfd mirrors, JIT RW+RX views); each range keeps its protection, file and offset; PROT_NONE is enforced (the pages fault); the guest's /proc/self/maps is written from this table; nothing is mapped at or above 0xfffff000, the 32-bit task size of an arm64 kernel; Sync is msync.
+// Modified for Throwback32: MAP_SHARED file mappings are the host file mapped into the arena, so two views of one file alias (ashmem/memfd mirrors, JIT RW+RX views); each range keeps its protection, file and offset; PROT_NONE is enforced (the pages fault); the guest's /proc/self/maps is written from this table; nothing is mapped at or above 0xfffff000, the 32-bit task size of an arm64 kernel; Sync is msync; Remap is mremap; KeepOnUnmap leaves chosen pages mapped through one munmap.
 #pragma once
 
 #include <cstdint>
@@ -68,6 +68,12 @@ public:
     // like Linux.
     bool Unmap(std::uint32_t address, std::uint32_t length);
 
+    // The next munmap that covers [address, address + length) leaves those
+    // pages mapped; it unmaps the rest of its range. For memory the guest
+    // frees that an app still points into (see the context lender's dlerror
+    // buffer in guest_container.cpp). Page-aligned outward.
+    void KeepOnUnmap(std::uint32_t address, std::uint32_t length);
+
     // 0 or -errno, following the kernel: an unknown advice is EINVAL and a
     // range that is partly unmapped is ENOMEM.
     std::int32_t Advise(std::uint32_t address, std::uint32_t length, int advice);
@@ -76,6 +82,22 @@ public:
     // address are EINVAL, a range that is partly unmapped is ENOMEM. Shared
     // file pieces go through the host's msync; other pages have nothing to write.
     std::int32_t Sync(std::uint32_t address, std::uint32_t length, int flags);
+
+    // mremap. On success `address` is where the range now starts; `file` and
+    // `offset` name the file a file mapping comes from, and `executable` says
+    // whether the range may hold code (a moved range needs its JIT blocks
+    // dropped). On failure `address` is 0 and `error` is -errno, following the
+    // kernel: EINVAL for bad flags or lengths, EFAULT for a range that is not
+    // one of the guest's own mappings, ENOMEM when it cannot grow.
+    struct RemapResult {
+        std::uint32_t address = 0;
+        std::int32_t error = 0;
+        bool executable = false;
+        std::string file;
+        std::uint64_t offset = 0;
+    };
+    RemapResult Remap(std::uint32_t old_address, std::uint32_t old_length,
+                      std::uint32_t new_length, int flags, std::uint32_t new_address);
 
     // Returns the program break after the call, following Linux brk semantics.
     std::uint32_t Break(std::uint32_t requested);
@@ -110,7 +132,9 @@ private:
     // arena's own anonymous reservation back in place of the file.
     void Release(const std::vector<Range>& removed);
     bool MapSharedFile(std::uint64_t start, std::uint64_t size, int fd, std::uint64_t offset);
-    std::uint64_t FindGap(std::uint64_t length) const;
+    // Lowest gap of `length` bytes inside the mmap window, starting on an
+    // `align` boundary (a power of two, at least a guest page).
+    std::uint64_t FindGap(std::uint64_t length, std::uint64_t align = 4096) const;
     void PurgeToZero(std::uint64_t start, std::uint64_t length);
     // Splits the live_ node that straddles `at`, if any.
     void SplitAt(std::uint64_t at);
@@ -124,6 +148,8 @@ private:
     std::map<std::uint64_t, Segment> live_;
     // Container pages (outside live_) the guest made PROT_NONE, by guest page.
     std::set<std::uint64_t> foreign_none_;
+    // Ranges the next munmap over them leaves in place (KeepOnUnmap).
+    std::vector<Range> kept_;
     std::uint64_t window_start_;
     std::uint64_t window_limit_;
     std::uint32_t brk_base_;

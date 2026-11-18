@@ -1,4 +1,4 @@
-// Modified for Throwback32: MAP_SHARED file mappings map the host file into the arena (falling back to a copy, logged for a writable descriptor), so every view of one file sees the same pages; a file that reaches into the last page counts as covering it; unmapping puts the arena's anonymous reservation back first and ends the guest if that fails; ranges keep their protection, file and offset (split exactly), PROT_NONE pages fault, mprotect lives here, and MapsText() is the guest's /proc/self/maps; nothing is mapped at or above 0xfffff000; MAP_FIXED_NOREPLACE without MAP_FIXED is a fixed map too (EEXIST or ENOMEM, never moved); msync (Sync) writes shared file pieces back through the host's msync.
+// Modified for Throwback32: MAP_SHARED file mappings map the host file into the arena (falling back to a copy, logged for a writable descriptor), so every view of one file sees the same pages; a file that reaches into the last page counts as covering it; unmapping puts the arena's anonymous reservation back first and ends the guest if that fails; ranges keep their protection, file and offset (split exactly), PROT_NONE pages fault, mprotect lives here, and MapsText() is the guest's /proc/self/maps; nothing is mapped at or above 0xfffff000; MAP_FIXED_NOREPLACE without MAP_FIXED is a fixed map too (EEXIST or ENOMEM, never moved); msync (Sync) writes shared file pieces back through the host's msync; mremap (Remap) moves, grows and shrinks the guest's own ranges; KeepOnUnmap leaves chosen pages mapped through one munmap.
 #include "armbat/guest_memory.h"
 
 #include <algorithm>
@@ -218,9 +218,10 @@ bool GuestMemory::MapSharedFile(std::uint64_t start, std::uint64_t size, int fd,
     return false;
 }
 
-// Lowest gap of `length` bytes inside the mmap window.
-std::uint64_t GuestMemory::FindGap(std::uint64_t length) const {
-    std::uint64_t cursor = window_start_;
+// Lowest gap of `length` bytes inside the mmap window, on an `align` boundary.
+std::uint64_t GuestMemory::FindGap(std::uint64_t length, std::uint64_t align) const {
+    const auto align_up = [align](std::uint64_t value) { return (value + align - 1) & ~(align - 1); };
+    std::uint64_t cursor = align_up(window_start_);
     for (const auto& [start, segment] : live_) {
         if (segment.end <= cursor) {
             continue;
@@ -231,7 +232,7 @@ std::uint64_t GuestMemory::FindGap(std::uint64_t length) const {
         if (start > cursor && start - cursor >= length) {
             return cursor;
         }
-        cursor = std::max(cursor, segment.end);
+        cursor = align_up(std::max(cursor, segment.end));
     }
     if (window_limit_ > cursor && window_limit_ - cursor >= length) {
         return cursor;
@@ -648,12 +649,48 @@ bool GuestMemory::Unmap(std::uint32_t address, std::uint32_t length) {
     const std::uint64_t end = std::min<std::uint64_t>(PageUp(start + length), kAddressSpace);
 
     std::lock_guard<std::mutex> lock(mutex_);
+    // Pages someone asked to keep split the range; each request is used once.
+    std::vector<Range> pieces{Range{start, end}};
+    for (auto kept = kept_.begin(); kept != kept_.end();) {
+        if (kept->end <= start || kept->start >= end) {
+            ++kept;
+            continue;
+        }
+        std::vector<Range> rest;
+        for (const Range& piece : pieces) {
+            if (piece.end <= kept->start || piece.start >= kept->end) {
+                rest.push_back(piece);
+                continue;
+            }
+            if (piece.start < kept->start) {
+                rest.push_back(Range{piece.start, kept->start});
+            }
+            if (piece.end > kept->end) {
+                rest.push_back(Range{kept->end, piece.end});
+            }
+        }
+        pieces.swap(rest);
+        kept = kept_.erase(kept);
+    }
     std::vector<Range> removed;
-    Carve(start, end, &removed);
+    for (const Range& piece : pieces) {
+        Carve(piece.start, piece.end, &removed);
+    }
     // Only what this class handed out is released: a munmap that reaches the
     // heap or an image by mistake removes nothing of theirs.
     Release(removed);
     return true;
+}
+
+void GuestMemory::KeepOnUnmap(std::uint32_t address, std::uint32_t length) {
+    const std::uint64_t start = address & ~static_cast<std::uint64_t>(kPageSize - 1);
+    const std::uint64_t end = std::min<std::uint64_t>(
+        PageUp(static_cast<std::uint64_t>(address) + length), kAddressSpace);
+    if (start >= end) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    kept_.push_back(Range{start, end});
 }
 
 // ---- madvise ---------------------------------------------------------------
@@ -772,6 +809,177 @@ std::int32_t GuestMemory::Sync(std::uint32_t address, std::uint32_t length, int 
         gap = true;
     }
     return gap ? -ENOMEM : 0;
+}
+
+// ---- mremap ----------------------------------------------------------------
+
+// The kernel's mremap on the guest's own ranges. The old range has to be one
+// mapping as a device sees it: segments of live_, back to back, with one
+// protection and one backing (anonymous, or one file at running offsets).
+// Anything else -- a gap, the heap, an image, a stack -- is EFAULT.
+//
+// Anonymous memory and private file copies move by copying: the arena holds
+// them as plain pages. A shared file mapping moves as the host file's own
+// pages: the host's mremap(old, 0, new, MAYMOVE | FIXED, target) maps the same
+// file pages a second time over the arena's reservation at the target, so the
+// file stays shared and the arena never has a hole another host mapping could
+// land in; the old range is then released as munmap releases it. Two things
+// that needs are missing, and both answer ENOMEM, what a device answers when
+// a mapping has no room to grow: a shared mapping cannot gain file pages in
+// place (it grows only by moving, which sqlite and the other callers allow
+// with MREMAP_MAYMOVE), and a private file copy cannot grow at all (the file
+// is no longer at hand).
+GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint32_t old_length,
+                                            std::uint32_t new_length, int flags,
+                                            std::uint32_t new_address) {
+    constexpr int kMayMove = 1;
+    constexpr int kFixed = 2;
+    RemapResult result;
+    const auto fail = [&result](int code) {
+        result.address = 0;
+        result.error = -code;
+        return result;
+    };
+    // MREMAP_DONTUNMAP (4) is newer than the kernel the container reports.
+    if ((flags & ~(kMayMove | kFixed)) != 0 || ((flags & kFixed) != 0 && (flags & kMayMove) == 0) ||
+        (old_address & (kPageSize - 1)) != 0) {
+        return fail(EINVAL);
+    }
+    const bool fixed = (flags & kFixed) != 0;
+    const std::uint64_t old_start = old_address;
+    std::uint64_t old_size = PageUp(old_length);
+    const std::uint64_t new_size = PageUp(new_length);
+    if (new_size == 0) {
+        return fail(EINVAL);
+    }
+    if (fixed) {
+        if ((new_address & (kPageSize - 1)) != 0 || new_size > kTaskSize ||
+            new_address > kTaskSize - new_size) {
+            return fail(EINVAL);
+        }
+        if (old_start + old_size > new_address && new_address + new_size > old_start) {
+            return fail(EINVAL);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto first = live_.upper_bound(old_start);
+    if (first == live_.begin() || std::prev(first)->second.end <= old_start) {
+        return fail(EFAULT);
+    }
+    --first;
+    const std::uint64_t first_start = first->first;
+    const Segment model = first->second;
+    // An old length of 0 asks for a second mapping of the same pages, which
+    // only a shared mapping has.
+    if (old_size == 0 && !model.shared) {
+        return fail(EINVAL);
+    }
+    std::uint64_t cursor = model.end;
+    for (auto it = std::next(first); cursor < old_start + old_size; ++it) {
+        if (it == live_.end() || it->first != cursor || it->second.anonymous != model.anonymous ||
+            it->second.shared != model.shared || it->second.prot != model.prot ||
+            it->second.file != model.file ||
+            (!model.anonymous && it->second.offset != model.offset + (it->first - first_start))) {
+            return fail(EFAULT);
+        }
+        cursor = it->second.end;
+    }
+    const std::uint64_t offset = model.anonymous ? 0 : model.offset + (old_start - first_start);
+    result.executable = (model.prot & 4) != 0;
+    result.file = model.file != nullptr ? model.file->path : std::string();
+    result.offset = offset;
+
+    // Shrinking in place: the tail goes, as by munmap. With MREMAP_FIXED the
+    // kernel also drops the tail first and then moves what is left.
+    if (new_size < old_size || (!fixed && new_size == old_size)) {
+        std::vector<Range> removed;
+        Carve(old_start + new_size, old_start + old_size, &removed);
+        Release(removed);
+        old_size = new_size;
+        if (!fixed) {
+            result.address = old_address;
+            return result;
+        }
+    }
+    if (new_size > old_size && !model.anonymous && !model.shared) {
+        return fail(ENOMEM);
+    }
+
+    // Growing in place, when the pages after the range are free.
+    const std::uint64_t old_end = old_start + old_size;
+    const std::uint64_t grown_end = old_start + new_size;
+    if (!fixed && model.anonymous && grown_end <= kTaskSize && grown_end <= arena_.Size() &&
+        !Overlaps(old_end, grown_end) && !HasForeignMapping(old_end, grown_end) &&
+        arena_.Map(static_cast<std::uint32_t>(old_end), grown_end - old_end)) {
+        PurgeToZero(old_end, grown_end - old_end);
+        live_.emplace(old_end, Segment{grown_end, true, false, model.prot, 0, nullptr});
+        if (model.prot == 0) {
+            SyncAccess(old_end, grown_end);
+        }
+        result.address = old_address;
+        return result;
+    }
+    if ((flags & kMayMove) == 0) {
+        return fail(ENOMEM);
+    }
+
+    // Moving. A shared range moves as host pages, so both ends of the move sit
+    // on host pages.
+    const std::uint64_t align = model.shared ? std::max<std::uint64_t>(arena_.PageSize(), kPageSize) : kPageSize;
+    if (model.shared && (old_start % align) != 0) {
+        return fail(ENOMEM);
+    }
+    std::uint64_t target = 0;
+    if (fixed) {
+        target = new_address;
+        if (target + new_size > arena_.Size() || (target % align) != 0 ||
+            HasForeignMapping(target, target + new_size)) {
+            return fail(ENOMEM);
+        }
+        std::vector<Range> removed;
+        Carve(target, target + new_size, &removed);
+        Release(removed);
+    } else {
+        target = FindGap(new_size, align);
+        if (target == 0 || HasForeignMapping(target, target + new_size)) {
+            return fail(ENOMEM);
+        }
+    }
+    if (!arena_.Map(static_cast<std::uint32_t>(target), new_size)) {
+        return fail(ENOMEM);
+    }
+    if (model.shared) {
+        void* const from = arena_.Base() + old_start;
+        void* const to = arena_.Base() + target;
+        if (::mremap(from, 0, static_cast<std::size_t>(new_size), MREMAP_MAYMOVE | MREMAP_FIXED, to) != to) {
+            ARMBAT_LOG_WARN("Armbat", "memory: mremap of shared file pages 0x%08llx to 0x%08llx: %s",
+                            static_cast<unsigned long long>(old_start),
+                            static_cast<unsigned long long>(target), std::strerror(errno));
+            arena_.Unmap(static_cast<std::uint32_t>(target), new_size);
+            return fail(ENOMEM);
+        }
+    } else {
+        PurgeToZero(target, new_size);
+        if (model.prot == 0) {
+            // PROT_NONE pages are closed in the arena; they are released below.
+            arena_.Map(static_cast<std::uint32_t>(old_start), old_size);
+        }
+        std::memcpy(arena_.Ptr(static_cast<std::uint32_t>(target)),
+                    arena_.Ptr(static_cast<std::uint32_t>(old_start)), static_cast<std::size_t>(old_size));
+    }
+    live_.emplace(target, Segment{target + new_size, model.anonymous, model.shared, model.prot, offset, model.file});
+    if (old_size != 0) {
+        std::vector<Range> removed;
+        Carve(old_start, old_end, &removed);
+        Release(removed);
+    }
+    if (model.prot == 0) {
+        SyncAccess(target, target + new_size);
+    }
+    result.address = static_cast<std::uint32_t>(target);
+    return result;
 }
 
 // ---- brk -------------------------------------------------------------------

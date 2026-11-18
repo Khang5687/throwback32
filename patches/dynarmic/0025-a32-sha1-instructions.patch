@@ -1,0 +1,199 @@
+diff --git a/src/dynarmic/frontend/A32/decoder/asimd.inc b/src/dynarmic/frontend/A32/decoder/asimd.inc
+index b8f25c2d103d5c84359bdcd61d52bdb96ac47542..a5b8c62c657f9a79a1f51329ecdcfff1655ba132 100644
+--- a/src/dynarmic/frontend/A32/decoder/asimd.inc
++++ b/src/dynarmic/frontend/A32/decoder/asimd.inc
+@@ -52,6 +52,11 @@ INST(asimd_VPMAX_float,     "VPMAX (floating-point)",   "111100110D0znnnndddd111
+ INST(asimd_VPMIN_float,     "VPMIN (floating-point)",   "111100110D1znnnndddd1111NQM0mmmm") // ASIMD
+ INST(asimd_VRECPS,          "VRECPS",                   "111100100D0znnnndddd1111NQM1mmmm") // ASIMD
+ INST(asimd_VRSQRTS,         "VRSQRTS",                  "111100100D1znnnndddd1111NQM1mmmm") // ASIMD
++// Throwback32: the SHA1 half of the ARMv8 crypto extension (A64 has it).
++INST(v8_SHA1C,              "SHA1C",                    "111100100D00nnnndddd1100NQM0mmmm") // v8
++INST(v8_SHA1P,              "SHA1P",                    "111100100D01nnnndddd1100NQM0mmmm") // v8
++INST(v8_SHA1M,              "SHA1M",                    "111100100D10nnnndddd1100NQM0mmmm") // v8
++INST(v8_SHA1SU0,            "SHA1SU0",                  "111100100D11nnnndddd1100NQM0mmmm") // v8
+ INST(v8_SHA256H,            "SHA256H",                  "111100110D00nnnndddd1100NQM0mmmm") // v8
+ INST(v8_SHA256H2,           "SHA256H2",                 "111100110D01nnnndddd1100NQM0mmmm") // v8
+ INST(v8_SHA256SU1,          "SHA256SU1",                "111100110D10nnnndddd1100NQM0mmmm") // v8
+@@ -147,8 +152,8 @@ INST(v8_AESD,               "AESD",                     "111100111D11zz00dddd001
+ INST(v8_AESMC,              "AESMC",                    "111100111D11zz00dddd001110M0mmmm") // v8
+ INST(v8_AESIMC,             "AESIMC",                   "111100111D11zz00dddd001111M0mmmm") // v8
+ INST(arm_UDF,               "UNALLOCATED",              "111100111-11--01----001010-0----") // v8
+-INST(arm_UDF,               "UNALLOCATED (SHA1H)",      "111100111-11--01----001011-0----") // v8
+-INST(arm_UDF,               "UNALLOCATED (SHA1SU1)",    "111100111-11--10----001110-0----") // v8
++INST(v8_SHA1H,              "SHA1H",                    "111100111D11zz01dddd001011M0mmmm") // v8 (Throwback32)
++INST(v8_SHA1SU1,            "SHA1SU1",                  "111100111D11zz10dddd001110M0mmmm") // v8 (Throwback32)
+ INST(v8_SHA256SU0,          "SHA256SU0",                "111100111D11zz10dddd001111M0mmmm") // v8
+ 
+ // One register and modified immediate
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index 2dce29012e5db0b796f61101fb1664a30efc1f1f..4a553705d05e07d1f45e4b74c5b48e80bebdae3f 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -897,6 +897,10 @@ struct TranslatorVisitor final {
+     bool asimd_VPMIN_float(bool D, bool sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool asimd_VRECPS(bool D, bool sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool asimd_VRSQRTS(bool D, bool sz, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
++    bool v8_SHA1C(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
++    bool v8_SHA1P(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
++    bool v8_SHA1M(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
++    bool v8_SHA1SU0(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool v8_SHA256H(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool v8_SHA256H2(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+     bool v8_SHA256SU1(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm);
+@@ -950,6 +954,8 @@ struct TranslatorVisitor final {
+     bool v8_AESE(bool D, size_t sz, size_t Vd, bool M, size_t Vm);
+     bool v8_AESIMC(bool D, size_t sz, size_t Vd, bool M, size_t Vm);
+     bool v8_AESMC(bool D, size_t sz, size_t Vd, bool M, size_t Vm);
++    bool v8_SHA1H(bool D, size_t sz, size_t Vd, bool M, size_t Vm);
++    bool v8_SHA1SU1(bool D, size_t sz, size_t Vd, bool M, size_t Vm);
+     bool v8_SHA256SU0(bool D, size_t sz, size_t Vd, bool M, size_t Vm);
+     bool asimd_VCLS(bool D, size_t sz, size_t Vd, bool Q, bool M, size_t Vm);
+     bool asimd_VCLZ(bool D, size_t sz, size_t Vd, bool Q, bool M, size_t Vm);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+index d5dcfaacadd3fc0c32a091df42882b5c39b4efd4..cd6045c7d512c73b3d3d098c4000d9c6259bc0c4 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+@@ -940,6 +940,92 @@ bool TranslatorVisitor::asimd_VRSQRTS(bool D, bool sz, size_t Vn, size_t Vd, boo
+     });
+ }
+ 
++// Throwback32: SHA1C/SHA1P/SHA1M/SHA1SU0 in A32, the same operations as the
++// A64 versions in frontend/A64/translate/impl/simd_sha.cpp. Code that sees the
++// crypto extension (SHA2 in AT_HWCAP2) runs SHA1 instructions as well, as on
++// every ARMv8 core that has the extension.
++namespace {
++using SHA1Function = IR::U32 (*)(IREmitter&, IR::U32, IR::U32, IR::U32);
++
++IR::U32 SHA1Choose(IREmitter& ir, IR::U32 x, IR::U32 y, IR::U32 z) {
++    return ir.Eor(ir.And(ir.Eor(y, z), x), z);
++}
++
++IR::U32 SHA1Majority(IREmitter& ir, IR::U32 x, IR::U32 y, IR::U32 z) {
++    return ir.Or(ir.And(x, y), ir.And(ir.Or(x, y), z));
++}
++
++IR::U32 SHA1Parity(IREmitter& ir, IR::U32 x, IR::U32 y, IR::U32 z) {
++    return ir.Eor(ir.Eor(y, z), x);
++}
++
++bool SHA1HashUpdate(TranslatorVisitor& v, bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm, SHA1Function fn) {
++    if (!Q || mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vn) || mcl::bit::get_bit<0>(Vm)) {
++        return v.UndefinedInstruction();
++    }
++
++    const auto d = ToVector(Q, Vd, D);
++    const auto n = ToVector(Q, Vn, N);
++    const auto m = ToVector(Q, Vm, M);
++
++    IR::U128 x = v.ir.GetVector(d);
++    IR::U32 y = v.ir.VectorGetElement(32, v.ir.GetVector(n), 0);
++    const IR::U128 w = v.ir.GetVector(m);
++
++    for (size_t i = 0; i < 4; i++) {
++        const IR::U32 low_x = v.ir.VectorGetElement(32, x, 0);
++        const IR::U32 after_low_x = v.ir.VectorGetElement(32, x, 1);
++        const IR::U32 before_high_x = v.ir.VectorGetElement(32, x, 2);
++        const IR::U32 high_x = v.ir.VectorGetElement(32, x, 3);
++        const IR::U32 t = fn(v.ir, after_low_x, before_high_x, high_x);
++        const IR::U32 w_segment = v.ir.VectorGetElement(32, w, i);
++
++        y = v.ir.Add(v.ir.Add(v.ir.Add(y, v.ir.RotateRight(low_x, v.ir.Imm8(27))), t), w_segment);
++        x = v.ir.VectorSetElement(32, x, 1, v.ir.RotateRight(after_low_x, v.ir.Imm8(2)));
++
++        // Move each 32-bit element up one place: [3, 2, 1, 0] becomes [2, 1, 0, 3].
++        const IR::U128 shuffled_x = v.ir.VectorRotateWholeVectorRight(x, 96);
++        x = v.ir.VectorSetElement(32, shuffled_x, 0, y);
++        y = high_x;
++    }
++
++    v.ir.SetVector(d, x);
++    return true;
++}
++}  // Anonymous namespace
++
++bool TranslatorVisitor::v8_SHA1C(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm) {
++    return SHA1HashUpdate(*this, D, Vn, Vd, N, Q, M, Vm, SHA1Choose);
++}
++
++bool TranslatorVisitor::v8_SHA1P(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm) {
++    return SHA1HashUpdate(*this, D, Vn, Vd, N, Q, M, Vm, SHA1Parity);
++}
++
++bool TranslatorVisitor::v8_SHA1M(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm) {
++    return SHA1HashUpdate(*this, D, Vn, Vd, N, Q, M, Vm, SHA1Majority);
++}
++
++bool TranslatorVisitor::v8_SHA1SU0(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm) {
++    if (!Q || mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vn) || mcl::bit::get_bit<0>(Vm)) {
++        return UndefinedInstruction();
++    }
++
++    const auto d = ToVector(Q, Vd, D);
++    const auto n = ToVector(Q, Vn, N);
++    const auto m = ToVector(Q, Vm, M);
++
++    const IR::U128 x = ir.GetVector(d);
++    const IR::U128 y = ir.GetVector(n);
++    const IR::U128 z = ir.GetVector(m);
++
++    // The upper half of Qd and the lower half of Qn, as one 128-bit value.
++    const IR::U128 joined = ir.VectorSetElement(64, ir.VectorSetElement(64, ir.ZeroVector(), 0, ir.VectorGetElement(64, x, 1)),
++                                                1, ir.VectorGetElement(64, y, 0));
++    ir.SetVector(d, ir.VectorEor(ir.VectorEor(joined, x), z));
++    return true;
++}
++
+ bool TranslatorVisitor::v8_SHA256H(bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm) {
+     if (!Q || mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vn) || mcl::bit::get_bit<0>(Vm)) {
+         return UndefinedInstruction();
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
+index b1951ba4a6bd1d699c4eb937a3e7e5218f59c47a..edecb99b2b25e1adc6981c6a02f3338ff8dcfa12 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
+@@ -242,6 +242,46 @@ bool TranslatorVisitor::v8_AESMC(bool D, size_t sz, size_t Vd, bool M, size_t Vm
+     return true;
+ }
+ 
++// Throwback32: SHA1H and SHA1SU1, as the A64 versions in
++// frontend/A64/translate/impl/simd_sha.cpp (A32 names the second operand Qm).
++bool TranslatorVisitor::v8_SHA1H(bool D, size_t sz, size_t Vd, bool M, size_t Vm) {
++    if (sz != 0b10 || mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vm)) {
++        return UndefinedInstruction();
++    }
++
++    const auto d = ToVector(true, Vd, D);
++    const auto m = ToVector(true, Vm, M);
++    const IR::U32 low_m = ir.VectorGetElement(32, ir.GetVector(m), 0);
++    // Qd = ZeroExtend(ROL(Qm<31:0>, 30)).
++    const IR::U128 result = ir.VectorSetElement(32, ir.ZeroVector(), 0, ir.RotateRight(low_m, ir.Imm8(2)));
++
++    ir.SetVector(d, result);
++    return true;
++}
++
++bool TranslatorVisitor::v8_SHA1SU1(bool D, size_t sz, size_t Vd, bool M, size_t Vm) {
++    if (sz != 0b10 || mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vm)) {
++        return UndefinedInstruction();
++    }
++
++    const auto d = ToVector(true, Vd, D);
++    const auto m = ToVector(true, Vm, M);
++    const IR::U128 x = ir.GetVector(d);
++    const IR::U128 y = ir.GetVector(m);
++
++    // Shift Qm down one element and clear the top element.
++    const IR::U128 shuffled_y = ir.VectorSetElement(32, ir.VectorRotateWholeVectorRight(y, 32), 3, ir.Imm32(0));
++    const IR::U128 t = ir.VectorEor(x, shuffled_y);
++    const IR::U128 rotated_t = ir.VectorRotateLeft(32, t, 1);
++
++    const IR::U32 low_rotated_t = ir.RotateRight(ir.VectorGetElement(32, rotated_t, 0), ir.Imm8(31));
++    const IR::U32 high_t = ir.VectorGetElement(32, rotated_t, 3);
++    const IR::U128 result = ir.VectorSetElement(32, rotated_t, 3, ir.Eor(low_rotated_t, high_t));
++
++    ir.SetVector(d, result);
++    return true;
++}
++
+ bool TranslatorVisitor::v8_SHA256SU0(bool D, size_t sz, size_t Vd, bool M, size_t Vm) {
+     if (sz != 0b10 || mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vm)) {
+         return UndefinedInstruction();

@@ -739,8 +739,8 @@ void RegisterExtraFunctions(HleRegistry& registry) {
                 call.Return(kHwcap);
                 return;
             case AT_HWCAP2:
-                // AES, PMULL, SHA2 and CRC32, which the A32 frontend decodes;
-                // no SHA1 (see guest_cpu.h).
+                // AES, PMULL, SHA1, SHA2 and CRC32, which the A32 frontend
+                // decodes (see guest_cpu.h).
                 call.Return(kGuestHwcap2);
                 return;
             case AT_PAGESZ:

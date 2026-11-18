@@ -1,4 +1,4 @@
-// Modified for Throwback32: AT_HWCAP, AT_HWCAP2 and the Features line report what the A32 JIT decodes: integer divide, VFPv4, 32 D registers, and the ARMv8 AES, PMULL, SHA2 and CRC32 instructions (no SHA1, no LPAE).
+// Modified for Throwback32: AT_HWCAP, AT_HWCAP2 and the Features line report what the A32 JIT decodes: integer divide, VFPv4, 32 D registers, and the ARMv8 AES, PMULL, SHA1, SHA2 and CRC32 instructions (no LPAE).
 // The core the JIT emulates, described in one place.
 //
 // Three places tell a guest what the CPU can do: the initial stack's AT_HWCAP,
@@ -17,12 +17,15 @@ namespace armbat {
 
 // ARMv7-A with VFPv4 (32 D registers) and Advanced SIMD, plus the ARMv8 AArch32
 // instructions the A32 frontend decodes in both ARM and Thumb: SDIV/UDIV, AESE/
-// AESD/AESMC/AESIMC, VMULL.P64, SHA256H/H2/SU0/SU1 and CRC32/CRC32C (Thumb
-// CRC32 comes from patches/dynarmic/0003). Not reported: SHA1 (the decoder has
-// no SHA1C/P/M/SU0, and treats SHA1H/SU1 as undefined), LPAE (LDRD/STRD are not
-// promised to be single-copy atomic), and VFPv3D16, which contradicts VFPD32.
-// An arm64 kernel reports this set (plus those three and evtstrm) to a 32-bit
-// process, so a library that picks its code path by HWCAP takes a device's.
+// AESD/AESMC/AESIMC, VMULL.P64, SHA1C/P/M/H/SU0/SU1 (patches/dynarmic/0025),
+// SHA256H/H2/SU0/SU1 and CRC32/CRC32C (Thumb CRC32 comes from
+// patches/dynarmic/0003). SHA1 has to be there whenever SHA2 is: every core with
+// the crypto extension has both, and code in the wild checks only the SHA2 bit
+// before running SHA1 instructions (UC Browser's libunet does). Not reported:
+// LPAE (LDRD/STRD are not promised to be single-copy atomic) and VFPv3D16,
+// which contradicts VFPD32. An arm64 kernel reports this set (plus those two and
+// evtstrm) to a 32-bit process, so a library that picks its code path by HWCAP
+// takes a device's.
 constexpr std::uint32_t kGuestHwcap = (1u << 0)   // SWP
                                       | (1u << 1)  // HALF
                                       | (1u << 2)  // THUMB
@@ -40,6 +43,7 @@ constexpr std::uint32_t kGuestHwcap = (1u << 0)   // SWP
 
 constexpr std::uint32_t kGuestHwcap2 = (1u << 0)   // AES
                                        | (1u << 1)  // PMULL
+                                       | (1u << 2)  // SHA1
                                        | (1u << 3)  // SHA2
                                        | (1u << 4);  // CRC32
 
@@ -48,7 +52,7 @@ constexpr std::uint32_t kGuestHwcap2 = (1u << 0)   // AES
 // parser that looks for a token finds it wherever it looks in the list.
 constexpr const char* kGuestCpuFeatures =
     "swp half thumb fastmult vfp edsp thumbee neon vfpv3 tls vfpv4 idiva idivt vfpd32 "
-    "aes pmull sha2 crc32";
+    "aes pmull sha1 sha2 crc32";
 
 // Implementer 0x41, part 0xc09 (a Cortex-A9 id). cpufeatures matches on these
 // to add optional features on top of the HWCAP; a Cortex-A9 adds none, so the

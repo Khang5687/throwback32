@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000; set to 2 it also logs every successful open/openat with its path. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees. The syscall counter and last call number are relaxed atomics (ThreadSanitizer, host build).
+﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000; set to 2 it also logs every successful open/openat with its path. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees. The syscall counter and last call number are relaxed atomics (ThreadSanitizer, host build). pipe (42) is pipe2 without flags; flock (143) is the host's flock; mremap (163) goes to GuestMemory::Remap and moves the range's module name; getpgid/setpgid (132/57) keep process groups for the guest's own processes without changing the host's.
 // Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority; debug.armbat.netio logs each Internet socket's connect, SO_ERROR, sends, receives and close. inotify_init (316), inotify_init1 (360), inotify_add_watch (317) and inotify_rm_watch (318) run on the host.
 #include "armbat/guest_kernel.h"
 
@@ -32,6 +32,7 @@
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -347,7 +348,51 @@ enum SyscallNumber : std::uint32_t {
     kSysTimerfdSettime = 351,
     kSysTimerfdGettime = 352,
     kSysPselect6 = 335,
+    // Throwback32: UC Browser's analytics locks its files with flock, its
+    // WebView's sqlite grows a mapped database with mremap, and its helper
+    // process makes itself a daemon (pipe, setpgid). ENOSYS was no answer a
+    // device gives for any of them.
+    kSysPipe = 42,
+    kSysSetpgid = 57,
+    kSysGetpgid = 132,
+    kSysFlock = 143,
+    kSysMremap = 163,
 };
+
+// Process groups as a device has them, without touching the host's: an app
+// process leads its own group, and a child its clone() makes (a fake process,
+// see guest_ptrace.h) stays in its parent's group until it calls setpgid, the
+// first thing a daemon does. Only the groups a guest process set are kept.
+std::mutex g_process_groups_mutex;
+std::map<std::int32_t, std::int32_t> g_process_groups;
+
+std::int32_t GuestSelfPid() {
+    const std::int32_t fake = guest_ptrace::CurrentPid();
+    return fake != 0 ? fake : static_cast<std::int32_t>(::getpid());
+}
+
+// The group of `pid` (one of the guest's processes), or 0 for a pid that is
+// not the caller's own process nor the container.
+std::int32_t GuestProcessGroup(std::int32_t pid) {
+    const std::int32_t self = GuestSelfPid();
+    const std::int32_t container = static_cast<std::int32_t>(::getpid());
+    if (pid != self && pid != container) {
+        return 0;
+    }
+    const std::lock_guard<std::mutex> lock(g_process_groups_mutex);
+    if (const auto it = g_process_groups.find(pid); it != g_process_groups.end()) {
+        return it->second;
+    }
+    if (pid == container) {
+        return container;
+    }
+    // A child that never called setpgid is in its parent's group.
+    const std::int32_t parent = guest_ptrace::CurrentParentPid();
+    if (const auto it = g_process_groups.find(parent); it != g_process_groups.end()) {
+        return it->second;
+    }
+    return container;
+}
 
 // select and pselect6 on guest fd sets. A guest set is an array of 32-bit
 // words and the host's of 64-bit ones: the bits line up (both little-endian),
@@ -2246,6 +2291,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return result < 0 ? -errno : 0;
     }
 
+    // LOCK_SH/LOCK_EX/LOCK_NB/LOCK_UN are the same numbers on both ABIs and
+    // guest descriptors are host descriptors, so the lock is the host's own:
+    // another process that locks the file sees it, as on a device.
+    case kSysFlock:
+        return ::flock(static_cast<int>(args[0]), static_cast<int>(args[1])) == 0 ? 0 : -errno;
+
     case kSysLinkat: {
         std::string target;
         std::string link;
@@ -2415,6 +2466,42 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         return 1;
 
+    case kSysGetpgid: {
+        const std::int32_t pid = args[0] == 0 ? GuestSelfPid() : static_cast<std::int32_t>(args[0]);
+        if (pid < 0) {
+            return -EINVAL;
+        }
+        if (const std::int32_t group = GuestProcessGroup(pid); group != 0) {
+            return group;
+        }
+        // Another process of the device: the host knows it, or answers ESRCH.
+        const pid_t group = ::getpgid(pid);
+        return group < 0 ? -errno : static_cast<std::int32_t>(group);
+    }
+
+    case kSysSetpgid: {
+        const std::int32_t self = GuestSelfPid();
+        const std::int32_t pid = args[0] == 0 ? self : static_cast<std::int32_t>(args[0]);
+        const std::int32_t group = args[1] == 0 ? pid : static_cast<std::int32_t>(args[1]);
+        if (pid < 0 || group < 0) {
+            return -EINVAL;
+        }
+        // Only a process's own group is the guest's to change here; a device
+        // answers ESRCH for a pid that is neither the caller nor its child.
+        if (pid != self) {
+            return -ESRCH;
+        }
+        // A process may lead a new group of its own or join one that exists;
+        // the only groups the guest can name are its own processes'.
+        if (group != pid && group != GuestProcessGroup(static_cast<std::int32_t>(::getpid())) &&
+            group != static_cast<std::int32_t>(::getpid())) {
+            return -EPERM;
+        }
+        const std::lock_guard<std::mutex> lock(g_process_groups_mutex);
+        g_process_groups[pid] = group;
+        return 0;
+    }
+
     case kSysMmap2: {
         std::int32_t error = 0;
         const std::uint32_t mapped = memory_.Map(args[0], args[1], static_cast<int>(args[3]),
@@ -2453,6 +2540,27 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             armbat::UnregisterGuestMappings(args[0], args[1]);
             return 0;
         }        return -EINVAL;
+
+    case kSysMremap: {
+        const GuestMemory::RemapResult remapped =
+            memory_.Remap(args[0], args[1], args[2], static_cast<int>(args[3]), args[4]);
+        if (remapped.address == 0) {
+            return remapped.error;
+        }
+        // The names of file ranges follow the mapping, as /proc/self/maps does.
+        armbat::UnregisterGuestMappings(args[0], args[1]);
+        if (!remapped.file.empty()) {
+            RegisterGuestModuleMapping(remapped.address, args[2], remapped.file);
+            armbat::NoteGuestFileMapping(remapped.address, args[2],
+                                         static_cast<std::uint32_t>(remapped.offset), remapped.file);
+        }
+        // Code that moved is new code at its new address; blocks the JIT built
+        // there for an earlier mapping are stale.
+        if (remapped.executable && remapped.address != args[0]) {
+            CallingMachine(machine_).InvalidateCacheRange(remapped.address, args[2]);
+        }
+        return static_cast<std::int32_t>(remapped.address);
+    }
 
     case kSysMprotect: {
         if (args[1] == 0) {
@@ -3439,9 +3547,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return 0;
     }
 
+    case kSysPipe:
     case kSysPipe2: {
         int fds[2] = {-1, -1};
-        if (::pipe2(fds, static_cast<int>(args[1])) != 0) {
+        if (::pipe2(fds, number == kSysPipe2 ? static_cast<int>(args[1]) : 0) != 0) {
             return -errno;
         }
         if (!arena_.IsMapped(args[0], sizeof(fds))) {

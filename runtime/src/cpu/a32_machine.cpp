@@ -1,4 +1,4 @@
-// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop).
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -385,9 +385,13 @@ public:
             return;
         }
         const std::uint32_t entry_r0 = machine != nullptr ? machine->Reg(0) : 0;
+        // A Linux syscall is interrupted the kernel's way (EINTR, then the
+        // handler); any other svc is a library call whose signals a proxy
+        // may take meanwhile (see A32Machine::HostCallLendable).
+        const bool lendable = svc != 0;
         if (svc_handlers != nullptr) {
             if (machine != nullptr) {
-                machine->EnterHostCall();
+                machine->EnterHostCall(lendable);
             }
             for (auto& handler : *svc_handlers) {
                 if (handler && handler(svc, *machine)) {
@@ -399,14 +403,14 @@ public:
                     // sigsuspend before its restart flag was set and slept
                     // forever, waiting for a signal that had already arrived.
                     if (machine != nullptr) {
-                        machine->LeaveHostCall();
+                        machine->LeaveHostCall(lendable);
                         machine->SvcExitSafePoint(svc, entry_r0);
                     }
                     return;
                 }
             }
             if (machine != nullptr) {
-                machine->LeaveHostCall();
+                machine->LeaveHostCall(lendable);
             }
         }
         Fail("unhandled SVC #" + std::to_string(svc));
@@ -847,6 +851,9 @@ struct A32Machine::Impl {
                                 static_cast<void*>(&target), ::gettid(), running_tid.load(),
                                 stack.size(), static_cast<void*>(stack.front()));
         }
+        // A callback made from an open library call: its frames go below the
+        // call's sp, where a proxy's handler frame may be.
+        LendScope lend_scope(this);
         GateScope gate_scope(this);
         RunningMachine running(owner, &running_tid);
         auto& regs = target.Regs();
@@ -911,6 +918,7 @@ struct A32Machine::Impl {
 
     // The JIT's run loop: CacheInvalidation is a normal exit path, not a failure.
     std::uint32_t RunJit(Dynarmic::A32::Jit& target) {
+        LendScope lend_scope(this);
         GateScope gate_scope(this);
         RunningMachine running(owner, &running_tid);
         // A run that keeps faulting without making progress is a handler that
@@ -1118,6 +1126,64 @@ struct A32Machine::Impl {
         }
         GateScope(const GateScope&) = delete;
         GateScope& operator=(const GateScope&) = delete;
+    };
+
+    // A library call lent to a proxy (see A32Machine::HostCallLendable).
+    // Closed: the owner runs guest code or no library call is open. Open: one
+    // is, and a proxy may take it. Taken: a proxy runs the thread's signals on
+    // `stand_in`, and the owner waits before it runs guest code again.
+    static constexpr std::uint32_t kLendClosed = 0;
+    static constexpr std::uint32_t kLendOpen = 1;
+    static constexpr std::uint32_t kLendTaken = 2;
+    std::atomic<std::uint32_t> lend{kLendClosed};
+    // The register file each open library call was made with, innermost last.
+    // The owner changes it only while the call is closed, and a proxy reads
+    // the last one only while it has the call taken.
+    struct LendFrame {
+        std::array<std::uint32_t, 16> regs{};
+        std::uint32_t cpsr = 0;
+        std::uint32_t fpscr = 0;
+    };
+    std::vector<LendFrame> lend_frames;
+    std::unique_ptr<A32Machine> stand_in;
+    // Guards `lent_to`, which senders read to forward a signal to the stand-in.
+    std::mutex lend_mutex;
+    A32Machine* lent_to = nullptr;
+
+    // The owner takes a lent call back before guest code runs on this machine
+    // again: at the call's end, and when the call runs guest code itself (a
+    // callback, a nested call), whose frames go where the stand-in's handler
+    // frame is. True when it was open and is closed now.
+    bool ReclaimLend() {
+        std::uint32_t state = lend.load(std::memory_order_acquire);
+        for (;;) {
+            if (state == kLendClosed) {
+                return false;
+            }
+            if (state == kLendOpen) {
+                if (lend.compare_exchange_weak(state, kLendClosed, std::memory_order_acq_rel)) {
+                    return true;
+                }
+                continue;
+            }
+            WaitFutex(lend, state);  // a proxy is taking this thread's signals
+            state = lend.load(std::memory_order_acquire);
+        }
+    }
+
+    // A guest run inside an open library call: the call is closed for the
+    // run and open again after it.
+    struct LendScope {
+        Impl* impl;
+        bool reopen;
+        explicit LendScope(Impl* target) : impl(target), reopen(target->ReclaimLend()) {}
+        ~LendScope() {
+            if (reopen) {
+                impl->lend.store(kLendOpen, std::memory_order_release);
+            }
+        }
+        LendScope(const LendScope&) = delete;
+        LendScope& operator=(const LendScope&) = delete;
     };
 
     std::atomic<const char*> hle_call{nullptr};
@@ -1479,8 +1545,15 @@ bool A32Machine::WaitTraceStopped(std::chrono::milliseconds timeout) {
     });
 }
 
-void A32Machine::EnterHostCall() {
+void A32Machine::EnterHostCall(bool lendable) {
     impl_->host_calls.fetch_add(1, std::memory_order_acq_rel);
+    if (lendable) {
+        // The call is open from here: a proxy may take this thread's signals,
+        // on the register file the call was made with.
+        const Dynarmic::A32::Jit& jit = impl_->Current();
+        impl_->lend_frames.push_back(Impl::LendFrame{jit.Regs(), jit.Cpsr(), jit.Fpscr()});
+        impl_->lend.store(Impl::kLendOpen, std::memory_order_release);
+    }
     if (impl_->trace_stop.load(std::memory_order_acquire)) {
         // A tracer may be waiting for this thread to stop; inside a host call it
         // counts as stopped. Taking the lock orders this with its wait.
@@ -1491,9 +1564,111 @@ void A32Machine::EnterHostCall() {
     }
 }
 
-void A32Machine::LeaveHostCall() {
+void A32Machine::LeaveHostCall(bool lendable) {
+    if (lendable) {
+        impl_->ReclaimLend();
+        impl_->lend_frames.pop_back();
+    }
     impl_->host_calls.fetch_sub(1, std::memory_order_acq_rel);
     ParkIfTraceStopRequested();
+}
+
+namespace {
+
+// Moves every deliverable signal queued on `from` to `to`, with its origin.
+void MoveDeliverableSignals(A32Machine& from, A32Machine& to) {
+    for (std::uint32_t signal = from.TakePendingSignal(); signal != 0;
+         signal = from.TakePendingSignal()) {
+        to.RequestSignal(signal, from.SignalOrigin(signal));
+    }
+}
+
+}  // namespace
+
+bool A32Machine::HostCallLendable() const {
+    return impl_->lend.load(std::memory_order_acquire) == Impl::kLendOpen;
+}
+
+bool A32Machine::TakeHostCall() {
+    std::uint32_t expected = Impl::kLendOpen;
+    if (!impl_->lend.compare_exchange_strong(expected, Impl::kLendTaken,
+                                             std::memory_order_acq_rel)) {
+        return false;
+    }
+    if (impl_->stand_in == nullptr) {
+        // Same settings, exclusive monitor and processor id: the owner runs no
+        // guest code while the stand-in does. Kept for the owner's life, so
+        // its translations serve the next signal too.
+        impl_->stand_in = std::make_unique<A32Machine>(impl_->arena, impl_->config);
+        impl_->stand_in->CopySvcHandlersFrom(*this);
+        impl_->stand_in->CopySafePointHandlerFrom(*this);
+        impl_->stand_in->SetReturnTrap(impl_->return_trap);
+        impl_->stand_in->SetTickBudget(impl_->tick_budget);
+    }
+    A32Machine& stand_in = *impl_->stand_in;
+    const Impl::LendFrame& frame = impl_->lend_frames.back();
+    Dynarmic::A32::Jit& jit = *stand_in.impl_->stack.front();
+    jit.Regs() = frame.regs;
+    jit.SetCpsr(frame.cpsr);
+    jit.SetFpscr(frame.fpscr);
+    stand_in.impl_->sp = frame.regs[13];
+    stand_in.SetTlsBase(impl_->tls_base);
+    stand_in.SetBlockedSignals(BlockedSignals());
+    stand_in.impl_->alt_stack = impl_->alt_stack;
+    const std::lock_guard lock(impl_->lend_mutex);
+    impl_->lent_to = &stand_in;
+    MoveDeliverableSignals(*this, stand_in);
+    return true;
+}
+
+A32Machine& A32Machine::HostCallStandIn() { return *impl_->stand_in; }
+
+bool A32Machine::ReturnHostCall() {
+    A32Machine& stand_in = *impl_->stand_in;
+    {
+        const std::lock_guard lock(impl_->lend_mutex);
+        // What the stand-in still holds (blocked there, or sent while its
+        // handler ran) is the owner's again.
+        const std::uint64_t left =
+            stand_in.impl_->pending_signals.exchange(0, std::memory_order_acq_rel);
+        stand_in.impl_->pending_since.store(0, std::memory_order_relaxed);
+        for (std::uint32_t signal = 1; signal <= 64; ++signal) {
+            if ((left & (1ull << (signal - 1))) != 0) {
+                RequestSignal(signal, stand_in.SignalOrigin(signal));
+            }
+        }
+        if (HasPendingSignal()) {
+            // Another pass, from the call's register file and mask again.
+            const Impl::LendFrame& frame = impl_->lend_frames.back();
+            Dynarmic::A32::Jit& jit = *stand_in.impl_->stack.front();
+            jit.Regs() = frame.regs;
+            jit.SetCpsr(frame.cpsr);
+            jit.SetFpscr(frame.fpscr);
+            stand_in.SetBlockedSignals(BlockedSignals());
+            MoveDeliverableSignals(*this, stand_in);
+            return false;
+        }
+        impl_->lent_to = nullptr;
+    }
+    // Once the call is open again the owner may finish it, exit and free this
+    // machine: nothing of it is read after the store. A wake on a word that
+    // is gone is a no-op for the kernel.
+    std::atomic<std::uint32_t>& word = impl_->lend;
+    word.store(Impl::kLendOpen, std::memory_order_release);
+    WakeFutex(word);
+    return true;
+}
+
+A32Machine* A32Machine::ForwardSignalToStandIn(std::uint32_t signal, std::uint32_t origin) {
+    if (impl_->lend.load(std::memory_order_acquire) != Impl::kLendTaken) {
+        return nullptr;
+    }
+    const std::lock_guard lock(impl_->lend_mutex);
+    if (impl_->lent_to == nullptr) {
+        return nullptr;
+    }
+    impl_->lent_to->RequestSignal(signal, origin);
+    return impl_->lent_to;
 }
 
 void A32Machine::ParkIfTraceStopRequested() {

@@ -1,4 +1,4 @@
-// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames; ptrace-style trace stops (RequestTraceStop, host call tracking); NoteInstructionTrap (UDF/BKPT become guest signals); the entry gate of a borrowed machine.
+// Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames; ptrace-style trace stops (RequestTraceStop, host call tracking); NoteInstructionTrap (UDF/BKPT become guest signals); the entry gate of a borrowed machine; a library call lends the thread's signals to a proxy's stand-in machine.
 #pragma once
 
 #include <array>
@@ -179,9 +179,10 @@ public:
     // Waits until the thread is parked or inside a host call; false on timeout.
     bool WaitTraceStopped(std::chrono::milliseconds timeout);
     // Called on the owning thread around every host call (the SVC callback)
-    // and at safe points.
-    void EnterHostCall();
-    void LeaveHostCall();
+    // and at safe points. `lendable` marks a library call (an HLE or JNI svc,
+    // not a Linux syscall): see HostCallLendable.
+    void EnterHostCall(bool lendable);
+    void LeaveHostCall(bool lendable);
     void ParkIfTraceStopRequested();
 
     // Clears and returns the lowest queued signal that is not blocked, or 0.
@@ -262,6 +263,33 @@ public:
     // Marks the calling thread as the proxy of `machine` (null to clear), so
     // its runs do not wait at the gate it holds.
     static void SetEntryGateHolder(A32Machine* machine);
+
+    // Throwback32: a thread inside a library call (an HLE or JNI svc: Java, a
+    // blocking platform call) runs no guest code until the call returns, so a
+    // signal for it would wait that long. On a device the kernel interrupts
+    // the native code and runs the handler there, and a collector that stops
+    // every thread (Boehm's SIGPWR in Unity's Mono) waits for exactly that.
+    // A proxy thread takes such signals on a stand-in machine built from the
+    // register file the call was made with: the same TLS, mask and stack,
+    // below the call's sp. The owner waits at its return into guest code
+    // (the end of the call, or a callback into guest code) until the proxy
+    // is done, as a stopped thread stays stopped; the handler's sigreturn
+    // ends on the stand-in and never touches the owner's registers.
+    //
+    // True while a library call is open and no proxy has it.
+    bool HostCallLendable() const;
+    // open -> taken: true when the caller is now the proxy. The stand-in gets
+    // the call's register file and the owner's deliverable signals.
+    bool TakeHostCall();
+    // The machine the proxy runs while it has the call.
+    A32Machine& HostCallStandIn();
+    // taken -> open: what the stand-in left queued goes back to the owner.
+    // False when the owner has a deliverable signal again: the stand-in has
+    // it now and the proxy runs once more.
+    bool ReturnHostCall();
+    // While a proxy has the call, a signal for this thread is queued on the
+    // stand-in instead; answers the stand-in, or null when nothing is lent.
+    A32Machine* ForwardSignalToStandIn(std::uint32_t signal, std::uint32_t origin);
 
     // Called by the SVC callback on entry and after a handled call. Entry first
     // checks whether a running signal handler was left by a longjmp; then, when

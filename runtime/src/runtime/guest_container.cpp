@@ -34,6 +34,8 @@
 // mirrors); an archive library that would not open at launch is remembered
 // (FailedLibraryPath) so the Java side can open it when it loads it; the
 // main guest stack is 8 MiB at 0xD8000000, not 256 KiB below 0x00800000.
+// A retiring context lender whose dlerror buffer holds a message keeps that
+// page mapped when pthread_exit unmaps its stack and TLS.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1019,6 +1021,35 @@ struct GuestContainer::Impl {
         auto* contexts = reinterpret_cast<WorkerContext*>(arena.Ptr(contexts_addr));
         WorkerContext& context = contexts[index];
         const std::uint32_t old_tls = context.tls;
+        // The lender's bionic block (TLS slot 1, pthread_internal_t) holds its
+        // dlerror buffer, 0x4dc bytes in and 512 long. A borrower's failed
+        // dlopen or dlsym writes its message there, and an app may keep
+        // dlerror()'s pointer and read it from another thread later:
+        // Facebook's dalvik-internal keeps the libart.so failure and logs it
+        // from SigquitBasedANR seconds after the thread that failed has
+        // exited. pthread_exit unmaps the whole block, so the page with a
+        // message in it stays behind. A lender whose borrowers never failed a
+        // dlopen (the buffer is still zero, as mmap made it) keeps nothing.
+        constexpr std::uint32_t kDlerrorBuffer = 0x4dc;
+        constexpr std::uint32_t kDlerrorBufferSize = 512;
+        if (arena.IsMapped(old_tls + 4, 4)) {
+            std::uint32_t thread = 0;
+            std::memcpy(&thread, arena.Ptr(old_tls + 4), sizeof(thread));
+            const std::uint32_t buffer = thread + kDlerrorBuffer;
+            if (thread != 0 && arena.IsMapped(buffer, kDlerrorBufferSize) &&
+                *reinterpret_cast<const char*>(arena.Ptr(buffer)) != '\0') {
+                kernel->Memory().KeepOnUnmap(buffer, kDlerrorBufferSize);
+                static std::atomic<int> kept{0};
+                if (kept.fetch_add(1, std::memory_order_relaxed) < 20) {
+                    char message[61] = {};
+                    std::memcpy(message, arena.Ptr(buffer), sizeof(message) - 1);
+                    ARMBAT_LOG_INFO("Armbat",
+                                    "contexts: slot %d keeps its dlerror buffer at 0x%08x "
+                                    "(\"%s\")",
+                                    index, buffer, message);
+                }
+            }
+        }
         __atomic_store_n(&context.ready, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&context.park, 1u, __ATOMIC_RELEASE);
         ::syscall(SYS_futex, &context.park, FUTEX_WAKE, 1, nullptr, nullptr, 0);

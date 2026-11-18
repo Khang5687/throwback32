@@ -1,4 +1,4 @@
-// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread; the resend thread's mutex and condition variable are never destroyed (exit used to destroy them under the waiting thread, which hangs glibc).
+// Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread; the resend thread's mutex and condition variable are never destroyed (exit used to destroy them under the waiting thread, which hangs glibc). A thread inside a library call (an HLE or JNI svc) has its signals taken by a proxy thread on a stand-in machine (StartHostCallSignalProxy), so a collector's suspend signal no longer waits for a Java call to return.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -197,6 +197,8 @@ std::condition_variable& g_resend_cv = *new std::condition_variable;
 std::uint64_t g_resend_generation = 0;  // bumped by every wakeup sent
 bool g_resend_armed = false;
 
+void StartHostCallSignalProxy(A32Machine& machine);
+
 void ResendLoop() {
     std::unique_lock lock(g_resend_mutex);
     for (;;) {
@@ -212,10 +214,14 @@ void ResendLoop() {
             }
             waiting = true;
             const std::uint64_t since = machine.PendingSignalSince();
-            if (since != 0 && now > since && now - since >= kResendNanos &&
-                machine.HleCallName() == nullptr) {
+            if (since != 0 && now > since && now - since >= kResendNanos) {
                 const std::uint32_t busy = machine.BusyThread();
-                if (machine.EntryGated() && busy == 0) {
+                if (machine.HostCallLendable()) {
+                    StartHostCallSignalProxy(machine);  // its thread is in a library call
+                } else if (machine.HleCallName() != nullptr) {
+                    // inside an HLE call that is not lent: EINTR would land in
+                    // library code that never expects it
+                } else if (machine.EntryGated() && busy == 0) {
                     StartGuestSignalProxy(machine);  // its thread is in Java
                 } else {
                     ::syscall(__NR_tgkill, ::getpid(),
@@ -593,6 +599,30 @@ A32Machine* Redirected(A32Machine& machine) {
     return redirect ? redirect(machine) : nullptr;
 }
 
+// A thread inside a library call: a proxy thread takes its deliverable signals
+// on the call's stand-in machine (see A32Machine::HostCallLendable) and gives
+// the call back when none is left. The owner cannot finish the call, and so
+// cannot go away, before then, so the thread may keep a plain reference.
+void StartHostCallSignalProxy(A32Machine& machine) {
+    if (!machine.TakeHostCall()) {
+        return;  // the call ended, or a proxy already has it
+    }
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+        const char* hle = machine.HleCallName();
+        ARMBAT_LOG_INFO("Armbat",
+                        "signal: tid %u is inside a library call (%s); a proxy thread takes its "
+                        "signals on a stand-in",
+                        machine.BusyThread(), hle != nullptr ? hle : "JNI or HLE svc");
+    }
+    std::thread([&machine] {
+        UnblockGuestSignalWakeup();
+        do {
+            machine.HostCallStandIn().RunSafePoint();
+        } while (!machine.ReturnHostCall());
+    }).detach();
+}
+
 // Queues `signal` on `target`, run by host thread `tid`, and interrupts it.
 int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t origin) {
     const GuestSigaction action = GetGuestSignalAction(signal);
@@ -606,6 +636,18 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
     if (signal == SIGSTOP) {
         ARMBAT_LOG_INFO("Armbat", "signal: SIGSTOP to tid %u dropped: job control not emulated",
                         tid);
+        return 0;
+    }
+    // A thread whose library call a proxy has: the stand-in takes the signal
+    // (a collector's restart reaches the suspend handler running there).
+    if (A32Machine* const stand_in = target.ForwardSignalToStandIn(
+            static_cast<std::uint32_t>(signal), origin)) {
+        const std::uint32_t runner = stand_in->BusyThread();
+        if (stand_in->HostCallLendable()) {
+            StartHostCallSignalProxy(*stand_in);  // the handler made a library call
+        } else if (runner != 0 && runner != static_cast<std::uint32_t>(::gettid())) {
+            ::syscall(__NR_tgkill, ::getpid(), static_cast<int>(runner), kWakeupSignal);
+        }
         return 0;
     }
     target.RequestSignal(static_cast<std::uint32_t>(signal), origin);
@@ -663,7 +705,13 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
 
     // A thread blocked in a syscall has no instruction stream to interrupt: the
     // host signal makes that syscall fail with EINTR, and its way out is the
-    // safe point where the handler is delivered.
+    // safe point where the handler is delivered. One inside a library call
+    // (Java, a platform wait) has no syscall to interrupt either: a proxy
+    // takes the signal for it, as the kernel would run the handler there.
+    if (!blocked && tid != static_cast<std::uint32_t>(::gettid()) && target.HostCallLendable()) {
+        StartHostCallSignalProxy(target);
+        return 0;
+    }
     if (tid != static_cast<std::uint32_t>(::gettid())) {
         ::syscall(__NR_tgkill, ::getpid(), static_cast<int>(tid), kWakeupSignal);
         ArmResend();
