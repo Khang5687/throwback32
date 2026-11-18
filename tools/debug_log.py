@@ -314,7 +314,7 @@ def FindLlvmTool(name: str) -> Path | None:
             found = next(Path(root).glob(f"toolchains/llvm/prebuilt/*/bin/{name}*"), None)
             if found:
                 return found
-    for base in ("~/Android/Sdk/ndk", os.path.expanduser("~/AppData/Local/Android/Sdk/ndk")):
+    for base in (os.path.expanduser("~/Android/Sdk/ndk"), os.path.expanduser("~/AppData/Local/Android/Sdk/ndk")):
         directory = Path(base)
         if not directory.is_dir():
             continue

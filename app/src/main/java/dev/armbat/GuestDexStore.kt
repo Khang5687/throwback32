@@ -46,8 +46,13 @@ internal object GuestDexStore {
     /** Entries kept; the least recently used go first. Each is a few patches. */
     private const val KEEP = 64
 
-    /** The container's own package and every build beside it share this name. */
-    private const val CONTAINER = "dev.armbat"
+    /**
+     * The package names the container's builds start with: the debug builds
+     * (dev.armbat.debug and its tags) and the release one (dev.throwback32
+     * unless the build named another). Every install beside this one carries
+     * one of them or a dotted name below it.
+     */
+    private val CONTAINERS = listOf("dev.armbat", BuildConfig.RELEASE_APPLICATION_ID).distinct()
 
     internal const val AUTHORITY_SUFFIX = ".dexstore"
 
@@ -163,10 +168,14 @@ internal object GuestDexStore {
         @Suppress("DEPRECATION")
         return manager.getInstalledPackages(0)
             .map { it.packageName }
-            .filter { it != own && (it == CONTAINER || it.startsWith("$CONTAINER.")) }
+            .filter { it != own && isContainer(it) }
             .filter { manager.checkSignatures(own, it) == PackageManager.SIGNATURE_MATCH }
             .sorted()
     }
+
+    /** Whether `packageName` names a build of the container, by name alone. */
+    internal fun isContainer(packageName: String): Boolean =
+        CONTAINERS.any { packageName == it || packageName.startsWith("$it.") }
 
     /** Copies `peer`'s entry `name` into this store, checked against its index. */
     private fun fetch(context: Context, peer: String, name: String): List<File>? {

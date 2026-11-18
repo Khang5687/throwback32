@@ -185,6 +185,16 @@ class GuestDexStoreTest {
         assertFalse(File(GuestDexStore.root(context), bad).exists())
     }
 
+    @Test
+    fun releaseAndDebugBuildsArePeersByNameAndLookalikesAreNot() {
+        for (name in listOf("dev.throwback32", "dev.throwback32.debug", "dev.armbat", "dev.armbat.debug.b2")) {
+            assertTrue(name, GuestDexStore.isContainer(name))
+        }
+        for (name in listOf("dev.throwback32x", "dev.armbatx", "dev", "com.example.dev.armbat")) {
+            assertFalse(name, GuestDexStore.isContainer(name))
+        }
+    }
+
     /** This install and PEER share a key; STRANGER does not. */
     private fun trustPeers() {
         val manager = shadowOf(context.packageManager)

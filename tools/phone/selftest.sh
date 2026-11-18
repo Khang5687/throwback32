@@ -7,7 +7,7 @@
 #                                     (outdir default: ./selftest-<date>-<time>)
 #   selftest.sh --undo                                       remove everything this script made
 #
-# Env: SERIAL (default <serial>), TIMEOUT seconds to wait for "T32TEST DONE"
+# Env: SERIAL (default: the one attached phone), TIMEOUT seconds to wait for "T32TEST DONE"
 # (default 240).
 #
 # What it changes on the phone (all undone by --undo):
@@ -33,7 +33,15 @@
 # reports nativePtr=4. `jni` must show arch=arm32 ptr=4.
 
 set -u
-SERIAL=${SERIAL:-<serial>}
+if [ -z "${SERIAL:-}" ]; then
+    # No SERIAL: use the phone when exactly one is attached.
+    if [ "$(adb devices 2>/dev/null | awk 'NR > 1 && $2 == "device"' | wc -l)" -eq 1 ]; then
+        SERIAL=$(adb get-serialno)
+    else
+        echo "$(basename "$0"): set SERIAL (adb devices shows no single attached phone)" >&2
+        exit 2
+    fi
+fi
 TIMEOUT=${TIMEOUT:-240}
 PKG=dev.armbat.debug
 GUEST=club.tango32.selftest

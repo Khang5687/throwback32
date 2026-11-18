@@ -8,15 +8,15 @@
 #   import-obb.sh <main.N.pkg.obb> [patch.N.pkg.obb ...]   stage, import, report
 #   import-obb.sh --undo                                    remove the staged copies
 #
-# Env: SERIAL (default <serial>), TIMEOUT seconds to wait for the app's
-# "dev import-obb" log lines (default 600; a 1.2 GB file takes a while), APP_ID
+# Env: SERIAL (default: the one attached phone), TIMEOUT seconds to wait for the app's
+# "dev import-obb" log lines (default 600; a 1.2 GB file takes a while), APP_PKG
 # the container build to import into (default dev.armbat.debug; a tagged build
-# is dev.armbat.debug.<tag>).
+# is dev.armbat.debug.<tag>, the release build dev.throwback32).
 #
 # The file names must keep the platform's form (main|patch).<version>.<package>.obb:
 # the app reads the package from the name. Each file lands in
 # <app tree>/Android/obb/<package>/ (the debug app's private tree,
-# /sdcard/Android/data/<APP_ID>/files/armbat/...), which is where the
+# /sdcard/Android/data/<APP_PKG>/files/armbat/...), which is where the
 # guest looks: its Environment root is <app tree>, and its getObbDir(s) answer
 # that folder.
 #
@@ -36,11 +36,20 @@
 # folders of any game, never uses su, never clears logcat, never sets a prop.
 
 set -u
-SERIAL=${SERIAL:-<serial>}
+if [ -z "${SERIAL:-}" ]; then
+    # No SERIAL: use the phone when exactly one is attached.
+    if [ "$(adb devices 2>/dev/null | awk 'NR > 1 && $2 == "device"' | wc -l)" -eq 1 ]; then
+        SERIAL=$(adb get-serialno)
+    else
+        echo "$(basename "$0"): set SERIAL (adb devices shows no single attached phone)" >&2
+        exit 2
+    fi
+fi
 TIMEOUT=${TIMEOUT:-600}
-PKG=${APP_ID:-dev.armbat.debug}
-case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "import-obb: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
-case "$PKG" in *[!A-Za-z0-9._]*) echo "import-obb: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
+[ -z "${APP_ID:-}" ] || { echo "import-obb: APP_ID is now APP_PKG" >&2; exit 2; }
+PKG=${APP_PKG:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*|dev.throwback32|dev.throwback32.*) ;; *) echo "import-obb: APP_PKG $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "import-obb: APP_PKG $PKG is not a package name" >&2; exit 2 ;; esac
 LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 STAGE=/data/local/tmp/open-tango32/obb
 INTERNAL=/data/user/0/$PKG/files/dev-import

@@ -8,4 +8,4 @@
 # turn 91).
 #   EXT=/storage/emulated/0/Android/data/dev.armbat.debug/files/armbat
 #   LAUNCH_EXTRAS="-e org.ppsspp.ppsspp.Shortcuts $EXT/android/data/org.ppsspp.ppsspp/external/files/cube.pbp" \
-#   PHONE_LOCK=... soak.sh <apk-dir>/ppsspp.apk org.ppsspp.ppsspp 60 soak/org.ppsspp.ppsspp.taps
+#   PHONE_LOCK=... soak.sh <path>/ppsspp.apk org.ppsspp.ppsspp 60 soak/org.ppsspp.ppsspp.taps

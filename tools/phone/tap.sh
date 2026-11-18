@@ -26,8 +26,9 @@
 # frame can miss an `input tap`, whose down and up come within one frame);
 # --dry-run finds and prints the point but does not tap.
 #
-# Env: SERIAL (default <serial>), APP_ID the container build to drive
-# (default dev.armbat.debug; a tagged build is dev.armbat.debug.<tag>).
+# Env: SERIAL (default: the one attached phone), APP_PKG the container build to drive
+# (default dev.armbat.debug; a tagged build is dev.armbat.debug.<tag>, the
+# release build dev.throwback32).
 #
 # It taps only while that build is the resumed activity and holds the
 # focus (no lock screen, shade or other app on top), and in `text` mode only a
@@ -43,10 +44,19 @@
 # app shows a guest.
 
 set -u
-SERIAL=${SERIAL:-<serial>}
-PKG=${APP_ID:-dev.armbat.debug}
-case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "tap: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
-case "$PKG" in *[!A-Za-z0-9._]*) echo "tap: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
+if [ -z "${SERIAL:-}" ]; then
+    # No SERIAL: use the phone when exactly one is attached.
+    if [ "$(adb devices 2>/dev/null | awk 'NR > 1 && $2 == "device"' | wc -l)" -eq 1 ]; then
+        SERIAL=$(adb get-serialno)
+    else
+        echo "$(basename "$0"): set SERIAL (adb devices shows no single attached phone)" >&2
+        exit 2
+    fi
+fi
+[ -z "${APP_ID:-}" ] || { echo "tap: APP_ID is now APP_PKG" >&2; exit 2; }
+PKG=${APP_PKG:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*|dev.throwback32|dev.throwback32.*) ;; *) echo "tap: APP_PKG $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "tap: APP_PKG $PKG is not a package name" >&2; exit 2 ;; esac
 LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 DUMP=/data/local/tmp/open-tango32/ui.xml
 

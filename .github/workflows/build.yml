@@ -106,10 +106,10 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > build/apk/upload-keystore.jks
             {
-              echo "ANDROID_KEYSTORE=$GITHUB_WORKSPACE/build/apk/upload-keystore.jks"
-              echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
-              echo "KEYSTORE_ALIAS=$KEYSTORE_ALIAS"
-              echo "KEY_PASSWORD=$KEY_PASSWORD"
+              echo "TB32_KEYSTORE=$GITHUB_WORKSPACE/build/apk/upload-keystore.jks"
+              echo "TB32_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "TB32_KEY_ALIAS=$KEYSTORE_ALIAS"
+              echo "TB32_KEY_PASSWORD=$KEY_PASSWORD"
             } >> "$GITHUB_ENV"
             echo "signing: upload keystore from secrets"
           else
@@ -123,10 +123,10 @@ jobs:
               -keyalg RSA -keysize 2048 -validity 3650 \
               -dname "CN=Armbat CI, O=CI"
             {
-              echo "ANDROID_KEYSTORE=$GITHUB_WORKSPACE/build/apk/ci-keystore.jks"
-              echo "KEYSTORE_PASSWORD=android"
-              echo "KEYSTORE_ALIAS=ci"
-              echo "KEY_PASSWORD=android"
+              echo "TB32_KEYSTORE=$GITHUB_WORKSPACE/build/apk/ci-keystore.jks"
+              echo "TB32_KEYSTORE_PASSWORD=android"
+              echo "TB32_KEY_ALIAS=ci"
+              echo "TB32_KEY_PASSWORD=android"
             } >> "$GITHUB_ENV"
             echo "signing: throwaway CI key (no keystore in secrets, not for release)"
           fi
@@ -135,8 +135,11 @@ jobs:
         run: ./gradlew --no-daemon :app:testDebugUnitTest
 
       - name: Build release APK
+        # The release package is dev.throwback32; the repository variable
+        # TB32_RELEASE_APPLICATION_ID names another one when set.
         run: |
           ./gradlew --no-daemon :app:assembleRelease \
+            -Ptb32.releaseApplicationId="${{ vars.TB32_RELEASE_APPLICATION_ID }}" \
             -ParmbatChannel="$ARMBAT_CHANNEL" \
             -ParmbatBuildId="$GITHUB_SHA"
 

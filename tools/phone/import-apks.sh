@@ -10,10 +10,10 @@
 #   import-apks.sh <package> <base.apk> <split.apk>...  these files
 #   import-apks.sh <package> --undo                     remove the staged copies
 #
-# Env: SERIAL (default <serial>), TIMEOUT seconds to wait for the app's
-# "dev import" log line (default 900; a 500 MB set takes a while), APP_ID the
+# Env: SERIAL (default: the one attached phone), TIMEOUT seconds to wait for the app's
+# "dev import" log line (default 900; a 500 MB set takes a while), APP_PKG the
 # container build to import into (default dev.armbat.debug; a tagged build is
-# dev.armbat.debug.<tag>).
+# dev.armbat.debug.<tag>, the release build dev.throwback32).
 #
 # The app finds the base itself (the one APK the platform parses as a
 # package) and keeps the splits next to it in its library as <stem>.splits/.
@@ -29,11 +29,20 @@
 # a prop.
 
 set -u
-SERIAL=${SERIAL:-<serial>}
+if [ -z "${SERIAL:-}" ]; then
+    # No SERIAL: use the phone when exactly one is attached.
+    if [ "$(adb devices 2>/dev/null | awk 'NR > 1 && $2 == "device"' | wc -l)" -eq 1 ]; then
+        SERIAL=$(adb get-serialno)
+    else
+        echo "$(basename "$0"): set SERIAL (adb devices shows no single attached phone)" >&2
+        exit 2
+    fi
+fi
 TIMEOUT=${TIMEOUT:-900}
-PKG=${APP_ID:-dev.armbat.debug}
-case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "import-apks: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
-case "$PKG" in *[!A-Za-z0-9._]*) echo "import-apks: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
+[ -z "${APP_ID:-}" ] || { echo "import-apks: APP_ID is now APP_PKG" >&2; exit 2; }
+PKG=${APP_PKG:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*|dev.throwback32|dev.throwback32.*) ;; *) echo "import-apks: APP_PKG $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "import-apks: APP_PKG $PKG is not a package name" >&2; exit 2 ;; esac
 LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 
 A() { adb -s "$SERIAL" "$@"; }

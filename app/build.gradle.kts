@@ -1,4 +1,5 @@
 // Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests; -Ptb32.buildTag=<tag> gives a debug build its own applicationId (dev.armbat.debug.<tag>) so builds install side by side; BuildConfig.DEX_REWRITER names the dex rewriter for its cache; the Material icons (core set) for the Material 3 shell; BuildConfig.GIT_COMMIT, REPORT_ENDPOINT and REPORT_KEY for crash reports.
+// Also: the release build takes its signing key (TB32_KEYSTORE, TB32_KEYSTORE_PASSWORD, TB32_KEY_ALIAS, TB32_KEY_PASSWORD) from outside the tree and fails before building when one is missing; its applicationId is dev.throwback32 unless -Ptb32.releaseApplicationId names another, and BuildConfig.RELEASE_APPLICATION_ID carries it into every build.
 import java.security.MessageDigest
 
 plugins {
@@ -15,6 +16,27 @@ plugins {
 val buildTag = (findProperty("tb32.buildTag") as String?)?.trim().orEmpty()
 if (buildTag.isNotEmpty() && !Regex("[a-z][a-z0-9_]{0,31}").matches(buildTag)) {
     throw GradleException("tb32.buildTag must be a lower-case package name segment, got \"$buildTag\"")
+}
+
+// A release build's signing key never lives in the tree: TB32_KEYSTORE,
+// TB32_KEYSTORE_PASSWORD, TB32_KEY_ALIAS and TB32_KEY_PASSWORD, each read from
+// the environment or, failing that, from a Gradle property of the same name
+// (~/.gradle/gradle.properties or -P). A release task stops before it builds
+// anything when one is missing (checkReleaseInputs); a debug build reads none
+// of them.
+fun outsideTree(name: String): String? =
+    (System.getenv(name) ?: findProperty(name) as String?)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseSigning: Map<String, String?> =
+    listOf("TB32_KEYSTORE", "TB32_KEYSTORE_PASSWORD", "TB32_KEY_ALIAS", "TB32_KEY_PASSWORD")
+        .associateWith(::outsideTree)
+
+// The release package: dev.throwback32, or -Ptb32.releaseApplicationId=<package>.
+// The debug build stays dev.armbat.debug (see buildTag).
+val releaseApplicationId = (findProperty("tb32.releaseApplicationId") as String?)?.trim()
+    ?.takeIf { it.isNotEmpty() } ?: "dev.throwback32"
+if (!Regex("[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+").matches(releaseApplicationId)) {
+    throw GradleException("tb32.releaseApplicationId must be a package name, got \"$releaseApplicationId\"")
 }
 
 // The dex rewrite cache (GuestDex, GuestDexStore) is keyed by the rewriter, not
@@ -75,6 +97,10 @@ android {
         val reportKey = (findProperty("tb32.reportKey") as String?)?.trim().orEmpty()
         buildConfigField("String", "REPORT_ENDPOINT", "\"$reportEndpoint\"")
         buildConfigField("String", "REPORT_KEY", "\"$reportKey\"")
+        // Every build knows the release package: the dex store takes rewrites
+        // from the release install and its debug builds alike, and only the
+        // release install updates itself.
+        buildConfigField("String", "RELEASE_APPLICATION_ID", "\"$releaseApplicationId\"")
         externalNativeBuild {
             cmake {
                 targets += listOf("armbat_jni", "guestsdk")
@@ -117,15 +143,14 @@ android {
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("platform").get().asFile)
 
     signingConfigs {
-        // The upload key comes from the environment and is never in the tree.
-        // Without it the release build is left unsigned instead of failing.
-        val keystore = System.getenv("ANDROID_KEYSTORE")
-        if (keystore != null) {
+        // Only when the whole key is given; checkReleaseInputs names what is
+        // missing otherwise.
+        if (releaseSigning.values.all { it != null }) {
             create("release") {
-                storeFile = file(keystore)
-                storePassword = System.getenv("KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KEYSTORE_ALIAS")
-                keyPassword = System.getenv("KEY_PASSWORD")
+                storeFile = file(releaseSigning.getValue("TB32_KEYSTORE")!!)
+                storePassword = releaseSigning.getValue("TB32_KEYSTORE_PASSWORD")
+                keyAlias = releaseSigning.getValue("TB32_KEY_ALIAS")
+                keyPassword = releaseSigning.getValue("TB32_KEY_PASSWORD")
             }
         }
     }
@@ -251,4 +276,31 @@ val dexGuestPlatform = tasks.register<JavaExec>("dexGuestPlatform") {
 
 tasks.named("preBuild").configure {
     dependsOn(dexGuestPlatform)
+}
+
+// The release variant's package. Debug keeps defaultConfig's dev.armbat plus
+// its suffix.
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.applicationId.set(releaseApplicationId)
+    }
+}
+
+val checkReleaseInputs = tasks.register("checkReleaseInputs") {
+    val missing = releaseSigning.filterValues { it == null }.keys
+        .map { "$it (environment variable or Gradle property)" }
+    val keystore = releaseSigning["TB32_KEYSTORE"]?.let { file(it) }
+    doLast {
+        if (missing.isNotEmpty()) {
+            throw GradleException("A release build needs these, and none of them may live in the repository:\n  " +
+                missing.joinToString("\n  "))
+        }
+        if (keystore != null && !keystore.isFile) {
+            throw GradleException("TB32_KEYSTORE points at ${keystore.path}, which is not a file")
+        }
+    }
+}
+
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(checkReleaseInputs)
 }

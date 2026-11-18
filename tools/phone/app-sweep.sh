@@ -30,10 +30,11 @@
 #   PHONE_LOCK   required: the lock file every phone user shares; each app
 #                runs under `flock -o PHONE_LOCK`, so other phone jobs wait
 #                between apps, never in the middle of one
-#   SERIAL       default <serial>
-#   APP_ID       the container build to drive (default dev.armbat.debug; a
-#                tagged build is dev.armbat.debug.<tag>); passed on with
-#                SERIAL to import-apks.sh and import-obb.sh
+#   SERIAL       default: the one attached phone
+#   APP_PKG      the container build to drive (default dev.armbat.debug; a
+#                tagged build is dev.armbat.debug.<tag>, the release build
+#                dev.throwback32); passed on with SERIAL to import-apks.sh and
+#                import-obb.sh
 #   IMPORT_APKS  default import-apks.sh next to this script
 #   IMPORT_OBB   default import-obb.sh next to this script
 #   TIMEOUT      seconds import-apks.sh and import-obb.sh wait for the app's
@@ -120,12 +121,21 @@
 # never a prop, never a setting, never logcat -c, never an install.
 
 set -u
-SERIAL=${SERIAL:-<serial>}
-PKG=${APP_ID:-dev.armbat.debug}
-case "$PKG" in dev.armbat|dev.armbat.*) ;; *) echo "app-sweep: APP_ID $PKG is not a container build" >&2; exit 2 ;; esac
-case "$PKG" in *[!A-Za-z0-9._]*) echo "app-sweep: APP_ID $PKG is not a package name" >&2; exit 2 ;; esac
+if [ -z "${SERIAL:-}" ]; then
+    # No SERIAL: use the phone when exactly one is attached.
+    if [ "$(adb devices 2>/dev/null | awk 'NR > 1 && $2 == "device"' | wc -l)" -eq 1 ]; then
+        SERIAL=$(adb get-serialno)
+    else
+        echo "$(basename "$0"): set SERIAL (adb devices shows no single attached phone)" >&2
+        exit 2
+    fi
+fi
+[ -z "${APP_ID:-}" ] || { echo "app-sweep: APP_ID is now APP_PKG" >&2; exit 2; }
+PKG=${APP_PKG:-dev.armbat.debug}
+case "$PKG" in dev.armbat|dev.armbat.*|dev.throwback32|dev.throwback32.*) ;; *) echo "app-sweep: APP_PKG $PKG is not a container build" >&2; exit 2 ;; esac
+case "$PKG" in *[!A-Za-z0-9._]*) echo "app-sweep: APP_PKG $PKG is not a package name" >&2; exit 2 ;; esac
 # Each app's run under the lock and the import helpers drive the same phone and build.
-export SERIAL APP_ID=$PKG
+export SERIAL APP_PKG=$PKG
 D=$(cd "$(dirname "$0")" && pwd)
 SELF="$D/$(basename "$0")"
 IMPORT_APKS=${IMPORT_APKS:-$D/import-apks.sh}
@@ -220,7 +230,7 @@ pkg_uid() {
 # Whether a screen of package $1 may be captured: ours, the permission box or
 # the home screen.
 allowed_pkg() {
-    case "$1" in dev.armbat|dev.armbat.*|*permissioncontroller*) return 0 ;; "") return 1 ;; esac
+    case "$1" in dev.armbat|dev.armbat.*|dev.throwback32|dev.throwback32.*|*permissioncontroller*) return 0 ;; "") return 1 ;; esac
     if [ -n "$HOME_PKG" ]; then [ "$1" = "$HOME_PKG" ]; else case "$1" in *launcher*) return 0 ;; esac; return 1; fi
 }
 

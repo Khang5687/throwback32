@@ -1,3 +1,4 @@
+// Modified for Throwback32: updates come from the Throwback32 repository, and only the release package (BuildConfig.RELEASE_APPLICATION_ID, dev.throwback32 unless the build named another) offers them.
 package dev.armbat
 
 import android.content.Context
@@ -33,7 +34,7 @@ object Updates {
     const val RELEASE = "release"
     const val NIGHTLY = "nightly"
 
-    private const val REPO = "dima-xd/armbat"
+    private const val REPO = "Khang5687/throwback32"
     private const val API = "https://api.github.com/repos/$REPO/releases"
     private const val NIGHTLY_TAG = "nightly"
     private const val TIMEOUT_MS = 15_000
@@ -48,11 +49,11 @@ object Updates {
     /**
      * Whether this package can update itself at all. The debug build installs
      * beside the release one under another package name; an offer to replace
-     * `dev.armbat` from there would only end in a signature error, so it is not
-     * made.
+     * the release package from there would only end in a signature error, so it
+     * is not made.
      */
     val enabled: Boolean
-        get() = BuildConfig.APPLICATION_ID == "dev.armbat"
+        get() = BuildConfig.APPLICATION_ID == BuildConfig.RELEASE_APPLICATION_ID
 
     data class Update(
         /** The version to show: a release's tag, or a nightly's commit. */

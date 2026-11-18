@@ -1,4 +1,5 @@
 // Modified for Throwback32: the factories return PendingIntent? (null for FLAG_NO_CREATE with no match, as the platform does); a broadcast PendingIntent for the guest's own package goes to GuestBroadcastReceiver, which hands it to the archive's receiver (GuestReceivers).
+// Also: the container's package is the installed build's (BuildConfig.APPLICATION_ID), not the code's namespace, so a guest's own activity PendingIntent opens the launcher of dev.armbat.debug or dev.throwback32 alike.
 package dev.armbat
 
 import android.app.PendingIntent
@@ -39,7 +40,9 @@ object GuestPendingIntents {
     private const val FLAG_MUTABLE = 1 shl 25
     private const val FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT = 1 shl 24
 
-    private val CONTAINER_PACKAGE = MainActivity::class.java.packageName
+    // The installed build's package; the classes keep the dev.armbat namespace
+    // whatever the package (dev.armbat.debug, dev.throwback32).
+    private val CONTAINER_PACKAGE = BuildConfig.APPLICATION_ID
     private val MAIN_ACTIVITY = MainActivity::class.java.name
 
     /**

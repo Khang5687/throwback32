@@ -3,6 +3,8 @@
 
     python3 app_sweep_screen.py <app out folder> [container package]
 
+The container package defaults to $APP_PKG, else dev.armbat.debug.
+
 Prints "<screen>\t<launch error>" (the error may be empty). Screens:
     guest     the container shows the guest's activity
     picker    the container shows its own UI (app list, details): the guest
@@ -42,7 +44,10 @@ def last_dump(folder):
     return os.path.join(folder, best[1]) if best else None
 
 
-def classify(xml_path, container="dev.armbat.debug"):
+CONTAINER = os.environ.get("APP_PKG") or "dev.armbat.debug"
+
+
+def classify(xml_path, container=CONTAINER):
     """(screen, launch error) for one uiautomator dump."""
     try:
         root = ET.parse(xml_path).getroot()
@@ -70,7 +75,7 @@ def classify(xml_path, container="dev.armbat.debug"):
     return "picker", ""
 
 
-def screen_of(folder, container="dev.armbat.debug"):
+def screen_of(folder, container=CONTAINER):
     dump = last_dump(folder)
     if dump is None:
         return "none", ""
