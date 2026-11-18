@@ -1,5 +1,5 @@
 // Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch; the guest's ApplicationInfo.nativeLibraryDir is the host directory holding the extracted armv7 libraries (guestLibraryDir), and its name is the archive's Application class; GuestDex learns the running archive at launch for the dex its code loads later (attachDynamic); a 0-byte .so entry is a placeholder and not one of the archive's library names; an activity that finished in onCreate gets no decor, as on the platform; the archive's requested permissions (archivePermissions) are recorded at launch for GuestAlarms too; a dev launch's data URI and dev.armbat.action extra become the first guest intent's data and action; GuestAccounts learns the archive at launch; presentGuestAbi also gives GuestProcess the guest's 32-bit system library folder (the runtime's sysroot), for its LD_LIBRARY_PATH.
-// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground). An archive with an Application has no class of its activity loaded before that Application ran, so a superclass the Application provides is in place (Facebook's dex stores). A guest activity's setTheme keeps its own theme and applies the new style with force, as for a top-level activity (childTheme), and the guest context's theme starts from the platform default for the archive's target SDK. The guest class loader's parent is the platform plus, of the container, only its own classes and the platform libraries it declares (ContainerClasses), not the container's loader, so a loader the archive builds on that parent finds its own androidx (Facebook Lite). The guest context's widget service answers the archive's own providers as a device does for an app with no widgets placed (GuestAppWidgets), and its base context is the platform's, not the container's activity, so code that walks up to an Activity from the guest's Application does not find the container's (TikTok).
+// Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground). An archive with an Application has no class of its activity loaded before that Application ran, so a superclass the Application provides is in place (Facebook's dex stores). A guest activity's setTheme keeps its own theme and applies the new style with force, as for a top-level activity (childTheme), and the guest context's theme starts from the platform default for the archive's target SDK. The guest class loader's parent is the platform plus, of the container, only its own classes and the platform libraries it declares (ContainerClasses), not the container's loader, so a loader the archive builds on that parent finds its own androidx (Facebook Lite). The guest context's widget service answers the archive's own providers as a device does for an app with no widgets placed (GuestAppWidgets), and its base context is a platform ContextImpl carrying the archive's resources, not the container's activity, so code that walks up to an Activity from the guest's Application does not find the container's (TikTok) and code that walks down to the bottom context reads the archive's resources there (Chrome).
 package dev.armbat
 
 import android.app.Activity
@@ -246,22 +246,44 @@ class GuestLauncher(private val host: Activity) {
         private var guestTheme: Resources.Theme? = null
 
         /**
-         * Below this context is the platform's context, never the container's
-         * activity. The guest's Application and services sit on this context,
-         * and code that walks getBaseContext() up to "its" Activity would
-         * otherwise reach the container's and read the archive's strings
-         * through the container's resources: TikTok's toast helper does that
-         * from its Application for "Unstable network connection" and dies with
-         * Resources.NotFoundException. On a device an Application's base is
-         * the platform's ContextImpl, which is what this answers.
+         * Below this context is a context of the platform's own class that
+         * carries the archive's resources: never the container's activity, and
+         * never the container's resources.
+         *
+         * The guest's Application and services sit on this context. TikTok's
+         * toast helper walks getBaseContext() from its Application up to "its"
+         * Activity and reads "Unstable network connection" through it; Chrome's
+         * launcher activity walks getBaseContext() down to the first context
+         * that is no ContextWrapper and reads its own integer
+         * (min_screen_width_bucket) through that context's resources. Both died
+         * with Resources.NotFoundException on the container's. On a device the
+         * bottom of an Application or Activity is the app's ContextImpl, with
+         * the app's resources. The answer is a fresh ContextImpl of the
+         * container (createConfigurationContext makes one) whose resources are
+         * the archive's; when those cannot be set, the context below the
+         * container's activity.
          */
-        override fun getBaseContext(): Context {
-            var base = super.getBaseContext()
-            while (base is Activity) {
-                base = base.baseContext
+        private val guestBase: Context by lazy {
+            var below = super.getBaseContext()
+            while (below is Activity) {
+                below = below.baseContext
             }
-            return base
+            runCatching {
+                val impl = below.createConfigurationContext(guestResources.configuration)
+                check(impl !is ContextWrapper) { "${impl.javaClass.name} is a wrapper" }
+                GuestReflection.getDeclaredField(impl.javaClass, "mResources")
+                    .apply { isAccessible = true }
+                    .set(impl, guestResources)
+                impl
+            }.onFailure { ArmbatLog.w(TAG, "guest context: base keeps the container's resources: $it") }
+                .getOrDefault(below)
         }
+
+        override fun getBaseContext(): Context = guestBase
+
+        /** The context this wraps, for this context's own calls to the platform. */
+        private val container: Context
+            get() = super.getBaseContext()
 
         /**
          * A context for another configuration is still the archive's.
@@ -316,18 +338,18 @@ class GuestLauncher(private val host: Activity) {
          */
         private val guestPackageManager: GuestPackageManager by lazy {
             GuestPackageManager(
-                baseContext.packageManager,
+                container.packageManager,
                 guestArchive,
                 guestApkPath,
                 guestLibraryDir,
-                baseContext.packageName,
+                container.packageName,
             )
         }
 
         override fun getPackageManager(): android.content.pm.PackageManager = guestPackageManager
 
         /** The archive's own authorities answer from its providers (GuestProviders). */
-        override fun getContentResolver(): android.content.ContentResolver = GuestProviders.resolver(baseContext)
+        override fun getContentResolver(): android.content.ContentResolver = GuestProviders.resolver(container)
 
         /**
          * A package the device does not have answers the way the platform
@@ -350,7 +372,7 @@ class GuestLauncher(private val host: Activity) {
          */
         override fun createPackageContext(packageName: String, flags: Int): Context {
             if (packageName == guestPackage) {
-                return withBase(baseContext.createPackageContext(baseContext.packageName, flags), guestResources)
+                return withBase(container.createPackageContext(container.packageName, flags), guestResources)
             }
             if (GuestPackageManager.isAbsentPackage(packageName)) {
                 throw android.content.pm.PackageManager.NameNotFoundException(
@@ -433,7 +455,7 @@ class GuestLauncher(private val host: Activity) {
          * it into its own alert and printed a colour instead.
          */
         private val guestApplicationInfo: android.content.pm.ApplicationInfo by lazy {
-            val info = android.content.pm.ApplicationInfo(baseContext.applicationInfo)
+            val info = android.content.pm.ApplicationInfo(container.applicationInfo)
             val archive = guestArchive
             if (archive != null) {
                 if (archive.metaData != null) {
@@ -510,7 +532,7 @@ class GuestLauncher(private val host: Activity) {
          * inflated with the archive's resources instead of the container's.
          */
         private val guestInflater: android.view.LayoutInflater by lazy {
-            android.view.LayoutInflater.from(baseContext).cloneInContext(this)
+            android.view.LayoutInflater.from(container).cloneInContext(this)
         }
 
         /**
@@ -544,7 +566,7 @@ class GuestLauncher(private val host: Activity) {
          */
         private val guestWindows: WindowManager? by lazy {
             runCatching {
-                baseContext.createDisplayContext(guestDisplay).getSystemService(WindowManager::class.java)
+                container.createDisplayContext(guestDisplay).getSystemService(WindowManager::class.java)
             }.onFailure { ArmbatLog.w(TAG, "guest context keeps the container's window manager: $it") }
                 .getOrNull()
         }
@@ -668,11 +690,11 @@ class GuestLauncher(private val host: Activity) {
          * name, getDir folders, and the data, no-backup and code-cache roots.
          */
         private val storage by lazy {
-            GuestPrivateStorage(guestPackage, runCatching { baseContext.dataDir }.getOrNull())
+            GuestPrivateStorage(guestPackage, runCatching { container.dataDir }.getOrNull())
         }
 
         private val guestPreferences: Context? by lazy {
-            GuestPrivateStorage.preferencesContext(baseContext, storage.dir("shared_prefs"))
+            GuestPrivateStorage.preferencesContext(container, storage.dir("shared_prefs"))
         }
 
         override fun getDataDir(): File = storage.root.also {
@@ -701,12 +723,12 @@ class GuestLauncher(private val host: Activity) {
 
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
             storage.preferences(name)
-            return (guestPreferences ?: baseContext).getSharedPreferences(name, legacyMode(mode))
+            return (guestPreferences ?: container).getSharedPreferences(name, legacyMode(mode))
         }
 
         override fun deleteSharedPreferences(name: String): Boolean {
             storage.preferences(name)
-            return (guestPreferences ?: baseContext).deleteSharedPreferences(name)
+            return (guestPreferences ?: container).deleteSharedPreferences(name)
         }
 
         /** Another context of this guest keeps its preferences in the same folder. */
