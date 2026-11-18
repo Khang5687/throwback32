@@ -36,6 +36,7 @@
 // main guest stack is 8 MiB at 0xD8000000, not 256 KiB below 0x00800000.
 // A retiring context lender whose dlerror buffer holds a message keeps that
 // page mapped when pthread_exit unmaps its stack and TLS.
+// Also: the guest's filesystem-named AF_UNIX sockets get <app dir>/sockets on the host (SetSocketDirectory).
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1275,6 +1276,9 @@ struct GuestContainer::Impl {
             }
             return path;
         });
+        // The guest's data tree is on shared storage: no socket nodes there,
+        // and its paths are too long for sun_path. Its sockets live here.
+        kernel->SetSocketDirectory(app_dir + "/sockets");
         bionic = std::make_unique<BionicBoot>(*machine, arena);
         kernel->SetExecutablePath("/system/bin/armbat_boot");
         kernel->SetBootReadyHandler([this](std::uint32_t api) { bionic->OnReady(api); });

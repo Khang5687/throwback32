@@ -6,7 +6,7 @@
 #
 #   tools/host/run-tests.sh [asan|tsan|all] [test ...]
 #
-# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba (default:
+# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket (default:
 # all). A test fails when it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-x64-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
@@ -39,7 +39,7 @@ all) flavours=(asan tsan) ;;
     exit 2
     ;;
 esac
-all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba)
+all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket)
 if [[ $# -gt 0 ]]; then
     tests=("$@")
 else
@@ -163,6 +163,7 @@ for f in "${flavours[@]}"; do
         late-library) cmd=("$build/tests/tb32-late-library" "$build/bench/tb32-sysload-late.apk" "$cache" "$build/bench/sysload") ;;
         icu) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-icu.apk" "$cache") ;;
         exclusive-aba) cmd=("$build/tests/tb32-exclusive-aba" 8 20000 8) ;;
+        unix-socket) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-unixsock.apk" "$cache") ;;
         esac
         log=$logs/$test.log
         start=$SECONDS

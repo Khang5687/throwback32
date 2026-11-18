@@ -4,6 +4,7 @@
 // Also: the guest's epoll descriptors carry an fdsan owner tag while it holds them, their creation and the guest's close are logged with the guest frames, and a failed epoll_wait says whether the guest still holds the descriptor; dup2/dup3 answer the new descriptor, not 0.
 // Also: rt_sigtimedwait (177) and the POSIX timer calls timer_create/settime/gettime/getoverrun/delete (257-261), served by guest_signal.cpp.
 // Also: mknod/mknodat (14/324) cross the path mapping to the host's; Realm makes its notification FIFO with them.
+// Also: a filesystem-named AF_UNIX socket the guest binds, connects or sends to lives in a short private host directory (SetSocketDirectory), named by a hash of the guest's name, and getsockname/getpeername/accept answer the guest's name again; a stale node there (nobody listening) is replaced on bind. The guest's own folders are on shared storage, whose paths pass the 108-byte sun_path limit and where an app cannot make socket nodes: Opera Mini's turboproxy bind failed and it tore its proxy down. getsockname/getpeername/accept copy at most the guest's buffer.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <mutex>
 #include <map>
 #include <set>
@@ -1634,6 +1636,106 @@ std::string GuestKernel::GuestPathAt(int directory, std::string guest_path) cons
     return ResolveGuestPath(std::move(guest_path));
 }
 
+namespace {
+
+std::string SocketNameHash(const std::string& name) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;  // FNV-1a
+    for (const unsigned char c : name) {
+        hash = (hash ^ c) * 0x100000001b3ull;
+    }
+    char text[17];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+    return text;
+}
+
+}  // namespace
+
+void GuestKernel::SetSocketDirectory(std::string directory) {
+    // The node names are 16 hex digits; the whole path has to fit sun_path.
+    if (directory.size() + 1 + 16 >= sizeof(sockaddr_un{}.sun_path)) {
+        ARMBAT_LOG_ERROR("Armbat", "socket: directory %s is too long for sun_path; guest names pass through",
+                         directory.c_str());
+        return;
+    }
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    socket_dir_ = std::move(directory);
+}
+
+bool GuestKernel::RedirectSocketName(sockaddr_storage& address, socklen_t& length) {
+    constexpr socklen_t kPathOffset = offsetof(sockaddr_un, sun_path);
+    if (socket_dir_.empty() || address.ss_family != AF_UNIX || length <= kPathOffset) {
+        return false;
+    }
+    auto& unix_address = reinterpret_cast<sockaddr_un&>(address);
+    const std::size_t room =
+        std::min<std::size_t>(length - kPathOffset, sizeof(unix_address.sun_path));
+    const std::string name(unix_address.sun_path, strnlen(unix_address.sun_path, room));
+    // Abstract names have no node; /dev/socket/* are the platform's daemons.
+    if (name.empty() || unix_address.sun_path[0] == '\0' || name.compare(0, 5, "/dev/") == 0) {
+        return false;
+    }
+    const std::string guest = GuestPathAt(AT_FDCWD, name);
+    const std::string host = socket_dir_ + "/" + SocketNameHash(guest);
+    bool first = false;
+    {
+        const std::lock_guard lock(socket_names_mutex_);
+        first = socket_names_.emplace(host, name).second;
+    }
+    if (first) {
+        ARMBAT_LOG_INFO("Armbat", "socket: guest name %s lives at %s", guest.c_str(), host.c_str());
+    }
+    std::memset(unix_address.sun_path, 0, sizeof(unix_address.sun_path));
+    std::memcpy(unix_address.sun_path, host.data(), host.size());
+    length = static_cast<socklen_t>(kPathOffset + host.size() + 1);
+    return true;
+}
+
+void GuestKernel::RestoreSocketName(sockaddr_storage& address, socklen_t& length) const {
+    constexpr socklen_t kPathOffset = offsetof(sockaddr_un, sun_path);
+    if (socket_dir_.empty() || address.ss_family != AF_UNIX || length <= kPathOffset) {
+        return;
+    }
+    auto& unix_address = reinterpret_cast<sockaddr_un&>(address);
+    const std::size_t room =
+        std::min<std::size_t>(length - kPathOffset, sizeof(unix_address.sun_path));
+    const std::string host(unix_address.sun_path, strnlen(unix_address.sun_path, room));
+    std::string name;
+    {
+        const std::lock_guard lock(socket_names_mutex_);
+        const auto found = socket_names_.find(host);
+        if (found == socket_names_.end()) {
+            return;
+        }
+        name = found->second;
+    }
+    std::memset(unix_address.sun_path, 0, sizeof(unix_address.sun_path));
+    std::memcpy(unix_address.sun_path, name.data(),
+                std::min(name.size(), sizeof(unix_address.sun_path)));
+    length = static_cast<socklen_t>(
+        kPathOffset + std::min(name.size() + 1, sizeof(unix_address.sun_path)));
+}
+
+// A node in the socket directory that nothing listens on is left over from an
+// earlier run (or a guest that closed its listener): the guest unlinks its own
+// name before it binds again, which never reaches this node.
+bool GuestKernel::StaleSocketNode(int fd, const sockaddr_storage& address, socklen_t length) const {
+    int type = 0;
+    socklen_t type_length = sizeof(type);
+    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_length) != 0) {
+        return false;
+    }
+    const int probe = ::socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
+    if (probe < 0) {
+        return false;
+    }
+    const bool refused =
+        ::connect(probe, reinterpret_cast<const sockaddr*>(&address), length) != 0 &&
+        errno == ECONNREFUSED;
+    ::close(probe);
+    return refused;
+}
+
 void GuestKernel::TrackGuestFd(int fd) {
     if (fd < 0) {
         return;
@@ -3244,8 +3346,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (length < 2 || !arena_.IsMapped(address, length)) {
             return -EFAULT;
         }
-        sockaddr_un guest{};
-        std::memcpy(&guest, arena_.Ptr(address), length);
+        sockaddr_storage storage{};
+        std::memcpy(&storage, arena_.Ptr(address), length);
+        const auto& guest = reinterpret_cast<const sockaddr_un&>(storage);
         // bionic's async-safe logger (the linker, libc fatal paths) connects a
         // datagram socket to logd and writev()s a binary record. The container
         // accepts that connection and decodes the records itself, because a
@@ -3261,7 +3364,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return 0;
             }
         }
-        return ::connect(fd, reinterpret_cast<const sockaddr*>(&guest), length) == 0 ? 0 : -errno;
+        socklen_t host_length = length;
+        RedirectSocketName(storage, host_length);
+        return ::connect(fd, reinterpret_cast<const sockaddr*>(&storage), host_length) == 0
+                   ? 0
+                   : -errno;
     }
 
     // The rest of the descriptor's socket life. A game's multi-player and LAN
@@ -3279,7 +3386,18 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         sockaddr_storage guest{};
         std::memcpy(&guest, arena_.Ptr(address), length);
-        return ::bind(fd, reinterpret_cast<const sockaddr*>(&guest), length) == 0 ? 0 : -errno;
+        socklen_t host_length = length;
+        const bool redirected = RedirectSocketName(guest, host_length);
+        const sockaddr* const host = reinterpret_cast<const sockaddr*>(&guest);
+        if (::bind(fd, host, host_length) == 0) {
+            return 0;
+        }
+        const int error = errno;
+        if (redirected && error == EADDRINUSE && StaleSocketNode(fd, guest, host_length)) {
+            ::unlink(reinterpret_cast<const sockaddr_un&>(guest).sun_path);
+            return ::bind(fd, host, host_length) == 0 ? 0 : -errno;
+        }
+        return -error;
     }
 
     case kSysListen: {
@@ -3303,7 +3421,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
         }
         sockaddr_storage peer{};
-        socklen_t peer_length = static_cast<socklen_t>(length);
+        socklen_t peer_length = sizeof(peer);
         const int accepted =
             number == kSysAccept4
                 ? ::accept4(fd, length != 0 ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
@@ -3315,7 +3433,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         TrackGuestFd(accepted);
         if (length != 0) {
-            std::memcpy(arena_.Ptr(address), &peer, peer_length);
+            RestoreSocketName(peer, peer_length);
+            std::memcpy(arena_.Ptr(address), &peer,
+                        std::min<std::uint32_t>(peer_length, length));
             std::memcpy(arena_.Ptr(length_address), &peer_length, sizeof(peer_length));
         }
         return accepted;
@@ -3336,7 +3456,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         sockaddr_storage local{};
-        socklen_t local_length = static_cast<socklen_t>(length);
+        socklen_t local_length = sizeof(local);
         const int result =
             number == kSysGetsockname
                 ? ::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &local_length)
@@ -3344,7 +3464,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (result != 0) {
             return -errno;
         }
-        std::memcpy(arena_.Ptr(address), &local, local_length);
+        RestoreSocketName(local, local_length);
+        std::memcpy(arena_.Ptr(address), &local, std::min<std::uint32_t>(local_length, length));
         std::memcpy(arena_.Ptr(length_address), &local_length, sizeof(local_length));
         return 0;
     }
@@ -3426,6 +3547,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return -EFAULT;
             }
             std::memcpy(&peer, arena_.Ptr(address), peer_length);
+            RedirectSocketName(peer, peer_length);
             const ssize_t result = ::sendto(fd, arena_.Ptr(buffer), length, flags,
                                             reinterpret_cast<const sockaddr*>(&peer), peer_length);
             return result < 0 ? -errno : static_cast<std::int32_t>(result);

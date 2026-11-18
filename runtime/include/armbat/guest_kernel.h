@@ -1,4 +1,5 @@
 // Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread; the guest has its own working directory; a clone() without CLONE_VM (a crash dumper's fork) carries its fake process, which PrepareThread adopts; SetGuestAuxv records the guest's auxiliary vector for /proc/self/auxv; CreateAshmemRegion gives ASharedMemory_create a guest ashmem descriptor. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (FixCachedPid): the guest's getpid() answers the process, not the boot thread. The call counter and last call number are relaxed atomics (ThreadSanitizer, host build).
+// Also: SetSocketDirectory gives the guest's filesystem-named AF_UNIX sockets a short private host directory.
 #pragma once
 
 #include <array>
@@ -7,9 +8,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <vector>
+
+#include <sys/socket.h>
 
 #include "armbat/guest_memory.h"
 
@@ -57,6 +61,13 @@ public:
     // would find the *host* process image (app_process64 on a device), whose
     // name shows up in every loader warning.
     void SetExecutablePath(std::string path) { executable_path_ = std::move(path); }
+
+    // A short private host directory for the nodes of the guest's
+    // filesystem-named AF_UNIX sockets. The guest's own folders live on shared
+    // storage, where an app cannot create a socket node and whose paths pass
+    // the 108-byte sun_path limit; bind, connect and sendto put a guest name's
+    // node here instead, under a hash of the name. Unset, names pass through.
+    void SetSocketDirectory(std::string directory);
 
     // What the kernel has to hand a new guest thread when the guest calls
     // clone(): the parent's register file exactly as the syscall left it, the
@@ -151,6 +162,11 @@ private:
     bool IsLogSocket(int fd) const { return log_sockets_.count(fd) != 0; }
     void ForwardLogRecord(const void* data, std::size_t size);
     void TracePath(const std::string& guest_path, const std::string& host_path, int result);
+    // The socket-name side of SetSocketDirectory: the guest's address becomes
+    // the host node's (true when it did), and the host node's the guest's again.
+    bool RedirectSocketName(sockaddr_storage& address, socklen_t& length);
+    void RestoreSocketName(sockaddr_storage& address, socklen_t& length) const;
+    bool StaleSocketNode(int fd, const sockaddr_storage& address, socklen_t length) const;
 
     // Descriptor ownership. A guest descriptor is the host's descriptor number,
     // and the two spaces overlap: a guest that closes a number it was never
@@ -181,6 +197,9 @@ private:
     // reads it, and every relative name with AT_FDCWD is resolved against it.
     mutable std::mutex cwd_mutex_;
     std::string cwd_ = "/";
+    std::string socket_dir_;
+    mutable std::mutex socket_names_mutex_;
+    std::map<std::string, std::string> socket_names_;  // host node -> guest name
     ThreadSpawner thread_spawner_;
     // Startup visibility: the first time each syscall number is used, and the
     // first few clone() attempts. A launch that stalls is almost always a
