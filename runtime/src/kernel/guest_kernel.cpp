@@ -3,6 +3,7 @@
 // Also: epoll_wait/epoll_pwait serve a maxevents above 4096 as 4096 (the kernel may always return fewer) instead of refusing it, answer an unmapped event buffer with EFAULT, and log the first failures other than EINTR with what the descriptor is on the host.
 // Also: the guest's epoll descriptors carry an fdsan owner tag while it holds them, their creation and the guest's close are logged with the guest frames, and a failed epoll_wait says whether the guest still holds the descriptor; dup2/dup3 answer the new descriptor, not 0.
 // Also: rt_sigtimedwait (177) and the POSIX timer calls timer_create/settime/gettime/getoverrun/delete (257-261), served by guest_signal.cpp.
+// Also: mknod/mknodat (14/324) cross the path mapping to the host's; Realm makes its notification FIFO with them.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -277,6 +278,7 @@ enum SyscallNumber : std::uint32_t {
     kSysChmod = 15,
     kSysRename = 38,
     kSysMkdir = 39,
+    kSysMknod = 14,
     kSysRmdir = 40,
     kSysTruncate = 92,
     kSysFchmod = 94,
@@ -294,6 +296,7 @@ enum SyscallNumber : std::uint32_t {
     kSysGetegid32 = 202,
     kSysSchedSetaffinity = 241,
     kSysMkdirat = 323,
+    kSysMknodat = 324,
     kSysFchownat = 325,
     kSysUnlinkat = 328,
     kSysRenameat = 329,
@@ -2277,6 +2280,24 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const std::string host_path = MapPath(GuestPathAt(directory, path));
         const int result = at ? ::mkdirat(directory, host_path.c_str(), mode)
                               : ::mkdir(host_path.c_str(), mode);
+        TracePath(path, host_path, result == 0 ? 0 : -errno);
+        return result == 0 ? 0 : -errno;
+    }
+
+    // mkfifo, and Realm's notification pipe next to its database. Device nodes
+    // need privileges an app does not have, here as on the device.
+    case kSysMknod:
+    case kSysMknodat: {
+        const bool at = number == kSysMknodat;
+        const int directory = at ? static_cast<int>(args[0]) : AT_FDCWD;
+        std::string path;
+        if (!ReadString(args[at ? 1 : 0], path)) {
+            return -EFAULT;
+        }
+        const auto mode = static_cast<mode_t>(args[at ? 2 : 1]);
+        const auto device = static_cast<dev_t>(args[at ? 3 : 2]);
+        const std::string host_path = MapPath(GuestPathAt(directory, path));
+        const int result = ::mknodat(directory, host_path.c_str(), mode, device);
         TracePath(path, host_path, result == 0 ? 0 : -errno);
         return result == 0 ? 0 : -errno;
     }
