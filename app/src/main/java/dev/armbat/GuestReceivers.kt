@@ -488,10 +488,19 @@ internal object GuestReceivers {
         readFilters(apkPath, packageName, "service").mapValues { (_, filters) -> filters.map { it.build() } }
 
     /**
-     * The intent filters of each [component] element (`receiver`, `service`),
-     * by class name. PackageInfo drops them, so the compiled manifest is read
-     * through an AssetManager of the base APK alone (the guest's own also
-     * holds the splits' and the framework's manifests).
+     * The intent filters of the archive's `<activity>` elements, by class
+     * name, for its implicit starts of its own activities (Viber starts its
+     * splash by action alone): the platform has no record of them.
+     */
+    @JvmStatic
+    fun activityFilters(apkPath: String?, packageName: String): Map<String, List<IntentFilter>> =
+        readFilters(apkPath, packageName, "activity").mapValues { (_, filters) -> filters.map { it.build() } }
+
+    /**
+     * The intent filters of each [component] element (`receiver`, `service`,
+     * `activity`), by class name. PackageInfo drops them, so the compiled
+     * manifest is read through an AssetManager of the base APK alone (the
+     * guest's own also holds the splits' and the framework's manifests).
      */
     private fun readFilters(apkPath: String?, packageName: String, component: String): Map<String, List<Filter>> {
         if (apkPath == null) {
