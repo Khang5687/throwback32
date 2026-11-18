@@ -1,4 +1,5 @@
 // Modified for Throwback32: onBind hands a slot process one of the archive's content providers (GuestSlotService.EXTRA_PROVIDER).
+// Also: start() runs at launch, before any guest code, and whenForeground holds the guest's first code back until startForeground ran (or a timeout).
 package dev.armbat
 
 import android.app.Notification
@@ -11,7 +12,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 
 /**
  * Keeps the process in the foreground for as long as a guest runs.
@@ -71,6 +74,8 @@ class GuestService : Service() {
         } else {
             startForeground(ID, notification)
         }
+        foreground = true
+        release("in the foreground")
         // A network game finds its peers through group-addressed frames, and the
         // Wi-Fi chipset drops those while no multicast lock is held: the guest
         // binds its port and broadcasts, and nothing ever comes back. The lock
@@ -122,6 +127,7 @@ class GuestService : Service() {
             }
         }
         multicast = null
+        foreground = false
         super.onDestroy()
     }
 
@@ -132,10 +138,33 @@ class GuestService : Service() {
         private const val ID = 1
         private const val CLOSE_REQUEST = 1
 
+        /**
+         * How long a guest's first code waits for startForeground. The
+         * platform ends the process 10 s after startForegroundService (5 s
+         * before Android 14) when startForeground never came; the service's
+         * create and start messages only wait behind what the main thread is
+         * already doing, so this is a bound for a fault, not a normal wait.
+         */
+        internal const val FOREGROUND_WAIT_MS = 3_000L
+
+        // Main thread only: onStartCommand, onDestroy, start, stop and
+        // whenForeground all run there.
+        private var foreground = false
+        private var requested = false
+        private val waiting = ArrayList<Runnable>()
+        private val main by lazy { Handler(Looper.getMainLooper()) }
+
+        /**
+         * Asks for the service. Called on the main thread at launch, before
+         * the archive's native world is built: the platform then creates and
+         * starts the service while that worker runs, so startForeground has
+         * happened before any guest code can hold the main thread.
+         */
         fun start(context: Context) {
             val intent = Intent(context, GuestService::class.java)
             try {
                 context.startForegroundService(intent)
+                requested = true
             } catch (error: IllegalStateException) {
                 // Starting a foreground service from the background is refused;
                 // the guest runs anyway, it just loses the protection.
@@ -143,7 +172,42 @@ class GuestService : Service() {
             }
         }
 
+        /**
+         * Runs [action] on the main thread once the service is in the
+         * foreground. The guest's Application and first activity run on the
+         * main thread, and a guest can hold it for good (Skype waits there for
+         * its audio thread). The service's onStartCommand is a message on that
+         * same thread, so a service still on its way at that point never calls
+         * startForeground, and the platform ends the whole process for it.
+         * [action] is posted, never run inside onStartCommand: the platform
+         * also times the service's own callbacks.
+         */
+        fun whenForeground(action: Runnable) {
+            if (foreground || !requested) {
+                action.run()
+                return
+            }
+            waiting += action
+            main.postDelayed({ release("not in the foreground after $FOREGROUND_WAIT_MS ms") }, FOREGROUND_WAIT_MS)
+        }
+
+        // Each held action runs once, whichever of startForeground and the
+        // timeout comes first.
+        private fun release(why: String) {
+            if (waiting.isEmpty()) {
+                return
+            }
+            ArmbatLog.i("Armbat", "guest service $why: starting the guest")
+            val ready = ArrayList(waiting)
+            waiting.clear()
+            ready.forEach { main.post(it) }
+        }
+
         fun stop(context: Context) {
+            // A guest held back for the service is not started once the
+            // container gave the guest up.
+            requested = false
+            waiting.clear()
             context.stopService(Intent(context, GuestService::class.java))
         }
     }
