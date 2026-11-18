@@ -1,6 +1,7 @@
 ﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000; set to 2 it also logs every successful open/openat with its path. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees. The syscall counter and last call number are relaxed atomics (ThreadSanitizer, host build). pipe (42) is pipe2 without flags; flock (143) is the host's flock; mremap (163) goes to GuestMemory::Remap and moves the range's module name; getpgid/setpgid (132/57) keep process groups for the guest's own processes without changing the host's.
 // Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority; debug.armbat.netio logs each Internet socket's connect, SO_ERROR, sends, receives and close. inotify_init (316), inotify_init1 (360), inotify_add_watch (317) and inotify_rm_watch (318) run on the host.
 // Also: epoll_wait/epoll_pwait serve a maxevents above 4096 as 4096 (the kernel may always return fewer) instead of refusing it, answer an unmapped event buffer with EFAULT, and log the first failures other than EINTR with what the descriptor is on the host.
+// Also: the guest's epoll descriptors carry an fdsan owner tag while it holds them, their creation and the guest's close are logged with the guest frames, and a failed epoll_wait says whether the guest still holds the descriptor; dup2/dup3 answer the new descriptor, not 0.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -919,9 +920,75 @@ struct GuestEpollEvent {
 
 static_assert(sizeof(GuestEpollEvent) == 16, "32-bit epoll_event must be 16 bytes");
 
+// The guest's epoll descriptors, each with the code that created it. The
+// descriptor table is the host process's as well, so an epoll descriptor
+// closed under the guest (by host code, or by a stale close in the guest) has
+// its number taken by the next open anywhere in the process, and the loop's
+// next epoll_wait meets a stranger: libev then aborts. While the guest holds
+// one it carries an fdsan owner tag, so a close that does not come through the
+// guest's own close() is stopped by fdsan with the closer's stack; creation and
+// the guest's own close are logged with the guest frames.
+std::mutex g_epoll_mutex;
+std::map<int, std::string> g_epoll_fds;  // descriptor -> who created it
+std::atomic<unsigned> g_epoll_traces{0};
+
+std::uint64_t EpollOwnerTag() {
+    return android_fdsan_create_owner_tag(ANDROID_FDSAN_OWNER_TYPE_GENERIC_00,
+                                          0x45504f4cull);  // "EPOL"
+}
+
+// The syscall stub is a leaf: its caller is in lr. The words above sp that
+// look like return addresses follow (some may be stale).
+std::string GuestCaller(A32Machine& machine) {
+    std::string text = "tid " + std::to_string(::gettid()) + " at " +
+                       DescribeGuestAddress(machine.Reg(14) & ~1u) + ", stack:";
+    for (std::uint32_t address : machine.GuestReturnAddresses(machine.Reg(13), 0x800)) {
+        text += " " + DescribeGuestAddress(address);
+        if (text.size() > 400) {
+            break;
+        }
+    }
+    return text;
+}
+
+void AdoptGuestEpoll(int fd, A32Machine& caller) {
+    std::string creator = GuestCaller(caller);
+    android_fdsan_exchange_owner_tag(fd, 0, EpollOwnerTag());
+    if (g_epoll_traces.fetch_add(1) < 48) {
+        ARMBAT_LOG_INFO("Armbat", "epoll: fd=%d created by %s", fd, creator.c_str());
+    }
+    const std::lock_guard lock(g_epoll_mutex);
+    g_epoll_fds[fd] = std::move(creator);
+}
+
+// The guest gives up `fd` (close, or a dup2 onto it): an epoll descriptor
+// loses its tag, and the release is logged with who does it.
+void ReleaseGuestEpoll(int fd, A32Machine& caller, const char* how) {
+    std::string creator;
+    {
+        const std::lock_guard lock(g_epoll_mutex);
+        const auto found = g_epoll_fds.find(fd);
+        if (found == g_epoll_fds.end()) {
+            return;
+        }
+        creator = std::move(found->second);
+        g_epoll_fds.erase(found);
+    }
+    // A descriptor someone else closed under the guest no longer has the tag;
+    // only this one's own tag is handed back.
+    if (android_fdsan_get_owner_tag(fd) == EpollOwnerTag()) {
+        android_fdsan_exchange_owner_tag(fd, EpollOwnerTag(), 0);
+    }
+    if (g_epoll_traces.fetch_add(1) < 48) {
+        ARMBAT_LOG_INFO("Armbat", "epoll: fd=%d %s by %s (created by %s)", fd, how,
+                        GuestCaller(caller).c_str(), creator.c_str());
+    }
+}
+
 // A failed epoll_wait is fatal to most event loops (libev aborts on anything
 // but EINTR), and the guest's own report of it rarely says why. The first few
-// failures name the descriptor, what it is on the host now, and the answer.
+// failures name the descriptor, what it is on the host now, whether the guest
+// still holds it as an epoll descriptor, and the answer.
 void LogEpollWaitFailure(int fd, int max_events, std::uint32_t events, int timeout, int error) {
     static std::atomic<unsigned> logged{0};
     if (logged.fetch_add(1) >= 8) {
@@ -933,9 +1000,17 @@ void LogEpollWaitFailure(int fd, int max_events, std::uint32_t events, int timeo
     if (::readlink(link, target, sizeof(target) - 1) < 0) {
         std::snprintf(target, sizeof(target), "not open");
     }
+    std::string held = "not an epoll descriptor the guest holds";
+    {
+        const std::lock_guard lock(g_epoll_mutex);
+        const auto found = g_epoll_fds.find(fd);
+        if (found != g_epoll_fds.end()) {
+            held = "the guest's epoll descriptor, created by " + found->second;
+        }
+    }
     ARMBAT_LOG_WARN("Armbat",
-                    "epoll_wait: fd=%d (%s) events=0x%08x max=%d timeout=%d -> %s", fd, target,
-                    events, max_events, timeout, std::strerror(error));
+                    "epoll_wait: fd=%d (%s) events=0x%08x max=%d timeout=%d -> %s; %s", fd,
+                    target, events, max_events, timeout, std::strerror(error), held.c_str());
 }
 
 // The guest's 32-bit struct msghdr: every pointer is 32 bits and every length is
@@ -1566,6 +1641,7 @@ void GuestKernel::CloseGuestFd(int fd) {
         const std::lock_guard lock(g_task_dirs_mutex);
         g_task_dirs.erase(fd);
     }
+    ReleaseGuestEpoll(fd, CallingMachine(machine_), "closed by a crash dumper's child");
     ::close(fd);
 }
 
@@ -2047,6 +2123,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return answered;
         }
         if (fd > 2) {
+            // The guest's own epoll descriptor drops its fdsan tag here, so the
+            // tag check below refuses only what the host owns.
+            if (IsGuestFd(fd)) {
+                ReleaseGuestEpoll(fd, CallingMachine(machine_), "closed");
+            }
             if (!IsGuestFd(fd) || android_fdsan_get_owner_tag(fd) != 0) {
                 static std::atomic<unsigned> refusals{0};
                 if (refusals.fetch_add(1) < 8) {
@@ -3422,6 +3503,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                                                   : ::epoll_create(static_cast<int>(args[0]));
         if (fd >= 0) {
             TrackGuestFd(fd);
+            AdoptGuestEpoll(fd, CallingMachine(machine_));
         }
         return fd < 0 ? -errno : fd;
     }
@@ -3576,8 +3658,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (result < 0) {
             return -errno;
         }
+        if (static_cast<int>(args[0]) != target) {
+            ReleaseGuestEpoll(target, CallingMachine(machine_), "replaced by dup2/dup3");
+        }
         TrackGuestFd(result);
-        return 0;
+        // Both calls answer the new descriptor, as the kernel does.
+        return result;
     }
 
     case kSysPipe:

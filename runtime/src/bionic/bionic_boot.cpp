@@ -1,4 +1,5 @@
 // Modified for Throwback32: the auxiliary vector is recorded for the guest's /proc/self/auxv and carries AT_HWCAP2 (kGuestHwcap2); CopyString() puts a lasting string in guest malloc memory; the debug switch debug.armbat.guestenv adds one NAME=VALUE to the guest's environment. The guest environment names the i18n and tzdata modules and sets ICU_DATA for the sysroot ICU.
+// Also: the auxiliary vector carries AT_PHENT (the size of one program header), as every kernel sends it.
 #include "armbat/bionic_boot.h"
 
 #include <algorithm>
@@ -42,6 +43,7 @@ constexpr std::uint32_t kHwcap = armbat::kGuestHwcap;
 
 constexpr std::uint32_t AtNull = 0;
 constexpr std::uint32_t AtPhdr = 3;
+constexpr std::uint32_t AtPhent = 4;
 constexpr std::uint32_t AtPhnum = 5;
 constexpr std::uint32_t AtPagesz = 6;
 constexpr std::uint32_t AtBase = 7;
@@ -262,7 +264,7 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
 
     const std::uint32_t argc = 1;
     const std::uint32_t envc = static_cast<std::uint32_t>(env_addresses.size());
-    const std::uint32_t auxc = 17;
+    const std::uint32_t auxc = 18;
     const std::uint32_t block_size = 4 + 4 * (argc + 1) + 4 * (envc + 1) + 8 * (auxc + 1);
     if (cursor < block_size + 0x100) {
         return fail("the initial stack ran out of room");
@@ -289,6 +291,10 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
     };
     const std::uint32_t auxv = p;
     emit_pair(AtPhdr, phdr);
+    // A kernel always sends the entry size with the program headers; code that
+    // walks its own headers through getauxval(AT_PHENT) (UC Browser's symbol
+    // resolver) otherwise reads 0 and gives up on the walk.
+    emit_pair(AtPhent, static_cast<std::uint32_t>(sizeof(Elf32_Phdr)));
     emit_pair(AtPhnum, phnum);
     emit_pair(AtPagesz, kPageSize);
     emit_pair(AtBase, linker_base_);

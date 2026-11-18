@@ -2,8 +2,10 @@
 // Host build only (ARMBAT_HOST_BUILD): the bionic and liblog calls the runtime
 // makes that glibc does not have. liblog writes one line per message to
 // stderr, "<level>/<tag>(<tid>): <text>"; ARMBAT_HOST_LOGCAT=V|D|I|W|E|F|S
-// sets the lowest level shown (default I). There is no fdsan, so no descriptor
-// has an owner tag. The properties are a fixed table of what a device answers
+// sets the lowest level shown (default I). glibc has no fdsan: owner tags are
+// a table here, set and read the way bionic's are, and a tag exchange that
+// expects the wrong owner aborts as a fatal fdsan error does; no close checks
+// them. The properties are a fixed table of what a device answers
 // for the names the runtime and the guest ask about; every other name is
 // unset, as on a device that lacks it.
 #include <android/fdsan.h>
@@ -11,6 +13,9 @@
 #include <sys/system_properties.h>
 
 #include <unistd.h>
+
+#include <map>
+#include <mutex>
 
 #include <cstdarg>
 #include <cstdio>
@@ -142,8 +147,39 @@ int __android_log_is_loggable_len(int prio, const char* tag, size_t, int default
     return __android_log_is_loggable(prio, tag, default_prio);
 }
 
-uint64_t android_fdsan_get_owner_tag(int) {
-    return 0;
+namespace {
+
+std::mutex g_owner_tags_mutex;
+std::map<int, uint64_t> g_owner_tags;
+
+}  // namespace
+
+uint64_t android_fdsan_create_owner_tag(enum android_fdsan_owner_type type, uint64_t tag) {
+    return (static_cast<uint64_t>(type) << 56) | (tag & ((uint64_t{1} << 56) - 1));
+}
+
+void android_fdsan_exchange_owner_tag(int fd, uint64_t expected_tag, uint64_t new_tag) {
+    const std::lock_guard lock(g_owner_tags_mutex);
+    const auto found = g_owner_tags.find(fd);
+    const uint64_t current = found == g_owner_tags.end() ? 0 : found->second;
+    if (current != expected_tag) {
+        std::fprintf(stderr, "fdsan: failed to exchange ownership of fd %d: expected 0x%llx, "
+                             "actually 0x%llx\n",
+                     fd, static_cast<unsigned long long>(expected_tag),
+                     static_cast<unsigned long long>(current));
+        std::abort();
+    }
+    if (new_tag == 0) {
+        g_owner_tags.erase(fd);
+    } else {
+        g_owner_tags[fd] = new_tag;
+    }
+}
+
+uint64_t android_fdsan_get_owner_tag(int fd) {
+    const std::lock_guard lock(g_owner_tags_mutex);
+    const auto found = g_owner_tags.find(fd);
+    return found == g_owner_tags.end() ? 0 : found->second;
 }
 
 const prop_info* __system_property_find(const char* name) {

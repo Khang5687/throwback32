@@ -1,4 +1,5 @@
 // Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread; the resend thread's mutex and condition variable are never destroyed (exit used to destroy them under the waiting thread, which hangs glibc). A thread inside a library call (an HLE or JNI svc) has its signals taken by a proxy thread on a stand-in machine (StartHostCallSignalProxy), so a collector's suspend signal no longer waits for a Java call to return.
+// Also: a SIGABRT a thread sends itself (abort) is logged with the guest frames above the call.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -662,10 +663,24 @@ int QueueSignal(A32Machine& target, std::uint32_t tid, int signal, std::uint32_t
         static std::atomic<int> lenders{0};
         if (lender ? lenders.fetch_add(1, std::memory_order_relaxed) < 40
                    : traced.fetch_add(1, std::memory_order_relaxed) < 40) {
-            ARMBAT_LOG_INFO("Armbat", "signal: %d from tid %u to tid %u at %s%s%s", signal,
+            // abort() is a SIGABRT a thread sends itself; the pc is always
+            // tgkill, and only the frames above it name the code that gave up.
+            std::string frames;
+            if (signal == SIGABRT && (origin & ~A32Machine::kSignalFromProcess) == tid) {
+                frames = ", frames:";
+                for (std::uint32_t address :
+                     target.GuestReturnAddresses(target.Reg(13), 0x800)) {
+                    frames += " " + DescribeGuestAddress(address);
+                    if (frames.size() > 600) {
+                        break;
+                    }
+                }
+            }
+            ARMBAT_LOG_INFO("Armbat", "signal: %d from tid %u to tid %u at %s%s%s%s", signal,
                             origin & ~A32Machine::kSignalFromProcess, tid, where.c_str(),
                             blocked ? " (blocked)" : "",
-                            lender ? " (a context lender: its borrower is not stopped)" : "");
+                            lender ? " (a context lender: its borrower is not stopped)" : "",
+                            frames.c_str());
         }
     }
     if (blocked) {
