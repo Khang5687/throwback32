@@ -1,5 +1,5 @@
 // Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts; rewrites are made against path stand-ins and kept by content and rewriter (GuestDexStore), so a rebuilt container or another build reuses them, and the launch cache key no longer names the container APK; Process.is64Bit and System.getenv(String) go through GuestProcess, which answers as the 32-bit process the guest is.
-// Also: Class.getDeclaredField goes through GuestReflection; UserManager.getApplicationRestrictions(String) and RestrictionsManager.getManifestRestrictions go through GuestRestrictions.
+// Also: Class.getDeclaredField goes through GuestReflection; UserManager.getApplicationRestrictions(String) and RestrictionsManager.getManifestRestrictions go through GuestRestrictions; DexFile.loadClass and loadClassBinaryName go through GuestDexFiles, so a dex the guest opens as a DexFile gets the run-time rewrite too.
 package dev.armbat
 
 import android.content.Context
@@ -135,6 +135,17 @@ object GuestDex {
     private const val GUEST_IN_MEMORY_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestInMemoryDexClassLoader;"
     private const val REMOTE_VIEWS_CLASS = "Landroid/widget/RemoteViews;"
     private const val GUEST_REMOTE_VIEWS_CLASS = "Ldev/armbat/GuestRemoteViews;"
+
+    // A class lookup on a dex the guest opened as a DexFile ([GuestDexFiles]);
+    // by name and parameters (loadClassBinaryName is the platform's hidden
+    // form, with a two-argument form on old releases).
+    private const val DEX_FILE_CLASS = "Ldalvik/system/DexFile;"
+    private const val GUEST_DEX_FILES = "Ldev/armbat/GuestDexFiles;"
+    private val DEX_FILE_METHODS = setOf(
+        "loadClass" to listOf("Ljava/lang/String;", "Ljava/lang/ClassLoader;"),
+        "loadClassBinaryName" to listOf("Ljava/lang/String;", "Ljava/lang/ClassLoader;"),
+        "loadClassBinaryName" to listOf("Ljava/lang/String;", "Ljava/lang/ClassLoader;", "Ljava/util/List;"),
+    )
 
     /**
      * Framework classes whose `new` in the archive builds the container's
@@ -542,6 +553,7 @@ object GuestDex {
                         DEX_CLASS_LOADER_CLASS,
                         IN_MEMORY_DEX_CLASS_LOADER_CLASS,
                         REMOTE_VIEWS_CLASS,
+                        DEX_FILE_CLASS,
                         VIDEO_VIEW_CLASS,
                         PROCESS_CLASS,
                         SYSTEM_CLASS,
@@ -1054,11 +1066,17 @@ object GuestDex {
      *   package name and the archive's is not the process's, so asking about
      *   itself throws (Dropbox, Adobe Reader); [GuestRestrictions] answers.
      *
+     * DexFile.loadClass/loadClassBinaryName: a dex the guest unpacks and opens
+     *   as a DexFile for a loader of its own never passes through a
+     *   DexClassLoader, so nothing rewrote it (Facebook Lite's
+     *   PendingIntent.getBroadcast threw); [GuestDexFiles] asks its rewrite
+     *   first.
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
      * AlarmManager, ActivityManager, NotificationManager, AccountManager,
      * WebChromeClient, Notification.Builder, Class, UserManager,
-     * RestrictionsManager) take the receiver as their
+     * RestrictionsManager, DexFile) take the receiver as their
      * first argument and become a static call on the same registers.
      */
     internal fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
@@ -1141,6 +1159,13 @@ object GuestDex {
             )
             RESTRICTIONS_MANAGER_CLASS -> Triple(
                 GUEST_RESTRICTIONS.takeIf { reference.name == "getManifestRestrictions" },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            DEX_FILE_CLASS -> Triple(
+                GUEST_DEX_FILES.takeIf {
+                    (reference.name to reference.parameterTypes.map { it.toString() }) in DEX_FILE_METHODS
+                },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )

@@ -344,6 +344,27 @@ class GuestDexRedirectTest {
         assertNull(GuestDex.redirect(token, lineage))
     }
 
+    /**
+     * Facebook Lite serves its unpacked dex through DexFile class lookups of
+     * its own loader; each form must become a static GuestDexFiles call on the
+     * same registers that the verifier accepts, or that dex keeps its
+     * unrewritten PendingIntent calls. Other DexFile calls stay the platform's.
+     */
+    @Test
+    fun dexFileClassLookupsReachGuestDexFiles() {
+        val dexFile = "Ldalvik/system/DexFile;"
+        val string = "Ljava/lang/String;"
+        val loader = "Ljava/lang/ClassLoader;"
+        for (parameters in listOf(listOf(string, loader), listOf(string, loader, "Ljava/util/List;"))) {
+            val name = if (parameters.size == 3) "loadClassBinaryName" else "loadClass"
+            val target = assertReachesStaticHelper(Triple(dexFile, name, parameters), "Ljava/lang/Class;")
+            assertEquals("Ldev/armbat/GuestDexFiles;", target.definingClass)
+        }
+        assertReachesStaticHelper(Triple(dexFile, "loadClassBinaryName", listOf(string, loader)), "Ljava/lang/Class;")
+        val entries = ImmutableMethodReference(dexFile, "entries", emptyList(), "Ljava/util/Enumeration;")
+        assertNull(GuestDex.redirect(ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, entries), lineage))
+    }
+
     /** Moves a range call and checks a static helper with the receiver first takes it. */
     private fun assertReachesStaticHelper(call: Triple<String, String, List<String>>, returnType: String): MethodReference {
         val (owner, name, parameters) = call

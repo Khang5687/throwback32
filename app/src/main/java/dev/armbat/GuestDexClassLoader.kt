@@ -1,4 +1,4 @@
-// Modified for Throwback32: a staged dex, or each classesN.dex of a staged jar or apk, gets GuestDex's rewrite as a patch dex ahead of it on the class path (GuestDex.rewriteDynamic), and GuestInMemoryDexClassLoader stages a guest's in-memory dex the same way.
+// Modified for Throwback32: a staged dex, or each classesN.dex of a staged jar or apk, gets GuestDex's rewrite as a patch dex ahead of it on the class path (GuestDex.rewriteDynamic), and GuestInMemoryDexClassLoader stages a guest's in-memory dex the same way; patchesOf gives GuestDexFiles the rewrites of a dex the guest opened as a DexFile.
 package dev.armbat
 
 import android.content.Context
@@ -113,6 +113,21 @@ internal object GuestDexRuntime {
                 (patchesFor(staged, root) + staged).joinToString(File.pathSeparator) { it.absolutePath }
             }
         }
+    }
+
+    /**
+     * The rewrites of a dex, jar or apk the guest opened itself as a DexFile
+     * ([GuestDexFiles]), staged like a DexClassLoader's path entry; the
+     * guest's own file is only read.
+     */
+    fun patchesOf(source: File): List<File> {
+        val context = hostContext
+            ?: throw IllegalStateException("Armbat DEX runtime was not initialized")
+        val root = File(context.codeCacheDir, "guest-dex")
+        if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) {
+            throw IOException("Cannot create Armbat DEX cache: ${root.absolutePath}")
+        }
+        return synchronized(lock) { patchesFor(stageEntry(source, root), root) }
     }
 
     /**
