@@ -1,6 +1,7 @@
 // Modified for Throwback32: the guest mmap window starts above the test libraries (kLibBase..+0x01000000), which GuestMemory refuses to map over. kernel.futex_wake checks a wake with junk in its unused arguments. kernel.inotify* watch a directory through inotify_init1 and the legacy inotify_init. The props.* checks compare libthrowback32_props.so's answers with this process's own properties and pin the ABI properties. The camera.* checks compare the guest's camera list and lens facing with the platform's; imagereader.cpu_roundtrip writes a frame through ANativeWindow_lock into an AImageReader and reads it back with AImage_getPlaneData. gles.reachable_names resolves every GLES/EGL name a guest can reach in a registry built as the container builds it; that registry's data area lies inside the arena, which is 160 MiB for it.
 // Also: hardwarebuffer.cpu_roundtrip writes an AHardwareBuffer through the guest's lock, reads it on the platform, and back; hardwarebuffer.egl_image makes an EGLImage of it through eglGetNativeClientBufferANDROID and reads its pixels through a texture.
 // Also: the x86_64 host build (ARMBAT_HOST_BUILD) has none of the platform's libraries, so it leaves out gles.reachable_names and the camera, image reader, choreographer and hardware buffer checks.
+// Also: the registry gles.reachable_names builds is made before `hle` and lives to the end of the suite. Registering Android functions points process-wide registries (camera, media, audio, Vulkan) at it; dropped after its check, those pointed at a dead registry, and ACameraMetadata_free crashed the phone selftest after camera.characteristics.
 #include "armbat/selftest.h"
 
 #include <algorithm>
@@ -112,6 +113,45 @@ SuiteReport RunLoaderSelftest() {
         return finish();
     }
 
+    // Every GLES/EGL name a guest can import or fetch through eglGetProcAddress
+    // (the registry's core and extension commands this layer claims) resolves
+    // in a registry built as the container builds it. Resolve only: this
+    // registry installs no stubs. Its data symbols (_ctype_, ...) are carved
+    // from base + 2 MiB, which has to lie inside the arena: a base outside it
+    // handed out unmapped cells and the first table copy crashed the test.
+    //
+    // The Register*Functions calls also point process-wide state at the
+    // registry they fill (guest_camera's, guest_mediandk's, ... g_registry):
+    // the last one registered wins. So this registry is built before `hle`,
+    // which then takes those pointers back, and lives to the end of the
+    // suite. Built in a block of its own, it died after its check, and the
+    // camera checks freed metadata through it (SIGSEGV on the phone).
+#if !defined(ARMBAT_HOST_BUILD)
+    HleRegistry full(machine, arena, kFullRegistryBase);
+    RegisterStandardFunctions(full);
+    RegisterAndroidFunctions(full);
+    RegisterGlesFunctions(full);
+    {
+        std::size_t total = 0;
+        std::size_t missing_count = 0;
+        std::string missing;
+        for (const std::string& name : GlesEglReachableNames()) {
+            ++total;
+            if (full.Resolve(name) == 0) {
+                ++missing_count;
+                if (missing.size() < 400) {
+                    missing += ' ' + name;
+                }
+            }
+        }
+        report.Check("gles.reachable_names", total > 0 && missing_count == 0,
+                     missing_count == 0
+                         ? "all " + std::to_string(total) + " resolve"
+                         : std::to_string(missing_count) + " of " + std::to_string(total) +
+                               " missing:" + missing);
+    }
+#endif
+
     HleRegistry hle(machine, arena, kStubAddr);
     RegisterStandardFunctions(hle);
     RegisterGlesFunctions(hle);
@@ -155,38 +195,6 @@ SuiteReport RunLoaderSelftest() {
             : "missing: " + missing_framebuffer_oes;
     report.Check("gles.framebuffer_oes_exports", framebuffer_oes_resolves,
                  framebuffer_oes_detail);
-
-    // Every GLES/EGL name a guest can import or fetch through eglGetProcAddress
-    // (the registry's core and extension commands this layer claims) resolves
-    // in a registry built as the container builds it. Resolve only: this
-    // registry installs no stubs. Its data symbols (_ctype_, ...) are carved
-    // from base + 2 MiB, which has to lie inside the arena: a base outside it
-    // handed out unmapped cells and the first table copy crashed the test.
-#if !defined(ARMBAT_HOST_BUILD)
-    {
-        HleRegistry full(machine, arena, kFullRegistryBase);
-        RegisterStandardFunctions(full);
-        RegisterAndroidFunctions(full);
-        RegisterGlesFunctions(full);
-        std::size_t total = 0;
-        std::size_t missing_count = 0;
-        std::string missing;
-        for (const std::string& name : GlesEglReachableNames()) {
-            ++total;
-            if (full.Resolve(name) == 0) {
-                ++missing_count;
-                if (missing.size() < 400) {
-                    missing += ' ' + name;
-                }
-            }
-        }
-        report.Check("gles.reachable_names", total > 0 && missing_count == 0,
-                     missing_count == 0
-                         ? "all " + std::to_string(total) + " resolve"
-                         : std::to_string(missing_count) + " of " + std::to_string(total) +
-                               " missing:" + missing);
-    }
-#endif
 
     heap.RegisterFunctions(hle);
 
