@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Throwback32 file, GPL-3; see COPYING. -->
+<resources>
+    <!-- The crash report screen's window: light or dark as the system is
+         (values-night), drawn edge to edge by Compose. Only that activity
+         uses it; Theme.Armbat, which guest activities derive from, stays as
+         it is. -->
+    <style name="Theme.Throwback32.Report" parent="@android:style/Theme.Material.Light.NoActionBar" />
+</resources>

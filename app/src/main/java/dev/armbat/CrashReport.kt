@@ -1,0 +1,542 @@
+// Throwback32 file, GPL-3; see COPYING.
+package dev.armbat
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** What ended the game, as the report names it. */
+enum class CrashKind(val wire: String, val label: String) {
+    JAVA("java-exception", "Java exception"),
+    NATIVE("native-crash", "Native crash"),
+    ABORT("abort", "Abort"),
+    ANR("not-responding", "Not responding"),
+    ;
+
+    companion object {
+        fun of(wire: String): CrashKind = entries.firstOrNull { it.wire == wire } ?: NATIVE
+    }
+}
+
+/** A GitHub issue the server matched a report to. */
+data class KnownIssue(val number: Int, val title: String, val url: String, val status: String)
+
+/**
+ * One crash report: what the phone keeps in its files and what Send, Share and
+ * the GitHub issue carry. Every field is shown in the review screen's "What is
+ * in this report" list ([contents]), and [toJson] writes those same sections
+ * and nothing else, so the list cannot drift from what leaves the phone.
+ *
+ * Only facts about the game, this build and the phone model are in it, and
+ * the log lines and frames have been through [CrashRedaction]: no account
+ * names, e-mail addresses, phone numbers or paths into the user's own files.
+ */
+data class CrashReport(
+    val id: String,
+    /** Wall-clock time of the crash, epoch milliseconds. */
+    val time: Long,
+    /** How long the game ran before it ended, in milliseconds; 0 when unknown. */
+    val playMillis: Long,
+    val game: Game,
+    val app: AppBuild,
+    val phone: Phone,
+    val crash: Crash,
+    val frames: List<String>,
+    val log: List<String>,
+    /** "What were you doing?", as the user typed it (redacted on the way in). */
+    val note: String = "",
+    /** Set once the server took the report. */
+    val sent: Sent? = null,
+    /** The game's icon as the library extracted it; for the review screen only. */
+    val iconPath: String? = null,
+) {
+    data class Game(val packageName: String, val label: String, val version: String)
+
+    data class AppBuild(
+        val version: String,
+        val versionCode: Int,
+        val commit: String,
+        val channel: String,
+        val buildTag: String,
+    )
+
+    data class Phone(
+        val maker: String,
+        val brand: String,
+        val model: String,
+        val android: String,
+        val sdk: Int,
+        val pageSize: Long,
+        val soc: String,
+    )
+
+    data class Crash(
+        val kind: CrashKind,
+        /** The fatal signal for a native crash or an abort, else null. */
+        val signal: Int?,
+        /** Where it died: a guest library and offset, or the exception and its top frame. */
+        val point: String,
+        /** The platform's own word for how the process ended (ApplicationExitInfo). */
+        val exitReason: String,
+    )
+
+    data class Sent(val time: Long, val others: Int?, val known: KnownIssue?)
+
+    /** One line of "What is in this report": [section] is the JSON key that carries it. */
+    data class Item(val key: String, val section: String, val label: String, val value: String)
+
+    /** Everything the report carries, in the order the review screen lists it. */
+    fun contents(): List<Item> = listOf(
+        Item("game", "game", "Game", "${game.label} ${game.version} · ${game.packageName}"),
+        Item(
+            "app",
+            "app",
+            "Throwback32",
+            listOf("${app.version} (${app.versionCode})", app.commit, app.channel, app.buildTag)
+                .filter { it.isNotEmpty() }
+                .joinToString(" · "),
+        ),
+        Item("phone", "phone", "Phone", "${phone.brand} ${phone.model} · ${phone.maker} · ${phone.soc} · ${phone.pageSize}-byte pages"),
+        Item("android", "phone", "Android", "${phone.android} (API ${phone.sdk})"),
+        Item(
+            "crash",
+            "crash",
+            "Crash",
+            listOfNotNull(crash.kind.label, crash.signal?.let { "signal $it" }, "platform: ${crash.exitReason}")
+                .joinToString(" · "),
+        ),
+        Item("point", "crash", "Crash point", crash.point),
+        Item("when", "crash", "When", whenText()),
+        Item("frames", "frames", "Guest frames", "${frames.size} lines"),
+        Item("log", "log", "Throwback32 log", "Last ${log.size} lines"),
+        Item("note", "note", "Your note", note.ifEmpty { "None" }),
+    )
+
+    private fun whenText(): String {
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(time))
+        return if (playMillis > 0) "$stamp · after ${playMinutes()} min of play" else stamp
+    }
+
+    /** Whole minutes of play, at least 1 once the game ran at all. */
+    fun playMinutes(): Long = if (playMillis <= 0) 0 else maxOf(1, playMillis / 60_000)
+
+    /** The report as the server takes it; [sent] is the phone's own bookkeeping and stays local. */
+    fun toJson(): JSONObject = JSONObject()
+        .put("schema", SCHEMA)
+        .put("id", id)
+        .put("game", JSONObject().put("package", game.packageName).put("label", game.label).put("version", game.version))
+        .put(
+            "app",
+            JSONObject()
+                .put("version", app.version)
+                .put("version_code", app.versionCode)
+                .put("commit", app.commit)
+                .put("channel", app.channel)
+                .put("build_tag", app.buildTag),
+        )
+        .put(
+            "phone",
+            JSONObject()
+                .put("maker", phone.maker)
+                .put("brand", phone.brand)
+                .put("model", phone.model)
+                .put("android", phone.android)
+                .put("sdk", phone.sdk)
+                .put("page_size", phone.pageSize)
+                .put("soc", phone.soc),
+        )
+        .put(
+            "crash",
+            JSONObject()
+                .put("kind", crash.kind.wire)
+                .put("signal", crash.signal ?: JSONObject.NULL)
+                .put("point", crash.point)
+                .put("exit_reason", crash.exitReason)
+                .put("time", time)
+                .put("play_seconds", playMillis / 1000),
+        )
+        .put("frames", JSONArray(frames))
+        .put("log", JSONArray(log))
+        .put("note", note)
+
+    /**
+     * The file the phone keeps: [toJson] plus its own bookkeeping, which never
+     * leaves the phone (whether and when it was sent, where the icon is).
+     */
+    fun toStored(): JSONObject = toJson().also { json ->
+        sent?.let { sent ->
+            json.put(
+                "sent",
+                JSONObject()
+                    .put("time", sent.time)
+                    .put("others", sent.others ?: JSONObject.NULL)
+                    .put("known_issue", sent.known?.let(::issueJson) ?: JSONObject.NULL),
+            )
+        }
+        iconPath?.let { json.put("icon", it) }
+    }
+
+    /** The plain-text file Share attaches: the summary, the frames and every log line. */
+    fun toText(): String = buildString {
+        append("Throwback32 crash report #").append(id).append('\n')
+        for (item in contents()) {
+            append(item.label).append(": ").append(item.value).append('\n')
+        }
+        if (note.isNotEmpty()) {
+            append("\nWhat I was doing:\n").append(note).append('\n')
+        }
+        append("\nGuest frames:\n")
+        frames.forEach { append(it).append('\n') }
+        append("\nThrowback32 log (last ").append(log.size).append(" lines):\n")
+        log.forEach { append(it).append('\n') }
+    }
+
+    companion object {
+        const val SCHEMA = 1
+
+        fun fromJson(json: JSONObject): CrashReport {
+            val game = json.getJSONObject("game")
+            val app = json.getJSONObject("app")
+            val phone = json.getJSONObject("phone")
+            val crash = json.getJSONObject("crash")
+            val sent = json.optJSONObject("sent")
+            return CrashReport(
+                id = json.getString("id"),
+                time = crash.getLong("time"),
+                playMillis = crash.optLong("play_seconds") * 1000,
+                game = Game(game.getString("package"), game.getString("label"), game.getString("version")),
+                app = AppBuild(
+                    app.getString("version"),
+                    app.getInt("version_code"),
+                    app.getString("commit"),
+                    app.getString("channel"),
+                    app.optString("build_tag"),
+                ),
+                phone = Phone(
+                    phone.getString("maker"),
+                    phone.optString("brand"),
+                    phone.getString("model"),
+                    phone.getString("android"),
+                    phone.getInt("sdk"),
+                    phone.getLong("page_size"),
+                    phone.getString("soc"),
+                ),
+                crash = Crash(
+                    CrashKind.of(crash.getString("kind")),
+                    if (crash.isNull("signal")) null else crash.getInt("signal"),
+                    crash.getString("point"),
+                    crash.getString("exit_reason"),
+                ),
+                frames = json.getJSONArray("frames").strings(),
+                log = json.getJSONArray("log").strings(),
+                note = json.optString("note"),
+                sent = sent?.let {
+                    Sent(
+                        it.getLong("time"),
+                        if (it.isNull("others")) null else it.getInt("others"),
+                        it.optJSONObject("known_issue")?.let(::issueOf),
+                    )
+                },
+                iconPath = json.optString("icon").ifEmpty { null },
+            )
+        }
+
+        /** A known issue as the server sends it: {number, title, url, status}. */
+        fun issueOf(json: JSONObject): KnownIssue? {
+            val url = json.optString("url")
+            if (!url.startsWith("https://github.com/")) {
+                return null
+            }
+            return KnownIssue(json.optInt("number"), json.optString("title"), url, json.optString("status"))
+        }
+
+        private fun issueJson(issue: KnownIssue): JSONObject = JSONObject()
+            .put("number", issue.number)
+            .put("title", issue.title)
+            .put("url", issue.url)
+            .put("status", issue.status)
+
+        private fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }
+    }
+}
+
+/**
+ * What a report must not carry, taken out of every log line, frame and note
+ * before the report is written. The log is the container's own, so it names
+ * guest paths and calls; what a game or a user typed can still reach it:
+ * account names, e-mail addresses, phone numbers, and paths into the user's
+ * photos, downloads and other media.
+ */
+object CrashRedaction {
+    private val EMAIL = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
+
+    // Account {name=..., type=...} as Account.toString() prints it.
+    private val ACCOUNT = Regex("""Account \{name=[^,}]*""")
+
+    // key=value and key: value for the names an account or a user goes by.
+    private val NAMED = Regex(
+        """(?i)\b(account_?name|accountName|authAccount|account|user_?name|userName|user|login|e-?mail|phone_?number|phoneNumber|msisdn)(\s*[=:]\s*)("[^"]*"|[^\s,;}\])]+)""",
+    )
+
+    // An international number (+ and 7..15 digits with separators), a
+    // North American one written 555-123-4567, and tel: URIs. Timestamps,
+    // pids and hex addresses do not fit either shape.
+    private val PHONE_INTL = Regex("""(?<![\w.+/:-])\+\d[\d\s().-]{5,17}\d(?![\w.])""")
+    private val PHONE_NANP = Regex("""(?<![\w.:/-])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?![\w.:-])""")
+    private val TEL = Regex("""tel:[^\s"']+""")
+
+    // An IMEI-shaped number.
+    private val IMEI = Regex("""(?<![\w.])\d{15}(?![\w.])""")
+
+    private val MAC = Regex("""(?<![\w:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![\w:])""")
+
+    // The roots of the user's shared storage, the SD card and its FUSE views.
+    private val STORAGE = Regex(
+        """(/storage/emulated/\d+|/storage/self/primary|/sdcard|/mnt/sdcard|/storage/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|/data/media/\d+|/mnt/user/\d+/[^/\s]+)(/[^\s'",;)\]}]*)?""",
+    )
+
+    // A content URI's path names the user's own file (a photo, a document).
+    private val CONTENT = Regex("""content://([^/\s'"]+)/[^\s'",;)\]}]+""")
+
+    /**
+     * Raw guest stack memory around a fatal signal (`signal stack +000: ...`):
+     * words that can hold anything the game had in memory, so the report
+     * leaves them out entirely.
+     */
+    private val RAW_MEMORY = Regex("""\bsignal stack \+[0-9a-f]+:""")
+
+    fun line(text: String): String {
+        var out = text
+        out = ACCOUNT.replace(out, "Account {name=<redacted>")
+        out = EMAIL.replace(out, "<email>")
+        out = NAMED.replace(out) { it.groupValues[1] + it.groupValues[2] + "<redacted>" }
+        out = TEL.replace(out, "tel:<phone>")
+        out = PHONE_INTL.replace(out, "<phone>")
+        out = PHONE_NANP.replace(out, "<phone>")
+        out = IMEI.replace(out, "<number>")
+        out = MAC.replace(out, "<mac>")
+        out = STORAGE.replace(out) { match -> storagePath(match.groupValues[1], match.groupValues[2]) }
+        out = CONTENT.replace(out) { "content://${it.groupValues[1]}/<redacted>" }
+        return out
+    }
+
+    /** The lines a report may carry: raw memory dropped, the rest redacted. */
+    fun lines(lines: List<String>): List<String> = lines.filterNot { RAW_MEMORY.containsMatchIn(it) }.map(::line)
+
+    /**
+     * A shared-storage path keeps its root and, inside Android/ (an app's own
+     * data and expansion files) or the container's armbat tree, the rest; any
+     * other folder is the user's own (DCIM, Download, Documents, ...).
+     */
+    private fun storagePath(root: String, rest: String): String {
+        if (rest.isEmpty() || rest == "/") {
+            return root + rest
+        }
+        val top = rest.removePrefix("/").substringBefore('/')
+        return if (top == "Android" || top == "armbat" || top.startsWith("armbat-")) {
+            root + rest
+        } else {
+            "$root/<media>"
+        }
+    }
+}
+
+/**
+ * Turns how the game's process ended into a report, or into nothing when it
+ * did not crash: the container's log says what happened (it writes a line for
+ * every fatal guest signal, JNI FatalError and uncaught exception), and the
+ * platform's exit record covers what the log cannot see, a "not responding"
+ * kill and a crash in the container itself before anything was logged.
+ */
+object CrashReportBuilder {
+    /** How many log lines a report keeps, from the end of the run. */
+    const val LOG_LINES = 500
+
+    /** How many frames a Java crash keeps. */
+    private const val JAVA_FRAMES = 40
+
+    /** The platform's exit record, reduced to what the report uses. */
+    data class Exit(val reason: String, val status: Int, val description: String)
+
+    data class Session(
+        val game: CrashReport.Game,
+        val startTime: Long,
+    )
+
+    private val NATIVE = Regex(
+        """signal: guest killed by signal (\d+) \(([^,)]*)[^)]*\) on tid \d+, sender tid \d+, pc (\S+(?: \([^)]*\))?)(?:, frames: (.*))?$""",
+    )
+    private val FRAME = Regex("""(?:\S+\+0x[0-9a-fA-F]+|0x[0-9a-fA-F]+)(?: \([^)]*\))?""")
+    private val JNI_FATAL = Regex("""jni: FatalError called by the guest at (0x[0-9a-fA-F]+): (.*)$""")
+    private val UNCAUGHT = Regex("""uncaught in (.+)$""")
+
+    /** Signals whose default action ends the process with a core dump. */
+    private val FATAL_SIGNALS = setOf(4, 5, 6, 7, 8, 11, 31)
+
+    /**
+     * The report for a process that ended, or null when it did not crash
+     * (a normal close, a swipe from recents, a low-memory kill).
+     */
+    fun build(
+        id: String,
+        time: Long,
+        session: Session,
+        exit: Exit?,
+        logLines: List<String>,
+        app: CrashReport.AppBuild,
+        phone: CrashReport.Phone,
+    ): CrashReport? {
+        val crash = fromLog(logLines) ?: fromExit(exit) ?: return null
+        return CrashReport(
+            id = id,
+            time = time,
+            playMillis = if (session.startTime in 1..time) time - session.startTime else 0,
+            game = session.game,
+            app = app,
+            phone = phone,
+            crash = crash.first.copy(exitReason = exit?.reason ?: "unknown"),
+            frames = CrashRedaction.lines(crash.second),
+            log = CrashRedaction.lines(logLines).takeLast(LOG_LINES),
+        )
+    }
+
+    /** The last fatal event the log recorded, with its frames. */
+    private fun fromLog(lines: List<String>): Pair<CrashReport.Crash, List<String>>? {
+        for (index in lines.indices.reversed()) {
+            val line = lines[index]
+            NATIVE.find(line)?.let { match ->
+                val signal = match.groupValues[1].toInt()
+                val frames = FRAME.findAll(match.groupValues[4]).map { it.value }.toList()
+                val kind = if (signal == 6) CrashKind.ABORT else CrashKind.NATIVE
+                return CrashReport.Crash(kind, signal, CrashRedaction.line(match.groupValues[3]), "") to frames
+            }
+            JNI_FATAL.find(line)?.let { match ->
+                val point = CrashRedaction.line("JNI FatalError at ${match.groupValues[1]}: ${match.groupValues[2]}")
+                return CrashReport.Crash(CrashKind.ABORT, 6, point.take(300), "") to emptyList()
+            }
+            UNCAUGHT.find(line)?.let { match -> return javaCrash(lines, index, match.range.first) }
+        }
+        return null
+    }
+
+    /**
+     * An uncaught exception: the container logs it as one record, the
+     * exception and its stack trace on the lines after the marker, each with
+     * the marker line's prefix (time, level, tag, thread).
+     */
+    private fun javaCrash(lines: List<String>, index: Int, messageAt: Int): Pair<CrashReport.Crash, List<String>> {
+        val prefix = lines[index].take(messageAt)
+        val record = lines.drop(index + 1)
+            .takeWhile { it.startsWith(prefix) }
+            .map { it.substring(prefix.length) }
+        val exception = record.firstOrNull()?.trim().orEmpty()
+        val frames = record.drop(1).map { it.trim() }.filter { it.startsWith("at ") || it.startsWith("Caused by") }
+            .take(JAVA_FRAMES)
+        val top = frames.firstOrNull { it.startsWith("at ") }?.removePrefix("at ")
+        // The exception's class and its top frame; the message stays in the
+        // frames' context only, where redaction already ran over it.
+        val type = exception.substringBefore(':').ifEmpty { "uncaught exception" }
+        val point = if (top != null) "$type at $top" else type
+        return CrashReport.Crash(CrashKind.JAVA, null, CrashRedaction.line(point).take(300), "") to
+            listOf(exception) + frames
+    }
+
+    /** A crash only the platform saw: an ANR, or a death before the log had it. */
+    private fun fromExit(exit: Exit?): Pair<CrashReport.Crash, List<String>>? {
+        exit ?: return null
+        val description = CrashRedaction.line(exit.description).take(300)
+        val crash = when (exit.reason) {
+            "anr" -> CrashReport.Crash(CrashKind.ANR, null, description.ifEmpty { "input dispatch timed out" }, "")
+            "crash" -> CrashReport.Crash(CrashKind.JAVA, null, description.ifEmpty { "uncaught exception" }, "")
+            "crash-native" -> CrashReport.Crash(CrashKind.NATIVE, null, description.ifEmpty { "native crash" }, "")
+            "signaled" -> if (exit.status in FATAL_SIGNALS) {
+                val kind = if (exit.status == 6) CrashKind.ABORT else CrashKind.NATIVE
+                CrashReport.Crash(kind, exit.status, description.ifEmpty { "signal ${exit.status}" }, "")
+            } else {
+                null
+            }
+            else -> null
+        } ?: return null
+        return crash to emptyList()
+    }
+}
+
+/**
+ * The "Open GitHub issue" link: the new-issue page of the project with a title
+ * and a body filled in. Browsers and GitHub refuse very long URLs, so the body
+ * keeps as many of the last log lines (then frames) as fit under [MAX_URL] and
+ * says so; the whole log goes to the issue as the file Share attaches.
+ */
+object GitHubIssue {
+    const val NEW_ISSUE = "https://github.com/Khang5687/throwback32/issues/new"
+
+    /** GitHub answers 414 a little above 8 KB of URL; this leaves headroom. */
+    const val MAX_URL = 8000
+
+    fun title(report: CrashReport): String =
+        "Crash: ${report.game.label} ${report.game.version}: ${report.crash.kind.label} at ${report.crash.point}".take(200)
+
+    fun url(report: CrashReport): String {
+        val title = title(report)
+        var logLines = report.log.size
+        var frameLines = report.frames.size
+        fun build(note: String = report.note) = NEW_ISSUE + "?title=" + encode(title) +
+            "&body=" + encode(body(report, logLines, frameLines, note))
+
+        if (build().length <= MAX_URL) {
+            return build()
+        }
+        logLines = largestFitting(report.log.size) { logLines = it; build().length <= MAX_URL }
+        if (build().length <= MAX_URL) {
+            return build()
+        }
+        frameLines = largestFitting(report.frames.size) { frameLines = it; build().length <= MAX_URL }
+        if (build().length <= MAX_URL) {
+            return build()
+        }
+        // Only a very long note is left: cut it, never the facts above it.
+        val length = largestFitting(report.note.length) { build(report.note.take(it)).length <= MAX_URL }
+        return build(report.note.take(length) + "…").let { if (it.length <= MAX_URL) it else build("") }
+    }
+
+    /** The largest n in 0..max for which [fits] holds, given that it holds for 0 (or for nothing). */
+    private fun largestFitting(max: Int, fits: (Int) -> Boolean): Int {
+        var low = 0
+        var high = max
+        while (low < high) {
+            val middle = (low + high + 1) / 2
+            if (fits(middle)) low = middle else high = middle - 1
+        }
+        fits(low)
+        return low
+    }
+
+    fun body(report: CrashReport, logLines: Int, frameLines: Int, note: String = report.note): String = buildString {
+        for (item in report.contents()) {
+            if (item.key == "note" || item.key == "frames" || item.key == "log") continue
+            append("**").append(item.label).append(":** ").append(item.value).append('\n')
+        }
+        append("**Report ID:** #").append(report.id).append('\n')
+        append("\n**What I was doing:** ").append(note.ifEmpty { "(not filled in)" }).append('\n')
+        if (frameLines > 0) {
+            append("\n<details><summary>Guest frames</summary>\n\n```\n")
+            report.frames.take(frameLines).forEach { append(it).append('\n') }
+            append("```\n</details>\n")
+        }
+        if (logLines > 0) {
+            append("\n<details><summary>Last ").append(logLines).append(" log lines</summary>\n\n```\n")
+            report.log.takeLast(logLines).forEach { append(it).append('\n') }
+            append("```\n</details>\n")
+        }
+        if (logLines < report.log.size || frameLines < report.frames.size) {
+            append("\nThe link had room for ").append(logLines).append(" of ").append(report.log.size)
+                .append(" log lines. Please attach the full report file (Share in the app).\n")
+        }
+    }
+
+    /** Percent-encoding for a query value; a space is %20, which every browser keeps. */
+    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+}

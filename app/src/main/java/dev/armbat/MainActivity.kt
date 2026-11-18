@@ -1,5 +1,5 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
-// Also: the shell is Material 3 inside AppTheme (light or dark as the system is) with the platform's own navigation bar; the system bars are hidden only while a guest runs.
+// Also: the shell is Material 3 inside AppTheme (light or dark as the system is) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice.
 package dev.armbat
 
 import android.app.Activity
@@ -121,7 +121,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         guest = GuestLauncher(this)
-        guest.onFinished = { showLibrary() }
+        guest.onFinished = {
+            CrashWatch.end(applicationContext)
+            showLibrary()
+        }
         // A guest activity waited for another application's answer when the
         // platform ended this process; it is brought back once the shell has
         // the library (see the storage effect in Shell).
@@ -492,6 +495,8 @@ class MainActivity : ComponentActivity() {
         }
         ArmbatLog.i("Armbat", "guest closed from the notification")
         ArmbatLog.flush()
+        // A close the player asked for is no crash.
+        CrashWatch.end(applicationContext)
         // The process ends here once a world was loaded; the shell below is what
         // a session that never got that far falls back to.
         guest.destroy()
@@ -513,6 +518,7 @@ class MainActivity : ComponentActivity() {
         var localeTag by remember { mutableStateOf(AppLocale.current(context)) }
         var logLevel by remember { mutableStateOf(ArmbatLog.level()) }
         var widescreen by remember { mutableStateOf(GuestScreen.widescreen(context)) }
+        var crashMode by remember { mutableStateOf(CrashReports.mode(context)) }
         var updateStatus by remember { mutableStateOf<Updates.Status>(Updates.Status.Idle) }
         var updateOffer by remember { mutableStateOf<Updates.Update?>(null) }
         // -1 when nothing is being fetched; the dialog reads it as a percentage.
@@ -649,6 +655,9 @@ class MainActivity : ComponentActivity() {
             launchError = ""
             launchStage = LaunchStage.PREPARE
             running = app.path
+            // From here on a death of this process is the game's: the watcher
+            // in ":report" turns it into a crash report (CrashWatchService).
+            CrashWatch.begin(applicationContext, app)
             // The native world is built on a worker thread: booting the guest
             // userland and mapping the archive's libraries takes seconds, and
             // this thread is the one the platform watches.
@@ -657,6 +666,9 @@ class MainActivity : ComponentActivity() {
             guest.launch(app.path, extras) { error ->
                 running = null
                 launchError = error ?: ""
+                if (error != null) {
+                    CrashWatch.end(applicationContext)
+                }
                 keepScreenOn()
             }
         }
@@ -929,6 +941,11 @@ class MainActivity : ComponentActivity() {
                         onLogLevel = { level ->
                             logLevel = level
                             ArmbatLog.setLevel(level)
+                        },
+                        crashMode = crashMode,
+                        onCrashMode = { mode ->
+                            crashMode = mode
+                            CrashReports.setMode(this@MainActivity, mode)
                         },
                         onWidescreen = { on ->
                             widescreen = on

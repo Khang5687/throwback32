@@ -1,5 +1,5 @@
 // Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it.
-// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs, About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone.
+// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone.
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package dev.armbat
@@ -422,12 +422,15 @@ fun SettingsScreen(
     onLocale: (String) -> Unit,
     onLogLevel: (Int) -> Unit,
     onWidescreen: (Boolean) -> Unit,
+    crashMode: CrashReports.Mode,
+    onCrashMode: (CrashReports.Mode) -> Unit,
     onCheckUpdates: () -> Unit,
     onAbout: () -> Unit,
     onBack: () -> Unit,
 ) {
     var languageOpen by remember { mutableStateOf(false) }
     var logLevelOpen by remember { mutableStateOf(false) }
+    var crashModeOpen by remember { mutableStateOf(false) }
 
     Scaffold(topBar = { SubScreenBar(stringResource(R.string.settings), onBack) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
@@ -451,6 +454,12 @@ fun SettingsScreen(
                     Text(stringResource(if (widescreen) R.string.widescreen_on else R.string.widescreen_off))
                 },
                 trailingContent = { Switch(checked = widescreen, onCheckedChange = onWidescreen) },
+            )
+            SettingsRow(
+                title = stringResource(R.string.crash_reports),
+                summary = stringResource(crashModeLabel(crashMode)),
+                note = stringResource(R.string.crash_reports_note),
+                onClick = { crashModeOpen = true },
             )
             // The row is also the answer: its summary is the state of the
             // last check, so a tap that finds nothing new still says so.
@@ -496,6 +505,31 @@ fun SettingsScreen(
             onDismiss = { logLevelOpen = false },
         )
     }
+
+    if (crashModeOpen) {
+        ChoiceDialog(
+            title = stringResource(R.string.crash_reports),
+            description = stringResource(R.string.crash_reports_question),
+            options = listOf(
+                Choice(CrashReports.Mode.ASK, stringResource(R.string.crash_mode_ask), stringResource(R.string.crash_mode_ask_detail)),
+                Choice(CrashReports.Mode.AUTO, stringResource(R.string.crash_mode_auto), stringResource(R.string.crash_mode_auto_detail)),
+                Choice(CrashReports.Mode.OFF, stringResource(R.string.crash_mode_off)),
+            ),
+            selected = crashMode,
+            onPick = {
+                crashModeOpen = false
+                onCrashMode(it)
+            },
+            onDismiss = { crashModeOpen = false },
+        )
+    }
+}
+
+@StringRes
+private fun crashModeLabel(mode: CrashReports.Mode): Int = when (mode) {
+    CrashReports.Mode.ASK -> R.string.crash_mode_ask
+    CrashReports.Mode.AUTO -> R.string.crash_mode_auto
+    CrashReports.Mode.OFF -> R.string.crash_mode_off
 }
 
 /** The string a level is shown as; the log itself records the English name. */

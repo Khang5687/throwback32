@@ -1,0 +1,157 @@
+// Throwback32 file, GPL-3; see COPYING.
+package dev.armbat
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * A report is built from how the game's process ended: the container's own
+ * log lines (as a phone run writes them) and the platform's exit record. Only
+ * a crash gives a report, and what the review screen lists is what is sent.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [31])
+class CrashReportTest {
+    private val prefix = "2026-11-17 16:53:59.923 E/Armbat     tid=6445  ev.armbat.debug "
+    private val javaPrefix = "2026-11-17 16:17:40.624 E/Java       tid=10620 ev.armbat.debug "
+
+    private val nativeLog = listOf(
+        "2026-11-17 16:53:58.001 I/Armbat     tid=6400  main launch: start com.example.game from /data/x.apk",
+        "2026-11-17 16:53:59.920 W/Armbat     tid=6445  ev.armbat.debug signal stack +000: 257478bc 257478f4 00000000 26b0c611",
+        prefix + "signal: guest killed by signal 11 (Segmentation fault, SIG_DFL) on tid 6445, sender tid 6445, " +
+            "pc libmortargame.so+0x37d9f8, frames: libc.so+0x3d521 (remove+0x18) libmortargame.so+0x3fe9e4 0x0a03ac58",
+    )
+
+    private val session = CrashReportBuilder.Session(CrashReport.Game("com.example.game", "Example", "1.2.3"), 1_000L)
+    private val app = CrashReport.AppBuild("0.1.3", 4, "7e4e3f41b411", "release", "")
+    private val phone = CrashReport.Phone("OnePlus", "OnePlus", "CPH2653", "15", 35, 16384, "Qualcomm SM8750")
+
+    private fun build(log: List<String>, exit: CrashReportBuilder.Exit?) =
+        CrashReportBuilder.build("A7F3C21B", 361_000L, session, exit, log, app, phone)
+
+    @Test
+    fun nativeCrashGivesPointFramesAndKind() {
+        val report = build(nativeLog, CrashReportBuilder.Exit("crash-native", 11, ""))!!
+        assertEquals(CrashKind.NATIVE, report.crash.kind)
+        assertEquals(11, report.crash.signal)
+        assertEquals("libmortargame.so+0x37d9f8", report.crash.point)
+        assertEquals(listOf("libc.so+0x3d521 (remove+0x18)", "libmortargame.so+0x3fe9e4", "0x0a03ac58"), report.frames)
+        assertEquals("crash-native", report.crash.exitReason)
+        assertEquals(6L, report.playMinutes())
+        // Raw guest stack memory never travels.
+        assertFalse(report.log.any { it.contains("signal stack") })
+        assertEquals(2, report.log.size)
+    }
+
+    @Test
+    fun sigabrtIsAnAbort() {
+        val log = listOf(prefix + "signal: guest killed by signal 6 (Aborted, SIG_DFL) on tid 1, sender tid 1, pc libc.so+0x1234")
+        val report = build(log, null)!!
+        assertEquals(CrashKind.ABORT, report.crash.kind)
+        assertEquals("libc.so+0x1234", report.crash.point)
+        assertTrue(report.frames.isEmpty())
+        assertEquals("unknown", report.crash.exitReason)
+    }
+
+    @Test
+    fun uncaughtExceptionTakesItsRecordOnly() {
+        val log = listOf(
+            javaPrefix + "uncaught in main",
+            javaPrefix + "android.content.res.Resources\$NotFoundException: String resource ID #0x7f112ba5",
+            javaPrefix + "\tat android.content.res.Resources.getText(Resources.java:502)",
+            javaPrefix + "\tat android.content.Context.getString(Context.java:1001)",
+            "2026-11-17 16:17:40.700 I/Armbat     tid=10620 ev.armbat.debug something after",
+        )
+        val report = build(log, CrashReportBuilder.Exit("crash", 0, "crash"))!!
+        assertEquals(CrashKind.JAVA, report.crash.kind)
+        assertNull(report.crash.signal)
+        assertEquals(
+            "android.content.res.Resources\$NotFoundException at android.content.res.Resources.getText(Resources.java:502)",
+            report.crash.point,
+        )
+        assertEquals(3, report.frames.size)
+        assertFalse(report.frames.any { it.contains("something after") })
+    }
+
+    @Test
+    fun exitRecordAloneCoversAnAnr() {
+        val report = build(emptyList(), CrashReportBuilder.Exit("anr", 0, "Input dispatching timed out"))!!
+        assertEquals(CrashKind.ANR, report.crash.kind)
+        assertEquals("Input dispatching timed out", report.crash.point)
+    }
+
+    @Test
+    fun normalEndsGiveNoReport() {
+        val quiet = listOf("2026-11-17 16:53:58.001 I/Armbat     tid=1 main launch: start x")
+        assertNull(build(quiet, CrashReportBuilder.Exit("signaled", 9, "")))
+        assertNull(build(quiet, CrashReportBuilder.Exit("user-requested", 0, "")))
+        assertNull(build(quiet, CrashReportBuilder.Exit("low-memory", 0, "")))
+        assertNull(build(quiet, null))
+    }
+
+    @Test
+    fun logKeepsTheLastLines() {
+        val many = (1..900).map { "line $it" } + nativeLog
+        val report = build(many, null)!!
+        assertEquals(CrashReportBuilder.LOG_LINES, report.log.size)
+        assertTrue(report.log.last().contains("guest killed"))
+    }
+
+    /**
+     * "What is in this report" names every section the sent JSON has, and
+     * shows every value of the game, build, phone and crash sections.
+     */
+    @Test
+    fun reviewListMatchesWhatIsSent() {
+        val report = build(nativeLog, CrashReportBuilder.Exit("crash-native", 11, ""))!!.copy(note = "opened the door")
+        val json = report.toJson()
+        val items = report.contents()
+        val sections = json.keys().asSequence().toSet() - setOf("schema", "id")
+        assertEquals(sections, items.map { it.section }.toSet())
+        for (section in listOf("game", "app", "phone", "crash")) {
+            val shown = items.filter { it.section == section }.joinToString(" ") { it.value }
+            val values = json.getJSONObject(section)
+            for (key in values.keys()) {
+                if (section == "crash" && (key == "time" || key == "play_seconds")) continue
+                val value = if (section == "crash" && key == "kind") CrashKind.of(values.getString(key)).label else values.get(key)
+                if (value == JSONObject.NULL || value.toString().isEmpty()) continue
+                assertTrue("$section.$key=$value is not shown in: $shown", shown.contains(value.toString()))
+            }
+        }
+        assertTrue(items.first { it.key == "log" }.value.contains("${report.log.size}"))
+        assertTrue(items.first { it.key == "frames" }.value.contains("${report.frames.size}"))
+        assertEquals("opened the door", items.first { it.key == "note" }.value)
+    }
+
+    @Test
+    fun storedReportReadsBackAndKeepsItsBookkeepingLocal() {
+        val sent = CrashReport.Sent(5L, 2, KnownIssue(142, "Closes at the door", "https://github.com/x/y/issues/142", "open"))
+        val report = build(nativeLog, null)!!.copy(sent = sent, iconPath = "/data/icon.png")
+        assertEquals(report, CrashReport.fromJson(JSONObject(report.toStored().toString())))
+        val wire = report.toJson()
+        assertFalse(wire.has("sent"))
+        assertFalse(wire.has("icon"))
+    }
+
+    @Test
+    fun serverAnswerIsOptional() {
+        val answer = CrashReports.answerOf(
+            """[{"others": 3, "known_issue": {"number": 142, "title": "T", "url": "https://github.com/a/b/issues/142", "status": "fixed"}}]""",
+            now = 7L,
+        )
+        assertEquals(3, answer.others)
+        assertEquals(142, answer.known?.number)
+        val plain = CrashReports.answerOf("", now = 7L)
+        assertNull(plain.others)
+        assertNull(plain.known)
+        // Only a GitHub link is followed from the sent screen.
+        assertNull(CrashReports.answerOf("""{"known_issue": {"url": "https://evil.example/x"}}""").known)
+    }
+}

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Throwback32 file, GPL-3; see COPYING. -->
+<!-- The T of logo C as a status-bar icon: one colour, the platform tints it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineJoin="round"
+        android:pathData="M18,34 L34,20 L34,27 L78,27 Q81,27 81,30 L81,38 Q81,41 78,41 L58,41 L58,77 Q58,80 55,80 L46,80 Q43,80 43,77 L43,41 L34,41 L34,48 Z" />
+</vector>

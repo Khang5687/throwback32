@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: sentence case for the Material 3 shell; home, search, back and About credit strings. -->
+<!-- Modified for Throwback32: sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting. -->
 <resources>
     <string name="app_name">Armbat</string>
 
@@ -100,4 +100,59 @@
     <string name="update_later">Later</string>
     <string name="install_permission_title">Allow installing updates</string>
     <string name="install_permission_detail">Allow Armbat to install unknown apps in the system settings, then choose Update again.</string>
+
+    <string name="close">Close</string>
+    <string name="crash_reports">Crash reports</string>
+    <string name="crash_reports_note">Reports help fix games. No personal info is collected.</string>
+    <string name="crash_reports_question">What to do when a game closes unexpectedly.</string>
+    <string name="crash_mode_ask">Ask me each time</string>
+    <string name="crash_mode_ask_detail">Default</string>
+    <string name="crash_mode_auto">Send automatically</string>
+    <string name="crash_mode_auto_detail">You still get a notification</string>
+    <string name="crash_mode_off">Off</string>
+    <string name="crash_channel_name">Crash reports</string>
+    <string name="crash_notification_title">%1$s stopped</string>
+    <string name="crash_notification_text">Tap to see what happened and send a report</string>
+    <string name="crash_notification_sent">Report #%1$s sent. Tap for details.</string>
+    <string name="crash_title">Crash report</string>
+    <string name="crash_headline">The game closed unexpectedly.</string>
+    <plurals name="crash_play_time">
+        <item quantity="one">%1$s · after %2$d min of play</item>
+        <item quantity="other">%1$s · after %2$d min of play</item>
+    </plurals>
+    <string name="crash_note_label">What were you doing?</string>
+    <string name="crash_note_optional">optional</string>
+    <string name="crash_note_hint">e.g. Opened the basement door</string>
+    <string name="crash_contents">What is in this report</string>
+    <string name="crash_private">No personal files. No account info.</string>
+    <string name="crash_send">Send report</string>
+    <string name="crash_sending">Sending…</string>
+    <string name="crash_send_unavailable">Sending is not set up in this build yet. Use GitHub or Share.</string>
+    <string name="crash_send_failed">Could not send (%1$s). Try again, or use GitHub or Share.</string>
+    <string name="crash_github">Open GitHub issue</string>
+    <string name="crash_github_hint">GitHub opens in your browser with the report filled in.</string>
+    <string name="crash_share">Share report</string>
+    <plurals name="crash_others">
+        <item quantity="one">%d other person reported this.</item>
+        <item quantity="other">%d others reported this.</item>
+    </plurals>
+    <string name="crash_known_issues">See known issues for this game ›</string>
+    <string name="crash_thanks">Thanks.</string>
+    <string name="crash_sent">Report %1$s sent.</string>
+    <string name="crash_sent_detail">Use the report ID if you talk to us about this crash. Fixes come in a normal update.</string>
+    <string name="crash_known_issue">Known issue on GitHub</string>
+    <string name="crash_copy_id">Copy report ID</string>
+    <string name="crash_track">Track on GitHub</string>
+    <string name="crash_done">Done</string>
+    <string name="crash_report_id">Report ID</string>
+    <string name="crash_item_game">Game</string>
+    <string name="crash_item_app">Throwback32</string>
+    <string name="crash_item_phone">Phone</string>
+    <string name="crash_item_android">Android</string>
+    <string name="crash_item_crash">Crash</string>
+    <string name="crash_item_point">Crash point</string>
+    <string name="crash_item_when">When</string>
+    <string name="crash_item_frames">Guest frames</string>
+    <string name="crash_item_log">Throwback32 log</string>
+    <string name="crash_item_note">Your note</string>
 </resources>

@@ -1,4 +1,4 @@
-// Modified for Throwback32: GuestStorage.init runs first, so the log can use the debug-only tree; getAssets() answers with the guest's assets once a guest runs; a guest service slot process logs to its own file; the dex store's process starts nothing.
+// Modified for Throwback32: GuestStorage.init runs first, so the log can use the debug-only tree; getAssets() answers with the guest's assets once a guest runs; a guest service slot process logs to its own file; the dex store's process and the crash report process start nothing.
 package dev.armbat
 
 import android.app.Application
@@ -22,9 +22,11 @@ class ArmbatApp : Application() {
     override fun onCreate() {
         super.onCreate()
         // The dex store's process (GuestDexStoreProvider) only serves files
-        // to another build. Starting the log there would begin "current.log"
-        // again under this build's last guest run.
-        if (Application.getProcessName().endsWith(DEX_STORE_PROCESS)) {
+        // to another build, and the crash report process (CrashWatchService)
+        // reads the log of the run that just ended. Starting the log in either
+        // would begin "current.log" again over that run.
+        val process = Application.getProcessName()
+        if (process.endsWith(DEX_STORE_PROCESS) || process.endsWith(REPORT_PROCESS)) {
             return
         }
         GuestStorage.init(this)
@@ -42,6 +44,7 @@ class ArmbatApp : Application() {
 
     companion object {
         private const val DEX_STORE_PROCESS = ":dexstore"
+        private const val REPORT_PROCESS = ":report"
 
         @Volatile
         var guestAssets: AssetManager? = null

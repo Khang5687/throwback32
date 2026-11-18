@@ -1,4 +1,4 @@
-// Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests; -Ptb32.buildTag=<tag> gives a debug build its own applicationId (dev.armbat.debug.<tag>) so builds install side by side; BuildConfig.DEX_REWRITER names the dex rewriter for its cache; the Material icons (core set) for the Material 3 shell.
+// Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests; -Ptb32.buildTag=<tag> gives a debug build its own applicationId (dev.armbat.debug.<tag>) so builds install side by side; BuildConfig.DEX_REWRITER names the dex rewriter for its cache; the Material icons (core set) for the Material 3 shell; BuildConfig.GIT_COMMIT, REPORT_ENDPOINT and REPORT_KEY for crash reports.
 import java.security.MessageDigest
 
 plugins {
@@ -55,6 +55,26 @@ android {
         buildConfigField("String", "CHANNEL", "\"$channel\"")
         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
         buildConfigField("String", "DEX_REWRITER", "\"$dexRewriter\"")
+        // A crash report names the exact source it came from; "+dirty" marks
+        // a build with changes not yet committed. A tree without git (a
+        // source archive) says "unknown" rather than failing the build.
+        val gitCommit = runCatching {
+            val head = providers.exec { commandLine("git", "rev-parse", "--short=12", "HEAD") }
+                .standardOutput.asText.get().trim()
+            val dirty = providers.exec {
+                commandLine("git", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
+            }.standardOutput.asText.get().isNotBlank()
+            if (dirty) "$head+dirty" else head
+        }.getOrDefault("unknown")
+        buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
+        // Where Send report posts to, and the public key it sends along
+        // (-Ptb32.reportEndpoint=..., -Ptb32.reportKey=...). Empty means this
+        // build cannot send; the review screen says so and offers GitHub and
+        // Share instead.
+        val reportEndpoint = (findProperty("tb32.reportEndpoint") as String?)?.trim().orEmpty()
+        val reportKey = (findProperty("tb32.reportKey") as String?)?.trim().orEmpty()
+        buildConfigField("String", "REPORT_ENDPOINT", "\"$reportEndpoint\"")
+        buildConfigField("String", "REPORT_KEY", "\"$reportKey\"")
         externalNativeBuild {
             cmake {
                 targets += listOf("armbat_jni", "guestsdk")

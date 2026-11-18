@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps; KILL_BACKGROUND_PROCESSES for archives that declare it; the optional android.test.base library (junit.framework) for archives that target below 29; the normal permissions the top-50 archives declare; USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API 32) for the exact alarms GuestAlarms lets an archive set; GuestDexStoreProvider serves stored dex rewrites to same-key builds. -->
+<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps; KILL_BACKGROUND_PROCESSES for archives that declare it; the optional android.test.base library (junit.framework) for archives that target below 29; the normal permissions the top-50 archives declare; USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API 32) for the exact alarms GuestAlarms lets an archive set; GuestDexStoreProvider serves stored dex rewrites to same-key builds; CrashWatchService and CrashReportActivity make and show crash reports in their own ":report" process. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -331,5 +331,24 @@
             android:name=".GuestJobService"
             android:exported="true"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!--
+            Crash reports. A guest runs in the shell's process, so the watcher
+            that turns its death into a report lives in another one; the review
+            screen shares that process and has its own task, so it never
+            meets a guest's activities or theme.
+        -->
+        <service
+            android:name=".CrashWatchService"
+            android:exported="false"
+            android:process=":report" />
+        <activity
+            android:name=".CrashReportActivity"
+            android:exported="false"
+            android:process=":report"
+            android:taskAffinity="${applicationId}.report"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Throwback32.Report" />
     </application>
 </manifest>
