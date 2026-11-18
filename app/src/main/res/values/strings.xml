@@ -2,6 +2,8 @@
 <!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting. -->
 <resources>
     <string name="app_name">Throwback32</string>
+    <!-- The home top bar's title: the product name, without the debug build's " Debug". -->
+    <string name="shell_title" translatable="false">Throwback32</string>
 
     <string name="search_hint">Search</string>
     <string name="clear_search">Clear search</string>

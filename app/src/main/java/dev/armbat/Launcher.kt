@@ -1,11 +1,16 @@
 // Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it.
-// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone.
+// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name.
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package dev.armbat
 
 import android.graphics.BitmapFactory
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -69,9 +75,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -170,8 +180,28 @@ fun HomeScreen(
 ) {
     var searching by rememberSaveable { mutableStateOf(query.isNotEmpty()) }
     val searchFocus = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    // The Add button floats over the list's right edge, where every row's
+    // Play button is: it steps aside while the list is moved down and comes
+    // back on a move up, and always at the end, where the list's bottom
+    // padding clears the last row.
+    var addShown by rememberSaveable { mutableStateOf(true) }
+    val hideOnScroll = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < -1f) addShown = false else if (available.y > 1f) addShown = true
+                return Offset.Zero
+            }
+        }
+    }
+    // Several archives can carry the same label (four Angry Birds games all
+    // say "Angry Birds"); those rows also show their package name.
+    val sharedLabels = remember(apps) {
+        apps.groupBy { it.label.trim().lowercase(Locale.ROOT) }.filterValues { it.size > 1 }.keys
+    }
 
     Scaffold(
+        modifier = Modifier.nestedScroll(hideOnScroll),
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -203,7 +233,10 @@ fun HomeScreen(
                         )
                         LaunchedEffect(Unit) { searchFocus.requestFocus() }
                     } else {
-                        Text(stringResource(R.string.app_name))
+                        // The product name only: the debug build's launcher
+                        // label ("Throwback32 Debug") took two lines here on
+                        // a phone with a larger font.
+                        Text(stringResource(R.string.shell_title), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
                 actions = {
@@ -225,17 +258,23 @@ fun HomeScreen(
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { if (!busy) onAddApk() },
-                icon = {
-                    if (busy) {
-                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Filled.Add, contentDescription = null)
-                    }
-                },
-                text = { Text(stringResource(R.string.add_game)) },
-            )
+            AnimatedVisibility(
+                visible = addShown || busy || !listState.canScrollForward,
+                enter = scaleIn() + fadeIn(),
+                exit = scaleOut() + fadeOut(),
+            ) {
+                ExtendedFloatingActionButton(
+                    onClick = { if (!busy) onAddApk() },
+                    icon = {
+                        if (busy) {
+                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Filled.Add, contentDescription = null)
+                        }
+                    },
+                    text = { Text(stringResource(R.string.add_game)) },
+                )
+            }
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
@@ -273,11 +312,12 @@ fun HomeScreen(
             } else {
                 // The bottom padding keeps the last row's Play button clear
                 // of the floating Add button.
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+                LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 96.dp)) {
                     items(apps, key = { it.path }) { app ->
                         GameRow(
                             app = app,
                             starting = running == app.path,
+                            showPackage = app.label.trim().lowercase(Locale.ROOT) in sharedLabels,
                             onLaunch = { onLaunch(app) },
                             onDetails = { onDetails(app) },
                         )
@@ -289,14 +329,22 @@ fun HomeScreen(
 }
 
 @Composable
-private fun GameRow(app: ApkInfo, starting: Boolean, onLaunch: () -> Unit, onDetails: () -> Unit) {
+private fun GameRow(app: ApkInfo, starting: Boolean, showPackage: Boolean, onLaunch: () -> Unit, onDetails: () -> Unit) {
     ListItem(
         modifier = Modifier.clickable(onClick = onDetails),
         leadingContent = { AppIcon(app, Modifier.size(48.dp).alpha(if (starting) 0.4f else 1f)) },
         headlineContent = { Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
-            if (app.version.isNotBlank()) {
-                Text(app.version, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Column {
+                if (app.version.isNotBlank()) {
+                    Text(app.version, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (showPackage) {
+                    // Whole, over two lines if it must, broken only after a
+                    // dot (a zero-width space there): the part that tells the
+                    // games apart is often at the end (…angrybirdsstarwars.ads.iap).
+                    Text(app.packageName.replace(".", ".\u200B"), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             }
         },
         trailingContent = {
