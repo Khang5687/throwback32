@@ -104,6 +104,17 @@ class CrashReportTest {
         assertTrue(report.log.last().contains("guest killed"))
     }
 
+    /** A real run's 500 lines are 64-69 KB; the server refuses a report over 64 KiB. */
+    @Test
+    fun longLogStillFitsTheServersLimitWithAFullNote() {
+        val long = (1..900).map { "2026-11-18 16:38:11.%03d I/Armbat     tid=20810 main ".format(it % 1000) + "x".repeat(110) }
+        val report = build(long + nativeLog, null)!!.copy(note = "日".repeat(500))
+        val size = report.toJson().toString().toByteArray(Charsets.UTF_8).size
+        assertTrue("report is $size bytes", size <= 64 * 1024)
+        assertTrue(report.log.size in 100 until CrashReportBuilder.LOG_LINES)
+        assertTrue(report.log.last().contains("guest killed"))
+    }
+
     /**
      * "What is in this report" names every section the sent JSON has, and
      * shows every value of the game, build, phone and crash sections.

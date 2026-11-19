@@ -58,9 +58,9 @@ object CrashReports {
         File(dir(context), MODE).writeText(mode.file)
     }
 
-    /** True when this build was given a report server; without one, Send is off. */
+    /** True when this build was given a report server and its key; without them, Send is off. */
     val canSend: Boolean
-        get() = BuildConfig.REPORT_ENDPOINT.isNotEmpty()
+        get() = BuildConfig.REPORT_ENDPOINT.isNotEmpty() && BuildConfig.REPORT_KEY.isNotEmpty()
 
     // ---- the running game -------------------------------------------------
 
@@ -305,6 +305,11 @@ object CrashReports {
      * report records the answer (how many others reported the same crash, a
      * matching known issue) and is returned. Blocking: call it off the main
      * thread.
+     *
+     * The server is the crash_reports table of the project's Supabase
+     * (supabase/migrations): the publishable key may only insert, so the
+     * request asks for no row back (return=minimal) and a 201 with an empty
+     * body is a plain "accepted".
      */
     fun send(context: Context, report: CrashReport): Result<CrashReport> = runCatching {
         check(canSend) { "no report server in this build" }
@@ -316,10 +321,9 @@ object CrashReports {
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
             connection.setRequestProperty("Accept", "application/json")
-            if (BuildConfig.REPORT_KEY.isNotEmpty()) {
-                // Supabase takes the public (anon) key both ways.
-                connection.setRequestProperty("apikey", BuildConfig.REPORT_KEY)
-                connection.setRequestProperty("Authorization", "Bearer ${BuildConfig.REPORT_KEY}")
+            connection.setRequestProperty("Prefer", "return=minimal")
+            for ((name, value) in keyHeaders(BuildConfig.REPORT_KEY)) {
+                connection.setRequestProperty(name, value)
             }
             connection.outputStream.use { it.write(report.toJson().toString().toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
@@ -352,4 +356,12 @@ object CrashReports {
         val known = json?.optJSONObject("known_issue")?.let(CrashReport::issueOf)
         return CrashReport.Sent(now, others, known)
     }
+
+    /**
+     * How the key travels. A publishable key (sb_publishable_...) is not a
+     * JWT and goes in apikey alone, as Supabase asks; a legacy anon key is a
+     * JWT and goes in Authorization as well.
+     */
+    fun keyHeaders(key: String): List<Pair<String, String>> =
+        if (key.startsWith("sb_")) listOf("apikey" to key) else listOf("apikey" to key, "Authorization" to "Bearer $key")
 }

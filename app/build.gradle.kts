@@ -1,5 +1,5 @@
 // Modified for Throwback32: unit tests run on Robolectric (org.robolectric:robolectric, Android resources included) for the no-Play tests; -Ptb32.buildTag=<tag> gives a debug build its own applicationId (dev.armbat.debug.<tag>) so builds install side by side; BuildConfig.DEX_REWRITER names the dex rewriter for its cache; the Material icons (core set) for the Material 3 shell; BuildConfig.GIT_COMMIT, REPORT_ENDPOINT and REPORT_KEY for crash reports.
-// Also: the release build takes its signing key (TB32_KEYSTORE, TB32_KEYSTORE_PASSWORD, TB32_KEY_ALIAS, TB32_KEY_PASSWORD) from outside the tree and fails before building when one is missing; its applicationId is dev.throwback32 unless -Ptb32.releaseApplicationId names another, and BuildConfig.RELEASE_APPLICATION_ID carries it into every build.
+// Also: the release build takes its signing key (TB32_KEYSTORE, TB32_KEYSTORE_PASSWORD, TB32_KEY_ALIAS, TB32_KEY_PASSWORD) from outside the tree and fails before building when one is missing; its applicationId is dev.throwback32 unless -Ptb32.releaseApplicationId names another, and BuildConfig.RELEASE_APPLICATION_ID carries it into every build. Crash reports go to the project's Supabase table by default; the publishable key comes from -Ptb32.reportKey or TB32_REPORT_KEY.
 import java.security.MessageDigest
 
 plugins {
@@ -89,12 +89,20 @@ android {
             if (dirty) "$head+dirty" else head
         }.getOrDefault("unknown")
         buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
-        // Where Send report posts to, and the public key it sends along
-        // (-Ptb32.reportEndpoint=..., -Ptb32.reportKey=...). Empty means this
-        // build cannot send; the review screen says so and offers GitHub and
-        // Share instead.
-        val reportEndpoint = (findProperty("tb32.reportEndpoint") as String?)?.trim().orEmpty()
-        val reportKey = (findProperty("tb32.reportKey") as String?)?.trim().orEmpty()
+        // Where Send report posts to, and the public key it sends along.
+        // The endpoint is the crash_reports table of the project's Supabase
+        // (supabase/migrations), or -Ptb32.reportEndpoint=...; the key is the
+        // project's publishable key, from -Ptb32.reportKey=... or
+        // TB32_REPORT_KEY, never from the tree. Without a key this build
+        // cannot send; the review screen says so and offers GitHub and Share
+        // instead.
+        val reportEndpoint = (findProperty("tb32.reportEndpoint") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "https://koghnppfpgodsvimzimm.supabase.co/rest/v1/crash_reports"
+        val reportKey = ((findProperty("tb32.reportKey") as String?) ?: System.getenv("TB32_REPORT_KEY"))
+            ?.trim().orEmpty()
+        if (!Regex("[A-Za-z0-9._-]*").matches(reportKey)) {
+            throw GradleException("tb32.reportKey / TB32_REPORT_KEY must be a plain API key")
+        }
         buildConfigField("String", "REPORT_ENDPOINT", "\"$reportEndpoint\"")
         buildConfigField("String", "REPORT_KEY", "\"$reportKey\"")
         // Every build knows the release package: the dex store takes rewrites

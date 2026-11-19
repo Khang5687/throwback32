@@ -372,6 +372,14 @@ object CrashReportBuilder {
     /** How many log lines a report keeps, from the end of the run. */
     const val LOG_LINES = 500
 
+    /**
+     * How many bytes those lines may take in the report's JSON. The server
+     * refuses a report over 64 KiB (supabase/migrations), and 500 lines of a
+     * real run come to 64-69 KB alone; this leaves room for the rest (frames,
+     * a 500-character note).
+     */
+    const val LOG_BYTES = 40_000
+
     /** How many frames a Java crash keeps. */
     private const val JAVA_FRAMES = 40
 
@@ -418,8 +426,21 @@ object CrashReportBuilder {
             phone = phone,
             crash = crash.first.copy(exitReason = exit?.reason ?: "unknown", process = session.process),
             frames = CrashRedaction.lines(crash.second),
-            log = CrashRedaction.lines(logLines).takeLast(LOG_LINES),
+            log = tail(CrashRedaction.lines(logLines).takeLast(LOG_LINES), LOG_BYTES),
         )
+    }
+
+    /** The newest lines whose JSON strings, with their separators, fit in `bytes`. */
+    private fun tail(lines: List<String>, bytes: Int): List<String> {
+        var used = 2
+        var first = lines.size
+        while (first > 0) {
+            val size = JSONObject.quote(lines[first - 1]).toByteArray(Charsets.UTF_8).size + 1
+            if (used + size > bytes) break
+            used += size
+            first--
+        }
+        return lines.subList(first, lines.size)
     }
 
     /** The last fatal event the log recorded, with its frames. */

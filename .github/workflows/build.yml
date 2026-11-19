@@ -136,7 +136,11 @@ jobs:
 
       - name: Build release APK
         # The release package is dev.throwback32; the repository variable
-        # TB32_RELEASE_APPLICATION_ID names another one when set.
+        # TB32_RELEASE_APPLICATION_ID names another one when set. The
+        # TB32_REPORT_KEY secret is the Supabase publishable key that crash
+        # reports send with; without it the APK cannot send them.
+        env:
+          TB32_REPORT_KEY: ${{ secrets.TB32_REPORT_KEY }}
         run: |
           ./gradlew --no-daemon :app:assembleRelease \
             -Ptb32.releaseApplicationId="${{ vars.TB32_RELEASE_APPLICATION_ID }}" \
