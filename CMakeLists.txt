@@ -1,4 +1,4 @@
-# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such. Also configures as an x86_64 Linux host build (tools/host/README.md).
+# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such. Also configures as an x86_64 Linux host build (tools/host/README.md), and adds the root module's native parts (module/src) to Android builds.
 cmake_minimum_required(VERSION 3.22)
 project(armbat LANGUAGES C CXX ASM)
 
@@ -147,3 +147,10 @@ add_subdirectory(third_party/dynarmic EXCLUDE_FROM_ALL)
 # the testing machinery that would only ever report "exec format error".
 add_subdirectory(runtime)
 add_subdirectory(tests)
+
+# Throwback32 root module (module/README.md): native bridge, zygote launcher and translator of the KernelSU
+# module. Android only, and never part of "all": build the targets by name
+# (ninja -C build/arm64 tb32nb tb32_launcher tb32_runtime), then module/build-zip.sh.
+if(ANDROID)
+    add_subdirectory(module/src tb32-module EXCLUDE_FROM_ALL)
+endif()

@@ -1,0 +1,28 @@
+# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 root module: native bridge, zygote launcher and translator library.
+# The top-level CMakeLists.txt adds this folder (EXCLUDE_FROM_ALL) to Android builds; build the three targets
+# by name: ninja -C build/arm64 tb32nb tb32_launcher tb32_runtime
+if(ARMBAT_HOST_BUILD)
+    return()
+endif()
+
+# Loaded in the zygote: only libc, libdl, liblog.
+add_library(tb32nb SHARED nb/tb32_nb.cpp)
+target_link_libraries(tb32nb PRIVATE log dl)
+target_compile_options(tb32nb PRIVATE -Wall -Wextra -fvisibility=hidden -fno-exceptions -fno-rtti
+    -ffunction-sections -fdata-sections)
+target_link_options(tb32nb PRIVATE -Wl,--gc-sections)
+
+# /system/bin/app_process32 of the module.
+add_executable(tb32_launcher launcher/tb32_launcher.c)
+target_link_libraries(tb32_launcher PRIVATE log)
+target_compile_options(tb32_launcher PRIVATE -Wall -Wextra)
+
+# The translator, dlopened by libtb32nb.so in app children only.
+add_library(tb32_runtime SHARED runtime/tb32_runtime.cpp)
+target_link_libraries(tb32_runtime PRIVATE armbat_core log nativehelper armbat_warnings)
+target_compile_options(tb32_runtime PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
+# Only tb32_runtime_v1 is exported (runtime/tb32_runtime.map); armbat_core and Dynarmic stay local.
+target_link_options(tb32_runtime PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/runtime/tb32_runtime.map)
+set_property(TARGET tb32_runtime APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/tb32_runtime.map)

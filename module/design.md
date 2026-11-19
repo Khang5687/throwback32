@@ -1,0 +1,126 @@
+# Throwback32 root module, design note
+
+Status: Phase 1 spike design, 2026-11-19; Phase 2 additions at the end. Sources read: AOSP `android16-release`
+(art, frameworks/base). Phone: OOS 16.0.2.402, SDK 36, ART apex 360910040, KernelSU-Next 3.4.2 (no
+metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
+
+## The path, step by step (each step names the source line that makes it work)
+
+1. **Who starts our zygote.** OOS ships `/system_ext/etc/init/init.otranslator.zygote.rc`:
+   `service zygote_tango /system/bin/app_process32 -Xzygote /system/bin --zygote --socket-name=zygote_secondary`
+   (sockets `zygote_secondary` and `usap_pool_secondary`, `disabled`). Init starts it at `zygote-start` when
+   `ro.vendor.oplus.tango_binfmt_misc_support=1`, `ro.vendor.oplus.app32_boost_support=1` and
+   `persist.sys.tango_zygote32.start=1` (already 1 on the phone, persisted). OxygenOS has no
+   `/system/bin/app_process32`; tango32 adds one. **Our module adds its own `/system/bin/app_process32`**: a
+   64-bit launcher (label `zygote_exec`, so init's transition gives domain `zygote`). No init rc change needed;
+   KernelSU cannot add rc files anyway.
+2. **What the launcher does.** It execs `/system/bin/tb32_app_process64` (a boot-time copy of the stock
+   `app_process64`, label `zygote_exec`) with:
+   `-XX:NativeBridge=libtb32nb.so -Xzygote /system/bin --zygote --nice-name=zygote --socket-name=zygote_secondary --abi-list=armeabi-v7a`.
+   - `app_main.cpp:205-250`: every arg before the parent dir that starts with `-` is a VM option, so ART gets
+     `-XX:NativeBridge=` from argv; the global `ro.dalvik.vm.native.bridge` stays `0` (`AndroidRuntime.cpp:1113`
+     adds nothing for `0`).
+   - `app_main.cpp:313-327`: app_process64 adds `--abi-list=<ro.product.cpu.abilist64>` and then appends the
+     remaining args; `ZygoteInit.java:853` keeps the **last** `--abi-list=`, so ours (`armeabi-v7a`) wins.
+     `abilist64` stays `arm64-v8a`.
+   - `--nice-name=zygote` (`app_main.cpp:273`): the name a stock secondary zygote has; zygote64 keeps its name.
+   - Why a copy instead of `/system/bin/app_process64`: NeoZygisk injects into every exec of exactly
+     `/system/bin/app_process64` (tango32 tier2-notes, NeoZygisk `ptracer/zygote_abi.cpp`). Another path means
+     our zygote gets no Zygisk, and NeoZygisk's view of zygote64 is unchanged.
+3. **ART loads the bridge in our zygote only.** `Runtime::Init` -> `LoadNativeBridge("libtb32nb.so")`
+   (`runtime.cc:2173`, `native_bridge.cc:233`): name must match `[a-zA-Z][a-zA-Z0-9._-]*`, opened with
+   `OpenSystemLibrary` (system namespace, `/system/lib64`), `dlsym("NativeBridgeItf")`, then
+   `isCompatibleWith(3)`. State `kOpened`. Nothing runs in the zygote besides this dlopen, so `libtb32nb.so`
+   only needs libc/libdl/liblog: no threads, no fds (the zygote fd allowlist and single-thread fork check stay
+   happy). The translator (`libtb32_runtime.so`) is dlopened only in the app child.
+4. **system_server picks our zygote.** `ProcessList` passes `abi=armeabi-v7a`, `instructionSet=arm`;
+   `ZygoteProcess.openZygoteSocketIfNeeded` (`ZygoteProcess.java:1082-1102`) tries zygote64 (`arm64-v8a`), then
+   `zygote_secondary` (ours, `armeabi-v7a`): match.
+5. **App child.** `SpecializeCommon` (`com_android_internal_os_Zygote.cpp:1930`) sees isa `arm` != `arm64`:
+   `PreInitializeNativeBridge` (code cache dir, optional `/proc/cpuinfo` bind from `/system/etc/cpuinfo.arm.txt`;
+   failure is only a warning). `ZygoteHooks.postForkChild` (`dalvik_system_ZygoteHooks.cc:428-434`) ->
+   `InitializeNativeBridge(env,"arm")` -> our `initialize(runtime_cbs, "<data>/code_cache", "arm")`, then
+   `getAppEnv("arm")`: `os.arch=armv7l`, `Build.CPU_ABI=armeabi-v7a`, `CPU_ABI2=armeabi`.
+   The app's Java code runs on the 64-bit ART (fast, native); only its JNI libraries are bridged.
+6. **Namespaces.** `NativeLoaderNamespace::Create` (`native_loader_namespace.cpp:93-145`) asks
+   `isPathSupported(library_path)`; we answer yes for `/lib/arm` and `!/lib/armeabi*` entries, so the class
+   loader namespace is bridged: `createNamespace`, `getExportedNamespace("system")`, `linkNamespaces` for system,
+   apex, vendor, product public libraries (`library_namespaces.cpp:350-450`). Our namespaces are bookkeeping
+   only (the guest linker inside the runtime resolves everything).
+7. **Library load.** `OpenNativeLibrary` -> `ns->Load(path)` -> `loadLibraryExt(path, RTLD_NOW, ns)`
+   (`native_loader_namespace.cpp:166-182`), outside nativeloader's lock. The runtime starts a `GuestContainer`
+   for the app's own APK (same code as the container app: `LoadApk` maps the ARMv7 libraries with the Android 7
+   guest bionic) and binds the `Java_*` exports with `JniBridge::RegisterExports` (class loader = the thread's
+   context class loader in Phase 1).
+8. **JNI_OnLoad and native methods.** `java_vm_ext.cc:1120` asks `getTrampolineWithJNICallType(handle,
+   "JNI_OnLoad")` and calls it with the class loader override set: we return a host function that runs the
+   guest `JNI_OnLoad` (`GuestContainer::CallOnLoad`). `RegisterNatives` from a bridged namespace
+   (`jni_internal.cc:2710`) passes every function pointer through `getTrampolineForFunctionPointer`; ours are
+   already host trampolines (JniBridge's arm64 stubs), so we return them unchanged and answer
+   `isNativeBridgeFunctionPointer=false`.
+9. **Callbacks version: 8** (`native_bridge.cc:121-138`). Android 16 needs >= 3; 7 and 8 are required here
+   because `RegisterNatives` in a bridged namespace calls the v7 function-pointer hook.
+
+## Props (resetprop -n in post-fs-data; nothing else global)
+
+| Prop | Value | Why |
+|---|---|---|
+| `ro.vendor.oplus.tango_binfmt_misc_support` | 1 | init trigger for `zygote_tango` |
+| `ro.vendor.oplus.app32_boost_support` | 1 | init trigger for `zygote_tango` |
+| `ro.product.cpu.abilist32` (+ system/vendor copies) | `armeabi-v7a,armeabi` | PackageManager installs 32-bit APKs |
+| `ro.product.cpu.abilist` (+ system/vendor copies) | `arm64-v8a,armeabi-v7a,armeabi` | same |
+| `debug.wm.disable_deprecated_abi_dialog` | `true` | no "This is a 32-bit app" box (`AppWarnings`) while the module is on |
+
+Not set (Phase 2 fix): `ro.dalvik.vm.isa.arm=arm64`. `LoadedApk.adjustNativeLibraryPaths` compares that value
+with the runtime ISA (`arm64` in every 64-bit process), so 64-bit processes picked the 32-bit libs of 64/32
+packages (WebView, Play services) and failed. Without it, dex of `arm` apps is compiled for `arm` and our
+64-bit runtime runs it with the JIT (no AOT). Fresh installs were `status=verify` anyway.
+
+Kept stock: `ro.zygote=zygote64`, `ro.product.cpu.abilist64=arm64-v8a`, `ro.dalvik.vm.native.bridge=0`.
+
+## Files placed (self mode overlay, like tango32: tmpfs stage `/mnt/tb32`, source `KSU`)
+
+- `/system/bin/app_process32` launcher (`zygote_exec`)
+- `/system/bin/tb32_app_process64` copy of stock app_process64 made at each boot (`zygote_exec`)
+- `/system/lib64/libtb32nb.so` NativeBridgeItf (`system_lib_file`)
+- `/system/lib64/libtb32_runtime.so` translator (`system_lib_file`), dlopened in app children only
+
+Source `KSU`: NeoZygisk unmounts these in zygote64's namespace for 64-bit apps, so banking apps never see them.
+
+## Safety
+
+- Bootloop guard from the first install: post-fs-data marks the boot pending, boot-completed clears it; two
+  pending boots in a row -> the module touches its own `disable` and does nothing.
+- zygote_tango is not `critical`: if our zygote dies, init restarts it; zygote64 and boot are not affected.
+- tango32 must be disabled while ours is on (same service, same `app_process32` path). Restore steps:
+  `README.md`.
+
+## Known gaps after Phase 1 (for Phase 2)
+
+- `Process.is64Bit()` is true in the 32-bit app's Java side (64-bit ART). Apps that branch on it may pick
+  `arm64` paths. `Build.SUPPORTED_ABIS` still lists arm64 first.
+- Class loader for guest `FindClass` = context class loader; needs the namespace's own loader.
+- A `Java_*` method that `RegisterExports` could not bind (class missing at load time) has no lazy trampoline yet.
+- APKs with `extractNativeLibs=false` (`base.apk!/lib/...`): `LoadApk` reads the APK itself, so they should
+  work, but Phase 1 tests only the extracted case.
+- OnePlus only (init rc of OOS). Other phones need another way to start a service (no rc in KernelSU).
+
+## Phase 2 additions
+
+- **Other APKs' native libraries run natively.** The app process is a 64-bit ART that claims the `arm` ISA, so
+  WebView and Play services code loaded into it is told to use `armeabi-v7a`. `LoadLibrary` loads the arm64
+  build from the same APK instead (`LoadArm64Twin`: one shared linker namespace per APK folder, search path
+  the twin's folder plus `/system/lib64`). A plain AArch64 ELF file (`/system/lib64/...`) is dlopened as is.
+  `getTrampoline` returns host symbols for these. Only the app's own APK and files outside APKs go to the guest.
+- **One copy per guest library.** Code that dlopens the installer's `lib/arm/x.so` by full path (il2cpp does)
+  gets the container's copy from the app lib folder (`GuestContainer::SetNativeLibraryDir`, repo patch).
+  Before, a second instance loaded with an empty JavaVM global (Firebase crash).
+- **Guest `FindClass` falls back to ART's lookup** (repo patch), which uses the loading library's class loader
+  inside `JNI_OnLoad` (Play services' DroidGuard library from a DexClassLoader).
+- Library class loader for exports (fix 4) and a version script that exports only `tb32_runtime_v1` (fix 5).
+- Runtime changes for the module (in `runtime/`): `GuestContainer::SetNativeLibraryDir` and the `FindClass`
+  fallback above. The top-level `CMakeLists.txt` adds `module/src` to Android builds (`EXCLUDE_FROM_ALL`).
+- **64-bit apps stay unchanged, checked every run.** `testapp/webview64` (64-bit, no native libs) loads WebView
+  and runs one line of JavaScript; `tools/webview64-check.sh` wants its PASS line, WebView's 64-bit RELRO and
+  oat mapped, none of the 32-bit ones, and 0 "is 32-bit instead of 64-bit" lines. `msoak.sh` runs it before and
+  after every game.
