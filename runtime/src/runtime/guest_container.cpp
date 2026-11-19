@@ -38,6 +38,7 @@
 // page mapped when pthread_exit unmaps its stack and TLS.
 // Also: the guest's filesystem-named AF_UNIX sockets get <app dir>/sockets on the host (SetSocketDirectory).
 // Also: the guest's FIFOs get <app dir>/fifos on the host (SetFifoDirectory).
+// Also: the guest's $TMPDIR is its data tree's cache directory, the folder its getCacheDir() answers, as the platform sets $TMPDIR for an application.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1282,6 +1283,9 @@ struct GuestContainer::Impl {
         kernel->SetSocketDirectory(app_dir + "/sockets");
         kernel->SetFifoDirectory(app_dir + "/fifos");
         bionic = std::make_unique<BionicBoot>(*machine, arena);
+        // The platform sets $TMPDIR to the application's cache directory; a
+        // newer libc's tmpfile() writes there (runtime/guest/compat.c).
+        bionic->SetTempDirectory(data_root + "/cache");
         kernel->SetExecutablePath("/system/bin/armbat_boot");
         kernel->SetBootReadyHandler([this](std::uint32_t api) { bionic->OnReady(api); });
         // A guest that quits ends its process, as on a device: the activity

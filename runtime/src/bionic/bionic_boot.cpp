@@ -1,5 +1,6 @@
 // Modified for Throwback32: the auxiliary vector is recorded for the guest's /proc/self/auxv and carries AT_HWCAP2 (kGuestHwcap2); CopyString() puts a lasting string in guest malloc memory; the debug switch debug.armbat.guestenv adds one NAME=VALUE to the guest's environment. The guest environment names the i18n and tzdata modules and sets ICU_DATA for the sysroot ICU.
 // Also: the auxiliary vector carries AT_PHENT (the size of one program header), as every kernel sends it.
+// Also: the guest's environment carries TMPDIR (SetTempDirectory), the application's cache directory, as the platform sets it.
 #include "armbat/bionic_boot.h"
 
 #include <algorithm>
@@ -230,6 +231,13 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
     std::vector<std::uint32_t> env_addresses;
     for (const char* item : environment) {
         const std::uint32_t address = push_string(item);
+        if (address == 0) {
+            return fail("the initial stack ran out of room");
+        }
+        env_addresses.push_back(address);
+    }
+    if (!temp_directory_.empty()) {
+        const std::uint32_t address = push_string("TMPDIR=" + temp_directory_);
         if (address == 0) {
             return fail("the initial stack ran out of room");
         }

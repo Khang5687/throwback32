@@ -18,6 +18,8 @@
 // close() is here too, because fdsan needs it: a plain close() of a descriptor
 // a tag owns is an fdsan error on a device, and it must clear the tag, or the
 // next owner of the same number would be reported.
+//
+// tmpfile() is here too, with a newer libc's $TMPDIR.
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -28,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -285,6 +288,53 @@ EXPORT int android_fdsan_set_error_level_from_property(int default_level) {
 EXPORT int close(int fd) {
     return android_fdsan_close_with_tag(fd, 0);
 }
+
+// --- temporary files (bionic tmpfile.cpp) -------------------------------------
+
+// Android 7's tmpfile() only tries /data/local/tmp and /tmp, which no app can
+// write; a newer libc tries $TMPDIR first, and the platform sets $TMPDIR to the
+// application's cache directory (ActivityThread). libjpeg's backing store
+// calls tmpfile() for a large image and exits the process with "Failed to
+// create temporary file" when it gets null (Angry Birds' start screen).
+static FILE* tmpfile_in(const char* directory) {
+    char path[4096];
+    const int length = snprintf(path, sizeof(path), "%s/tmp.XXXXXXXXXX", directory);
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    const int fd = mkstemp(path);
+    if (fd == -1) {
+        return NULL;
+    }
+    // Unlinked now, so it goes away when closed.
+    unlink(path);
+    struct stat status;
+    if (fstat(fd, &status) == -1) {
+        const int saved = errno;
+        close(fd);
+        errno = saved;
+        return NULL;
+    }
+    FILE* file = fdopen(fd, "w+");
+    if (file == NULL) {
+        const int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    return file;
+}
+
+EXPORT FILE* tmpfile(void) {
+    const char* directory = getenv("TMPDIR");
+    FILE* file = tmpfile_in(directory != NULL ? directory : "/data/local/tmp");
+    if (file == NULL) {
+        file = tmpfile_in("/tmp");
+    }
+    return file;
+}
+
+EXPORT FILE* tmpfile64(void) { return tmpfile(); }
 
 // --- threads (bionic pthread_setname_np.cpp) ----------------------------------
 

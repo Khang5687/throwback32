@@ -1,4 +1,5 @@
 // Modified for Throwback32: DlopenEntry() and CopyString() let a library be dlopened later from any guest thread; DlsymEntry(), DlerrorEntry(), MallocEntry() and FreeEntry() let a platform thread load a library file at run time.
+// Also: SetTempDirectory() names the guest's $TMPDIR before Boot().
 #pragma once
 
 #include <cstdint>
@@ -30,6 +31,10 @@ public:
 
     // Called by the kernel when the boot program traps with its ready call.
     void OnReady(std::uint32_t api_address);
+
+    // The guest's $TMPDIR, set before Boot(): the platform gives an
+    // application its cache directory there. Empty leaves it unset.
+    void SetTempDirectory(const std::string& path) { temp_directory_ = path; }
 
     bool Boot(std::string* error);
     bool Booted() const { return booted_; }
@@ -107,6 +112,7 @@ private:
     Api api_;
     bool booted_ = false;
     std::string boot_error_;
+    std::string temp_directory_;
 };
 
 }  // namespace armbat
