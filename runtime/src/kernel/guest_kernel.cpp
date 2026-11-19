@@ -6,6 +6,7 @@
 // Also: mknod/mknodat (14/324) cross the path mapping to the host's; Realm makes its notification FIFO with them.
 // Also: a filesystem-named AF_UNIX socket the guest binds, connects or sends to lives in a short private host directory (SetSocketDirectory), named by a hash of the guest's name, and getsockname/getpeername/accept answer the guest's name again; a stale node there (nobody listening) is replaced on bind. The guest's own folders are on shared storage, whose paths pass the 108-byte sun_path limit and where an app cannot make socket nodes: Opera Mini's turboproxy bind failed and it tore its proxy down. getsockname/getpeername/accept copy at most the guest's buffer.
 // Also: a FIFO the guest makes with mknod/mkfifo lives in a private host directory (SetFifoDirectory), named by a hash of the guest's path, and every later path call on that guest path reaches it (MapPath). Shared storage refuses FIFOs (EACCES): Netflix's Realm database could not make its notification pipe and the app never started.
+// Also: utimensat (348) sets a file's times through the path mapping (bionic's utime, utimes, futimens and futimes all end in it).
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -306,6 +307,7 @@ enum SyscallNumber : std::uint32_t {
     kSysLinkat = 330,
     kSysSymlinkat = 331,
     kSysFchmodat = 333,
+    kSysUtimensat = 348,
 
     // The socket calls beside socket and connect: a game opens one even in
     // single player, to look for a LAN server while the menu loads.
@@ -2510,6 +2512,41 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return ::fchmod(static_cast<int>(args[0]), static_cast<int>(args[1]) & 07777) == 0
                    ? 0
                    : -errno;
+    }
+
+    // A download cache stamps each file with the server's time (utime); bionic
+    // turns utime, utimes, futimes and futimens into this one call. A null
+    // path is the descriptor itself. UTIME_NOW and UTIME_OMIT are the same
+    // numbers in the guest's 32-bit timespec as in the host's.
+    case kSysUtimensat: {
+        const int directory = static_cast<int>(args[0]);
+        const std::uint32_t times_address = args[2];
+        const int flags = static_cast<int>(args[3]);
+        timespec times[2]{};
+        const timespec* host_times = nullptr;
+        if (times_address != 0) {
+            GuestTimespec guest[2]{};
+            if (!arena_.IsMapped(times_address, sizeof(guest))) {
+                return -EFAULT;
+            }
+            std::memcpy(guest, arena_.Ptr(times_address), sizeof(guest));
+            for (int i = 0; i < 2; ++i) {
+                times[i].tv_sec = guest[i].seconds;
+                times[i].tv_nsec = guest[i].nanoseconds;
+            }
+            host_times = times;
+        }
+        if (args[1] == 0) {
+            return ::futimens(directory, host_times) == 0 ? 0 : -errno;
+        }
+        std::string path;
+        if (!ReadString(args[1], path)) {
+            return -EFAULT;
+        }
+        const std::string host_path = MapPath(GuestPathAt(directory, path));
+        const int result = ::utimensat(directory, host_path.c_str(), host_times, flags);
+        TracePath(path, host_path, result == 0 ? 0 : -errno);
+        return result == 0 ? 0 : -errno;
     }
 
     case kSysFchownat: {
