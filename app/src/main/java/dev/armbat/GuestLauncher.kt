@@ -5,6 +5,7 @@
 // Also: the guest lifecycle moves the platform fragment manager as Activity.perform* does (platformFragments), so an android.app.DialogFragment shows its dialog.
 // Also: the media read permissions the platform splits from READ_EXTERNAL_STORAGE are answered from all files access like their parent (STORAGE_FROM_ALL_FILES), so Unity 5's startup permission check finds nothing to ask.
 // Also: the dev launch takes `-e dev.armbat.type <mime>` with its data URI, as a file manager sends both (setDataAndType).
+// Also: an exception the archive's own activity callback throws ends the process as on a phone (crash dialog, then our crash report), instead of being logged as a failed launch.
 package dev.armbat
 
 import android.app.Activity
@@ -1828,7 +1829,20 @@ class GuestLauncher(private val host: Activity) {
                 }
             }
         } catch (error: Throwable) {
-            ArmbatLog.e(TAG, "guest activity failed", error)
+            val thrown = (error as? java.lang.reflect.InvocationTargetException)?.targetException
+            if (thrown == null) {
+                ArmbatLog.e(TAG, "guest activity failed", error)
+                return
+            }
+            // The archive's own callback threw (a lifecycle step runs through
+            // Method.invoke). On a phone that exception ends the process with
+            // the platform's crash dialog. It is thrown again from a message of
+            // its own, outside every catch in the container (launch() turns a
+            // throw into a failed launch), so the default handler logs it as
+            // "uncaught in main" and CrashWatchService makes a report of it.
+            ArmbatLog.e(TAG, "guest activity threw from its callback; ending the process")
+            pending.clear()
+            android.os.Handler(Looper.getMainLooper()).postAtFrontOfQueue { throw thrown }
         } finally {
             pumping = false
         }
