@@ -1,6 +1,7 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
 // Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread. GuestNatives.setReadOnlyDexEnforced turns the platform's read-only rule for dynamically loaded dex files off for an archive that targets below API 34, as a device has it.
 // Also: loadArchive gives the VM the archive's target SDK (not below 26) before any of its code runs, so the platform's non-SDK interface lists answer the archive as a device answers it.
+// Also: loadArchive turns off the platform's compat changes that close the max-target-p and max-target-q lists (and meta-reflection) for an archive that targets below them, as the zygote does for an application.
 #include <jni.h>
 
 #include <android/log.h>
@@ -9,6 +10,7 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstdio>
@@ -140,6 +142,78 @@ std::string EnsureLoaded(const std::string& apk, const std::string& cache,
 // every target up to 27 gets the same answers from the lists, and the
 // platform's own pre-O behaviour switches (the dynamic linker's among them)
 // stay off for this process, which is 64-bit code of the current SDK.
+//
+// The target SDK alone does not open the max-target-p and max-target-q
+// lists: the platform decides those two by compat changes, which the zygote
+// turns off for an application that targets below them
+// (RuntimeInit.applicationInit -> VMRuntime.setDisabledCompatChanges). With
+// only the target SDK at 29, Speedtest's getAlpnSelectedProtocol (max-target-q)
+// was still denied. kArchiveCompatChanges lists the platform's own changes and
+// the last target each one stays off for; the ones the archive's target
+// keeps off join the set the process already has.
+struct ArchiveCompatChange {
+    jlong id;
+    int last_target_off;
+    const char* name;
+};
+constexpr ArchiveCompatChange kArchiveCompatChanges[] = {
+    {149997251, 28, "HIDE_MAXTARGETSDK_P_HIDDEN_APIS"},
+    {149994052, 29, "HIDE_MAXTARGETSDK_Q_HIDDEN_APIS"},
+    {142365358, 29, "PREVENT_META_REFLECTION_BLOCKLIST_ACCESS"},
+};
+
+// Adds the changes `archive_target` keeps off to VMRuntime's disabled set.
+// Returns how many were added, or -1 when the set could not be read or
+// written: then it is left as it was.
+int DisableArchiveCompatChanges(JNIEnv* w, jclass type, jobject runtime, int archive_target) {
+    std::vector<jlong> wanted;
+    for (const auto& change : kArchiveCompatChanges) {
+        if (archive_target <= change.last_target_off) {
+            wanted.push_back(change.id);
+        }
+    }
+    if (wanted.empty()) {
+        return 0;
+    }
+    const auto ok = [w] { return w->ExceptionCheck() == JNI_FALSE; };
+    const jfieldID field = w->GetFieldID(type, "disabledCompatChanges", "[J");
+    if (field == nullptr || !ok()) {
+        return -1;
+    }
+    const jmethodID set_disabled = w->GetMethodID(type, "setDisabledCompatChanges", "([J)V");
+    if (set_disabled == nullptr || !ok()) {
+        return -1;
+    }
+    std::vector<jlong> changes;
+    auto* current = static_cast<jlongArray>(w->GetObjectField(runtime, field));
+    if (!ok()) {
+        return -1;
+    }
+    if (current != nullptr) {
+        changes.resize(static_cast<std::size_t>(w->GetArrayLength(current)));
+        w->GetLongArrayRegion(current, 0, static_cast<jsize>(changes.size()), changes.data());
+        w->DeleteLocalRef(current);
+    }
+    int added = 0;
+    for (const jlong id : wanted) {
+        if (std::find(changes.begin(), changes.end(), id) == changes.end()) {
+            changes.push_back(id);
+            ++added;
+        }
+    }
+    if (added == 0) {
+        return 0;
+    }
+    jlongArray next = w->NewLongArray(static_cast<jsize>(changes.size()));
+    if (next == nullptr || !ok()) {
+        return -1;
+    }
+    w->SetLongArrayRegion(next, 0, static_cast<jsize>(changes.size()), changes.data());
+    w->CallVoidMethod(runtime, set_disabled, next);
+    w->DeleteLocalRef(next);
+    return ok() ? added : -1;
+}
+
 void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
     static constexpr int kLowestTarget = 26;
     static std::mutex mutex;
@@ -154,6 +228,7 @@ void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
     }
     int before = -1;
     bool changed = false;
+    int compat_added = -1;
     std::thread worker([&] {
         JNIEnv* w = nullptr;
         if (vm->AttachCurrentThreadAsDaemon(&w, nullptr) != JNI_OK) {
@@ -189,6 +264,9 @@ void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
                 }
             }
         }
+        if (runtime != nullptr && ok()) {
+            compat_added = DisableArchiveCompatChanges(w, type, runtime, archive_target);
+        }
         if (w->ExceptionCheck()) {
             w->ExceptionDescribe();
             w->ExceptionClear();
@@ -201,6 +279,22 @@ void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
                         before, wanted, archive_target);
     } else if (before < 0) {
         ARMBAT_LOG_WARN("Armbat", "launch: VM target SDK not set for the archive's target %d",
+                        archive_target);
+    }
+    if (compat_added > 0) {
+        std::string names;
+        for (const auto& change : kArchiveCompatChanges) {
+            if (archive_target <= change.last_target_off) {
+                names += names.empty() ? "" : " ";
+                names += change.name;
+            }
+        }
+        ARMBAT_LOG_INFO("Armbat", "launch: compat changes off for the archive's target %d: %s",
+                        archive_target, names.c_str());
+    } else if (compat_added < 0) {
+        ARMBAT_LOG_WARN("Armbat",
+                        "launch: compat changes for the archive's target %d not set; the "
+                        "max-target-p/q lists stay closed",
                         archive_target);
     }
 }
