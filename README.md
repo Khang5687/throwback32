@@ -225,6 +225,8 @@ Details: [LICENSING.md](LICENSING.md). Contributions are made under
   0BSD).
 - [THUMB](https://github.com/whodfisbane/thumb) by whodfisbane (another in-app
   32-bit runner on Dynarmic).
-- Thanks to ZettaBridge for showing this can be done.
+- Thanks to [ZettaBridge](https://github.com/ZailoxTT/ZettaBridge) by
+  ZailoxTT for showing this can be done. Some of its test and benchmark files
+  (from its GPL-3.0 commit 38620dc) are in `tests/third_party/zettabridge-38620dc`.
 
 [English](README.md) · [中文](README.zh.md)
