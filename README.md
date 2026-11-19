@@ -1,181 +1,201 @@
+<div align="center">
+
+<img src="assets/icon.png" width="80" alt="Throwback32 icon">
+
 # Throwback32
 
-Throwback32 runs 32-bit ARM Android apps and games on 64-bit-only phones,
-without root.
+[![Releases](https://img.shields.io/github/v/release/Khang5687/throwback32?style=for-the-badge&color=111111&label=Releases)](https://github.com/Khang5687/throwback32/releases)
+[![Report a bug](https://img.shields.io/github/issues/Khang5687/throwback32?style=for-the-badge&color=111111&label=Report%20a%20bug)](https://github.com/Khang5687/throwback32/issues/new/choose)
+[![XDA thread](https://img.shields.io/badge/XDA-thread-111111?style=for-the-badge)](https://xdaforums.com/)
+[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-111111?style=for-the-badge)](LICENSING.md)
 
-Based on [armbat](https://github.com/dima-xd/armbat) by dima-xd.
+**Play your old 32-bit Android games on new 64-bit-only phones. No root.**
 
-- Licence: GPL-3.0-or-later (`LICENSE`); the original armbat code stays
-  Apache-2.0, every Throwback32 change is GPL-3.0-or-later. Details: `LICENSING.md`.
-- Credits: [Dynarmic](https://github.com/azahar-emu/dynarmic) (A32/T32 to
-  arm64 JIT, 0BSD) and [THUMB](https://github.com/whodfisbane/thumb) by
-  whodfisbane (another in-app 32-bit runner on Dynarmic).
-- Thanks to ZettaBridge for showing this can be done.
+</div>
 
-The armbat README follows unchanged.
+New phones (Pixel 7 and later, OnePlus 13 and others) can no
+longer run 32-bit-only Android apps. Throwback32 is an app that runs them
+anyway. You import the 32-bit APK into Throwback32 and launch it from there.
+It translates the old 32-bit ARM code to 64-bit as it runs, and needs no root.
+It is based on [armbat](https://github.com/dima-xd/armbat) by dima-xd and the
+[Dynarmic](https://github.com/azahar-emu/dynarmic) JIT.
 
----
+This is an early preview. Many games work, many do not yet. Reports help.
 
-[English](README.md) · [中文](README.zh.md)
+## Works today
 
-[![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/dSpQ7XamWT)
+Tested on a OnePlus 13 (Android 16) with old 32-bit APKs, November 2026.
 
-# Armbat
+### Plays for an hour
 
-Armbat is a container for 32-bit ARM Android applications running on a 64-bit
-device that has no 32-bit ABI. Guest Java code runs on the platform's ART; guest
-machine code is translated from A32 to ARM64 by a JIT built on Dynarmic. Root is
-not required.
+A test tapped through each game for 60 minutes. None crashed.
 
-On the surface it is a small library: import an APK, launch it, delete it. The
-work sits underneath, in a C++20 runtime with its own ELF loader, syscall layer
-and platform stubs.
+| Game/app | Gets to | FPS |
+|---|---|---|
+| Helix Jump | In the game | 56 |
+| Hill Climb Racing | In the game | 60 |
+| PPSSPP (PSP emulator) | Runs a PSP demo | 60 |
+| Stack Ball | In the game | 60 |
+| Subway Surfers | In the game | 60 |
 
-## How it works
+### Opens to its menu or login
 
-- **One flat 4 GiB arena.** A guest address is a 32-bit offset into it, so
-  fastmem works without translating pointers.
-- **Real bionic userland.** The guest is not run against a re-implementation of
-  libc: `runtime/sysroot` carries the linker, libc, libm, libdl and libstdc++
-  from an official `armeabi-v7a` system image, and the container boots them.
-- **Syscalls** go through `SVC #0`, Linux ARM EABI, dispatch by `r7`.
-- **HLE only where the platform cannot be reused:** JNI, `AAssetManager`, EGL and
-  GLES (forwarded to the host driver), `liblog`, `ANativeWindow`, OpenSLES.
-  Guest libraries importing them get trampolines that trap into the container by
-  symbol name.
-- **Input** is a `MotionEvent` pass-through: the decor view is scaled to the
-  guest surface, and the framework translates window to guest pixels per pointer,
-  keeping id, action index, pressure and time.
-- **ELF32 loader** handles segments, `DT_NEEDED`, `dlopen`/`dlsym`, ARM
-  relocations (`R_ARM_RELATIVE`, `ABS32`, `GLOB_DAT`, `JUMP_SLOT`, `PREL31`) and
-  `DT_INIT_ARRAY`.
+A test opened each one for 90 seconds. It only tapped safe first-run
+buttons. It did not log in or play.
 
-The single real acceptance test is Minecraft 1.2.0.81 (`com.mojang.minecraftpe`):
-menu, world creation and loading, rendering, playable frame rate, multitouch. The
-synthetic suites under `tests/` are a development aid, not proof.
+| Game/app | Gets to |
+|---|---|
+| Adobe Acrobat Reader | Sign-in screen |
+| Angry Birds | In a level, with the "how to play" box |
+| Angry Birds Rio | Main menu |
+| Angry Birds Star Wars | Main menu |
+| Candy Crush Saga | Main menu |
+| Candy Crush Soda Saga | Main menu |
+| Chrome | Welcome screen |
+| Dropbox | Sign-up screen |
+| Facebook Lite | Login |
+| Firefox | Welcome screen |
+| Flappy Bird | Main menu |
+| Fruit Ninja | Main menu, with an "update" box |
+| Geometry Dash Lite | Main menu |
+| Good Pizza, Great Pizza | Title screen |
+| Granny | Main menu |
+| Hungry Shark Evolution | Title screen |
+| Instagram | Login |
+| Jetpack Joyride | Title screen, with an "update" box |
+| Messenger | Login |
+| Minion Rush | In the game (a cutscene) |
+| MX Player | File list |
+| My Talking Tom | Age screen |
+| Opera Mini | Setup screen |
+| PicsArt | Explore tab |
+| Pixel Gun 3D | Loading screen, still loading at 90 s |
+| Pokémon GO | Sign-in screen |
+| Roblox | Login |
+| Rolling Sky | Main menu, with a "needs Google Play services" box |
+| Shadow Fight 2 | Intro, still playing at 90 s |
+| Shazam | Welcome screen, with a "no connection" box |
+| Skype | Sign-in screen |
+| Smash Hit | Main menu |
+| Sonic Dash | Age screen |
+| Soul Knight | Title screen |
+| Speedtest | Welcome screen, privacy options |
+| Telegram | Welcome screen |
+| Temple Run | Main menu |
+| Temple Run 2 | Main menu |
+| TikTok | Feed, with the terms box |
+| UC Browser | Terms screen |
+| Vector | Terms screen |
+| Viber | Phone number screen |
+| VLC | Main screen |
 
-## Screenshots
+### Not yet
 
-|                     N.O.V.A. 3                     |                      The Sims 3                      |
-|:--------------------------------------------------:|:----------------------------------------------------:|
-| ![N.O.V.A. 3](screenshots/nova3.jpg)               | ![The Sims 3](screenshots/sims3.jpg)                 |
+| Game/app | Gets to |
+|---|---|
+| Angry Birds Go | Closes back to the game list |
+| Asphalt 8: Airborne | Loading screen, stuck |
+| Clash of Clans | "Update is available" box on a black screen |
+| Epic Citadel | Download screen, no game |
+| ES File Explorer | Logo screen, stuck |
+| Facebook | Logo screen, stuck |
+| FIFA Mobile | "No network" box on a black screen |
+| Netflix | Closes with an error |
+| Plants vs. Zombies 2 | "Download failed" screen, no game |
+| Stack | Closes at start |
+| WhatsApp | "Phone date is inaccurate" box |
+| YouTube | "Needs Google Play services" box, then closes |
 
-|                     Subway Surfers                     |                     Minecraft                      |
-|:------------------------------------------------------:|:--------------------------------------------------:|
-| ![Subway Surfers](screenshots/subway.jpg)              | ![Minecraft](screenshots/minecraft.jpg)            |
+### Deeper tests
 
-## Device requirements
+A second list of 43 checks does one real thing in each app: plays a level,
+plays a file, runs a JIT. 37 of 43 pass. The app rows:
 
-- Android 12 (API 31) or newer on `arm64-v8a`. The device may have no 32-bit ABI
-  at all; that is the case the container exists for.
-- A GPU whose driver exposes EGL and GLES 2.0 or newer; rendering is forwarded to
-  the host driver.
-- "All files access" granted to the app: the library, a game's data and its
-  expansion files live under shared storage.
-- Only 32-bit ARMv7 (`armeabi-v7a`) archives are supported. For now.
+| Game/app | What the test did | Result |
+|---|---|---|
+| Apple Flinger | Flings and scores points | Pass |
+| Cops N Robbers (Unity, Mono) | Plays a 3D level | Pass |
+| Firefox 144 | Runs a JIT and WebAssembly test page | Pass |
+| Firefox 144 | Crashes one tab on purpose | Partial: the browser lives on, the page stays grey |
+| Flick It | Flicks a puck across the table | Pass |
+| GreenAddress | Loads its web pages (WebView) | Pass |
+| Minetest | Walks in a 3D world | Pass |
+| OGRE sample browser | Runs a 3D sample at 60 FPS | Pass |
+| PPSSPP 1.1.1 and 1.19.3 | Runs a PSP demo (GLES and Vulkan) | Pass |
+| PrBoom | Plays a Doom level | Pass |
+| RetroArch | Runs PS1 and N64 demos with their JIT | Pass |
+| ShootAR (Unity) | Plays to Game Over with the camera on | Partial: the camera picture is black |
+| Spider-Man Unlimited | Runs a 3D level with swipes and sound | Pass |
+| SuperTuxKart | Races for 40 minutes, screen off and on mid-race | Pass |
+| Tiny Wings remake | Hills scroll, the bird flies | Pass |
+| VLC | Plays a test video | Partial: the player opens, no picture |
+| Xmp | Plays music, also in the background with its notification | Pass |
 
-## Permissions
+The other rows are self-tests: JNI, threads, GLES, audio, network, WebView,
+storage, touch, sensors, crash handling and JIT probes. Two fail by design: the
+game runs in a 64-bit process, and Google Play billing is not there.
 
-An imported archive is never installed, so its manifest does not belong to any
-installed package. The guest runs under the container's package name and asks the
-platform about itself, and the answer comes from the container's own manifest.
-That is why the manifest declares the union of what ARMv7-era archives ask for:
-network, phone state, location, camera, microphone, Wi-Fi, Bluetooth, storage and
-the rest. A permission the container does not declare cannot be granted to a
-guest at all.
+Tried a game that is not here? [Tell us how it went](https://github.com/Khang5687/throwback32/issues/new/choose).
 
-Nothing is asked at startup. Before a guest leaves the launcher, the container
-intersects the archive's permissions with its own, drops the ones it already
-holds, and requests the dangerous remainder in one dialog. The guest cannot ask
-for itself: a permission dialog belongs to a real activity and a real
-`ActivityThread`, so a guest waiting for one would wait forever. Afterwards the
-guest's own `checkPermission` calls see the platform's answer.
+## Known issues
 
-Only the intersection goes into the request. The framework refuses a batch that
-contains a name the package does not declare, and refuses the whole batch with
-it, so a camera permission the container never declared would silently deny the
-phone-state request next to it. Names outside the intersection are logged once
-and stay denied, exactly as for a package that never declared them.
+- **Facebook** stays on its logo. Its network library fails its server
+  certificate checks, so sign-in never loads.
+- **Stack** closes at start. Unity's graphics setup fails.
+- **Asphalt 8** stays on its loading screen. Its data pack download fails.
+  The cause is not known yet.
+- **Plants vs. Zombies 2** cannot download its game files.
+- **Netflix** closes at start. Its database library needs a system call
+  Throwback32 does not have yet.
+- **ShootAR**: the game plays, but the camera picture behind it is black.
+- **VLC**: the video player opens, but shows no picture.
+- Apps that keep playing after you close their last screen (music in the
+  background) stop half a second later.
+- A crash in a game's native code closes the game, but no crash notice or
+  report shows up yet. Java crashes do get one.
+- Apps that need Google Play services (YouTube, and Play billing) show a box
+  and stop. Throwback32 does not fake Google Play.
 
-Storage is the exception. `READ`/`WRITE_EXTERNAL_STORAGE` are capped by target SDK
-on current releases and are answered "denied" to every application, which stops
-an old archive at its own permission screen. The container needs all files access
-anyway, because the library, a game's data and its expansion files live on shared
-storage, so the guest is answered from that grant and the two legacy names are
-not requested at all.
+## Install
 
-## Where files live
+1. Download the latest APK from [Releases](https://github.com/Khang5687/throwback32/releases).
+2. Install it and open Throwback32.
+3. Tap **Add game** and pick the 32-bit APK of your game (armeabi-v7a). Then
+   tap **Play**.
 
-The container keeps everything under one folder on shared storage: `armbat` in
-the root of the user storage, `/sdcard/armbat` on most devices. A private app
-directory would not do, because imported APKs, saves and expansion files have to
-be reachable from a file manager. The same folder is what the guest sees as its
-own `/sdcard`.
+Needs Android 12 or newer on an arm64 phone. Games that need Google Play
+services may not work.
 
-```
-/sdcard/armbat/
-  logs/                            runtime and guest log files
-  <package>-<version>.apk          imported archives
-  Android/data/<package>/
-    files/                         Context.getFilesDir()
-    cache/                         Context.getCacheDir()
-    databases/                     SQLite databases
-    shared_prefs/                  SharedPreferences
-    external/files/                Context.getExternalFilesDir()
-    external/cache/                Context.getExternalCacheDir()
-  Android/obb/<package>/           expansion files, main.*.obb and patch.*.obb
-```
+## Report a problem
 
-An imported archive is stored as `<packageName>-<versionName>.apk`, for example
-`com.mojang.minecraftpe-1.2.0.81.apk`. Importing another version of the same
-package deletes the previous file, so the library keeps one copy per package. An
-APK copied into the folder by hand is picked up as well.
+When a game crashes, Throwback32 keeps a crash report and shows a
+notification. Tap it to see the report. You see everything in it before it
+leaves your phone, and you can add what you were doing. Then:
 
-Data can be put in place before the first launch: these directories are created
-when the archive is imported, and again whenever the guest asks for one. An obb
-only has to be copied into `Android/obb/<package>/`, a save into `files/` or
-`external/files/`.
+- Tap **Open GitHub issue**. Your browser opens a new issue with the report
+  filled in.
+- Or tap **Share** to send the report another way.
 
-Without "all files access" the folder cannot be read and the library stays empty
-until the grant is given.
+You can also [open an issue](https://github.com/Khang5687/throwback32/issues/new/choose)
+yourself. Crash reports can be turned off in Settings.
 
-Debug builds also accept a folder that needs no grant: if
-`/sdcard/Android/data/dev.armbat.debug/files/armbat` exists and all files access
-is not granted, the whole tree above lives there instead. The app has to create
-it itself: starting it with `am start -n dev.armbat.debug/dev.armbat.MainActivity
--e import <apk path> -e launch <package>` makes the folder, imports the archive
-and starts it. Debug builds also log to
-`/sdcard/Android/data/dev.armbat.debug/files/logs` (the app's log plus its own
-logcat). Uninstalling the app removes both. `tools/phone/selftest.sh` uses this.
-`tools/phone/app-sweep.sh` imports and runs a folder of APK sets this way, one
-app after another (90 s each, safe first-run taps only), and writes one CSV row
-per app; `tools/phone/app-sweep-summary.py` turns the CSV into a table.
+Security problems: see [SECURITY.md](SECURITY.md).
 
-## Build requirements
+## Build from source
 
-JDK 21, Android SDK with NDK 29.0.13113456 and CMake 3.31.6, Python 3.8+. NDK and
-build-tools versions are pinned in `app/build.gradle.kts`; Gradle finds them
-through the SDK.
-
-## Build
-
-Submodules are required: Dynarmic (a fork), Boost and the guest bionic sysroot.
+You need JDK 21, the Android SDK with NDK 29.0.13113456 and CMake 3.31.6, and
+Python 3.8+. The versions are pinned in `app/build.gradle.kts`.
 
 ```bash
-git clone https://github.com/dima-xd/armbat.git
-cd armbat
+git clone https://github.com/Khang5687/throwback32.git
+cd throwback32
 git submodule update --init
-
 ./gradlew :app:assembleRelease
 ```
 
-The APK is written to `app/build/outputs/apk/release/app-release.apk`. Set
-`versionCode`/`versionName` in `app/build.gradle.kts`; the runtime reports the
-same number in its first log line, there is no second copy in C++.
+The APK is written to `app/build/outputs/apk/release/app-release.apk`.
 
-### CLI build
-
-The self-test suites are cross-compiled and meant to run on the device:
+The self-test suites are cross-compiled and run on the phone:
 
 ```bash
 export ANDROID_NDK_ROOT=<sdk>/ndk/29.0.13113456
@@ -184,63 +204,27 @@ cmake --preset arm64
 cmake --build --preset arm64
 ```
 
-The binaries land in `build/arm64/tests/`. The suites and their fixtures (guest
-libraries, test APKs, libc++) are not part of the APK build. To get the in-app
-`Native.runSelfTest` entry point, configure with `-DARMBAT_SELFTEST_IN_APK=ON`.
+How the container works, where it keeps files, the repository layout and where
+its parts come from: [DEVELOPING.md](DEVELOPING.md).
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) before you send a pull request.
 
-## Repository layout
-
-```
-app/                  Kotlin/Compose UI and the launcher that owns the window,
-                      EGL surface, input and orientation
-platform/             android.app.NativeActivity compiled and dexed for the guest
-runtime/
-  include/armbat/     public headers: arena, A32Machine, loader, reports
-  src/bionic/         start-up stack and the kuser helper page
-  src/cpu/            arena and the Dynarmic wrapper
-  src/heap/           guest malloc/free/calloc/realloc
-  src/hle/            host implementations of platform imports
-  src/kernel/         Linux ARM syscalls and guest memory
-  src/loader/         ELF32: segments, dynamic section, relocations, dlopen
-  src/jni/            JNI bridge and the Java-facing entry points
-  src/runtime/        container, threads, watchdog, crash handler
-  src/selftest/       JIT and loader suites
-  sysroot/            bionic-sysroot submodule: guest linker, libc, libm, ...
-tests/guest/          ARMv7 test program, native test libraries, baseline
-tools/                generators, log analysis, APK packaging
-third_party/          dynarmic and boost submodules
-```
-
-## Dynarmic fork
-
-The JIT fixes (FPSR at run boundaries, whole-register `VLD1`/`VST1`, `VADDHN`,
-and others) live as commits in `https://github.com/dima-xd/dynarmic`, pulled in as
-the `third_party/dynarmic` submodule.
-
-## Guest sysroot provenance
-
-`runtime/sysroot` is not built by Armbat. It is a submodule pinned to a commit of
-`dima-xd/bionic-sysroot`, which holds `linker`, `libc`, `libm`, `libdl`, `libc++`,
-`libstdc++` and `libz` copied byte for byte out of the official Android 7.0
-`armeabi-v7a` system image `system-images;android-24;default;armeabi-v7a`
-(package `armeabi-v7a-24_r07.zip`, SHA-1
-`3454546b4eed2d6c3dd06d47757d6da9f4176033`). The reproduction script lives at
-`runtime/sysroot/tools/fetch-sysroot.ps1`; it verifies that archive and extracts
-the files with `debugfs`. `runtime/sysroot/CHECKSUMS.txt` pins every extracted
-file. All of it is AOSP bionic under Apache-2.0; see `NOTICE`.
-
-Building these libraries from AOSP sources for `armeabi-v7a` API 24 is the
-planned next step. Until then the pinned official image is the source of truth,
-and no binary in this repository comes from anywhere else.
-
-## License
+## Licence
 
 Throwback32 is GPL-3.0-or-later (`LICENSE`). The original armbat code stays
 Apache-2.0 (`LICENSES/Apache-2.0.txt`, `NOTICE`); every change made for
-Throwback32 is GPL-3.0-or-later.
+Throwback32 is GPL-3.0-or-later. Other parts keep their own licences.
+Details: [LICENSING.md](LICENSING.md). Contributions are made under
+[CLA.md](CLA.md).
 
-Bundled components keep their own terms: Dynarmic is 0BSD, Boost comes from
-`Vita3K/ext-boost` (BSL-1.0), and `runtime/sysroot` is AOSP bionic (Apache-2.0),
-copied byte for byte from the Android 7.0 `armeabi-v7a` system image. All
-submodules are pinned to commits; `NOTICE` lists them.
+## Credits
+
+- [armbat](https://github.com/dima-xd/armbat) by dima-xd, which Throwback32 is
+  based on.
+- [Dynarmic](https://github.com/azahar-emu/dynarmic) (A32/T32 to arm64 JIT,
+  0BSD).
+- [THUMB](https://github.com/whodfisbane/thumb) by whodfisbane (another in-app
+  32-bit runner on Dynarmic).
+- Thanks to ZettaBridge for showing this can be done.
+
+[English](README.md) · [中文](README.zh.md)
