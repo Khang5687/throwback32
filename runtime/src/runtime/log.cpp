@@ -1,4 +1,5 @@
 // Modified for Throwback32: each process (one guest launch) starts a fresh current.log; the previous run moves to current.1.log; developer switches (LogSwitch) are files in <log directory>/switches before system properties; a guest service slot process writes <stem>.log (slot0.log...) instead, so it never rotates the main process's file.
+// Also: a record the full ring drops no longer takes a ring position, so the writer never waits for a record that will not come (one drop used to stop the log for the rest of the process).
 #include "armbat/log.h"
 
 #include <android/log.h>
@@ -199,16 +200,35 @@ struct Claim {
     std::uint64_t position = 0;
 };
 
+// A position is taken only when its slot is free. Taking it first and then
+// finding the slot busy left a position nobody would ever commit; the writer,
+// which consumes positions in order, waited at it for the rest of the process
+// and every later record was dropped (Angry Birds' log ended 13 s before its
+// exit). This is the bounded queue's usual claim: the slot's sequence says
+// whether its position is free (equal), still held by the record a whole ring
+// earlier (lower: the ring is full) or already taken by another producer
+// (higher: look at the head again).
 Claim ClaimRecord(LogLevel level, const char* tag) {
     Queue& queue = Q();
-    const std::uint64_t position = queue.head.fetch_add(1, std::memory_order_relaxed);
-    Record& record = queue.records[position & (kQueueSize - 1)];
-    if (record.seq.load(std::memory_order_acquire) != position) {
-        // The writer is behind by a whole ring; dropping is what keeps the
-        // producer's cost bounded, and the drop counter reports it.
-        queue.dropped.fetch_add(1, std::memory_order_relaxed);
-        return {};
+    std::uint64_t position = queue.head.load(std::memory_order_relaxed);
+    for (;;) {
+        Record& slot = queue.records[position & (kQueueSize - 1)];
+        const std::uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        if (seq == position) {
+            if (queue.head.compare_exchange_weak(position, position + 1, std::memory_order_relaxed)) {
+                break;
+            }
+            // A failed exchange reloaded `position`.
+        } else if (seq < position) {
+            // The writer is behind by a whole ring; dropping is what keeps the
+            // producer's cost bounded, and the drop counter reports it.
+            queue.dropped.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        } else {
+            position = queue.head.load(std::memory_order_relaxed);
+        }
     }
+    Record& record = queue.records[position & (kQueueSize - 1)];
     record.position = position;
     record.wall_us = NowMicros();
     record.tid = static_cast<std::uint32_t>(::gettid());

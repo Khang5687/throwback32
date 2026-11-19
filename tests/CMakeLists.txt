@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test, the load-by-path test, the late archive library test and the exclusive-monitor ABA test; the x86_64 host build links them dynamically (the sanitizers need it) and has no native speed tests.
+# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test, the load-by-path test, the late archive library test, the exclusive-monitor ABA test and the log ring test; the x86_64 host build links them dynamically (the sanitizers need it) and has no native speed tests.
 # The binaries below are cross-compiled for the device and run over adb (see
 # README), so they are deliberately not registered with ctest: a host-side
 # `ctest` could only ever report "exec format error".
@@ -73,6 +73,14 @@ if(NOT ARMBAT_HOST_BUILD)
     target_link_options(tb32-exclusive-aba PRIVATE -static)
 endif()
 target_compile_features(tb32-exclusive-aba PRIVATE cxx_std_20)
+
+# Throwback32: `tb32-log-ring <directory>`: the log's record ring under a
+# flood from eight threads drops records, and a record written once the
+# writer has caught up still reaches the file (a drop used to stop the log
+# for the rest of the process).
+add_executable(tb32-log-ring runtime/log_ring.cpp)
+target_link_libraries(tb32-log-ring PRIVATE armbat_core armbat_warnings)
+target_compile_features(tb32-log-ring PRIVATE cxx_std_20)
 
 # --- Speed tests (Throwback32) -------------------------------------------------
 # Native arm64 builds of the ZettaBridge 38620dc `bench` and `fpmicro` and of

@@ -58,6 +58,7 @@ export ARMBAT_NINJA=~/Android/Sdk/cmake/3.31.6/bin/ninja
 | `exclusive-aba` | `tb32-exclusive-aba 8 20000 8` |
 | `unix-socket` | `throwback32-run bench/tb32-unixsock.apk`: a too-long AF_UNIX socket name in the guest's data tree; its node goes to `<cache dir>/../sockets` |
 | `fifo` | `throwback32-run bench/tb32-fifo.apk`: a Realm-style FIFO in the guest's data tree; its node goes to `<cache dir>/../fifos` |
+| `log-ring` | `tb32-log-ring <cache dir>`: eight threads flood the log until it drops records; a record written after the writer caught up must reach `current.log` |
 
 Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine
 of freed memory otherwise fills over the 2000 threads and reads as RSS growth
