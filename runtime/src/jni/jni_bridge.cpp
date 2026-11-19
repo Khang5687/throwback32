@@ -2,6 +2,7 @@
 // Also: GuestObject hands a platform call's Java result (ANativeWindow_toSurface) to the guest as an ordinary handle of the current call.
 // Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block. BindExports binds the Java_* entry points of a library file loaded at run time (System.load of an unpacked superpack library). A null argument passed into a native method is not logged as a null result of the last JNI call.
 // Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots. The list of handed-out local references is compacted on every JNI and native call once it passes its limit, not only when the live count is over budget (it grew by one entry per handle: about 37 MB a minute in Apple Flinger); MemoryNote counts it and the method and field tables. 16384 native trampolines (was 512), and a guest RegisterNatives that runs out of them answers JNI_ERR instead of handing ART a null entry. PopLocalFrame holds the kept object by a local reference while the frame is released (it made a new handle from the frame's deleted global).
+// Also: direct-buffer mirrors are written back only before env calls that can run Java code (method calls, constructors, class initialization) and at a native method's return, not before every env call; a mirror of memory Java does not own (no backing array: a camera Image plane, a mapped file) is written back once after each refresh instead of at every boundary for as long as its buffer object lives. ShootAR (Unity 2018.2 Camera2) had 30 such plane mirrors, 40 MB, copied on every PushLocalFrame and ExceptionCheck: rendering stopped the moment the camera started.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -663,6 +664,17 @@ struct JniBridge::Impl {
         std::uint32_t guest = 0;
         std::uint64_t capacity = 0;
         jweak buffer = nullptr;  // the buffer whose memory `host` is
+        // The memory is not a Java array (Buffer.hasArray() is false): native
+        // code lent it to Java and takes it back on its own schedule. A camera
+        // Image plane is the case: after Image.close() the camera fills the same
+        // memory with a later frame while the closed plane's buffer object can
+        // live on until the next collection. Writing the guest's copy back then
+        // would lay a stale frame over a new one, so such a mirror is written
+        // back once after each refresh, not at every boundary.
+        bool external = false;
+        // Refreshed from Java's memory since its last write-back: the guest may
+        // still be working on these bytes.
+        bool unsynced = false;
     };
     std::vector<DirectMirror> mirrors;
     std::mutex mirrors_mutex;
@@ -823,6 +835,37 @@ struct JniBridge::Impl {
             case JNI_IDX(ReleaseLongArrayElements):
             case JNI_IDX(ReleaseFloatArrayElements):
             case JNI_IDX(ReleaseDoubleArrayElements):
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // The env calls that can run Java code on the calling thread: method calls,
+    // constructors, and the lookups and static field accesses that initialize
+    // a class. A mirrored direct buffer is written back before these, not before
+    // every env call: ShootAR's camera thread had 30 Image-plane mirrors (40 MB)
+    // and Unity's main thread wraps its JNI work in PushLocalFrame,
+    // ExceptionCheck and PopLocalFrame, so each of those copied 40 MB and the
+    // game drew no frame after the camera started.
+    static bool EntersJava(std::size_t index) {
+        if ((index >= JNI_IDX(CallObjectMethod) && index <= JNI_IDX(CallNonvirtualVoidMethodA)) ||
+            (index >= JNI_IDX(CallStaticObjectMethod) && index <= JNI_IDX(CallStaticVoidMethodA)) ||
+            (index >= JNI_IDX(GetStaticFieldID) && index <= JNI_IDX(SetStaticDoubleField))) {
+            return true;
+        }
+        switch (index) {
+            case JNI_IDX(DefineClass):
+            case JNI_IDX(FindClass):
+            case JNI_IDX(ThrowNew):
+            case JNI_IDX(ExceptionDescribe):
+            case JNI_IDX(AllocObject):
+            case JNI_IDX(NewObject):
+            case JNI_IDX(NewObjectV):
+            case JNI_IDX(NewObjectA):
+            case JNI_IDX(GetMethodID):
+            case JNI_IDX(GetFieldID):
+            case JNI_IDX(GetStaticMethodID):
                 return true;
             default:
                 return false;
@@ -1335,11 +1378,13 @@ struct JniBridge::Impl {
     // the guest can read, and remembered so the copy is written back before Java
     // looks at it again.
     //
-    // Copying in on every request, not once per buffer, is what keeps the two
-    // sides in step: Java refills its buffer between two native calls, and the
-    // guest has to see the bytes Java put there. A buffer of the same size that
-    // the collector frees and the allocator reuses is the same memory, so the
-    // existing mirror is refreshed and reused instead of leaking a new one.
+    // Copying in on request is what brings Java's bytes over: Java refills its
+    // buffer between two native calls, and the guest has to see them. Memory
+    // Java does not own is copied in on every request after a write-back; a
+    // Java array's mirror keeps the guest's copy (see the reuse branch). A
+    // buffer of the same size that the collector frees and the allocator reuses
+    // is the same memory, so the existing mirror is refreshed and reused
+    // instead of leaking a new one.
     std::uint32_t DirectBufferAddress(JNIEnv* env, jobject buffer) {
         auto* host = static_cast<std::byte*>(env->GetDirectBufferAddress(buffer));
         if (host == nullptr) {
@@ -1358,6 +1403,7 @@ struct JniBridge::Impl {
         if (bytes_needed == 0 || bytes_needed > 0x7fffffffULL) {
             return 0;
         }
+        const bool external = ExternalMemory(env, buffer);
         const std::lock_guard lock(mirrors_mutex);
         for (auto it = mirrors.begin(); it != mirrors.end(); ++it) {
             if (it->host != host || it->capacity != bytes_needed) {
@@ -1369,7 +1415,17 @@ struct JniBridge::Impl {
                 mirrors.erase(it);
                 break;
             }
-            std::memcpy(arena.Ptr(it->guest), host, it->capacity);
+            if (it->external && !it->unsynced) {
+                // Written back already: what the owner put there since is newer.
+                std::memcpy(arena.Ptr(it->guest), host, it->capacity);
+                it->unsynced = true;
+            } else {
+                // The guest's copy may hold writes no boundary has carried over
+                // yet. When every env call flushed, the flush in front of this
+                // call wrote them back and the refresh read them again: the
+                // guest's copy is what both sides ended up with, and still is.
+                std::memcpy(host, arena.Ptr(it->guest), it->capacity);
+            }
             return it->guest;
         }
         const std::uint32_t guest = container.Heap().Allocate(static_cast<std::uint32_t>(bytes_needed));
@@ -1386,10 +1442,11 @@ struct JniBridge::Impl {
             return 0;
         }
         std::memcpy(arena.Ptr(guest), host, static_cast<std::size_t>(bytes_needed));
-        mirrors.push_back(DirectMirror{host, guest, bytes_needed, env->NewWeakGlobalRef(buffer)});
+        mirrors.push_back(DirectMirror{host, guest, bytes_needed, env->NewWeakGlobalRef(buffer),
+                                       external, external});
         mirror_count.store(mirrors.size(), std::memory_order_release);
-        // Every mirror is copied at every Java boundary, so a count that keeps
-        // doubling is time and memory a session loses.
+        // Every live mirror is visited at every Java boundary, so a count that
+        // keeps doubling is time and memory a session loses.
         const std::size_t count = mirrors.size();
         if (count >= 64 && (count & (count - 1)) == 0) {
             std::uint64_t total = 0;
@@ -1400,6 +1457,46 @@ struct JniBridge::Impl {
                             static_cast<unsigned long long>(total / 1024));
         }
         return guest;
+    }
+
+    // ByteBuffer and its hasArray(), looked up once.
+    std::once_flag byte_buffer_once;
+    jclass byte_buffer_class = nullptr;
+    jmethodID byte_buffer_has_array = nullptr;
+
+    // True for a ByteBuffer whose memory is not a Java array. On ART,
+    // ByteBuffer.allocateDirect memory is a non-movable byte[] and hasArray()
+    // answers true; a buffer native code made with NewDirectByteBuffer (an
+    // Image plane) or a mapped file has no array. A view such as
+    // asFloatBuffer() is not a ByteBuffer and keeps the Java-array rule, as
+    // does anything the lookup fails on.
+    bool ExternalMemory(JNIEnv* env, jobject buffer) {
+        if (env->ExceptionCheck()) {
+            return false;
+        }
+        std::call_once(byte_buffer_once, [&] {
+            jclass type = env->FindClass("java/nio/ByteBuffer");
+            if (type == nullptr) {
+                env->ExceptionClear();
+                return;
+            }
+            byte_buffer_has_array = env->GetMethodID(type, "hasArray", "()Z");
+            if (byte_buffer_has_array == nullptr) {
+                env->ExceptionClear();
+            } else {
+                byte_buffer_class = static_cast<jclass>(env->NewGlobalRef(type));
+            }
+            env->DeleteLocalRef(type);
+        });
+        if (byte_buffer_class == nullptr || !env->IsInstanceOf(buffer, byte_buffer_class)) {
+            return false;
+        }
+        const jboolean has_array = env->CallBooleanMethod(buffer, byte_buffer_has_array);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return has_array == JNI_FALSE;
     }
 
     // Caller holds mirrors_mutex.
@@ -1439,10 +1536,12 @@ struct JniBridge::Impl {
         return elements * width;
     }
 
-    // Writes every mirrored buffer back into Java's memory. Called where control
-    // passes to Java: at the end of a native method Java called and before a
-    // Java method the guest calls. Without a boundary the guest's writes would
-    // stay in the arena copy and Java would read the data from before them.
+    // Writes the mirrored buffers back into Java's memory. Called where control
+    // passes to Java: at the end of a native method Java called and before an
+    // env call that can run Java code. Without a boundary the guest's writes
+    // would stay in the arena copy and Java would read the data from before
+    // them. A mirror of memory Java does not own is written only if it was
+    // refreshed since its last write-back.
     //
     // Each buffer is held by a local reference while its bytes are written, so
     // the collector cannot free it under the copy; a buffer already collected
@@ -1470,7 +1569,10 @@ struct JniBridge::Impl {
                     DropMirror(env, mirror);
                     continue;
                 }
-                std::memcpy(mirror.host, arena.Ptr(mirror.guest), mirror.capacity);
+                if (!mirror.external || mirror.unsynced) {
+                    std::memcpy(mirror.host, arena.Ptr(mirror.guest), mirror.capacity);
+                    mirror.unsynced = false;
+                }
                 env->DeleteLocalRef(alive);
                 mirrors[keep++] = mirror;
             }
@@ -3717,9 +3819,11 @@ struct JniBridge::Impl {
             imports.RecordJniCall(static_cast<std::uint32_t>(index), machine_ref.Reg(14));
         }
         if (index < jni_calls.size() && jni_calls[index]) {
-            // The guest is about to hand control to Java: what it wrote into a
-            // mirrored direct buffer has to be there before Java reads it.
-            FlushDirectBuffers();
+            // The guest may be about to hand control to Java: what it wrote into
+            // a mirrored direct buffer has to be there before Java reads it.
+            if (EntersJava(index)) {
+                FlushDirectBuffers();
+            }
             jni_calls[index](call);
         } else {
             if (!warned[index]) {
