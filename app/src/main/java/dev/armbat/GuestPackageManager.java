@@ -1,4 +1,5 @@
 // Modified for Throwback32: the API 33 *Flags overloads route through the int forms instead of throwing UnsupportedOperationException; getPermissionControllerPackageName answers instead of throwing; Vulkan features are hidden from the guest unless the debug.armbat.vulkan switch turns the Vulkan bridge on; the hidden abstract methods are forwarded to the container's manager; getServiceInfo and an explicit queryIntentServices answer the archive's own services; the archive's ApplicationInfo lists the splits of a split install; every other method whose PackageManager body throws UnsupportedOperationException is answered (getInstallSourceInfo, getTargetSdkVersion, hasSigningCertificate from the archive's certificates, ...) or forwarded; getPackageUid answers the archive's own package; the archive's ApplicationInfo carries its own manifest flags (not debuggable) and the guest's component and application enabled states are answered here, not by the platform; queryIntentServices and resolveService leave out the absent Play packages' services; getProviderInfo and resolveContentProvider answer the archive's own providers, which GuestProviders installs from archiveProviders(); archiveReceivers() lists the archive's manifest receivers for GuestReceivers; every query about the absent Play packages answers as for a package that is not installed (NameNotFoundException, IllegalArgumentException, null, denied, or left out of lists); the archive's PackageInfo carries its own signers and long version code, getLaunchIntentForPackage names its launcher activity, and getPackagesForUid/getNameForUid answer the archive's package for the container's uid; the archive's ApplicationInfo.dataDir is the guest's own tree; an implicit queryIntentServices or resolveService for the archive's package (or for no package) finds the archive's services through their manifest intent filters; the archive's ApplicationInfo name and className are its Application class; checkPermission for the archive's package answers from its manifest: a permission it requests has the container's grant, any other is denied, and the all files access answer covers only the storage permissions; an explicit queryIntentActivities answers the archive's own activity; the requested permissions a phone grants at install are granted to the archive: the normal and signature ones it defines itself and the normal ones another installed package defines (grantedAtInstall).
+// Also: the storage permissions are answered from GuestStorage.isAvailable, as Context.checkPermission and the guest's Environment.isExternalStorageManager answer them (a debug build's private tree counts).
 package dev.armbat;
 
 import android.content.pm.ApplicationInfo;
@@ -849,9 +850,12 @@ final class GuestPackageManager extends PackageManager {
      * "denied" no matter what the user chose. An archive of the Android 4 era
      * asks for it before it starts its engine and stops at its own "grant the
      * permission" screen otherwise, so the guest has to see the access it
-     * actually has. The container runs only with "all files access", which is a
-     * superset of what those permissions ever gave, so it is that grant the
-     * guest is answered from.
+     * actually has. The guest's external storage is the container's tree
+     * (GuestEnvironment), and it can read and write all of it whenever the tree
+     * is usable: with "all files access" or on a debug build's private tree
+     * (GuestStorage.isAvailable, the same answer as
+     * GuestLauncher.grantedByAllFiles and the guest's
+     * Environment.isExternalStorageManager).
      */
     private boolean holdsLegacyStorage(String permission, String packageName) {
         // Only the storage permissions all files access covers, the same set
@@ -870,7 +874,7 @@ final class GuestPackageManager extends PackageManager {
         if (!isArchivePackage(packageName) && !hostPackage.equals(packageName)) {
             return false;
         }
-        return android.os.Environment.isExternalStorageManager();
+        return GuestStorage.INSTANCE.isAvailable();
     }
 
     /**

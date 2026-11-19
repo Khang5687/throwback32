@@ -145,6 +145,34 @@ class GuestDexRedirectTest {
     }
 
     /**
+     * VLC asks Environment.isExternalStorageManager before it scans for media
+     * and sends the user to the container's Settings page when the answer is
+     * no. The redirect goes by name, so both forms (with and without a File)
+     * have to reach a static GuestEnvironment helper with the same prototype,
+     * or the patched class fails with NoSuchMethodError.
+     */
+    @Test
+    fun storageManagerQueriesReachGuestEnvironment() {
+        val calls = listOf(
+            ImmutableMethodReference("Landroid/os/Environment;", "isExternalStorageManager", emptyList<String>(), "Z"),
+            ImmutableMethodReference("Landroid/os/Environment;", "isExternalStorageManager", listOf("Ljava/io/File;"), "Z"),
+        )
+        for (reference in calls) {
+            val call = ImmutableInstruction35c(Opcode.INVOKE_STATIC, reference.parameterTypes.size, 3, 0, 0, 0, 0, reference)
+
+            val moved = GuestDex.redirect(call, lineage) as Instruction35c
+            val target = moved.reference as MethodReference
+
+            assertEquals(Opcode.INVOKE_STATIC, moved.opcode)
+            assertEquals("Ldev/armbat/GuestEnvironment;", target.definingClass)
+            val parameters = target.parameterTypes.map { Class.forName(it.toString().removePrefix("L").removeSuffix(";").replace('/', '.')) }
+            val helper = GuestEnvironment::class.java.getMethod(target.name, *parameters.toTypedArray())
+            assertTrue(java.lang.reflect.Modifier.isStatic(helper.modifiers))
+            assertEquals(reference.returnType, descriptor(helper.returnType))
+        }
+    }
+
+    /**
      * Class.getDeclaredField in both invoke forms has to become a static call
      * on the same registers to a GuestReflection helper of the matching
      * prototype, or every class that reflects fails verification. The other

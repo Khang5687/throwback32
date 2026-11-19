@@ -1,6 +1,7 @@
 // Modified for Throwback32: launch() forwards extras to the guest's start intent; each launch step is logged; NativeActivity archives without dex (hasCode=false) launch; an activity a packed archive's Application provides is loaded after that Application runs; guest activity results are logged and taken at finish(), as the platform does; guest WebViews get an empty applicationCache; finish() on an activity already ended is ignored, as the platform does; the shown activity's SurfaceViews are watched (GuestSurfaces); the guest's Resources include the WebView package's APKs; guest classes load platform first, then the archive's dex, then the container's; a guest's configuration context keeps the archive's resources, built once per configuration; the archive's own services run in this process (GuestServices); a guest context's getApplicationContext() is the archive's Application once it exists, as on the platform; a split install's libraries come from every APK of it and the guest's ApplicationInfo lists its splits; the guest class loader serves every APK entry as a resource, getResources included (ServiceLoader); GuestProcess learns the archive's package at launch; the guest's ApplicationInfo carries the archive's manifest flags (a game is not debuggable); a hosted activity's window inflater has the activity as its private factory, as Activity.attach does, so <fragment> and FragmentContainerView tags inflate; Build.CPU_ABI, CPU_ABI2, SUPPORTED_ABIS and SUPPORTED_32_BIT_ABIS name 32-bit ARM, the CPU the guest runs on; a guest activity's or fragment's requestPermissions is asked through the container's activity and its answer is dispatched back to the guest activity, which hands it to the fragment that asked (it used to reach the container's activity and stop there); a guest context's job scheduler runs the archive's jobs through the container's GuestJobService (GuestJobScheduler) where the platform's threw at their uninstalled job service; a service the archive puts in a process of its own runs in a container slot process (GuestSlots, GuestSlotService), every bindService form, bindIsolatedService and updateServiceGroup are routed, and the world helpers a slot shares (class loader, guest context, Application, ABI, stand-in libraries, process assets) are internal; the stand-in directory is rewritten only when it differs; the dev extra dev.armbat.activity starts another of the archive's activities first; an orientation a guest activity requests from code in onCreate or onResume reshapes the canvas before its window is laid out, as the platform shows such a window already turned, and a rotation hands the guest the canvas's configuration rather than the panel's; guestApplication installs the archive's content providers of its process (GuestProviders) between attachBaseContext and onCreate, as the platform does, and its manifest receivers (GuestReceivers); a guest context's getContentResolver reaches the archive's own providers (GuestContentResolver); its sendBroadcast and sendOrderedBroadcast forms reach the archive's manifest receivers; file:// URIs are allowed for archives targeting below 24, as the platform allowed them; a guest activity start that leaves the container carries the archive's own content URIs through GuestUriProxy; a guest activity's start of another application for a result (activity or IntentSender) is made under a container code and its answer dispatched back to it, and a process ended meanwhile brings the waiting activity back with its saved state; when another application started the container for a result, the archive's last activity's result goes back to it; the lifecycle steps run the platform's Pre and Post lifecycle callbacks, which AndroidX's Lifecycle needs; getObbDirs answers the guest's obb folder like getObbDir; a guest context's private storage (preferences, databases, files by name, getDir, data/no-backup/code-cache roots, ApplicationInfo.dataDir) is the guest's own tree, the folder native code maps /data/data/<package> to, with a guest's old files moved over from the container's folder by name on first use (GuestPrivateStorage); its device-protected context is the guest's too; its WINDOW_SERVICE answers the virtual screen; createPackageContext for the archive's own package answers a guest context (the platform has no such package, or has the phone's own copy); the registerReceiver forms with a permission and a handler get the same export flag as the short forms; the archive's library names (GuestLibraries) and target SDK (GuestAlarms) are recorded at launch; the guest's ApplicationInfo.nativeLibraryDir is the host directory holding the extracted armv7 libraries (guestLibraryDir), and its name is the archive's Application class; GuestDex learns the running archive at launch for the dex its code loads later (attachDynamic); a 0-byte .so entry is a placeholder and not one of the archive's library names; an activity that finished in onCreate gets no decor, as on the platform; the archive's requested permissions (archivePermissions) are recorded at launch for GuestAlarms too; a dev launch's data URI and dev.armbat.action extra become the first guest intent's data and action; GuestAccounts learns the archive at launch; presentGuestAbi also gives GuestProcess the guest's 32-bit system library folder (the runtime's sysroot), for its LD_LIBRARY_PATH.
 // Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground). An archive with an Application has no class of its activity loaded before that Application ran, so a superclass the Application provides is in place (Facebook's dex stores). A guest activity's setTheme keeps its own theme and applies the new style with force, as for a top-level activity (childTheme), and the guest context's theme starts from the platform default for the archive's target SDK. The guest class loader's parent is the platform plus, of the container, only its own classes and the platform libraries it declares (ContainerClasses), not the container's loader, so a loader the archive builds on that parent finds its own androidx (Facebook Lite). The guest context's widget service answers the archive's own providers as a device does for an app with no widgets placed (GuestAppWidgets), and its base context is a platform ContextImpl carrying the archive's resources, not the container's activity, so code that walks up to an Activity from the guest's Application does not find the container's (TikTok) and code that walks down to the bottom context reads the archive's resources there (Chrome). An implicit activity start the archive's own intent filters answer is hosted when it names the archive's package, or names none with an action of the app's own that no installed app answers (implicitArchiveActivity; Viber's splash).
 // Also: dex the archive adds to its own loader's path by reflection gets its rewrite ahead of it (GuestDexElements).
+// Also: a guest's start of the "all files access" Settings screen is answered inside the container (startExternal), never shown for the container.
 package dev.armbat
 
 import android.app.Activity
@@ -961,12 +962,12 @@ class GuestLauncher(private val host: Activity) {
          * Instrumentation, this is the same rule for the other door.
          */
         override fun startActivity(intent: Intent) {
-            if (startGuest(intent)) return
+            if (startGuest(intent) || keepsAllFilesAccessInside(intent)) return
             super.startActivity(GuestUriProxy.export(intent))
         }
 
         override fun startActivity(intent: Intent, options: android.os.Bundle?) {
-            if (startGuest(intent)) return
+            if (startGuest(intent) || keepsAllFilesAccessInside(intent)) return
             super.startActivity(GuestUriProxy.export(intent), options)
         }
 
@@ -2640,6 +2641,10 @@ class GuestLauncher(private val host: Activity) {
      * the answer reached the container's onActivityResult and was dropped.
      */
     fun startExternal(activity: Activity?, who: String?, intent: Intent, requestCode: Int, options: Bundle?) {
+        if (keepsAllFilesAccessInside(intent)) {
+            answerAllFilesAccess(activity, who, requestCode)
+            return
+        }
         val exported = GuestUriProxy.export(intent)
         if (requestCode < 0 || activity == null) {
             ArmbatLog.i(TAG, "guest startActivity leaves the container: $intent")
@@ -2657,6 +2662,20 @@ class GuestLauncher(private val host: Activity) {
             synchronized(externalRequests) { externalRequests.remove(code) }
             throw error
         }
+    }
+
+    /**
+     * A start for a result of the "all files access" screen
+     * ([keepsAllFilesAccessInside]) gets what a user leaving that screen with
+     * Back gives: RESULT_CANCELED with no data, a moment later, and the guest
+     * then reads isExternalStorageManager again as it would on a phone.
+     */
+    private fun answerAllFilesAccess(activity: Activity?, who: String?, requestCode: Int) {
+        if (requestCode < 0 || activity == null) {
+            return
+        }
+        val code = addExternalRequest(activity, who, requestCode)
+        host.window.decorView.post { deliverExternalResult(code, Activity.RESULT_CANCELED, null) }
     }
 
     /**
@@ -3640,6 +3659,36 @@ class GuestLauncher(private val host: Activity) {
             "android.permission.WRITE_EXTERNAL_STORAGE",
             "android.permission.ACCESS_MEDIA_LOCATION",
         )
+        // The Settings screens that grant all files access, per app and the
+        // list of all apps ([keepsAllFilesAccessInside]).
+        val ALL_FILES_ACCESS_SCREENS = setOf(
+            android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION,
+        )
+
+        /**
+         * Whether [intent] is a guest's start of the Settings screen that grants
+         * "all files access", which the container answers itself; logged when
+         * it is. Out of the container that screen opens for the container, not
+         * for the guest (VLC 3.7.2 did on its first start): the user would be
+         * asked to give the container a grant on the guest's behalf, and on a
+         * debug build the yes moves the whole library from the private tree to
+         * the shared one. The guest's storage view is the container's tree, and
+         * its Environment.isExternalStorageManager already says whether it has
+         * all of it (GuestEnvironment), so there is nothing for the user to
+         * decide. Other Settings screens still leave.
+         */
+        internal fun keepsAllFilesAccessInside(intent: Intent): Boolean {
+            if (intent.action !in ALL_FILES_ACCESS_SCREENS) {
+                return false
+            }
+            ArmbatLog.i(
+                TAG,
+                "guest asks for all files access (${intent.action}): answered inside the container, " +
+                    "isExternalStorageManager=${GuestEnvironment.isExternalStorageManager()}",
+            )
+            return true
+        }
         // The densities the platform recognises. A virtual screen takes the one
         // nearest its reference, so a guest sees a real device's configuration.
         val DENSITY_BUCKETS = intArrayOf(120, 160, 240, 320, 480, 640)
