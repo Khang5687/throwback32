@@ -3,6 +3,7 @@
 // Also: dex the archive adds to its own loader's path by reflection gets its rewrite ahead of it (GuestDexElements).
 // Also: a guest's start of the "all files access" Settings screen is answered inside the container (startExternal), never shown for the container.
 // Also: the guest lifecycle moves the platform fragment manager as Activity.perform* does (platformFragments), so an android.app.DialogFragment shows its dialog.
+// Also: the media read permissions the platform splits from READ_EXTERNAL_STORAGE are answered from all files access like their parent (STORAGE_FROM_ALL_FILES), so Unity 5's startup permission check finds nothing to ask.
 package dev.armbat
 
 import android.app.Activity
@@ -3652,11 +3653,21 @@ class GuestLauncher(private val host: Activity) {
         // one that arrived with scoped storage, which all files access strictly
         // subsumes: the container itself runs from all files access and the
         // platform no longer grants any of these to any application, whatever
-        // the user answers.
+        // the user answers. The READ_MEDIA ones are what the platform's parser
+        // splits READ_EXTERNAL_STORAGE into for an archive that targets below 33
+        // (they reach the guest's requestedPermissions); a device grants them
+        // with their parent. Left to the container's own runtime grants they
+        // were denied, and Unity 5.3 (ketchapp Stack) then held its player until
+        // a permission answer came; for an archive that targets 33 or more, all
+        // files access reads its media anyway.
         val STORAGE_FROM_ALL_FILES = setOf(
             "android.permission.READ_EXTERNAL_STORAGE",
             "android.permission.WRITE_EXTERNAL_STORAGE",
             "android.permission.ACCESS_MEDIA_LOCATION",
+            "android.permission.READ_MEDIA_AUDIO",
+            "android.permission.READ_MEDIA_VIDEO",
+            "android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
         )
         // The Settings screens that grant all files access, per app and the
         // list of all apps ([keepsAllFilesAccessInside]).
