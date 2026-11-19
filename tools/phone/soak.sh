@@ -470,12 +470,22 @@ crash_scan() {
     PIDSEEN="$PIDSEEN $(sed -nE "s/.*Start proc ([0-9]+):$PKG[:/ ].*/\1/p" "$OUT/.chunk" | tr '\n' ' ')"
     # logcat -v threadtime: date time pid tid level tag: message. The
     # container's "signals: SIGSEGV handler at" startup line is not a crash.
+    # A tombstone is written by crash_dump (F DEBUG, its own pid) for any
+    # process on the phone: its "pid: N, ... >>> name <<<" line says whose it
+    # is, and only ours count (H8: Brave's JNI abort was read as a container
+    # crash). A tombstone whose header was in an earlier chunk still counts.
     awk -v pids=" $PIDSEEN " -v pkg="$PKG" '
+        BEGIN { tomb = -1 }
         { ours = index(pids, " " $3 " ") > 0 }
+        $5 == "F" && $6 ~ /^DEBUG/ && / pid: [0-9]+, tid: / {
+            owner = $0; sub(/.* pid: /, "", owner); sub(/,.*/, "", owner)
+            name = $0; sub(/.*>>> /, "", name); sub(/ <<<.*/, "", name)
+            tomb = (index(pids, " " owner " ") > 0 || index(name, pkg) == 1) ? 1 : 0
+        }
         /signals: SIG[A-Z]+ handler at/ { next }
         /FATAL|SIGSEGV|SIGABRT|Abort message|backtrace|ANR in|guest killed|guest exited/ {
             if (ours || index($0, pkg)) print
-            else if ($5 == "F" && $6 ~ /^DEBUG/) print
+            else if ($5 == "F" && $6 ~ /^DEBUG/ && tomb != 0) print
         }' "$OUT/.chunk" > "$OUT/.crash"
     CR_NEW=$(wc -l < "$OUT/.crash")
     cat "$OUT/.crash" >> "$OUT/crash.txt"
