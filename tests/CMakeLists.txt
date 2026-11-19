@@ -83,17 +83,17 @@ target_link_libraries(tb32-log-ring PRIVATE armbat_core armbat_warnings)
 target_compile_features(tb32-log-ring PRIVATE cxx_std_20)
 
 # --- Speed tests (Throwback32) -------------------------------------------------
-# Native arm64 builds of the ZettaBridge 38620dc `bench` and `fpmicro` and of
+# Native arm64 builds of tests/bench (`cpubench`, `fpops`) and of
 # tests/speed (`neonf`, `fastcalls`), the baseline for the translated runs built
 # in runtime/CMakeLists.txt. Same -O2, no auto-vectorization and no FP
 # contraction, so the only difference is the ISA. An x86_64 baseline compares
 # nothing, so the host build has none.
 if(NOT ARMBAT_HOST_BUILD)
-set(TB32_ZB_DIR "${PROJECT_SOURCE_DIR}/tests/third_party/zettabridge-38620dc")
+set(TB32_BENCH_DIR "${PROJECT_SOURCE_DIR}/tests/bench")
 set(TB32_SPEED_DIR "${PROJECT_SOURCE_DIR}/tests/speed")
 foreach(_tb32_entry
-        "bench=${TB32_ZB_DIR}/bench_dynamic.c"
-        "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
+        "cpubench=${TB32_BENCH_DIR}/cpubench.c"
+        "fpops=${TB32_BENCH_DIR}/fpops.c"
         "neonf=${TB32_SPEED_DIR}/neonf.c"
         "fastcalls=${TB32_SPEED_DIR}/fastcalls.c")
     string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")

@@ -1,126 +1,161 @@
 #!/system/bin/sh
-# Throwback32 speed bench. Runs the ZettaBridge 38620dc `bench` and `fpmicro`
-# programs (tests/third_party/zettabridge-38620dc) and our tests/speed programs
-# (`neonf`, `fastcalls`) as native arm64 and as ARMv7 translated by
-# Throwback32, and prints one table.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
-# Runs as the plain adb shell user from the folder it sits in (normally
-# /data/local/tmp/open-tango32). No root, no su, no props; it writes only
-# inside that folder (cache/, files/, results/).
+# Throwback32 speed bench. Runs the speed programs (cpubench and fpops from
+# tests/bench, neonf and fastcalls from tests/speed) natively and under
+# Throwback32, keeps the fastest time of N runs per line and prints a table.
+# Runs on the phone as the shell user, from the staged folder (default: the
+# folder this script is in; override with BENCH_DIR):
+#   bin/tb32-native-<test>        native arm64 executables
+#   bin/tb32-arm32-<test>         ARMv7 executables (for --tango)
+#   bin/throwback32-run           the runner
+#   apk/tb32-<test>.apk           ARMv7 guest libraries
+#   cache/                        the guest's cache folder (created if missing)
+#   results/<timestamp>/          output
 #
-#   sh /data/local/tmp/open-tango32/bench.sh [-n RUNS] [--tango] [--levers] [-t "TESTS"]
+# Usage: bench.sh [-n runs] [--tango] [--levers] [-t "test test ..."]
+#   -n N        runs per test and mode; the fastest time is kept (default 3)
+#   --tango     also run bin/tb32-arm32-<test> directly (the platform's own
+#               translator)
+#   --levers    also run a "base" mode: translated, with the fast-call shims
+#               and the NEON FPCR handling switched off
+#   -t LIST     tests to run (default: cpubench fpops neonf fastcalls)
 #
-#   -n RUNS   run each program RUNS times and keep the fastest time (default 1)
-#   --tango   also exec the ARMv7 executables directly, so the platform's own
-#             32-bit translator (Tango on OnePlus) runs them
-#   --levers  also run Throwback32 with every speed lever off ("base":
-#             THROWBACK32_FASTCALLS=none THROWBACK32_NEON_GUEST_FPCR=0)
-#   -t TESTS  space-separated subset of: bench fpmicro neonf fastcalls
-#
-# Modes: native, translated (Throwback32 defaults: mem and sqrt fast calls on,
-# NEON under the guest's FPSCR), then base/tango when asked. Each mode gets
-# "<mode> ms" and "x" (ratio to native). result = "same"
-# when every mode printed native's checksum, else "DIFF:<modes>".
+# A timed line is any output line with a token <digits>.<digits>s. Its key is
+# "<test>.<words before the time, joined with _>", its value the time in ms, its
+# check the rest of the line after the time token (spaces removed).
 
-set -u
-D=$(cd "$(dirname "$0")" && pwd)
-RUNS=1
+RUNS=3
+TESTS="cpubench fpops neonf fastcalls"
 TANGO=0
 LEVERS=0
-TESTS="bench fpmicro neonf fastcalls"
 while [ $# -gt 0 ]; do
-    case $1 in
-        -n) RUNS=$2; shift 2 ;;
+    case "$1" in
+        -n) RUNS="$2"; shift 2 ;;
         --tango) TANGO=1; shift ;;
         --levers) LEVERS=1; shift ;;
-        -t) TESTS=$2; shift 2 ;;
-        *) echo "usage: sh $0 [-n RUNS] [--tango] [--levers] [-t \"TESTS\"]" >&2; exit 2 ;;
+        -t) TESTS="$2"; shift 2 ;;
+        -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "bench.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
-OUT=$D/results/$(date +%Y%m%d-%H%M%S)
+D="${BENCH_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+OUT="$D/results/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT" "$D/cache" || exit 1
-chmod 755 "$D"/bin/* || exit 1
-
-# One run of one program; stdout to $OUT/<mode>-<test>.out (appended per run),
-# stderr to the matching .err. Returns the program's exit code.
-run() {
-    mode=$1; test=$2
-    case $mode in
-        native) "$D/bin/tb32-native-$test" ;;
-        translated) "$D/bin/throwback32-run" "$D/apk/tb32-$test.apk" "$D/cache" main ;;
-        base) THROWBACK32_FASTCALLS=none THROWBACK32_NEON_GUEST_FPCR=0 \
-            "$D/bin/throwback32-run" "$D/apk/tb32-$test.apk" "$D/cache" main ;;
-        tango) "$D/bin/tb32-arm32-$test" ;;
-    esac >>"$OUT/$mode-$test.out" 2>>"$OUT/$mode-$test.err"
-}
-
-# "<suite>.<name> <ms> <checksum>" per timed line, fastest of all runs. A timed
-# line is "<name words> <seconds>s [(<checksum>)]".
-parse() {
-    awk -v suite="$2" '
-        {
-            for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+s$/) break
-            if (i > NF) next
-            name = $1; for (j = 2; j < i; j++) name = name "_" $j
-            ms = substr($i, 1, length($i) - 1) * 1000
-            check = ""; for (j = i + 1; j <= NF; j++) check = check $j
-            key = suite "." name
-            if (!(key in best) || ms < best[key]) best[key] = ms
-            sum[key] = check; if (!(key in order)) { order[key] = ++n; keys[n] = key }
-        }
-        END { for (k = 1; k <= n; k++) printf "%s %.1f %s\n", keys[k], best[keys[k]], (sum[keys[k]] == "" ? "-" : sum[keys[k]]) }
-    ' "$1"
-}
 
 MODES="native translated"
-[ $LEVERS = 1 ] && MODES="$MODES base"
-[ $TANGO = 1 ] && MODES="$MODES tango"
-for mode in $MODES; do
-    : >"$OUT/$mode.txt"
-    for test in $TESTS; do
-        : >"$OUT/$mode-$test.out"
-        r=1
-        while [ $r -le $RUNS ]; do
-            echo "running $mode $test ($r/$RUNS)" >&2
-            if ! run $mode $test; then
-                echo "FAILED: $mode $test, see $OUT/$mode-$test.err" >&2
-                tail -5 "$OUT/$mode-$test.err" >&2
-                break
+[ "$LEVERS" = 1 ] && MODES="$MODES base"
+[ "$TANGO" = 1 ] && MODES="$MODES tango"
+
+run_one() { # mode test
+    case "$1" in
+        native) "$D/bin/tb32-native-$2" ;;
+        translated) "$D/bin/throwback32-run" "$D/apk/tb32-$2.apk" "$D/cache" main ;;
+        base) env THROWBACK32_FASTCALLS=none THROWBACK32_NEON_GUEST_FPCR=0 \
+                  "$D/bin/throwback32-run" "$D/apk/tb32-$2.apk" "$D/cache" main ;;
+        tango) "$D/bin/tb32-arm32-$2" ;;
+    esac
+}
+
+# num <digits>: the value with leading zeros removed (so $(( )) is not octal).
+num() {
+    n="$1"
+    while [ "${n#0}" != "$n" ]; do n="${n#0}"; done
+    echo "${n:-0}"
+}
+
+# parse <test> <file>: print "key ms check" for every timed line.
+parse() {
+    while IFS= read -r line; do
+        set -f
+        set -- $line
+        set +f
+        name=""; found=0; ms=0; check=""
+        for w in "$@"; do
+            if [ "$found" = 1 ]; then
+                check="$check$w"
+                continue
             fi
-            r=$((r + 1))
+            case "$w" in
+                [0-9]*.[0-9]*s)
+                    t="${w%s}"
+                    case "$t" in *[!0-9.]*) name="${name:+${name}_}$w"; continue ;; esac
+                    frac="${t#*.}000"
+                    ms=$(( $(num "${t%%.*}") * 1000 + $(num "$(printf '%s' "$frac" | cut -c1-3)") ))
+                    found=1
+                    ;;
+                *) name="${name:+${name}_}$w" ;;
+            esac
         done
-        parse "$OUT/$mode-$test.out" $test >>"$OUT/$mode.txt"
+        if [ "$found" = 1 ] && [ -n "$name" ]; then echo "$test.$name $ms $check"; fi
+    done < "$1"
+}
+
+# best <key> <file>: sets bms/bchk to the smallest time for key and its check.
+best() {
+    bms=""; bchk=""
+    while read -r bk bt bc; do
+        [ "$bk" = "$1" ] || continue
+        if [ -z "$bms" ] || [ "$bt" -lt "$bms" ]; then bms="$bt"; bchk="$bc"; fi
+    done < "$2"
+}
+
+for mode in $MODES; do
+    : > "$OUT/$mode.all"
+    for test in $TESTS; do
+        i=0
+        while [ "$i" -lt "$RUNS" ]; do
+            i=$((i + 1))
+            run_one "$mode" "$test" > "$OUT/$mode-$test.cur" 2>> "$OUT/$mode-$test.err"
+            cat "$OUT/$mode-$test.cur" >> "$OUT/$mode-$test.out"
+            parse "$OUT/$mode-$test.cur" >> "$OUT/$mode.all"
+        done
+        rm -f "$OUT/$mode-$test.cur"
     done
+    # Fastest time per key, in first-seen order, into <mode>.txt.
+    : > "$OUT/$mode.txt"
+    seen=" "
+    while read -r k ms c; do
+        case "$seen" in *" $k "*) continue ;; esac
+        seen="$seen$k "
+        best "$k" "$OUT/$mode.all"
+        echo "$k $bms $bchk" >> "$OUT/$mode.txt"
+    done < "$OUT/$mode.all"
 done
 
-# One table: rows from native, a "ms" and "x" column per other mode.
-for mode in $MODES; do
-    awk -v mode=$mode '{ print mode, $0 }' "$OUT/$mode.txt"
-done | awk -v modes="$MODES" '
-    {
-        mode = $1; key = $2
-        if (mode == "native" && !(key in seen)) { seen[key] = 1; order[++n] = key }
-        ms[mode, key] = $3; sum[mode, key] = $4; has[mode, key] = 1
-    }
-    END {
-        m = split(modes, list, " ")
-        printf "%-26s %9s", "test", "native"
-        for (i = 2; i <= m; i++) printf " %10s %6s", list[i], "x"
-        printf "  result\n"
-        for (k = 1; k <= n; k++) {
-            key = order[k]
-            printf "%-26s %9s", key, ms["native", key]
-            diff = ""
-            for (i = 2; i <= m; i++) {
-                mo = list[i]
-                if (!((mo, key) in has)) { printf " %10s %6s", "FAIL", "-"; diff = diff (diff == "" ? "" : ",") mo; continue }
-                ratio = (ms["native", key] > 0) ? sprintf("%.2f", ms[mo, key] / ms["native", key]) : "-"
-                printf " %10s %6s", ms[mo, key], ratio
-                if (sum["native", key] != "-" && sum[mo, key] != sum["native", key]) diff = diff (diff == "" ? "" : ",") mo
-            }
-            printf "  %s\n", (diff == "" ? "same" : "DIFF:" diff)
-        }
-    }
-' | tee "$OUT/table.txt"
-echo "raw output: $OUT" >&2
+# Table: rows are native's keys. Every other mode gets "ms" and "x" (ratio to
+# native); "FAIL" means the mode printed no line for that key. The last column
+# is "same" when every mode printed native's check, else "DIFF:<modes>".
+{
+    printf '%-34s %8s' "test" "native"
+    for mode in $MODES; do
+        [ "$mode" = native ] && continue
+        printf ' %10s %7s' "$mode ms" "x"
+    done
+    printf '  %s\n' "check"
+    while read -r k nms nchk; do
+        printf '%-34s %8s' "$k" "$nms"
+        diffs=""
+        for mode in $MODES; do
+            [ "$mode" = native ] && continue
+            best "$k" "$OUT/$mode.txt"
+            if [ -z "$bms" ]; then
+                printf ' %10s %7s' "FAIL" "-"
+                continue
+            fi
+            if [ "$nms" -gt 0 ]; then
+                r=$(( bms * 100 / nms ))
+                x="$((r / 100)).$(printf '%02d' $((r % 100)))"
+            else
+                x="-"
+            fi
+            printf ' %10s %7s' "$bms" "$x"
+            [ "$bchk" = "$nchk" ] || diffs="$diffs,$mode"
+        done
+        if [ -n "$diffs" ]; then printf '  DIFF:%s\n' "${diffs#,}"; else printf '  same\n'; fi
+    done < "$OUT/native.txt"
+} > "$OUT/table.txt"
+
+cat "$OUT/table.txt"
+echo "results: $OUT"

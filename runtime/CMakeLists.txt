@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds the ZettaBridge 38620dc speed-test guests, the
+# Modified for Throwback32: adds the Throwback32 speed-test guests (tests/bench), the
 # fast-call shims, the Throwback32 speed tests, the signal test, the Tango
 # hard-case probes (tests/hard), the shared-file-mapping test (tests/hard/
 # mapshared.c), the thread-churn guest (tests/hard/threadchurn.c), the
@@ -857,15 +857,14 @@ add_custom_target(guest_libs DEPENDS
 add_dependencies(armbat_selftest guest_libs)
 
 # --- Speed tests (Throwback32) -------------------------------------------------
-# The ZettaBridge 38620dc snapshot's `bench` and `fpmicro` programs (tests/
-# third_party/zettabridge-38620dc, GPL-3.0, see PROVENANCE.md there) and our own
-# tests/speed programs (`neonf`, `fastcalls`), each built three ways from one
+# Our `cpubench` and `fpops` programs (tests/bench) and the tests/speed programs
+# (`neonf`, `fastcalls`), each built three ways from one
 # unmodified source: an ARMv7 library whose `main` throwback32-run calls
 # through the JIT, an ARMv7 executable for the platform's own translator, and a
 # native arm64 executable (tests/CMakeLists.txt). Every build disables
 # auto-vectorization so the ratio measures translation, not the vectorizer, and
 # floating-point contraction so ARMv7 and arm64 round the same way.
-set(TB32_ZB_DIR "${PROJECT_SOURCE_DIR}/tests/third_party/zettabridge-38620dc")
+set(TB32_BENCH_DIR "${PROJECT_SOURCE_DIR}/tests/bench")
 set(TB32_SPEED_DIR "${PROJECT_SOURCE_DIR}/tests/speed")
 set(_tb32_bench_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-fno-vectorize" "-fno-slp-vectorize"
     "-ffp-contract=off" "-lm")
@@ -881,8 +880,8 @@ set(_tb32_bench_outputs)
 # (fifo) and the temporary-file test (tmpfile) are not speed tests but are built the same way: the library runs
 # under throwback32-run, the executable is the native reference.
 set(_tb32_bench_list
-    "bench=${TB32_ZB_DIR}/bench_dynamic.c"
-    "fpmicro=${TB32_ZB_DIR}/fpmicro_dynamic.c"
+    "cpubench=${TB32_BENCH_DIR}/cpubench.c"
+    "fpops=${TB32_BENCH_DIR}/fpops.c"
     "neonf=${TB32_SPEED_DIR}/neonf.c"
     "fastcalls=${TB32_SPEED_DIR}/fastcalls.c"
     "signals=${PROJECT_SOURCE_DIR}/tests/signals/signals.c"
