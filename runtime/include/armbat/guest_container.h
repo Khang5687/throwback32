@@ -1,4 +1,5 @@
 // Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; FailedLibraryPath names an archive library that would not open at launch.
+// Also: SetNativeLibraryDir (an installed app's library folder maps to the container's copies).
 #pragma once
 
 #include <cstdint>
@@ -132,6 +133,12 @@ public:
     // paths are built from them.
     void SetGuestStorage(const std::string& data_root, const std::string& obb_root,
                          const std::string& package_name, const std::string& shared_root);
+
+    // The installer's folder for the archive's libraries (ApplicationInfo.nativeLibraryDir) when the
+    // archive is an installed app. A guest that dlopens one of its libraries by that full path gets the
+    // copy the container already loaded: the linker matches a path by file identity, so the installer's
+    // file would be a second instance with its own globals (Firebase's JavaVM, set by JNI_OnLoad).
+    void SetNativeLibraryDir(const std::string& dir);
 
     // The activity object the archive calls back into. ANativeActivity.clazz is
     // a global reference the platform makes before onCreate, and an archive that

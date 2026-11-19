@@ -39,6 +39,7 @@
 // Also: the guest's filesystem-named AF_UNIX sockets get <app dir>/sockets on the host (SetSocketDirectory).
 // Also: the guest's FIFOs get <app dir>/fifos on the host (SetFifoDirectory).
 // Also: the guest's $TMPDIR is its data tree's cache directory, the folder its getCacheDir() answers, as the platform sets $TMPDIR for an application.
+// Also: SetNativeLibraryDir names an installed app's own library folder; a guest dlopen of a file there by full path gets the copy the container already loaded, not a second instance (the root module, module/).
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1167,6 +1168,21 @@ struct GuestContainer::Impl {
                 return slash == std::string::npos ? app_lib_dir
                                                   : app_lib_dir + "/" + rest.substr(slash + 1);
             }
+            // An installed app's own library folder: the copies the container loaded, so a full-path
+            // dlopen finds the instance that is already there. Only files the container has.
+            if (!native_library_dir.empty() &&
+                path.compare(0, native_library_dir.size(), native_library_dir) == 0) {
+                if (path.size() == native_library_dir.size()) {
+                    return app_lib_dir;
+                }
+                if (path[native_library_dir.size()] == '/') {
+                    std::string mapped = app_lib_dir + path.substr(native_library_dir.size());
+                    std::error_code missing;
+                    if (std::filesystem::exists(mapped, missing)) {
+                        return mapped;
+                    }
+                }
+            }
             if (path.compare(0, host_data_dir.size(), host_data_dir) == 0) {
                 return path;
             }
@@ -1359,6 +1375,8 @@ struct GuestContainer::Impl {
     // else, so the guest tree is the only thing the link path reveals.
     std::string armbat_root;
     std::string app_lib_dir;
+    // The installer's library folder (SetNativeLibraryDir); empty in the container.
+    std::string native_library_dir;
     // Libraries exporting JNI_OnLoad, in load order, waiting for the guest's
     // Java side to load them. The file name is what System.loadLibrary asks
     // for; the soname is what the image calls itself and the two differ (the
@@ -1494,6 +1512,10 @@ void GuestContainer::SetGuestStorage(const std::string& data_root, const std::st
     impl_->obb_root = obb_root;
     impl_->package_name = package_name;
     impl_->shared_root = shared_root;
+}
+
+void GuestContainer::SetNativeLibraryDir(const std::string& dir) {
+    impl_->native_library_dir = dir;
 }
 
 A32Machine& GuestContainer::Machine() { return *impl_->machine; }
