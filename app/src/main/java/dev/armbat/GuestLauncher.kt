@@ -2,6 +2,7 @@
 // Also: an archive that targets below API 28 gets the platform's org.apache.http.legacy ahead of its own dex, as a device's loader has it (GuestClassLoader). The platform's read-only rule for dex files loaded at run time follows the archive's target SDK (applyReadOnlyDexRule), in slot processes too. GuestService is started when the launch begins, and the guest's first code waits until it is in the foreground (GuestService.whenForeground). An archive with an Application has no class of its activity loaded before that Application ran, so a superclass the Application provides is in place (Facebook's dex stores). A guest activity's setTheme keeps its own theme and applies the new style with force, as for a top-level activity (childTheme), and the guest context's theme starts from the platform default for the archive's target SDK. The guest class loader's parent is the platform plus, of the container, only its own classes and the platform libraries it declares (ContainerClasses), not the container's loader, so a loader the archive builds on that parent finds its own androidx (Facebook Lite). The guest context's widget service answers the archive's own providers as a device does for an app with no widgets placed (GuestAppWidgets), and its base context is a platform ContextImpl carrying the archive's resources, not the container's activity, so code that walks up to an Activity from the guest's Application does not find the container's (TikTok) and code that walks down to the bottom context reads the archive's resources there (Chrome). An implicit activity start the archive's own intent filters answer is hosted when it names the archive's package, or names none with an action of the app's own that no installed app answers (implicitArchiveActivity; Viber's splash).
 // Also: dex the archive adds to its own loader's path by reflection gets its rewrite ahead of it (GuestDexElements).
 // Also: a guest's start of the "all files access" Settings screen is answered inside the container (startExternal), never shown for the container.
+// Also: the guest lifecycle moves the platform fragment manager as Activity.perform* does (platformFragments), so an android.app.DialogFragment shows its dialog.
 package dev.armbat
 
 import android.app.Activity
@@ -3217,7 +3218,8 @@ class GuestLauncher(private val host: Activity) {
      * ComponentActivity's Lifecycle on them alone (API 29 and newer), so
      * without them its ActivityResultRegistry never hands a result to its
      * callback and its lifecycle-bound observers never run. They are called
-     * here, around the method, as perform* does.
+     * here, around the method, as perform* does. So is the platform fragment
+     * manager's part of perform* ([platformFragments]).
      */
     private fun lifecycle(activity: Activity, name: String, argument: Any? = null) {
         val takesBundle = name == "onCreate" || name == "onRestoreInstanceState"
@@ -3230,11 +3232,13 @@ class GuestLauncher(private val host: Activity) {
         val step = CALLBACK_STEPS[name]
         val state = argument as? android.os.Bundle
         step?.let { lifecycleCallbacks(activity, "dispatchActivityPre$it", state) }
+        platformFragments(activity, name, before = true)
         if (takesBundle) {
             method.invoke(activity, argument)
         } else {
             method.invoke(activity)
         }
+        platformFragments(activity, name, before = false)
         step?.let { lifecycleCallbacks(activity, "dispatchActivityPost$it", state) }
     }
 
@@ -3473,13 +3477,8 @@ class GuestLauncher(private val host: Activity) {
      * Activity.attach, which is not used here.
      */
     private fun attachFragments(activity: Activity) {
-        val controller = Activity::class.java.getDeclaredField("mFragments").run {
-            isAccessible = true
-            get(activity)
-        } ?: return
-        val method = controller.javaClass.methods.firstOrNull { it.name == "attachHost" } ?: return
-        method.isAccessible = true
-        method.invoke(controller, null)
+        @Suppress("DEPRECATION")
+        fragmentController(activity)?.attachHost(null)
     }
 
     private fun newWindow(context: Context): Window {
@@ -3720,6 +3719,61 @@ class GuestLauncher(private val host: Activity) {
             "onStop" to "Stopped",
             "onDestroy" to "Destroyed",
         )
+
+        /**
+         * Activity.mFragments: the platform fragment manager's controller, a
+         * private field of the same name on every release with
+         * android.app.FragmentController (API 23 and newer).
+         */
+        private val FRAGMENTS_FIELD: java.lang.reflect.Field? by lazy {
+            runCatching {
+                Activity::class.java.getDeclaredField("mFragments").apply { isAccessible = true }
+            }.onFailure { ArmbatLog.w(TAG, "lifecycle: Activity.mFragments not found, platform fragments stay put: $it") }
+                .getOrNull()
+        }
+
+        @Suppress("DEPRECATION")
+        internal fun fragmentController(activity: Activity): android.app.FragmentController? =
+            FRAGMENTS_FIELD?.get(activity) as? android.app.FragmentController
+
+        /**
+         * The platform fragment manager's part of Activity.perform*, around the
+         * lifecycle method [name] the container calls directly ([before] the
+         * call or after it). The overrides alone only create the manager
+         * (Activity.onCreate dispatches CREATED); the rest of each move is in
+         * perform*, so an android.app.Fragment of a guest stayed at CREATED and
+         * an android.app.DialogFragment never made or showed its dialog. Clash
+         * of Clans asks for its "Update is available!" box that way, and the
+         * game sat on its splash with nothing on screen. The calls and their
+         * order are perform*'s: activity-created after onCreate; pending
+         * transactions and start around onStart; pending transactions and
+         * resume around onResume; pause, stop and destroy before their method.
+         * AndroidX fragments have their own manager, moved by the Pre and Post
+         * callbacks.
+         */
+        @Suppress("DEPRECATION")
+        internal fun platformFragments(activity: Activity, name: String, before: Boolean) {
+            val fragments = fragmentController(activity) ?: return
+            when (name) {
+                "onCreate" -> if (!before) fragments.dispatchActivityCreated()
+                "onStart" -> if (before) {
+                    fragments.noteStateNotSaved()
+                    fragments.execPendingActions()
+                } else {
+                    fragments.dispatchStart()
+                    fragments.reportLoaderStart()
+                }
+                "onResume" -> if (before) {
+                    fragments.execPendingActions()
+                } else {
+                    fragments.dispatchResume()
+                    fragments.execPendingActions()
+                }
+                "onPause" -> if (before) fragments.dispatchPause()
+                "onStop" -> if (before) fragments.dispatchStop()
+                "onDestroy" -> if (before) fragments.dispatchDestroy()
+            }
+        }
 
         /**
          * The storage permissions the platform stopped granting.
