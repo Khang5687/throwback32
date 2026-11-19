@@ -3,6 +3,7 @@
 // Also: a Java thread that exits after its last native call hands the handle it returned to an orphan list that the next native call releases (one global reference per such thread leaked before). A direct-buffer mirror holds a weak reference to its buffer and is dropped once the buffer is collected, instead of being written back into freed ART heap; JNI_COMMIT no longer frees the element block. BindExports binds the Java_* entry points of a library file loaded at run time (System.load of an unpacked superpack library). A null argument passed into a native method is not logged as a null result of the last JNI call.
 // Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots. The list of handed-out local references is compacted on every JNI and native call once it passes its limit, not only when the live count is over budget (it grew by one entry per handle: about 37 MB a minute in Apple Flinger); MemoryNote counts it and the method and field tables. 16384 native trampolines (was 512), and a guest RegisterNatives that runs out of them answers JNI_ERR instead of handing ART a null entry. PopLocalFrame holds the kept object by a local reference while the frame is released (it made a new handle from the frame's deleted global).
 // Also: direct-buffer mirrors are written back only before env calls that can run Java code (method calls, constructors, class initialization) and at a native method's return, not before every env call; a mirror of memory Java does not own (no backing array: a camera Image plane, a mapped file) is written back once after each refresh instead of at every boundary for as long as its buffer object lives. ShootAR (Unity 2018.2 Camera2) had 30 such plane mirrors, 40 MB, copied on every PushLocalFrame and ExceptionCheck: rendering stopped the moment the camera started.
+// Also: a guest FindClass the archive's class loader cannot answer falls back to ART's own lookup, which inside a JNI_OnLoad uses the loading library's class loader (Play services' DroidGuard library, loaded by a DexClassLoader, registers natives on its own classes).
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -1683,7 +1684,16 @@ struct JniBridge::Impl {
 
         add(JNI_IDX(FindClass), [this](HleCall& call) {
             const std::string name = ArgString(call, call.Arg(1));
-            const jclass type = GuestClass(name);
+            jclass type = GuestClass(name);
+            // Not on the archive's loader: ART's own lookup, which inside a JNI_OnLoad uses the loading
+            // library's class loader (a library a DexClassLoader loads registers on that loader's classes).
+            if (type == nullptr && HostEnv() != nullptr) {
+                type = HostEnv()->FindClass(name.c_str());
+                if (HostEnv()->ExceptionCheck()) {
+                    HostEnv()->ExceptionClear();
+                    type = nullptr;
+                }
+            }
             if (type == nullptr) {
                 ARMBAT_LOG_INFO("Armbat", "jni: no class %s", name.c_str());
             }
