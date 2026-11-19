@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // tb32-exclusive-aba: guest LDREX/STREX across threads, run through Dynarmic's
 // arm64 backend (the x64 one in the host build, tools/host) with one shared

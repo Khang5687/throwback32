@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Root, on the phone: install the module zip (over an older one), turn Throwback32 on and tango32 off.
 # Usage: su -c 'sh install.sh <zip on the phone>'   (then reboot)
 [ -f "$1" ] || { echo "usage: install.sh <zip>"; exit 2; }

@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: Helix Jump 6.10.4 (Unity 6 il2cpp, GLES). 0.5,0.6 starts
 # play from the tower screen (the phone runs' Helix step). Play is turning the
 # tower: short sideways swipes across its middle, both ways, so the ball drops

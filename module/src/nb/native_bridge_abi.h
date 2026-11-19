@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING. The table layout follows AOSP's nativebridge/native_bridge.h
+// Throwback32 file, GPL-3.0-or-later; see LICENSE. The table layout follows AOSP's nativebridge/native_bridge.h
 // (Apache-2.0; LICENSE, NOTICE).
 // The native bridge interface ART calls, as libnativebridge (art/libnativebridge, Android 16) lays it out.
 // Only the layout matters: libnativebridge reads this table by offset from the "NativeBridgeItf" symbol.

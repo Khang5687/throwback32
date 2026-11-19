@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Pick where to tap to close a full-screen ad, from a uiautomator dump on stdin.
 
 Prints "x y why" or nothing. Order: a node named close/skip/dismiss, then a small clickable node in a top

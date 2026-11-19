@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Throwback32 root module: native bridge, zygote launcher and translator library.
 # The top-level CMakeLists.txt adds this folder (EXCLUDE_FROM_ALL) to Android builds; build the three targets
 # by name: ninja -C build/arm64 tb32nb tb32_launcher tb32_runtime

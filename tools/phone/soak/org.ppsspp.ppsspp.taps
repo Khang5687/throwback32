@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: PPSSPP (Java activity + NDK emulator, GLES) running the
 # PSPSDK cube demo (the phone runs' PPSSPP GL cube row, turns 91-97). The demo
 # turns by itself, so the emulator's JIT and GPU paths run the whole hour; a

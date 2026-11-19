@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // Host build only: glibc has no fdsan; owner tags are kept in a table
 // (runtime/host/host_android.cpp) so the runtime's tagging runs as on a device.
 #pragma once

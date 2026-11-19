@@ -1,5 +1,5 @@
 #!/bin/sh
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Builds the 64-bit WebView check APK (no native libraries) without Gradle.
 # Usage: build.sh <out dir>   -> <out dir>/tb32-webview64.apk
 set -eu

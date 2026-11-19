@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Root, on the phone: module log, status, mounts, which zygote runs our files, props. su -c 'sh status.sh'
 echo "== tb32 log"; tail -20 /data/adb/throwback32/tb32.log
 echo "== status"; cat /data/adb/throwback32/status.txt

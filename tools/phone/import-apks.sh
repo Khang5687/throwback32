@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Throwback32: add a split install (a base APK plus its splits: the ABI config
 # split, density or language splits, asset packs) to the debug app's library

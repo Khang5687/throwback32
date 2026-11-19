@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // Vulkan for 32-bit guests: the guest loads /system/lib/libvulkan.so, a shim
 // whose every export traps into this file; each call is converted to the

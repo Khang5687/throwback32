@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // libtb32_runtime.so: the translator behind libtb32nb.so, dlopened only in an app child of Throwback32's zygote.
 //
 // It runs the container's guest world (GuestContainer: Android 7 guest bionic + Dynarmic) inside the real app

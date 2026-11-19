@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // The platform ICU, used the way Viber's libsqliteX.so uses it: dlopen
 // /system/lib/libicuuc.so and libicui18n.so by path, find the version suffix

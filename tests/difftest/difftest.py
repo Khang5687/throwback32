@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Differential tester for A32/T32 code: integer, Thumb, VFP and Advanced SIMD.
 
 Each case is a short instruction sequence plus a random CPU state. It runs on

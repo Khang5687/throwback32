@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Which screen an app-sweep.sh run ended on, from its last view dump.
 
     python3 app_sweep_screen.py <app out folder> [container package]

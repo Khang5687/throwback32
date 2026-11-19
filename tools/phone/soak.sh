@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Throwback32: the long play test. Plays one 32-bit game inside the debug app
 # for N minutes with gentle scripted taps and logs how it holds up: one CSV row

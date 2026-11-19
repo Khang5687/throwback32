@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // AAudio for 32-bit guests. The guest dlopens libaaudio.so and gets the shim
 // the build generates from the NDK's API-28 stub library; every call traps

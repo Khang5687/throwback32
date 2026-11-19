@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // Tango test kit row H2, written from the row's description (the kit's own
 // jitdbg.c is not in this tree): Tango's translator hands a 32-bit process the last

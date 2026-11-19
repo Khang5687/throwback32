@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // libtb32_sysload_orphan.so: needs libtb32_sysload_dep.so like sysload.c, but
 // tb32-guest-file copies it into a folder without that file, so its load has

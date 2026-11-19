@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // ARMv7 test library: one JNI method and a JNI_OnLoad, built for armeabi-v7a only.
 #include <jni.h>
 #include <stdio.h>

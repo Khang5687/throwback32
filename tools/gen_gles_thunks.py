@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Generates the GLES and EGL entry points the hand-written layer does not serve.
 
 guest_gles.cpp, guest_gles3.cpp and the EGL part of guest_android.cpp serve the

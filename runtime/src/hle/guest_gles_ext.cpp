@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // The GLES and EGL entry points tools/gen_gles_thunks.py generates from the
 // Khronos registries (gl.xml, egl.xml): the ES 1.1 calls the hand-written layer

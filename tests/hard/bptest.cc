@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // Tango test kit row H9, grown from the kit's bptest.cc: Google Breakpad
 // installs its ExceptionHandler, three worker threads spin, and the main thread

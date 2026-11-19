@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Checks, without a device, that an app's 32-bit libraries can be loaded by the
 guest linker and what the container answers for what they import.
 

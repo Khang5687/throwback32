@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // Shared file mappings the way SQLite's WAL index (the -shm file) and MMKV use
 // them: MAP_SHARED of a file opened O_RDWR whose size is a page multiple. Such

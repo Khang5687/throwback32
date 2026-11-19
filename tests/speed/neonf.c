@@ -1,5 +1,5 @@
 // Throwback32 speed test: NEON (Advanced SIMD) single-precision float kernels.
-// GPL-3, see COPYING.
+// GPL-3.0-or-later, see LICENSE.
 //
 // Built for ARMv7 (run by Throwback32 or the platform's translator) and for
 // arm64 (the native baseline) from the same intrinsics. It measures the cost of

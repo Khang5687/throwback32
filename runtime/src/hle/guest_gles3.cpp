@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // The ES 3.0, 3.1 and 3.2 core calls guest_gles.cpp has no hand-written
 // handler for. Their arguments are plain values or guest pointers the driver

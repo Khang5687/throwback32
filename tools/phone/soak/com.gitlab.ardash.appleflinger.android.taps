@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: Apple Flinger 1.5.8 (libGDX, 2D). Free software: no shop,
 # no ads. Its Java side swaps the buffers, so fps comes from SurfaceFlinger's
 # frame times (the sf_fps column), not the app-log counter.

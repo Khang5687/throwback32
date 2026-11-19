@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Turn app-sweep.sh CSV rows into one markdown summary.
 
     python3 app-sweep-summary.py sweep.csv [more.csv ...] [-o summary.md]

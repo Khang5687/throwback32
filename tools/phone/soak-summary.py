@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Throwback32: write summary.md for one soak.sh run folder: did the game stay
 # up (pid changes, crash lines), fps over time, memory growth, thermals, taps,

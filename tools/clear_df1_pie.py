@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Clears DF_1_PIE from DT_FLAGS_1 of a 32-bit little-endian ELF, in place.
 # lld sets that bit on every -pie link, and the guest's pinned bionic linker

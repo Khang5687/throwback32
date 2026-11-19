@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Shared by the Throwback32 module scripts. POSIX sh (KernelSU BusyBox ash).
 TB32_STATE=/data/adb/throwback32
 TB32_LOG=$TB32_STATE/tb32.log

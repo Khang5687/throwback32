@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // AHardwareBuffer for 32-bit guests. The buffer is the platform's own (gralloc
 // memory the GPU, the camera and the codecs share); the guest holds a handle.

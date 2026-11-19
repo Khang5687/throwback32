@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // Host build only: the property calls the runtime makes, with bionic's names
 // and signatures. runtime/host/host_android.cpp answers them from a small
 // fixed table of the properties a device would have.

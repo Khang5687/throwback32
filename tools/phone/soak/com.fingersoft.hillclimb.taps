@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: Hill Climb Racing 1.41.0 (Fingersoft, cocos2d-x native GL;
 # guest canvas 1920x1080 landscape). The menu shows about 50 s after the
 # launch (top-50 sweep shot); START is the green button at 0.805,0.722 of the

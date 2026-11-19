@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // What a thread leaves behind when it exits. churn_work() is what a Java
 // thread's native call does on its first visit: it fills a __thread block

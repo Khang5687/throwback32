@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // Host build only (ARMBAT_HOST_BUILD): stand-ins for what the rest of the
 // runtime calls in the HLE files the host build leaves out (guest_android,
 // guest_opensles, guest_mediandk, guest_camera, guest_platform, guest_vulkan,

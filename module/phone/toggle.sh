@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Root, on the phone: turn Throwback32 on or off for the next boot, the same as its switch in the KernelSU
 # manager. Usage: su -c 'sh toggle.sh on|off'   (then reboot)
 # "on" needs tango32 off: both use the same OnePlus service; post-fs-data does nothing while tango32 is on.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Throwback32: copy expansion files (OBB) into a guest's obb folder inside the
 # Throwback32 debug app, through the app's own `-e import-obb` dev hook. Runs on

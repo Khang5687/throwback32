@@ -1,5 +1,5 @@
 #!/bin/bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Push the module zip, install it with KernelSU, reboot, wait for boot, print the adb server that has the phone.
 # Usage: PHONE_LOCK=... SERIAL=... reinstall.sh [zip]   (default: out/throwback32-<version>.zip in this folder)
 # A computer may run two adb servers (5037 and 5038); after a reboot either one may claim the phone, so this

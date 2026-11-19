@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // libtb32nb.so: the native bridge ART loads in Throwback32's own zygote (-XX:NativeBridge=libtb32nb.so).
 //
 // This file is loaded into the zygote, so it does nothing at load time: no threads, no files, no allocation.

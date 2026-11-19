@@ -1,5 +1,5 @@
 #!/bin/bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # The module must leave 64-bit apps as they are. This starts the 64-bit WebView check app
 # (testapp/webview64, package dev.throwback32.wv64, installed beforehand) and prints one line:
 #   webview64: PASS|FAIL <why> | <the app's own log line> | maps arm64=<n> arm32=<n> | 32-bit-lib errors=<n>

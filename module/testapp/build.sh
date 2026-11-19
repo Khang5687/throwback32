@@ -1,5 +1,5 @@
 #!/bin/sh
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Builds the 32-bit test APK (armeabi-v7a only, one JNI method) without Gradle.
 # Usage: build.sh <out dir>   -> <out dir>/tb32-nbtest.apk
 set -eu

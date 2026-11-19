@@ -1,5 +1,5 @@
 #!/bin/sh
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Packs the KernelSU module zip from ksu/ and the built binaries.
 # Usage: build-zip.sh <cmake build dir> <out dir>
 #   -> <out dir>/throwback32-<version>.zip (version from ksu/module.prop) and its .sha256

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Throwback32 file, GPL-3; see COPYING. -->
+<!-- Throwback32 file, GPL-3.0-or-later; see LICENSE. -->
 <resources>
     <!-- The crash report screen's window: light or dark as the system is
          (values-night), drawn edge to edge by Compose. Only that activity

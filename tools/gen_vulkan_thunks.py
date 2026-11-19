@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Generates the 32->64-bit Vulkan bridge from the Khronos registry (vk.xml).
 
 The guest is ARMv7 (AAPCS, softfp, 4-byte pointers); the host is the device's

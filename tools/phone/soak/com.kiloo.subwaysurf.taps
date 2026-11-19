@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: Subway Surfers 3.71.20 (Unity Mono) on our Vulkan path:
 # run with SWITCHES=debug.armbat.vulkan. The three start steps are the ones
 # that got into a run on the phone (run 100). Then only lane swipes and jumps

@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // tb32-vkclear: the Vulkan bridge's end-to-end test. One ARMv7 library, two
 // ways in:

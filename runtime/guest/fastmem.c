@@ -1,5 +1,5 @@
 // Throwback32: memcpy, memmove, memset, memcmp and strlen, fast under the JIT.
-// GPL-3, see COPYING.
+// GPL-3.0-or-later, see LICENSE.
 //
 // The library is marked global (-z global) and opened before the application's
 // libraries, so their imports of these names bind here instead of to bionic.

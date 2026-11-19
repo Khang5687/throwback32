@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // A FIFO in the guest's own data tree, made the way Realm makes its
 // notification pipe next to its database: mkfifo, a second mkfifo gets EEXIST,

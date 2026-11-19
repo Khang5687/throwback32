@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // Page-granular change tracking for guest memory that mirrors another copy
 // of the same bytes (a Vulkan shadow map: the guest window copy and the

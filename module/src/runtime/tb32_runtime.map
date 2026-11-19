@@ -1,4 +1,4 @@
-/* Throwback32 file, GPL-3; see COPYING. */
+/* Throwback32 file, GPL-3.0-or-later; see LICENSE. */
 /* libtb32_runtime.so exports one table, read by libtb32nb.so with dlsym. Everything else (armbat_core,
    Dynarmic, libc++ pieces) stays local. */
 {

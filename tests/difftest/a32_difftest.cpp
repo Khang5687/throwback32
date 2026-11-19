@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // tb32-a32-difftest: runs A32/T32 instruction sequences through Dynarmic's
 // arm64 backend, configured as runtime/src/cpu/a32_machine.cpp configures it,

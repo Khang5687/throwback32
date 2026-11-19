@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // `tb32-thread-churn <tb32-threadchurn.apk> <cache-directory> [threads]`
 //

@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // Tango test kit row H1: t32hard.c (2026-11-15), unchanged below this
 // header. throwback32-run calls main(0, NULL), so it runs the default counts.
 // t32hard: armv7 probe for the hardest translator cases (2026-11-15).

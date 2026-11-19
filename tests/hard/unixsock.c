@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // A filesystem-named AF_UNIX socket in the guest's own data tree, with a name
 // longer than sun_path (cut at 107 bytes, as Opera Mini's snprintf does for

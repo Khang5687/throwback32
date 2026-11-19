@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // runtime/src/hle/shadow_pages on its own, without a GPU or a guest.
 //

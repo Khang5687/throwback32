@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // libcamera2ndk for 32-bit guests. The guest links the libcamera2ndk shim
 // generated from the NDK's API-24 stub library; every call traps here by name.

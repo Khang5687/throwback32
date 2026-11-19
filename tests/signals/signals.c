@@ -1,5 +1,5 @@
 // Throwback32 signal test: masks, frames, sigreturn and a Boehm-style
-// stop-the-world collection. Throwback32 file, GPL-3; see COPYING.
+// stop-the-world collection. Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // Built like the speed tests: an ARMv7 library whose `main` throwback32-run
 // calls through the JIT (tb32-signals.apk), and an ARMv7 executable for a

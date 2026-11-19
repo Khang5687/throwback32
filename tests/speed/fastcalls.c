@@ -1,6 +1,6 @@
 // Throwback32 speed test: memcpy/memmove/memset/memcmp/strlen and a few libm
-// functions, timed through the names an application imports. GPL-3, see
-// COPYING.
+// functions, timed through the names an application imports. GPL-3.0-or-later,
+// see LICENSE.
 //
 // Under Throwback32 those names may bind to the fast-call shims
 // (runtime/guest/fastmem.c, fastmath.c). Every line also checks the result

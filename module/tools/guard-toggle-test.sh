@@ -1,5 +1,5 @@
 #!/bin/bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Phone test of the KernelSU on/off switch and the bootloop guard (5 reboots). Prints a proof log.
 # Usage: PHONE_LOCK=... SERIAL=... guard-toggle-test.sh
 # Needs the module installed and on, tango32 off. Ends with the module on again.

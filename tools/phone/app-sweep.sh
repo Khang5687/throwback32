@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Throwback32: run many 32-bit apps under the debug app, one after the other,
 # and write one CSV row per app. Runs on the computer the phone is plugged

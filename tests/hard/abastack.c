@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // abastack: a tagless lock-free free list, the shape of Unity's block allocator
 // (libunity's pop is ldrex head; ldr next,[head]; strex next), hammered by
 // several threads. On hardware it never hands out a node twice: a STREX fails

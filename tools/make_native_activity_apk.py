@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Packages one ARMv7 library as a NativeActivity app the container can import.
 
 Unlike make_test_apk.py this writes a real binary manifest (aapt2 link against

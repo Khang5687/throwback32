@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Install-time gates. Sourced by the KernelSU installer after the files are in $MODPATH.
 [ "$ARCH" = arm64 ] || abort "! Needs an arm64 device (ARCH=$ARCH)"
 [ "$KSU" = true ] || abort "! Spike build: KernelSU only"

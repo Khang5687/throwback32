@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Throwback32: tap one thing on the phone's screen inside the Throwback32 debug
 # app, for run scripts that have to get past a guest's start screen. Runs on

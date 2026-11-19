@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // See shadow_pages.h. Slots live in a fixed table so the fault handler never
 // allocates; a page's state changes only under one spin lock, which the

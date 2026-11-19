@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package dev.armbat

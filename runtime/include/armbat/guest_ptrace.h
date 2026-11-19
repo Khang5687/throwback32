@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // A guest crash reporter's dumper: Breakpad's in-process ExceptionHandler.
 // On a device it clone()s a child *process* (no CLONE_VM). The child attaches

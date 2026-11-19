@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // /system/bin/app_process32 of the Throwback32 module: a 64-bit launcher for OnePlus' zygote_tango service.
 //
 // init starts it as `app_process32 -Xzygote /system/bin --zygote --socket-name=zygote_secondary` (domain

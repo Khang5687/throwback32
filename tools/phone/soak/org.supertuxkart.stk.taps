@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: SuperTuxKart 1.5 (native GLES). Free software: no shop,
 # no ads, so a stray tap cannot buy anything. The seven start taps are the
 # phone runs' race steps (run 82, H8), on the guest's canvas. Then the

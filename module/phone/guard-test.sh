@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Root, on the phone: arm the bootloop guard test (README.md). The next 2 boots are cut short before
 # sys.boot_completed; the 3rd finds 2 failed boots in a row and turns the module off.
 # Usage: su -c 'sh guard-test.sh arm'    then reboot and wait for 3 boots

@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // NdkMedia (extractor, codec, format) for 32-bit guests. The guest links the
 // libmediandk shim generated from the NDK's API-24 stub library; every call

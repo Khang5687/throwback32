@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Throwback32 root module: the long play test for a 32-bit game installed as a normal app (it runs in the
 # module's second zygote, no container). Same idea and the same samples.csv columns as tools/phone/soak.sh, so

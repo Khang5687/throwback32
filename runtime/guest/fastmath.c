@@ -1,5 +1,5 @@
-// Throwback32: sqrtf, sqrt and sqrtl as one VSQRT instruction. GPL-3, see
-// COPYING.
+// Throwback32: sqrtf, sqrt and sqrtl as one VSQRT instruction. GPL-3.0-or-later,
+// see LICENSE.
 //
 // The guest's libm is the Android 7 emulator image's generic ARMv7 build, whose
 // sqrt and sqrtf are fdlibm's bit-by-bit software loops (no VSQRT): over a

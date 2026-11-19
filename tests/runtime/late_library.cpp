@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // `tb32-late-library <tb32-sysload-late.apk> <cache-directory> <folder>`
 //

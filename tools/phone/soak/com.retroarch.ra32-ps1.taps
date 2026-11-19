@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: RetroArch ra32 with PCSX ReARMed running the PS1 DVD-logo
 # demo (the phone runs' H3 row). The demo plays by itself; a touch could open
 # RetroArch's menu and pause the core, so there are no taps.

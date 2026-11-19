@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Throwback32 file, GPL-3; see COPYING. -->
+<!-- Throwback32 file, GPL-3.0-or-later; see LICENSE. -->
 <!-- The T of logo C as a status-bar icon: one colour, the platform tints it. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"

@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // The library tb32-guest-file loads by path from a folder outside any
 // archive, the way Facebook's SoLoader System.loads the libraries it unpacks

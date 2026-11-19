@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Blocking stage, before zygote-start. Order: bootloop guard, safety gates, props, files (tmpfs + overlays).
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"

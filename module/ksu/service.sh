@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Late start, non-blocking: clear the bootloop guard once the boot completed, then write a status report.
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"

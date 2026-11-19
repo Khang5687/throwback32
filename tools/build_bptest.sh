@@ -1,5 +1,5 @@
 #!/bin/sh
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Builds the Tango row H9 probe (tests/hard/bptest.cc) with Google Breakpad's
 # client sources, which this repository does not carry:

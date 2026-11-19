@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // Host build only (ARMBAT_HOST_BUILD): the bionic and liblog calls the runtime
 // makes that glibc does not have. liblog writes one line per message to
 // stderr, "<level>/<tag>(<tid>): <text>"; ARMBAT_HOST_LOGCAT=V|D|I|W|E|F|S

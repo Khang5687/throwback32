@@ -1,5 +1,5 @@
 // Throwback32: host half of the memory fast-call shim (runtime/guest/fastmem.c).
-// GPL-3, see COPYING.
+// GPL-3.0-or-later, see LICENSE.
 //
 // The guest shim sits in the global symbol group, so an application's calls to
 // memcpy and friends reach it before bionic's own copies. Long calls trap here

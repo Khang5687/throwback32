@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // The GLES/EGL entry points generated from the Khronos registries
 // (tools/gen_gles_thunks.py -> guest_gles_ext.cpp) and the extension tables the

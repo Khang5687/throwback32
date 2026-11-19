@@ -1,4 +1,4 @@
--- Throwback32 file, GPL-3; see COPYING.
+-- Throwback32 file, GPL-3.0-or-later; see LICENSE.
 --
 -- The crash reports the app sends (CrashReports.send): one row per report,
 -- one column per key of CrashReport.toJson (schema 1), so PostgREST takes the

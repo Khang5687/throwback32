@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // Temporary files and file times, the way libjpeg's backing store and a
 // download cache use them: $TMPDIR names a directory the guest can write,

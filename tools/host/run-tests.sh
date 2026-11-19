@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
 # Builds the x86_64 host flavours of the runtime and runs the headless tests
 # in them, one line of PASS/FAIL per test and flavour (tools/host/README.md).

@@ -1,4 +1,4 @@
-# Throwback32 file, GPL-3; see COPYING.
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # soak.sh tap file: Stack Ball 1.2.42 (Unity il2cpp, GLES). Points from the
 # phone runs' Stack Ball steps (0.5,0.685 starts the first level; 0.5,0.6 is
 # the tower). Holding on the tower smashes down; the same spot starts the

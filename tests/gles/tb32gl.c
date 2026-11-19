@@ -1,4 +1,4 @@
-// Throwback32 file, GPL-3; see COPYING.
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
 // tb32-gl: the GLES/EGL layer's end-to-end test, headless under
 // throwback32-run. A 64x64 pbuffer with an ES 3 context, then an ES 1 one:
