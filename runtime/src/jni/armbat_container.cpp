@@ -1,5 +1,6 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
 // Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread. GuestNatives.setReadOnlyDexEnforced turns the platform's read-only rule for dynamically loaded dex files off for an archive that targets below API 34, as a device has it.
+// Also: loadArchive gives the VM the archive's target SDK (not below 26) before any of its code runs, so the platform's non-SDK interface lists answer the archive as a device answers it.
 #include <jni.h>
 
 #include <android/log.h>
@@ -123,6 +124,87 @@ std::string EnsureLoaded(const std::string& apk, const std::string& cache,
     return text;
 }
 
+// The platform decides a non-SDK (hidden) member access by the target SDK the
+// VM was given, not by the caller: a member on the max-target-q list is open
+// to an application that targets 29 or below. This process targets the
+// current SDK, so every such access the archive made was denied, while the
+// same archive on a device is let through: Speedtest (target 29) reaches
+// Conscrypt's OpenSSLSocketImpl.getAlpnSelectedProtocol through gRPC's OkHttp
+// platform, which ends in an AssertionError when the method is not found.
+//
+// VMRuntime.setTargetSdkVersion is what the platform calls at bind time with
+// the application's target. It is hidden from this application's classes, so
+// it is called from a thread without Java frames, like WriteTrustedField. The
+// process only ever moves down, to the archive's target: an archive that
+// targets the current SDK leaves it as it is. The lowest value given is 26:
+// every target up to 27 gets the same answers from the lists, and the
+// platform's own pre-O behaviour switches (the dynamic linker's among them)
+// stay off for this process, which is 64-bit code of the current SDK.
+void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
+    static constexpr int kLowestTarget = 26;
+    static std::mutex mutex;
+    if (archive_target <= 0) {
+        return;
+    }
+    const int wanted = archive_target < kLowestTarget ? kLowestTarget : archive_target;
+    const std::lock_guard lock(mutex);
+    JavaVM* vm = nullptr;
+    if (env->GetJavaVM(&vm) != JNI_OK) {
+        return;
+    }
+    int before = -1;
+    bool changed = false;
+    std::thread worker([&] {
+        JNIEnv* w = nullptr;
+        if (vm->AttachCurrentThreadAsDaemon(&w, nullptr) != JNI_OK) {
+            return;
+        }
+        // Each lookup that fails leaves an exception, and no further JNI call
+        // may be made with one pending: the chain stops at the first failure.
+        const auto ok = [w] { return w->ExceptionCheck() == JNI_FALSE; };
+        jclass type = w->FindClass("dalvik/system/VMRuntime");
+        jmethodID get_runtime = nullptr;
+        jmethodID get_target = nullptr;
+        jmethodID set_target = nullptr;
+        jobject runtime = nullptr;
+        if (type != nullptr && ok()) {
+            get_runtime = w->GetStaticMethodID(type, "getRuntime", "()Ldalvik/system/VMRuntime;");
+        }
+        if (get_runtime != nullptr && ok()) {
+            get_target = w->GetMethodID(type, "getTargetSdkVersion", "()I");
+        }
+        if (get_target != nullptr && ok()) {
+            set_target = w->GetMethodID(type, "setTargetSdkVersion", "(I)V");
+        }
+        if (set_target != nullptr && ok()) {
+            runtime = w->CallStaticObjectMethod(type, get_runtime);
+        }
+        if (runtime != nullptr && ok()) {
+            const jint current = w->CallIntMethod(runtime, get_target);
+            if (ok()) {
+                before = current;
+                if (before > wanted) {
+                    w->CallVoidMethod(runtime, set_target, static_cast<jint>(wanted));
+                    changed = ok();
+                }
+            }
+        }
+        if (w->ExceptionCheck()) {
+            w->ExceptionDescribe();
+            w->ExceptionClear();
+        }
+        vm->DetachCurrentThread();
+    });
+    worker.join();
+    if (changed) {
+        ARMBAT_LOG_INFO("Armbat", "launch: VM target SDK %d -> %d for the archive's target %d",
+                        before, wanted, archive_target);
+    } else if (before < 0) {
+        ARMBAT_LOG_WARN("Armbat", "launch: VM target SDK not set for the archive's target %d",
+                        archive_target);
+    }
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -144,6 +226,9 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
     }
 
     InstallLogSink();
+    // Before the archive's libraries are mapped: their initializers are the
+    // first archive code that may reach a platform member.
+    MatchVmTargetSdk(env, target_sdk);
 
     const std::lock_guard lock(g_mutex);
     g_archive = apk;
