@@ -1,0 +1,67 @@
+name: Game request
+description: Ask for a game to be tested, or tell us how far one gets
+labels: ["game"]
+body:
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Before submitting
+      options:
+        - label: I looked through existing issues and there is no open request for this game.
+          required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: Name as shown in the launcher.
+      placeholder: Temple Run 2
+    validations:
+      required: true
+
+  - type: input
+    id: package
+    attributes:
+      label: Package name and version
+      placeholder: com.imangi.templerun2 1.0
+    validations:
+      required: true
+
+  - type: input
+    id: source
+    attributes:
+      label: Where the APK is from
+      description: Store name or website. Do not attach paid APKs.
+      placeholder: Google Play
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: How far it gets in Throwback32
+      options:
+        - Not tried yet
+        - Does not start
+        - Starts, then closes
+        - Menus
+        - In game, with problems
+        - Plays
+    validations:
+      required: true
+
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model, Android version, Throwback32 version
+      placeholder: OnePlus 13, Android 15, 0.1.0
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: What works and what does not (graphics, sound, touch, FPS). Add the report ID or log if it fails.
+    validations:
+      required: false

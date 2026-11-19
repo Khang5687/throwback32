@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest something new for Throwback32
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does it solve
+      description: What you are trying to do and what gets in the way.
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How you would like it to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: other
+    attributes:
+      label: Anything else
+      description: Other ways you tried, or apps that do this well.
+    validations:
+      required: false

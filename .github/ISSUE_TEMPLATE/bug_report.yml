@@ -1,73 +1,78 @@
 name: Bug report
-description: Something in Armbat does not work as expected
+description: A game or app does not work, or Throwback32 itself misbehaves
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. The runtime keeps a log of every run, and a log is
-        usually the difference between a guess and a fix, so please attach one
-        when you can.
+        Thanks for the report. The fastest way is the report button in the app:
+        it collects the log and gives you a report ID. Put that ID below.
 
-        Logs live in the `armbat` folder on internal storage:
-
-        ```
-        /sdcard/armbat/logs/current.log     the latest run
-        /sdcard/armbat/logs/current.1.log   the run before it
-        ```
-
-        Open that folder with any file manager, pick the run where the problem
-        happened and attach the file below. If the application crashed, the log
-        ends with a `fault:` report.
+        Without the in-app report, logs live in the `armbat` folder on internal
+        storage: `/sdcard/armbat/logs/current.log` (latest run) and
+        `current.1.log` (the run before).
 
   - type: input
-    id: application
+    id: game
     attributes:
-      label: Application
-      description: Package name and version of the imported APK.
-      placeholder: com.mojang.minecraftpe 1.2.0.81
+      label: Game or app
+      description: Name, version, and where you got the APK (store name, website).
+      placeholder: Granny 1.8.1, from Google Play
     validations:
       required: true
 
   - type: input
-    id: armbat-build
+    id: phone
     attributes:
-      label: Armbat build
-      description: Commit, release date or the file name of the APK you installed.
-      placeholder: armbat-abc1234.apk
+      label: Phone model
+      placeholder: OnePlus 13 (CPH2649)
     validations:
-      required: false
+      required: true
 
   - type: input
-    id: device
+    id: android
     attributes:
-      label: Device
-      description: Model, Android version.
-      placeholder: Pixel 8, Android 15
+      label: Android version
+      placeholder: Android 15
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Throwback32 version
+      description: Shown in the app, or the APK file name you installed.
+      placeholder: 0.1.0
     validations:
       required: true
 
   - type: textarea
-    id: steps
+    id: what-happened
     attributes:
-      label: Steps to reproduce
-      description: The shortest sequence that shows the problem every time.
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
       placeholder: |
-        1. Import the APK
-        2. Launch it
-        3. Tap Play
+        1. Imported the APK
+        2. Launched it
+        3. Black screen after the logo, then it closes
+    validations:
+      required: true
+
+  - type: input
+    id: report-id
+    attributes:
+      label: Report ID
+      description: From the in-app report button, if you used it.
     validations:
       required: false
 
   - type: textarea
-    id: log-file
+    id: logs
     attributes:
-      label: Log file
+      label: Logs
       description: |
-        Optional, but the most useful part of the report. Drag and drop
-        `/sdcard/armbat/logs/current.log` (or `current.1.log` if the failure was
-        the previous launch) into this field. If the file is not accepted,
-        rename it to `current.log.txt` first.
+        Drag and drop `current.log` (or `current.1.log`) here. If the file is
+        not accepted, rename it to `current.log.txt` first. Screenshots help too.
     validations:
       required: false
 
@@ -76,7 +81,7 @@ body:
     attributes:
       label: Before submitting
       options:
-        - label: I looked through the existing issues for the same problem.
+        - label: I looked through existing issues for the same problem.
           required: false
-        - label: The APK is a 32-bit ARMv7 build (armeabi-v7a) and does not need Google services.
+        - label: The APK is a 32-bit ARM build (armeabi-v7a).
           required: false
