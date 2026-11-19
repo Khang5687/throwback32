@@ -29,6 +29,7 @@
 # AF_UNIX socket names.
 # Also: the tb32-fifo guest test (tests/hard/fifo.c), the guest's own FIFOs.
 # Also: the tb32-tmpfile guest test (tests/hard/tmpfile.c), $TMPDIR, tmpfile() and file times.
+# Also: the GLES shims are built with gl.xml (--gl), so they export the ES 2+ extension commands.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -535,9 +536,13 @@ endforeach()
 add_custom_command(
     OUTPUT ${_shim_outputs}
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
-    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
-            --ndk "${ANDROID_NDK}" --out "${_shim_work}" ${_shim_libraries}
-    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py" ${_shim_stub_deps}
+    # -B: the generator imports gen_gles_thunks.py; no __pycache__ in the source tree.
+    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            --ndk "${ANDROID_NDK}" --out "${_shim_work}"
+            --gl "${PROJECT_SOURCE_DIR}/third_party/registry/gl.xml" ${_shim_libraries}
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            "${PROJECT_SOURCE_DIR}/tools/gen_gles_thunks.py"
+            "${PROJECT_SOURCE_DIR}/third_party/registry/gl.xml" ${_shim_stub_deps}
     COMMENT "Building the guest platform shim libraries"
     VERBATIM
 )

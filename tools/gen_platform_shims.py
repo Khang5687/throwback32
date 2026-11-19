@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3, libmediandk and libcamera2ndk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings; NEWER_FUNCTIONS adds named calls past API 24 that the HLE registry implements, and platform exports no NDK stub lists (libaaudio's MMAP policy). Every media key of the newest NDK (API 35), with its AOSP string, is exported (NEWER_OBJECTS): a guest that reads the phone's API level reads a newer key's pointer without a check.
 # Also: the AHardwareBuffer calls of API 29 and 31, AImage_getHardwareBuffer and eglGetNativeClientBufferANDROID join NEWER_FUNCTIONS; the build also makes a libnativewindow shim from the API-33 stub.
+# Also: with --gl, the libGLESv2 and libGLESv3 shims export every ES 2+ extension command gl.xml lists (GL_EXTENSION_EXPORTS), as the device's libGLESv2 does.
 """Generates the guest platform shim libraries.
 
 A 32-bit game links against the Android platform libraries (libEGL, libGLESv2,
@@ -81,6 +82,28 @@ EXTRA_SYMBOL_SOURCES = {
     # whose libraries list it in DT_NEEDED, Unity's own plugins for one).
     "libGLESv3": ["libGLESv2"],
 }
+
+# A device's /system/lib/libGLESv2.so (and libGLESv3.so, the same library) also
+# exports every ES 2+ extension command of the Khronos registry. Android's
+# loader has an entry for each, which reaches the driver or a stub that returns
+# 0. The NDK stubs leave them out. A game that loads its GL calls with dlopen +
+# dlsym gets null for each one, and then calls that null when the extension
+# string offers the extension. Ogre 1.11's gles3w does exactly this: it calls
+# glLabelObjectEXT after GL_EXT_debug_label and jumps to address 0. With --gl,
+# these shims export the gl.xml list (read the same way gen_gles_thunks.py
+# reads it). A name the container does not serve dispatches to the GL error
+# stub and returns 0, like the device's stub.
+GL_EXTENSION_EXPORTS = {"libGLESv2", "libGLESv3"}
+
+
+def gles2_extension_commands(gl_xml: str) -> list[str]:
+    from gen_gles_thunks import gl_sets, load
+
+    root, _ = load(gl_xml)
+    core, ext_apis, _ = gl_sets(root)
+    return sorted(name for name, apis in ext_apis.items()
+                  if "gles2" in apis and name not in core["gles2"])
+
 
 # Exported objects that are `const char *` on a device: the media format and
 # codec keys. A guest that compares a key or logs it reads a string, so these
@@ -456,7 +479,7 @@ def emit_assembly(library: str, symbols: list[tuple[str, int]]) -> str:
     return "\n".join(lines)
 
 
-def build(ndk: str, out_dir: str, api: int, libraries: list[str]) -> int:
+def build(ndk: str, out_dir: str, api: int, libraries: list[str], gl_xml: str | None = None) -> int:
     toolchain = os.path.join(ndk, "toolchains", "llvm", "prebuilt")
     platforms = os.listdir(toolchain)
     if not platforms:
@@ -474,6 +497,7 @@ def build(ndk: str, out_dir: str, api: int, libraries: list[str]) -> int:
     lib_dir = os.path.join(out_dir, "lib")
     os.makedirs(text_dir, exist_ok=True)
     os.makedirs(lib_dir, exist_ok=True)
+    gl_extension_commands = gles2_extension_commands(gl_xml) if gl_xml else []
 
     for library in libraries:
         stub = os.path.join(stub_root, library + ".so")
@@ -499,6 +523,11 @@ def build(ndk: str, out_dir: str, api: int, libraries: list[str]) -> int:
             if name not in names:
                 names.add(name)
                 symbols.append((name, STT_OBJECT))
+        if library in GL_EXTENSION_EXPORTS:
+            for name in gl_extension_commands:
+                if name not in names:
+                    names.add(name)
+                    symbols.append((name, STT_FUNC))
         funcs = sum(1 for _, kind in symbols if kind == STT_FUNC)
         source = os.path.join(text_dir, library + ".S")
         with open(source, "w", encoding="ascii", newline="\n") as handle:
@@ -541,9 +570,10 @@ def main() -> int:
     parser.add_argument("--ndk", required=True, help="Android NDK root")
     parser.add_argument("--out", required=True, help="output directory")
     parser.add_argument("--api", type=int, default=24)
+    parser.add_argument("--gl", help="Khronos gl.xml: the GLES shims also export its ES 2+ extension commands")
     parser.add_argument("libraries", nargs="*", default=DEFAULT_LIBRARIES)
     arguments = parser.parse_args()
-    return build(arguments.ndk, arguments.out, arguments.api, arguments.libraries)
+    return build(arguments.ndk, arguments.out, arguments.api, arguments.libraries, arguments.gl)
 
 
 if __name__ == "__main__":
