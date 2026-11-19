@@ -4,6 +4,7 @@
 // Also: a guest's start of the "all files access" Settings screen is answered inside the container (startExternal), never shown for the container.
 // Also: the guest lifecycle moves the platform fragment manager as Activity.perform* does (platformFragments), so an android.app.DialogFragment shows its dialog.
 // Also: the media read permissions the platform splits from READ_EXTERNAL_STORAGE are answered from all files access like their parent (STORAGE_FROM_ALL_FILES), so Unity 5's startup permission check finds nothing to ask.
+// Also: the dev launch takes `-e dev.armbat.type <mime>` with its data URI, as a file manager sends both (setDataAndType).
 package dev.armbat
 
 import android.app.Activity
@@ -1764,9 +1765,11 @@ class GuestLauncher(private val host: Activity) {
         // archive's other activities first, as `am start -n` reaches any
         // exported activity of an installed application (RetroArch's
         // RetroActivityFuture takes its core and content as extras). The
-        // launch's data URI and `-e dev.armbat.action <action>` become the
-        // intent's data and action, as a file manager opening a file with
-        // the application would send them (VLC plays the file it is given).
+        // launch's data URI, `-e dev.armbat.type <mime>` and
+        // `-e dev.armbat.action <action>` become the intent's data, type and
+        // action, as a file manager opening a file with the application sends
+        // them. VLC's StartActivity opens its video player only for a video
+        // type; with a bare URI it plays without a UI and finishes.
         val first = extras?.getString(DEV_ACTIVITY_EXTRA) ?: prepared.name
         if (first != prepared.name) {
             ArmbatLog.i(TAG, "dev launch: first activity $first")
@@ -1774,6 +1777,7 @@ class GuestLauncher(private val host: Activity) {
         @Suppress("DEPRECATION")
         val data = extras?.getParcelable<android.net.Uri>(DEV_DATA_EXTRA)
         val action = extras?.getString(DEV_ACTION_EXTRA)
+        val type = extras?.getString(DEV_TYPE_EXTRA)
         request(
             Action.Start(
                 first,
@@ -1786,7 +1790,12 @@ class GuestLauncher(private val host: Activity) {
                         removeExtra(DEV_ACTIVITY_EXTRA)
                         removeExtra(DEV_DATA_EXTRA)
                         removeExtra(DEV_ACTION_EXTRA)
-                        data?.let { setData(it) }
+                        removeExtra(DEV_TYPE_EXTRA)
+                        when {
+                            data != null && type != null -> setDataAndType(data, type)
+                            data != null -> setData(data)
+                            type != null -> setType(type)
+                        }
                         action?.let { setAction(it) }
                     },
                 -1,
@@ -3538,6 +3547,7 @@ class GuestLauncher(private val host: Activity) {
         const val DEV_ACTIVITY_EXTRA = "dev.armbat.activity"
         const val DEV_DATA_EXTRA = "dev.armbat.data"
         const val DEV_ACTION_EXTRA = "dev.armbat.action"
+        const val DEV_TYPE_EXTRA = "dev.armbat.type"
         const val TELEPHONY_MANAGER = "android.telephony.TelephonyManager"
 
         // The prefix of the container's own classes, the only ones a guest
