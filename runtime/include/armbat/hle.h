@@ -1,5 +1,5 @@
 // Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge; SetWindowFlagsMethod for ANativeActivity_setWindowFlags; the camera and platform (configuration, choreographer, trace, window lock) forwarders; PumpThreadLooperOnHost for platform callbacks on a guest looper; HleRegistry::AddAlias.
-// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork; AcquireHostWindow/ReleaseHostWindow; the recent-call ring's fields are relaxed atomics (ThreadSanitizer, host build).
+// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork; AcquireHostWindow/ReleaseHostWindow; the recent-call ring's fields are relaxed atomics (ThreadSanitizer, host build); SetHostNativeActivity.
 #pragma once
 
 #include <cstddef>
@@ -283,6 +283,11 @@ void SetGuestKernel(GuestKernel* kernel);
 // class up, so the JNI layer hands over a global reference to the class (a
 // jclass) and the methods (jmethodIDs; null when missing) from a Java thread.
 void SetWindowFlagsMethod(void* global_class, void* flags_method, void* format_method);
+
+// Throwback32 root module: the platform's own ANativeActivity behind the guest's one (android.app.NativeActivity
+// of the real platform loaded the archive). While set, ANativeActivity_finish, _setWindowFlags and
+// _setWindowFormat call libandroid's functions on it, which post to the UI thread as on a device. Null clears it.
+void SetHostNativeActivity(void* activity);
 
 // The guest address of libarmbat_net.so's android_getaddrinfofornetwork, which
 // the HLE libandroid entry of that name calls (its list is the guest

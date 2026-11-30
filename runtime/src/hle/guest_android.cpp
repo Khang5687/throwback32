@@ -1,5 +1,5 @@
 ﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration; ANativeWindow_getFormat asks the platform; ANativeActivity_setWindowFlags posts Window.setFlags through GuestNatives.setWindowFlags; AConfiguration moved to guest_platform.cpp (the platform's own), which is registered here with the camera calls; AAssetDir_rewind; motion events carry their button state; a guest looper can be pumped on a platform looper (PumpThreadLooperOnHost), so platform callbacks such as choreographer frames run in its pollOnce/pollAll; EGL 1.5 and EGL extension calls (generated from egl.xml, platform display/window surface, EGLImage, native client buffer by hand), EGL extension list filtered by egl.xml, attribute lists read pair by pair, eglQueryString cells per display, eglReleaseThread/Wait*/BindAPI/QueryAPI forwarded, eglGetProcAddress null for an extension the driver lacks; a warning when two GL contexts are in use at once or one is made current again after another; the debug.armbat.perf switch logs once a second where the presenting thread's time went; EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are kept out of the guest's extension list.
-// Also: guest looper sources map ALOOPER_EVENT_* bits to poll bits and back; eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, eglDestroyImageKHR, glEGLImageTarget*OES and EGL_NV_system_time are forwarded; ANativeWindow_toSurface is forwarded; AHardwareBuffer is the platform's (guest_hardware_buffer.cpp), eglGetNativeClientBufferANDROID takes one, and EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are offered again; ANativeWindow_acquire/_release reach the platform window, so the reference ANativeWindow_fromSurface hands out is given back.
+// Also: guest looper sources map ALOOPER_EVENT_* bits to poll bits and back; eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, eglDestroyImageKHR, glEGLImageTarget*OES and EGL_NV_system_time are forwarded; ANativeWindow_toSurface is forwarded; AHardwareBuffer is the platform's (guest_hardware_buffer.cpp), eglGetNativeClientBufferANDROID takes one, and EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are offered again; ANativeWindow_acquire/_release reach the platform window, so the reference ANativeWindow_fromSurface hands out is given back; ANativeActivity_finish/_setWindowFlags/_setWindowFormat reach the platform's activity when one is set (SetHostNativeActivity).
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/sensor.h>
@@ -1971,6 +1971,16 @@ std::atomic<jmethodID> g_window_format_method{nullptr};
 // libarmbat_net.so's android_getaddrinfofornetwork, or 0 (SetGuestNetworkLookup).
 std::atomic<std::uint32_t> g_network_lookup{0};
 
+// Throwback32 root module: the platform's ANativeActivity behind the guest's one, or null (SetHostNativeActivity).
+std::atomic<void*> g_host_native_activity{nullptr};
+
+// libandroid's ANativeActivity_<name>, for the activity above. Null on a host build.
+template <typename Function>
+Function HostActivityFunction(const char* name) {
+    void* library = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    return library != nullptr ? reinterpret_cast<Function>(::dlsym(library, name)) : nullptr;
+}
+
 }  // namespace
 
 bool PumpThreadLooperOnHost() { return PumpCurrentLooper(); }
@@ -2032,6 +2042,10 @@ void SetWindowFlagsMethod(void* global_class, void* flags_method, void* format_m
     g_window_flags_method.store(static_cast<jmethodID>(flags_method), std::memory_order_relaxed);
     g_window_format_method.store(static_cast<jmethodID>(format_method), std::memory_order_relaxed);
     g_window_flags_class.store(static_cast<jclass>(global_class), std::memory_order_release);
+}
+
+void SetHostNativeActivity(void* activity) {
+    g_host_native_activity.store(activity, std::memory_order_release);
 }
 
 void SetGuestNetworkLookup(std::uint32_t address) {
@@ -2537,7 +2551,17 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             (window != nullptr && get_format != nullptr) ? get_format(window) : -EINVAL;
         call.Return(static_cast<std::uint32_t>(format));
     });
-    registry.Add("ANativeActivity_finish", [](HleCall&) { Log("guest requested finish"); });
+    registry.Add("ANativeActivity_finish", [](HleCall&) {
+        using Finish = void (*)(void*);
+        static const auto finish = HostActivityFunction<Finish>("ANativeActivity_finish");
+        void* host = g_host_native_activity.load(std::memory_order_acquire);
+        if (host == nullptr || finish == nullptr) {
+            Log("guest requested finish");
+            return;
+        }
+        ARMBAT_LOG_INFO("Armbat", "ANativeActivity_finish: the platform's activity finishes");
+        finish(host);
+    });
     // What android.app.NativeActivity does with it: Window.setFlags(add,
     // add | remove) on the UI thread, which GuestNatives.setWindowFlags posts.
     // Keep-screen-on and fullscreen requests arrive here. The activity is
@@ -2545,6 +2569,15 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("ANativeActivity_setWindowFlags", [](HleCall& call) {
         const std::uint32_t add = call.Arg(1);
         const std::uint32_t remove = call.Arg(2);
+        using SetFlags = void (*)(void*, std::uint32_t, std::uint32_t);
+        static const auto set_flags = HostActivityFunction<SetFlags>("ANativeActivity_setWindowFlags");
+        if (void* host = g_host_native_activity.load(std::memory_order_acquire);
+            host != nullptr && set_flags != nullptr) {
+            set_flags(host, add, remove);
+            ARMBAT_LOG_INFO("Armbat", "ANativeActivity_setWindowFlags(add=0x%x, remove=0x%x): platform activity",
+                            add, remove);
+            return;
+        }
         JniBridge* bridge = CurrentJniBridge();
         JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
         std::uint32_t clazz = 0;
@@ -2578,6 +2611,14 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // which NativeActivity applies as Window.setFormat on the UI thread.
     registry.Add("ANativeActivity_setWindowFormat", [](HleCall& call) {
         const auto format = static_cast<std::int32_t>(call.Arg(1));
+        using SetFormat = void (*)(void*, std::int32_t);
+        static const auto set_format = HostActivityFunction<SetFormat>("ANativeActivity_setWindowFormat");
+        if (void* host = g_host_native_activity.load(std::memory_order_acquire);
+            host != nullptr && set_format != nullptr) {
+            set_format(host, format);
+            ARMBAT_LOG_INFO("Armbat", "ANativeActivity_setWindowFormat(%d): platform activity", format);
+            return;
+        }
         JniBridge* bridge = CurrentJniBridge();
         JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
         std::uint32_t clazz = 0;

@@ -40,6 +40,7 @@
 // Also: the guest's FIFOs get <app dir>/fifos on the host (SetFifoDirectory).
 // Also: the guest's $TMPDIR is its data tree's cache directory, the folder its getCacheDir() answers, as the platform sets $TMPDIR for an application.
 // Also: SetNativeLibraryDir names an installed app's own library folder; a guest dlopen of a file there by full path gets the copy the container already loaded, not a second instance (the root module, module/).
+// Also: StartNativeActivity takes the entry point's name (the manifest's android.app.func_name); NativeWindow answers the window's guest handle (the root module's NativeActivity shim).
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -1694,7 +1695,9 @@ std::string GuestContainer::SetNativeInputQueue() {
 
 void GuestContainer::SetActivityObject(std::uint32_t handle) { impl_->activity_object = handle; }
 
-std::string GuestContainer::StartNativeActivity(const std::string& data_path) {
+std::uint32_t GuestContainer::NativeWindow() const { return impl_->native_window; }
+
+std::string GuestContainer::StartNativeActivity(const std::string& data_path, const std::string& entry_name) {
     std::string report;
 
     std::uint32_t entry = 0;
@@ -1702,7 +1705,7 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path) {
     // bionic path, where the HLE loader never saw them, so the entry point comes
     // from the guest's dlsym first.
     for (const std::uint32_t handle : impl_->bionic_handles) {
-        entry = impl_->bionic != nullptr ? impl_->bionic->Dlsym(handle, "ANativeActivity_onCreate") : 0;
+        entry = impl_->bionic != nullptr ? impl_->bionic->Dlsym(handle, entry_name) : 0;
         if (entry != 0) {
             break;
         }
@@ -1711,13 +1714,13 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path) {
         if (entry != 0) {
             break;
         }
-        const std::uint32_t symbol = impl_->dynamic->Symbol(library.base, "ANativeActivity_onCreate");
+        const std::uint32_t symbol = impl_->dynamic->Symbol(library.base, entry_name);
         if (symbol != 0) {
             entry = symbol;
         }
     }
     if (entry == 0) {
-        return "native activity: the archive exports no ANativeActivity_onCreate\n";
+        return "native activity: the archive exports no " + entry_name + "\n";
     }
 
     const auto allocate = [this](std::uint32_t size) { return impl_->heap->Allocate(size); };

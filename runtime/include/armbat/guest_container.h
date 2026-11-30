@@ -1,5 +1,5 @@
 // Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; FailedLibraryPath names an archive library that would not open at launch.
-// Also: SetNativeLibraryDir (an installed app's library folder maps to the container's copies).
+// Also: SetNativeLibraryDir (an installed app's library folder maps to the container's copies); StartNativeActivity takes the entry point's name; NativeWindow.
 #pragma once
 
 #include <cstdint>
@@ -122,9 +122,11 @@ public:
     // on the boot machine, so only the thread that called LoadApk may call it.
     std::uint32_t FindExport(const std::string& name);
 
-    // Builds the guest's ANativeActivity and calls the archive's
-    // ANativeActivity_onCreate. The activity's paths point into `data_path`.
-    std::string StartNativeActivity(const std::string& data_path);
+    // Builds the guest's ANativeActivity and calls the archive's entry point,
+    // `entry_name` (the platform's android.app.func_name, ANativeActivity_onCreate
+    // unless the manifest names another). The activity's paths point into `data_path`.
+    std::string StartNativeActivity(const std::string& data_path,
+                                    const std::string& entry_name = "ANativeActivity_onCreate");
 
     // The guest's own folders on the shared storage: the stand-ins for
     // /data/data/<package> and /sdcard/Android/obb/<package>, the package the
@@ -153,6 +155,9 @@ public:
     // The host window behind the guest's surface: registered, then announced to
     // the archive as onNativeWindowCreated. Null announces its destruction.
     std::string SetNativeWindow(void* window);
+
+    // The guest's handle of the window SetNativeWindow announced; zero when there is none.
+    std::uint32_t NativeWindow() const;
 
     // The queue the archive reads its touches from. The platform hands it over
     // when the activity's window becomes active, not when a view is created:
