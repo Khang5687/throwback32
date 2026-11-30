@@ -571,6 +571,8 @@ A shell am force-stop "$PKG"
 WV_END=$(SERIAL=$SERIAL bash "$D/webview64-check.sh"); echo "$WV_END"; meta webview64_end "$WV_END"
 LIB32_ERR=$(grep -c 'instead of 64-bit' "$LC" 2>/dev/null); meta lib32_errors_run "${LIB32_ERR:-0}"
 A shell rm -f "$HELPER"
+# Leave the launcher in front: another tester sharing the phone reads "launcher in front" as free.
+A shell input keyevent KEYCODE_HOME
 gzip -f "$LC" 2>/dev/null
 python3 "$SOAK_SUMMARY" "$OUT"
 {
