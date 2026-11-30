@@ -1,5 +1,6 @@
 // Modified for Throwback32: kernel-style signal frames on the guest stack, sigreturn, masks, sigaltstack, SA_RESTART and SIG_DFL actions; pselect6/ppoll wait with the guest's temporary mask; DeliverGuestTrap (SIGILL/SIGTRAP from an instruction); signals for a context lender go to its borrower, and a proxy thread takes them while the borrower is out of guest code; DescribeGuestSignalFrames for the thread dump.
 // Also: rt_sigtimedwait (GuestSigtimedwait) and POSIX timers (GuestTimer*): a timer's signal carries an SI_TIMER siginfo.
+// Also: SetGuestFatalAbort (the root module ends a guest crash with abort, so the platform reports it).
 #pragma once
 
 #include <array>
@@ -41,6 +42,15 @@ void InitGuestSignals(GuestArena& arena);
 // The host signal must be deliverable on every guest thread; a thread that
 // inherits it blocked would never be woken.
 void UnblockGuestSignalWakeup();
+
+// How a guest crash (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS,
+// SIGSTKFLT left at SIG_DFL) ends the process. Default false: SIGKILL, and the
+// container's own crash watcher reports the death. True: abort() with the guest
+// report as the abort message, so the platform's crash_dump writes a tombstone
+// and ActivityManager handles a crash (the root module, which runs apps as
+// themselves: a plain SIGKILL of the top app makes Android relaunch it at once,
+// and a crashing app would loop). Other fatal signals end with SIGKILL either way.
+void SetGuestFatalAbort(bool abort);
 
 // A disposition, as rt_sigaction carries it. `handler` is a guest entry point,
 // or SIG_DFL (0) / SIG_IGN (1).

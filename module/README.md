@@ -56,6 +56,11 @@ they complete). `guard-test.sh show` prints the log ("2 boots in a row did not c
 `guard-test.sh undo` and a reboot turn the module back on. `tools/guard-toggle-test.sh` runs the switch and
 guard test from a computer (5 reboots).
 
+## When a 32-bit app crashes
+
+It crashes the normal Android way: a tombstone in `/data/tombstones` (the abort message holds the 32-bit
+frames) and the system's "app keeps stopping" box. It is not restarted in a loop.
+
 ## Restore
 
 - Stock: switch the module off (or `ksud module uninstall throwback32`), reboot. Props and mounts end with the

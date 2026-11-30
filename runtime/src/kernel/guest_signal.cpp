@@ -1,6 +1,7 @@
 // Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread; the resend thread's mutex and condition variable are never destroyed (exit used to destroy them under the waiting thread, which hangs glibc). A thread inside a library call (an HLE or JNI svc) has its signals taken by a proxy thread on a stand-in machine (StartHostCallSignalProxy), so a collector's suspend signal no longer waits for a Java call to return.
 // Also: a SIGABRT a thread sends itself (abort) is logged with the guest frames above the call.
 // Also: rt_sigtimedwait; POSIX timers (timer_create and friends) on host timers, whose signals carry SI_TIMER siginfo and count overruns while queued (a fatal one names the timer as its sender); a process signal every thread blocks goes to a thread waiting for it in rt_sigtimedwait, or to any thread when no guest thread sent it.
+// Also: with SetGuestFatalAbort, a guest crash ends in abort() with the guest report as the abort message.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
@@ -25,6 +27,9 @@
 #include <vector>
 
 #include <android/log.h>
+#if defined(__ANDROID__)
+#include <android/set_abort_message.h>
+#endif
 
 #include "armbat/log.h"
 
@@ -291,6 +296,25 @@ bool Discarded(int signal, const GuestSigaction& action) {
     return action.handler == kSigDfl && DefaultAction(signal) == Default::kIgnore;
 }
 
+std::atomic<bool> g_fatal_abort{false};
+
+// The signals the platform's crash_dump takes (bionic's debuggerd handler).
+bool CrashSignal(int signal) {
+    switch (signal) {
+    case SIGSEGV:
+    case SIGBUS:
+    case SIGILL:
+    case SIGFPE:
+    case SIGABRT:
+    case SIGTRAP:
+    case SIGSYS:
+    case SIGSTKFLT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Ends the container's process the way an unhandled fatal signal ends one on a
 // device. The frames of the thread that took it are the only record of why.
 [[noreturn]] void KillGuestProcess(A32Machine& machine, int signal, std::uint32_t origin) {
@@ -303,14 +327,16 @@ bool Discarded(int signal, const GuestSigaction& action) {
         }
     }
     const bool timer = (origin & A32Machine::kSignalFromTimer) != 0;
-    ARMBAT_LOG_ERROR("Armbat",
-                     "signal: guest killed by signal %d (%s, SIG_DFL) on tid %d, sender %s %u%s, "
-                     "pc %s, frames:%s",
-                     signal, ::strsignal(signal), ::gettid(), timer ? "timer" : "tid",
-                     timer ? origin & A32Machine::kSignalTimerIdMask
-                           : origin & ~A32Machine::kSignalFromProcess,
-                     !timer && (origin & A32Machine::kSignalFromProcess) != 0 ? " (kill)" : "",
-                     DescribeGuestAddress(machine.Reg(15)).c_str(), frames.c_str());
+    // About one logcat line: the frames are the record of why, so they must not be cut short.
+    char report[4000];
+    std::snprintf(report, sizeof(report),
+                  "guest killed by signal %d (%s, SIG_DFL) on tid %d, sender %s %u%s, pc %s, frames:%s",
+                  signal, ::strsignal(signal), ::gettid(), timer ? "timer" : "tid",
+                  timer ? origin & A32Machine::kSignalTimerIdMask
+                        : origin & ~A32Machine::kSignalFromProcess,
+                  !timer && (origin & A32Machine::kSignalFromProcess) != 0 ? " (kill)" : "",
+                  DescribeGuestAddress(machine.Reg(15)).c_str(), frames.c_str());
+    ARMBAT_LOG_ERROR("Armbat", "signal: %s", report);
     // An abort is nearly always a failed check, and the frame that failed it is
     // just above the abort frames: enough of the stack to see what was written.
     for (int row = 0; row < 24; ++row) {
@@ -331,6 +357,12 @@ bool Discarded(int signal, const GuestSigaction& action) {
     // report; the failed lookup (" = -2") often names the file behind it.
     LogGuestPathTrace("signal ");
     LogFlush();
+#if defined(__ANDROID__)
+    if (g_fatal_abort.load() && CrashSignal(signal)) {
+        android_set_abort_message(report);
+        ::abort();
+    }
+#endif
     ::kill(::getpid(), SIGKILL);
     for (;;) {
         ::pause();
@@ -1052,6 +1084,10 @@ void UnblockGuestSignalWakeup() {
     sigemptyset(&set);
     sigaddset(&set, kWakeupSignal);
     ::pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+}
+
+void SetGuestFatalAbort(bool abort) {
+    g_fatal_abort.store(abort);
 }
 
 GuestSigaction GetGuestSignalAction(int signal) {

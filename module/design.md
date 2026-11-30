@@ -92,6 +92,11 @@ Source `KSU`: NeoZygisk unmounts these in zygote64's namespace for 64-bit apps, 
 - Bootloop guard from the first install: post-fs-data marks the boot pending, boot-completed clears it; two
   pending boots in a row -> the module touches its own `disable` and does nothing.
 - zygote_tango is not `critical`: if our zygote dies, init restarts it; zygote64 and boot are not affected.
+- A guest crash (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS, SIGSTKFLT left at SIG_DFL) ends in
+  `abort()` with the guest report as the abort message (`SetGuestFatalAbort`, set by `libtb32_runtime.so`): the
+  platform's crash_dump writes a tombstone and ActivityManager shows its normal crash box. The container keeps
+  its SIGKILL (its own crash watcher reports the death). Before, the module also used SIGKILL, and Android
+  relaunched the killed top app at once: a crashing app looped (25 restarts in 27 s).
 - tango32 must be disabled while ours is on (same service, same `app_process32` path). Restore steps:
   `README.md`.
 

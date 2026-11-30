@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "armbat/guest_container.h"
+#include "armbat/guest_signal.h"
 #include "armbat/guest_stdio.h"
 #include "armbat/jni_bridge.h"
 #include "armbat/log.h"
@@ -347,6 +348,9 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
         return true;
     }
     armbat::SetStdioSink(armbat::LineLogSink());
+    // The app runs as itself here, with no crash watcher: a guest crash must reach the platform as a crash
+    // (tombstone, ActivityManager's crash handling), or Android relaunches the top app after the SIGKILL.
+    armbat::SetGuestFatalAbort(true);
     auto* container = new armbat::GuestContainer();
     // The app's real data dir is the guest's /data/data/<package>; the real shared storage is the guest's
     // /sdcard (empty shared root: no remapping). Must come before Start, which builds the path mapper.
