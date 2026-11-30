@@ -10,13 +10,14 @@
 #   launchbench_report.py <result folder>        folder holding run-1, run-2, ...
 #   launchbench_report.py <run folder>           one run
 #
-# What a number means (WINDOW is the first 180 s after the launch):
+# What a number means (WINDOW is 150 s of play from frame 600 on; env BENCH_WINDOW; a game that
+# never reaches frame 600 is counted from its first frame):
 #   first_frame_ms     launch to the game's first presented frame. Container: the
-#                      app log's "gfx: first eglSwapBuffers" time minus the phone
+#                      app log's "gfx: first eglSwapBuffers" (or vkQueuePresentKHR) time minus the phone
 #                      clock just before `am start`. Module: `am start -W`'s
 #                      TotalTime (the activity's first frame).
 #   frame600_ms        launch to the 600th presented frame. Container: the app
-#                      log's "gfx: eglSwapBuffers 600". Module: first_frame_ms plus
+#                      log's "gfx: eglSwapBuffers 600" (or vkQueuePresentKHR). Module: first_frame_ms plus
 #                      the time SurfaceFlinger saw between the game's first and
 #                      600th frame.
 #   fps, low1_fps      frames per second over the WINDOW from SurfaceFlinger's
@@ -50,7 +51,7 @@ import shutil
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import frametimes  # noqa: E402
 
-WINDOW = 180
+WINDOW = int(os.environ.get("BENCH_WINDOW", 150))  # seconds of play, counted from frame 600
 STAMP = "%Y-%m-%d %H:%M:%S.%f"
 
 
@@ -90,21 +91,20 @@ def metrics(run):
     global RUN_YEAR
     t0 = dt.datetime.strptime(meta["t0"], STAMP)
     RUN_YEAR = t0.year
-    end = t0 + dt.timedelta(seconds=WINDOW)
+    rows = []
     first = f600 = None
     at_window = at_end = None
+    benches = []
     for ts, text in log_lines(run):
         if ts < t0:
             continue
-        if first is None and "gfx: first eglSwapBuffers" in text:
+        if first is None and re.search(r"gfx: first (eglSwapBuffers|vkQueuePresentKHR)", text):
             first = (ts - t0).total_seconds() * 1000
-        if f600 is None and re.search(r"gfx: eglSwapBuffers 600$", text.strip()):
+        if f600 is None and re.search(r"gfx: (eglSwapBuffers|vkQueuePresentKHR) 600$", text.strip()):
             f600 = (ts - t0).total_seconds() * 1000
         if "bench: up_ms=" in text:
-            d = kv(text)
-            at_end = d
-            if ts <= end:
-                at_window = d
+            at_end = kv(text)
+            benches.append((ts, at_end))
     m = {"mode": meta["mode"], "package": meta["package"], "seconds": meta["seconds"], "first_frame_ms": first,
          "frame600_ms": f600, "front_at_end": meta.get("front_at_end")}
     if meta["mode"] == "module":
@@ -113,16 +113,39 @@ def metrics(run):
     if os.path.exists(raw):
         stamps, windows = frametimes.parse(raw)
         ivs, gaps = frametimes.intervals(stamps, windows)
-        if meta["mode"] == "module" and len(stamps) >= 600 and m["first_frame_ms"] is not None:
-            m["frame600_ms"] = m["first_frame_ms"] + (stamps[599] - stamps[0]) / 1e6
+        # time base: SurfaceFlinger's clock mapped to the phone clock with the polls' `date`, so the graph
+        # lines up with the launch whatever layer the first frames came from
+        off = frametimes.clock_offset_ns(raw)
+        t0_ms = t0.timestamp() * 1000
+        if off is not None:
+            live = [s for s in stamps if (s + off) / 1e6 >= t0_ms]
+        else:
+            live = stamps
+        if meta["mode"] == "container" and m["first_frame_ms"] is None and live and off is not None:
+            # the game never logs an eglSwapBuffers (a GLSurfaceView game swaps in the Java framework):
+            # first and 600th frame from SurfaceFlinger (about 0.1 s accurate)
+            m["first_frame_ms"] = (live[0] + off) / 1e6 - t0_ms
+            if len(live) >= 600:
+                m["frame600_ms"] = (live[599] + off) / 1e6 - t0_ms
+            m["first_frame_from"] = "surfaceflinger"
+        if meta["mode"] == "module" and len(live) >= 600 and m["first_frame_ms"] is not None:
+            m["frame600_ms"] = m["first_frame_ms"] + (live[599] - live[0]) / 1e6
         if len(ivs) >= 2:
-            offset = m["first_frame_ms"] or 0.0
-            rows = [(offset / 1000 + (t - stamps[0]) / 1e9, ms) for t, ms in ivs]
-            st = frametimes.stats(rows, WINDOW)
-            w = st[f"first_{WINDOW}s"]
+            if off is not None:
+                rows = [(((t + off) / 1e6 - t0_ms) / 1000, ms) for t, ms in ivs]
+            else:
+                offset = m["first_frame_ms"] or 0.0
+                rows = [(offset / 1000 + (t - stamps[0]) / 1e9, ms) for t, ms in ivs]
+            # the playing window: WINDOW seconds from frame 600 (the game past its loading), or from
+            # the first frame when it never got to 600
+            start = (m["frame600_ms"] or m["first_frame_ms"] or 0.0) / 1000
+            rows = [r for r in rows if start <= r[0] <= start + WINDOW]
+            m.update(window_start_s=round(start, 2), window_end_s=round(start + WINDOW, 2), coverage_gaps=gaps)
+        if len(ivs) >= 2 and len(rows) >= 2:
+            st = frametimes.stats(rows, 1e9)
+            w = st["all"]
             m.update(fps=w.get("fps"), fps_playing=w.get("fps_playing"), low1_fps=w.get("low1_fps"),
-                     over_33ms=w.get("over_33ms"), over_100ms=w.get("over_100ms"), frames=w.get("frames"),
-                     coverage_gaps=gaps)
+                     over_33ms=w.get("over_33ms"), over_100ms=w.get("over_100ms"), frames=w.get("frames"))
             with open(os.path.join(run, "frames.csv"), "w") as f:
                 f.write("time_s,frame_ms\n")
                 for t, ms in rows:
@@ -132,6 +155,9 @@ def metrics(run):
                                 f"{meta['package']} {meta['mode']} {os.path.basename(run)}", st, None)
             except ImportError:
                 pass
+    if benches:
+        end = t0 + dt.timedelta(seconds=m.get("window_end_s", WINDOW))
+        at_window = next((d for ts, d in reversed(benches) if ts <= end), None)
     if at_window:
         d = at_window
         m.update(translate_ms=d["translate_ir_ms"] + d["translate_emit_ms"], translate_blocks=d["translate_blocks"],
@@ -175,7 +201,7 @@ def main():
         vals = [m[c] for _, m in results if m.get(c) is not None]
         med[c] = statistics.median(vals) if vals else None
     head = results[0][1]
-    lines = [f"# Launch bench: {head['package']} ({head['mode']}), {len(results)} run(s), window = first {WINDOW} s", "",
+    lines = [f"# Launch bench: {head['package']} ({head['mode']}), {len(results)} run(s), window = {WINDOW} s from frame 600", "",
              "| run | " + " | ".join(COLUMNS) + " |", "|---|" + "---|" * len(COLUMNS)]
     for name, m in results:
         lines.append(f"| {name} | " + " | ".join(fmt(m.get(c)) for c in COLUMNS) + " |")

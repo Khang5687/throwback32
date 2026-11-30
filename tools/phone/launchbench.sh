@@ -28,6 +28,7 @@
 #                  degrees C and the thermal status is 0 (default 38); COOL_MAX
 #                  seconds at most (default 600)
 #   LAUNCH_EXTRAS  more `am start` arguments
+#   SWITCHES       debug switches for the run, "name[=value] ...", as in soak.sh
 #
 # Result folder: run-N/ (run.json, frames.raw = SurfaceFlinger frame times,
 # frames.csv, frametimes.png, app-logs/ or logcat.txt, taps.log, metrics.json,
@@ -326,6 +327,14 @@ if [ "$MODE" = container ] && [ "$RUN" = 1 ] && [ -n "${APK:-}" ]; then
 fi
 A shell am force-stop "$PKG"
 [ "$MODE" = module ] || A shell am force-stop "$GPKG" 2>/dev/null
+# Debug switches are files in the app's switch folder (never a setprop); deleted again at the end.
+for s in ${SWITCHES:-}; do
+    name=${s%%=*}; val=""; [ "$name" != "$s" ] && val=${s#*=}
+    [[ $name =~ ^debug\.armbat\.[A-Za-z0-9_.]+$ ]] || die "switch '$name': must be debug.armbat.<name>"
+    [[ $val =~ ^[A-Za-z0-9_.,:=-]*$ ]] || die "switch '$name': value '$val' has odd characters"
+    A shell "mkdir -p $LOGS/switches && echo $val > $LOGS/switches/$name" || die "cannot write switch $name"
+    echo "== switch $name=${val:-on}"
+done
 sleep 3
 if [ "$MODE" = module ]; then
     COMP=$(A shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$PKG" | tr -d '\r' | tail -1)
@@ -384,6 +393,7 @@ if [ "$MODE" = container ]; then
     done
 fi
 A shell am force-stop "$PKG"
+for s in ${SWITCHES:-}; do A shell "rm -f $LOGS/switches/${s%%=*}"; done
 python3 - "$RD" "$MODE" "$GPKG" "$SECONDS_TOTAL" "$T0" "${TOTAL:-}" "$FRONT" "$FRONT_BEFORE" "$NOTES" "$SERIAL" "$(A shell getprop ro.build.display.id | tr -d '\r')" <<'EOF'
 import json, sys
 rd, mode, pkg, secs, t0, total, front, before, notes, serial, build = sys.argv[1:]

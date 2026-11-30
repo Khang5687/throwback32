@@ -11,6 +11,9 @@
 # the hour; a "watch video" button under START's spot would open an ad, which
 # the ad guard closes with BACK.]
 #   PHONE_LOCK=... soak.sh <apk-dir>/com.fingersoft.hillclimb com.fingersoft.hillclimb 60 soak/com.fingersoft.hillclimb.taps
+# A fresh app sandbox shows an EULA box over the menu (seen in the baseline run): checkbox 0.261,0.648, OK 0.439,0.795.
+at 30 guest 0.261 0.648
+at 32 guest 0.439 0.795
 at 60 guest 0.805 0.722
 wait 70
 every 3 hold=2500 guest 0.92 0.86

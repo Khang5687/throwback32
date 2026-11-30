@@ -67,6 +67,27 @@ def parse(path):
     return sorted(stamps), windows
 
 
+def clock_offset_ns(path):
+    """Phone epoch ns minus SurfaceFlinger ns: the first poll that saw frames, its `date` against its newest
+    frame (the frame is at most a frame or two old). None when no poll saw a frame."""
+    epoch = None
+    newest = 0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("#"):
+                if epoch is not None and newest:
+                    return epoch * 1_000_000 - newest
+                parts = line.split()
+                epoch = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() else None
+                newest = 0
+                continue
+            parts = line.split()
+            if len(parts) == 3 and parts[1].isdigit() and 0 < int(parts[1]) < BAD:
+                newest = max(newest, int(parts[1]))
+    return epoch * 1_000_000 - newest if epoch is not None and newest else None
+
+
 def intervals(stamps, windows):
     """[(t_ns of the later frame, interval ms)] for frame pairs one poll saw."""
     out = []
@@ -146,7 +167,7 @@ def draw(rows, png, title, stat, ymax_arg):
     ax.axhline(1000 / 60, color="#2da44e", lw=1, ls="--", label="16.7 ms (60 fps)")
     ax.axhline(1000 / 30, color="#bf8700", lw=1, ls="--", label="33.3 ms (30 fps)")
     ax.set_ylim(0, top)
-    ax.set_xlim(0, max(ts[-1], 1))
+    ax.set_xlim(max(0.0, ts[0] - 2), max(ts[-1] + 2, 1))
     ax.set_xlabel("seconds after launch")
     ax.set_ylabel("milliseconds per frame (lower is better)")
     a = stat["all"]

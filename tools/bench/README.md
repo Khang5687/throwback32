@@ -9,15 +9,22 @@ are, and where the time goes (JIT translation, GL shaders).
 export PHONE_LOCK=/path/to/phone.lock            # the lock every phone user shares
 # container mode: the game is imported into the app first (APK is optional once it is in the library)
 APK=<apk folder> APP_PKG=dev.armbat.debug.a1 RUNS=3 \
-  tools/phone/launchbench.sh com.azurgames.stackball 190 tools/phone/soak/com.azurgames.stackball.taps
+  tools/phone/launchbench.sh com.azurgames.stackball 240 tools/phone/soak/com.azurgames.stackball.taps
 # module mode (game installed as a normal app, root module on)
-RUNS=3 module/tools/mlaunchbench.sh com.azurgames.stackball 190 tools/phone/soak/com.azurgames.stackball.taps
+RUNS=3 module/tools/mlaunchbench.sh com.azurgames.stackball 240 tools/phone/soak/com.azurgames.stackball.taps
 ```
 
-190 s covers the 180 s window. Each run force-stops the game, waits until the
+240 s is enough for most games (loading, then the 150 s window). Each run force-stops the game, waits until the
 phone is cool (`COOL_C`, default battery 38 C and thermal status 0, at most
 `COOL_MAX` 600 s, no lock held), then takes the lock for the run. Switches are
 files, never `setprop`.
+
+Baseline set (one run per game, the five website games, the table the website
+reads): run the tool once per game with `RUNS=1`, then
+`tools/bench/baseline_summary.py <mode folder>` writes `summary.md` from
+`<mode folder>/work/<game id>/run-1/metrics.json`. `SWITCHES="debug.armbat.vulkan"`
+turns a debug switch on for a run (a file in the app's switch folder, deleted
+again), as in `soak.sh`.
 
 ## What you get (result folder)
 
@@ -63,8 +70,10 @@ files, never `setprop`.
 - The module twin's translate columns need a module zip built with these
   counters; its shader columns stay empty (the game talks to the GL driver
   directly).
-- The 1% low is over the first 180 s, so it describes the launch, not a long
-  session.
+- The numbers cover the playing window: 150 s from frame 600 on (`BENCH_WINDOW`
+  seconds; a game that never reaches frame 600 is counted from its first
+  frame). Translate and shader totals run from the launch to the window's end.
+  The CSV and graph hold only the window.
 - `fps` is frames per second of the whole window, so loading and ad pauses
   count against it; `fps_playing` leaves out pauses over 250 ms (the speed while
   the game draws). The graph breaks its line at a pause.
@@ -73,3 +82,10 @@ files, never `setprop`.
 - The frame source is the game's SurfaceView layer, picked again every ~30 s
   (`run-N/layers.txt` lists the picks). While an ad covers the game the layer
   can disappear; those seconds show as a gap, not as slow frames.
+- Frame times sit on the launch clock through each poll's phone `date` against
+  SurfaceFlinger's clock (accurate to about 0.1 s). A game that never logs
+  `eglSwapBuffers` (a GLSurfaceView game such as Hill Climb) takes its first
+  frame and frame 600 from SurfaceFlinger too, so its "first frame" is the
+  window's first image, not the game's own menu.
+- Vulkan games (Subway Surfers) show no shader numbers: the shader columns
+  count GL programs only.
