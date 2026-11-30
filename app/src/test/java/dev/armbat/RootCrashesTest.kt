@@ -119,7 +119,7 @@ class RootCrashesTest {
         val state = RootModule.parseState(
             "id=throwback32\nname=Throwback32\nversion=0.3.0\nversionCode=3\nauthor=Throwback32\ntb32.running=1\n",
         )!!
-        assertEquals(RootModule.State("0.3.0", 3, running = true, onNextBoot = true, tango32On = false), state)
+        assertEquals(RootModule.State("0.3.0", 3, running = true, onNextBoot = true, tango32On = false, tool = null), state)
         val off = RootModule.parseState("id=throwback32\nversion=0.3.0\nversionCode=3\ntb32.disable=1\ntb32.tango32=1\n")!!
         assertFalse(off.running)
         assertFalse(off.onNextBoot)

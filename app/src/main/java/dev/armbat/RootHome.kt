@@ -134,8 +134,11 @@ private fun StatusCard(state: RootModule.State, switching: Boolean, message: Str
                     stringResource(if (on) R.string.root_mode_on else R.string.root_mode_off),
                     style = MaterialTheme.typography.titleMedium,
                 )
+                // Which root tool runs the module: its switch and manager differ (RootTool).
+                val tool = state.tool?.label
                 Text(
-                    stringResource(R.string.root_module_version, state.version, state.versionCode),
+                    stringResource(R.string.root_module_version, state.version, state.versionCode) +
+                        (tool?.let { " · $it" } ?: ""),
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 val note = when {
@@ -144,7 +147,7 @@ private fun StatusCard(state: RootModule.State, switching: Boolean, message: Str
                     else -> R.string.root_reboot_note
                 }
                 Text(
-                    stringResource(note),
+                    stringResource(note, tool ?: stringResource(R.string.root_manager_any)),
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(top = 4.dp),
                 )
@@ -214,11 +217,12 @@ private fun WaitingReportRow(report: CrashReport, onOpen: () -> Unit) {
 
 /**
  * The shell's home, at the top, while the module is there but root is not
- * allowed for this app: how to allow it, and a button to the KernelSU
- * manager when one is installed ([onOpenManager] null: no button).
+ * allowed for this app: how to allow it in [tool]'s manager (null: the tool
+ * is not known yet), and a button to that manager when one is installed
+ * ([onOpenManager] null: no button).
  */
 @Composable
-fun RootAccessBanner(onOpenManager: (() -> Unit)?) {
+fun RootAccessBanner(tool: RootTool?, onOpenManager: (() -> Unit)?) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -232,7 +236,11 @@ fun RootAccessBanner(onOpenManager: (() -> Unit)?) {
             )
             Spacer(Modifier.width(16.dp))
             Text(
-                stringResource(R.string.root_access_banner),
+                if (tool != null) {
+                    stringResource(R.string.root_access_banner, tool.label)
+                } else {
+                    stringResource(R.string.root_access_banner_any)
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f),
             )
@@ -242,7 +250,15 @@ fun RootAccessBanner(onOpenManager: (() -> Unit)?) {
             horizontalArrangement = Arrangement.End,
         ) {
             if (onOpenManager != null) {
-                TextButton(onClick = onOpenManager) { Text(stringResource(R.string.root_open_kernelsu)) }
+                TextButton(onClick = onOpenManager) {
+                    Text(
+                        if (tool != null) {
+                            stringResource(R.string.root_open_manager, tool.label)
+                        } else {
+                            stringResource(R.string.root_open_manager_any)
+                        },
+                    )
+                }
             }
         }
     }

@@ -531,8 +531,8 @@ class MainActivity : ComponentActivity() {
         var root by remember { mutableStateOf<RootModule.State?>(null) }
         // The module is there but root is not allowed: the shell's home says how to allow it.
         var rootRefused by remember { mutableStateOf(false) }
-        // The KernelSU manager the banner opens (null: no button).
-        var rootManager by remember { mutableStateOf<Intent?>(null) }
+        // The root manager (KernelSU, Magisk or APatch) the banner and the module notice open (null: no button).
+        var rootManager by remember { mutableStateOf<RootModule.Manager?>(null) }
         // The game the "Does this game work?" sheet is open for, or null.
         var works by remember { mutableStateOf<WorksTarget?>(null) }
         // The launch checks of the app and of the root module (Settings, on by default).
@@ -798,7 +798,7 @@ class MainActivity : ComponentActivity() {
             root = state
             rootRefused = probe == RootModule.Probe.NoRoot
             if (rootRefused && rootManager == null) {
-                rootManager = withContext(Dispatchers.IO) { RootModule.managerIntent(context) }
+                rootManager = withContext(Dispatchers.IO) { RootModule.manager(context, RootModule.lastTool(context)) }
             }
             rootChecked = true
             if (state == null) {
@@ -815,7 +815,7 @@ class MainActivity : ComponentActivity() {
             // opens the root manager, which installs modules.
             moduleUpdate = if (Updates.auto(context)) withContext(Dispatchers.IO) { ModuleUpdates.check(context, state) } else null
             if (moduleUpdate != null && rootManager == null) {
-                rootManager = withContext(Dispatchers.IO) { RootModule.managerIntent(context) }
+                rootManager = withContext(Dispatchers.IO) { RootModule.manager(context, state.tool) }
             }
         }
 
@@ -826,12 +826,12 @@ class MainActivity : ComponentActivity() {
             rootMessage = ""
             // As module/phone/toggle.sh: on needs tango32 off (same OnePlus service).
             if (on && state.tango32On) {
-                rootMessage = context.getString(R.string.root_tango32_on)
+                rootMessage = context.getString(R.string.root_tango32_on, state.tool?.label ?: context.getString(R.string.root_manager_any))
                 return
             }
             rootSwitching = true
             scope.launch {
-                val done = withContext(Dispatchers.IO) { RootModule.setOn(on) }
+                val done = withContext(Dispatchers.IO) { RootModule.setOn(state.tool, on) }
                 if (!done) {
                     rootMessage = context.getString(R.string.root_switch_failed)
                 }
@@ -1041,7 +1041,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                         moduleUpdate?.let { module ->
                                             UpdateNotice(stringResource(R.string.module_update_notice, module.version)) {
-                                                rootManager?.let { startActivity(it) }
+                                                rootManager?.let { startActivity(it.intent) }
                                             }
                                         }
                                     }
@@ -1064,7 +1064,10 @@ class MainActivity : ComponentActivity() {
                                 onSettings = { screen = Screen.Settings },
                                 banner = {
                                     if (rootRefused) {
-                                        RootAccessBanner(onOpenManager = rootManager?.let { intent -> { startActivity(intent) } })
+                                        RootAccessBanner(
+                                            tool = rootManager?.tool ?: RootModule.lastTool(context),
+                                            onOpenManager = rootManager?.let { manager -> { startActivity(manager.intent) } },
+                                        )
                                     }
                                     appUpdate?.let { offer ->
                                         UpdateNotice(stringResource(R.string.update_notice, offer.version)) { updateOffer = offer }

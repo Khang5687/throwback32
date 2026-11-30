@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
+<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner, which name the root tool (KernelSU, Magisk or APatch); the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
 <resources>
     <string name="app_name">Throwback32</string>
     <!-- The home top bar's title: the product name, without the debug build's " Debug". -->
@@ -174,7 +174,7 @@
     <string name="root_reboot_note">The switch takes effect after a reboot.</string>
     <string name="root_turns_on">Turns on after the next reboot.</string>
     <string name="root_turns_off">Turns off after the next reboot.</string>
-    <string name="root_tango32_on">tango32 is on. Turn it off in KernelSU, then reboot.</string>
+    <string name="root_tango32_on">tango32 is on. Turn it off in %1$s, then reboot.</string>
     <string name="root_switch_failed">Could not change the switch. Is root still allowed for Throwback32?</string>
     <string name="root_apps">32-bit apps</string>
     <string name="root_apps_empty">No 32-bit apps installed. Install one like any app; root mode runs it.</string>
@@ -182,8 +182,12 @@
     <string name="root_app_last_crash">Last crash %1$s</string>
     <string name="root_reports">Reports waiting to send</string>
     <string name="root_review">Review</string>
-    <string name="root_access_banner">Root module found. Allow Throwback32 in KernelSU &gt; Superuser to manage it.</string>
-    <string name="root_open_kernelsu">Open KernelSU</string>
+    <!-- %1$s: the root tool, KernelSU, Magisk or APatch (RootTool). -->
+    <string name="root_access_banner">Root module found. Allow Throwback32 in %1$s &gt; Superuser to manage it.</string>
+    <string name="root_access_banner_any">Root module found. Allow Throwback32 in your root manager\'s Superuser list to manage it.</string>
+    <string name="root_open_manager">Open %1$s</string>
+    <string name="root_open_manager_any">Open root manager</string>
+    <string name="root_manager_any">your root manager</string>
 
     <!-- "Does this game work?": a game's page and each root mode app row open a sheet (WorksSheet). -->
     <string name="works_ask">Does this game work?</string>

@@ -13,10 +13,11 @@ import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 
 /**
- * Root mode: the Throwback32 KernelSU module (module/ in the repo) runs
- * 32-bit apps as normal installs, and this app is its manager. Everything the
- * module owns is root's (/data/adb), so every read and change goes through
- * `su`; a phone without the module never reaches `su` at all ([likely]).
+ * Root mode: the Throwback32 root module (module/ in the repo; KernelSU,
+ * Magisk or APatch, [RootTool]) runs 32-bit apps as normal installs, and this
+ * app is its manager. Everything the module owns is root's (/data/adb), so
+ * every read and change goes through `su`; a phone without the module never
+ * reaches `su` at all ([likely]).
  */
 object RootModule {
     const val ID = "throwback32"
@@ -32,15 +33,7 @@ object RootModule {
 
     private const val PREFS = "armbat"
     private const val SEEN = "root_module_seen"
-
-    /**
-     * KernelSU managers, which hold the Superuser list where root is allowed:
-     * KernelSU, KernelSU Next and SukiSU Ultra under their own package names,
-     * else any app labelled like one (a manager can hide under a random
-     * package name: on the OnePlus 13, KernelSU-Next is kqvdie.zeykvw.hpbcyd).
-     */
-    private val MANAGERS = listOf("me.weishu.kernelsu", "com.rifsxd.ksunext", "com.sukisu.ultra")
-    private val MANAGER_LABEL = Regex("""^(?:kernelsu|sukisu)""", RegexOption.IGNORE_CASE)
+    private const val TOOL = "root_tool"
 
     /** What the status card shows. */
     data class State(
@@ -52,7 +45,12 @@ object RootModule {
         val onNextBoot: Boolean,
         /** tango32 is on: the module stays idle while it is (same OnePlus service). */
         val tango32On: Boolean,
+        /** The root tool that runs the module, or null when none was found. */
+        val tool: RootTool?,
     )
+
+    /** A root manager to open: the tool it belongs to and its start intent. */
+    data class Manager(val tool: RootTool, val intent: Intent)
 
     /** What the shell learned about the module, which picks its home. */
     sealed interface Probe {
@@ -101,13 +99,20 @@ object RootModule {
             if [ -d /data/adb/modules/tango32 ] && [ ! -e /data/adb/modules/tango32/disable ] && [ ! -e /data/adb/modules/tango32/remove ]; then
               echo "tb32.tango32=1"
             fi
+            ${RootTool.PROBE}
             true
             """.trimIndent(),
         ) ?: return Probe.NoRoot
         val state = parseState(out)
-        preferences(context).edit().putBoolean(SEEN, state != null).apply()
+        preferences(context).edit()
+            .putBoolean(SEEN, state != null)
+            .putString(TOOL, state?.tool?.id)
+            .apply()
         return if (state != null) Probe.Found(state) else Probe.None
     }
+
+    /** The tool the last answer through `su` named: what an "allow root" banner talks about. */
+    fun lastTool(context: Context): RootTool? = RootTool.of(preferences(context).getString(TOOL, null))
 
     /** The output of [probe]'s script: module.prop lines and the tb32.* marks; null when the module is gone. */
     fun parseState(text: String): State? {
@@ -123,23 +128,30 @@ object RootModule {
             running = values["tb32.running"] == "1",
             onNextBoot = values["tb32.disable"] != "1",
             tango32On = values["tb32.tango32"] == "1",
+            tool = RootTool.of(values["tb32.tool"]),
         )
     }
 
     /**
-     * The module's switch, as module/phone/toggle.sh and the KernelSU manager
-     * set it: on or off from the next boot. Blocking.
+     * The module's switch, as module/phone/toggle.sh and the root manager set
+     * it: on or off from the next boot. False without a known tool. Blocking.
      */
-    fun setOn(on: Boolean): Boolean =
-        RootShell.run("ksud module ${if (on) "enable" else "disable"} $ID >/dev/null 2>&1") != null
+    fun setOn(tool: RootTool?, on: Boolean): Boolean {
+        tool ?: return false
+        return RootShell.run("${tool.switchScript(ID, on)} >/dev/null 2>&1") != null
+    }
 
-    /** The installed KernelSU manager's start intent, or null when there is none. Blocking (labels). */
-    fun managerIntent(context: Context): Intent? {
+    /**
+     * The root manager to open for [tool] (null: any tool's), where root is
+     * allowed and modules are updated, or null when none is installed.
+     * Blocking (labels).
+     */
+    fun manager(context: Context, tool: RootTool?): Manager? {
         val pm = context.packageManager
-        val name = MANAGERS.firstOrNull { pm.getLaunchIntentForPackage(it) != null }
-            ?: pm.getInstalledApplications(0).firstOrNull { MANAGER_LABEL.containsMatchIn(it.loadLabel(pm)) }?.packageName
-            ?: return null
-        return pm.getLaunchIntentForPackage(name)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launchable = pm.getInstalledApplications(0).filter { pm.getLaunchIntentForPackage(it.packageName) != null }
+        val (found, name) = RootTool.manager(launchable.map { it.packageName to it.loadLabel(pm) }, tool) ?: return null
+        val intent = pm.getLaunchIntentForPackage(name)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return null
+        return Manager(found, intent)
     }
 
     private fun preferences(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

@@ -44,7 +44,8 @@ class ModuleUpdatesTest {
 
     private val url get() = "http://127.0.0.1:${server.address.port}/module/update.json"
 
-    private fun installed(code: Int) = RootModule.State("0.2.$code", code, running = true, onNextBoot = true, tango32On = false)
+    private fun installed(code: Int) =
+        RootModule.State("0.2.$code", code, running = true, onNextBoot = true, tango32On = false, tool = RootTool.KSU)
 
     private fun forgetLastCheck() {
         context.getSharedPreferences("updates", 0).edit().remove("module_checked_at").commit()
