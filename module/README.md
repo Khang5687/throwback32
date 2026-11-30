@@ -72,6 +72,17 @@ frames) and the system's "app keeps stopping" box. It is not restarted in a loop
   before zygote) and the restore commands above as root.
 - 32-bit apps installed while the module is on stay installed after a restore.
 
+## Updates
+
+KernelSU, Magisk and APatch show an update button when `module.prop` has an `updateJson=` line. It points at
+`update.json` on the `main` branch (raw GitHub URL), which holds `version`, `versionCode`, `zipUrl` (the release
+asset `module-v<version>/throwback32-<version>.zip`) and `changelog` (the raw URL of `CHANGELOG.md`). The
+manager compares `versionCode` with the installed one.
+
+At release time: `sh tools/bump-update-json.sh <version> <versionCode>`, set the same two values in
+`ksu/module.prop`, add a `CHANGELOG.md` entry, build the zip, attach it to the release `module-v<version>`,
+then push `update.json` last (the button must not point at a zip that is not there yet).
+
 ## Checks (`tools/`, `testapp/`)
 
 - `tools/msoak.sh <package> <minutes> [tap file]`: play test of one 32-bit game (pid, fps, memory, crashes,
