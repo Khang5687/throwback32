@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "armbat/a32_machine.h"
+#include "armbat/bench.h"
 #include "armbat/guest_apk.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_heap.h"
@@ -3453,6 +3454,19 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - before)
                     .count()));
+        }
+        {
+            // Frame spacing for tools/phone/launchbench.sh: swap return to swap
+            // return on this thread (armbat/bench.h).
+            static thread_local std::uint64_t last_ns = 0;
+            const auto now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            if (last_ns != 0) {
+                armbat::bench::NoteFrame(now_ns - last_ns);
+            }
+            last_ns = now_ns;
         }
         if (result == 0) {
             // A frame that never reaches the window: the surface is gone or was

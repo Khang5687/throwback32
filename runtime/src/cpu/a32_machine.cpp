@@ -31,6 +31,7 @@
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+#include "armbat/bench.h"
 
 // The memory callbacks' guest-memory accessors, and ReadGuestWord (a thread's
 // exit log scans its stack, which other guest threads may be storing to),
@@ -1233,6 +1234,7 @@ A32Machine::A32Machine(GuestArena& arena, Config config)
     for (auto& callbacks : impl_->callback_set) {
         callbacks->machine = this;
     }
+    armbat::bench::StartBenchStats();
     const std::lock_guard lock(g_machines_mutex);
     g_machines.push_back(this);
 }

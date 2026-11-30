@@ -226,6 +226,10 @@ private:
     // added later simply is not counted.
     mutable std::unique_ptr<std::atomic<std::uint32_t>[]> counts_;
     mutable std::size_t counts_size_ = 0;
+    // Throwback32 (armbat/bench.h): 1 glCompileShader, 2 glLinkProgram, 3
+    // glProgramBinary(OES) per function index, 0 for every other import; the
+    // dispatch times those calls. Sized with counts_.
+    mutable std::unique_ptr<std::uint8_t[]> bench_slots_;
     GlCallProbe gl_probe_;
     // The platform shims dispatch by name, and a trampoline always hands over
     // the address of the same name string. Resolving it through a string hash on

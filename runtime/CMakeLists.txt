@@ -70,6 +70,7 @@ add_library(armbat_core STATIC
     src/jni/jni_bridge.cpp
     src/runtime/crash_handler.cpp
     src/runtime/handles.cpp
+    src/runtime/bench.cpp
     src/runtime/log.cpp
     src/runtime/symbolizer.cpp
     src/runtime/guest_container.cpp

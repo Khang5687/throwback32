@@ -1,5 +1,7 @@
 // Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps; LiveDataBase finds the data block holding an interior address; the recent-call ring is written and read through relaxed atomics.
 #include "armbat/hle.h"
+#include <chrono>
+#include "armbat/bench.h"
 
 #include <algorithm>
 #include <atomic>
@@ -437,6 +439,12 @@ bool HleRegistry::Prepare(std::string* error) {
             counts_[i].store(0, std::memory_order_relaxed);
         }
         counts_size_ = functions_.size();
+        bench_slots_ = std::make_unique<std::uint8_t[]>(functions_.size());
+        for (std::size_t i = 0; i < functions_.size(); ++i) {
+            const std::string& name = names_[i];
+            bench_slots_[i] = name == "glCompileShader" ? 1 : name == "glLinkProgram" ? 2
+                              : (name == "glProgramBinary" || name == "glProgramBinaryOES") ? 3 : 0;
+        }
     }
 
     if (!handler_installed_) {
@@ -648,7 +656,20 @@ bool HleRegistry::DispatchIndex(std::uint32_t index, A32Machine& machine) {
     Record(index, machine.Reg(14), false);
     machine.SetHleCall(names_[index].c_str());
     const std::uint32_t count = CensusCall(index);
-    functions_[index](call);
+    const std::uint8_t bench_slot = index < counts_size_ && bench_slots_ != nullptr ? bench_slots_[index] : 0;
+    if (bench_slot != 0) {
+        const auto before = std::chrono::steady_clock::now();
+        functions_[index](call);
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - before)
+                .count());
+        (bench_slot == 1 ? bench::g_shader_compile
+                         : bench_slot == 2 ? bench::g_shader_link : bench::g_shader_binary)
+            .Add(elapsed);
+    } else {
+        functions_[index](call);
+    }
     machine.SetHleCall(nullptr);
     if (count != 0 && count <= kGlProbeCalls && gl_probe_ && names_[index][1] == 'l' &&
         names_[index] != "glGetError") {
