@@ -1,11 +1,12 @@
 # Throwback32 root module
 
-A KernelSU module that runs 32-bit (armeabi-v7a) Android apps as normal installs on a 64-bit-only OnePlus
-phone. It starts a second zygote whose apps translate their 32-bit code with the Throwback32 runtime. 64-bit
-apps and the main zygote are not touched.
+A KernelSU, Magisk or APatch module that runs 32-bit (armeabi-v7a) Android apps as normal installs on a
+64-bit-only OnePlus phone. It starts a second zygote whose apps translate their 32-bit code with the
+Throwback32 runtime. 64-bit apps and the main zygote are not touched.
 
-Tested: OnePlus 13, OxygenOS 16, KernelSU-Next. OnePlus only for now (it reuses OxygenOS's `zygote_tango`
-init service). The tango32 module must be off while this one is on (same service, same file).
+Tested: OnePlus 13, OxygenOS 16, KernelSU-Next. Magisk and APatch are supported but beta, not tested on a real
+phone (see Install). OnePlus only for now (it reuses OxygenOS's `zygote_tango` init service). The tango32
+module must be off while this one is on (same service, same file).
 
 ## Build
 
@@ -20,13 +21,40 @@ the stock `app_process64` is copied on the phone at each boot, never shipped.
 
 ## Install
 
-KernelSU manager: install the zip, reboot. Or as root on the phone: `sh phone/install.sh <zip>` (also turns
-tango32 off), then reboot.
+KernelSU, Magisk or APatch manager: install the zip, reboot. Or as root on the phone:
+`sh phone/install.sh <zip>` (also turns tango32 off), then reboot. `phone/install.sh` and `phone/toggle.sh`
+find the root tool from its files (`/data/adb/apd` = APatch, `/data/adb/ksu/bin/ksud` or `/data/adb/ksud` =
+KernelSU, Magisk's `magisk` binary = Magisk); a phone that still has files of an older tool picks one with
+`TB32_ROOT_TOOL=ksu|magisk|apatch`, e.g. `su -c 'TB32_ROOT_TOOL=magisk sh phone/install.sh <zip>'`.
+
+### Root tools
+
+| Tool | Status | Notes |
+|---|---|---|
+| KernelSU / KernelSU-Next | works (OnePlus 13) | mount source `KSU`; loads `sepolicy.rule` itself |
+| Magisk | **beta: not tested on a real phone** (pending the label decision, owner Q776) | mount source `magisk`; `sepolicy.rule` also applied live with `magiskpolicy` |
+| APatch | **beta: not tested on a real phone** (pending the label decision, owner Q776) | mount source `APatch`; `sepolicy.rule` also applied live with `magiskpolicy`; post-fs-data is stopped after 10 s |
+
+What differs per tool, all in `ksu/common.sh` (`tb32_root_tool`) and `ksu/customize.sh`:
+
+- Which tool runs a script: the variable its manager sets (`APATCH`, `KSU`, `MAGISK_VER_CODE`, checked in
+  that order), else the tool's own files. No tool found: the installer aborts, and post-fs-data does nothing
+  (phone stays stock).
+- The source name of our mounts. NeoZygisk hides mounts named after the root tool (`KSU`, `APatch`, `magisk`)
+  from 64-bit apps; our mounts must carry the name of the tool in use.
+- SELinux: the one rule in `sepolicy.rule` is loaded by all three tools; on Magisk and APatch post-fs-data
+  also applies it live and logs whether that worked. KernelSU is left as it was.
+- Time: APatch stops post-fs-data after 10 s. Every boot logs `post-fs-data: took N ms (root tool X)` in
+  `/data/adb/throwback32/tb32.log`, with `SLOW` over 5 s.
+- Magisk only: its built-in Zygisk sets `ro.dalvik.vm.native.bridge` to `libzygisk.so`, which may take the
+  bridge slot our second zygote needs. Not settled (it needs a test on a Magisk device or emulator). The
+  installer prints a warning when that Zygisk is on; NeoZygisk is the known-good alternative.
+- Still OnePlus-only on all three tools: the module reuses OxygenOS's `zygote_tango` service.
 
 ## On and off
 
-The module's switch in the KernelSU manager (or `su -c 'sh phone/toggle.sh on|off'`), then reboot. Off means
-stock: no second zygote, no 32-bit ABI, none of the props below.
+The module's switch in the KernelSU, Magisk or APatch manager (or `su -c 'sh phone/toggle.sh on|off'`), then
+reboot. Off means stock: no second zygote, no 32-bit ABI, none of the props below.
 
 ## What it changes while on
 
@@ -83,13 +111,15 @@ a few seconds a "stopped" notification, and the report under "Reports waiting to
 
 ## Restore
 
-- Stock: switch the module off (or `ksud module uninstall throwback32`), reboot. Props and mounts end with the
-  boot; uninstall also removes the state folder `/data/adb/throwback32`.
+- Stock: switch the module off (or `ksud module uninstall throwback32`; Magisk: remove it in the manager;
+  APatch: `/data/adb/apd module uninstall throwback32`), reboot. Props and mounts end with the boot;
+  uninstall also removes the state folder `/data/adb/throwback32`.
 - Back to tango32: as root `touch /data/adb/modules/throwback32/disable` and
   `rm -f /data/adb/modules/tango32/disable`, reboot.
-- Phone does not finish booting: the guard turns the module off by the third boot. Or KernelSU safe mode
-  (hold Volume Down during boot: every module is skipped once), or `adb shell` during the loop (adb is up
-  before zygote) and the restore commands above as root.
+- Phone does not finish booting: the guard turns the module off by the third boot. Or the root tool's own
+  safe mode (KernelSU: hold Volume Down during boot, every module is skipped once; see the Magisk and APatch
+  docs for theirs), or `adb shell` during the loop (adb is up before zygote) and the restore commands above
+  as root.
 - 32-bit apps installed while the module is on stay installed after a restore.
 
 ## Updates
@@ -105,6 +135,12 @@ then push `update.json` last (the button must not point at a zip that is not the
 
 ## Checks (`tools/`, `testapp/`)
 
+- `sh tools/fakeenv-test.sh [--ref <git ref>]`: no phone, no root. Runs `ksu/*.sh` and `phone/*.sh` under
+  BusyBox ash on a fake phone (bubblewrap user namespace, real mounts and overlays, logging stubs for
+  `resetprop`, `magiskpolicy`, `ksud`, `magisk`, `apd`) once per root tool: the install gate, the mount source
+  name, props, files, live sepolicy, timing log, status file, install and toggle commands. `--ref` also
+  compares every effect of the KernelSU path with the scripts at that ref, byte for byte. Needs `bwrap` and
+  `busybox` (Ubuntu: `bubblewrap busybox-static`).
 - `tools/msoak.sh <package> <minutes> [tap file]`: play test of one 32-bit game (pid, fps, memory, crashes,
   screenshots, proof that it runs in our zygote), plus the 64-bit check below before and after.
 - `tools/webview64-check.sh`: the 64-bit app `testapp/webview64` must still load WebView with the module on.

@@ -28,6 +28,8 @@ fi
     [ -n "$ztango" ] && echo "zygote_tango tb32 maps: $(grep -c tb32 /proc/$ztango/maps)"
     echo "zygote64 pid=$z64 tb32 maps: $(grep -c tb32 /proc/$z64/maps)"
     echo "props: abilist32=$(getprop ro.product.cpu.abilist32) isa.arm=$(getprop ro.dalvik.vm.isa.arm) native.bridge=$(getprop ro.dalvik.vm.native.bridge)"
+    tb32_root_tool
+    echo "root tool: ${TB32_TOOL:-none} (mount source ${TB32_SRC:-none})"
   } > "$TB32_STATE/status.txt" 2>&1
   tb32_log "service: boot completed, guard cleared"
   # Only our zygote: with tango32 on (gate in post-fs-data) the same service runs tango32's files.

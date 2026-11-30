@@ -6,6 +6,8 @@ MODDIR=${0%/*}
 . "$MODDIR/common.sh"
 mkdir -p "$TB32_STATE"
 tb32_log "post-fs-data: start"
+TB32_T0=$(tb32_uptime_cs)
+trap 'tb32_log_elapsed post-fs-data' EXIT
 
 # --- bootloop guard: post-fs-data marks the boot pending, service.sh clears it at sys.boot_completed.
 fails=$(cat "$TB32_STATE/fail_count" 2>/dev/null)
@@ -43,6 +45,10 @@ resetprop -n ro.throwback32.module "$(sed -n 's/^version=//p' "$MODDIR/module.pr
 # --- gates: each one leaves the phone stock.
 if tb32_tango32_on; then
   tb32_log "gate: tango32 is on; Throwback32 does nothing this boot (turn tango32 off first)"
+  exit 0
+fi
+if ! tb32_root_tool; then
+  tb32_log "gate: no KernelSU, Magisk or APatch found; nothing done"
   exit 0
 fi
 if [ ! -f "$TB32_RC" ]; then
@@ -111,6 +117,9 @@ if [ ! -x /system/bin/app_process32 ] || [ ! -f /system/lib64/libtb32nb.so ]; th
   umount -l "$TB32_STAGE" 2>/dev/null
   exit 0
 fi
+
+# --- SELinux: the rule file is loaded by the root tool; Magisk and APatch also get it applied here, live.
+[ "$TB32_TOOL" != ksu ] && tb32_sepolicy_live
 
 # --- props last: only when the files are in place does init start zygote_tango.
 echo "$TB32_PROPS" | while IFS='=' read -r k v; do

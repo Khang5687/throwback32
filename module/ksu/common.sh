@@ -1,9 +1,9 @@
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
-# Shared by the Throwback32 module scripts. POSIX sh (KernelSU BusyBox ash).
+# Shared by the Throwback32 module scripts. POSIX sh (BusyBox ash of KernelSU, Magisk or APatch).
 TB32_STATE=/data/adb/throwback32
 TB32_LOG=$TB32_STATE/tb32.log
 TB32_STAGE=/mnt/tb32
-TB32_SRC=KSU  # mount source name: NeoZygisk hides "KSU" mounts from 64-bit apps
+# TB32_SRC, the mount source name, is set per root tool by tb32_root_tool (below).
 TB32_RC=/system_ext/etc/init/init.otranslator.zygote.rc
 
 # name=value, set with resetprop -n in post-fs-data (before init reaches zygote-start). Not persisted.
@@ -33,5 +33,61 @@ tb32_tango32_on() {
   [ -d /data/adb/modules/tango32 ] || return 1
   [ -e /data/adb/modules/tango32/disable ] && return 1
   [ -e /data/adb/modules/tango32/remove ] && return 1
+  return 0
+}
+
+# Root tool that runs this script: ksu, apatch or magisk; empty when none is found. Each module manager sets
+# its own variable for module scripts (APATCH, KSU, MAGISK_VER_CODE). APatch is checked first so that a
+# manager which sets more than one variable is never taken for Magisk. Without a variable, the tool's own
+# files decide. Sets TB32_TOOL, TB32_TOOL_NAME (for messages) and TB32_SRC.
+# TB32_SRC is the source name of our mounts. NeoZygisk hides mounts by the root tool's name from 64-bit apps:
+# "KSU", "APatch" or "magisk" (unmount.cpp, mount_source_name); any other name would stay visible to them.
+tb32_root_tool() {
+  TB32_TOOL=
+  if [ "$APATCH" = true ]; then TB32_TOOL=apatch
+  elif [ "$KSU" = true ]; then TB32_TOOL=ksu
+  elif [ -n "$MAGISK_VER_CODE" ]; then TB32_TOOL=magisk
+  elif [ -e /data/adb/apd ]; then TB32_TOOL=apatch
+  elif [ -e /data/adb/ksud ] || [ -e /data/adb/ksu/bin/ksud ]; then TB32_TOOL=ksu
+  elif [ -e /data/adb/magisk/magisk ] || [ -e /data/adb/magisk/magiskpolicy ]; then TB32_TOOL=magisk
+  fi
+  case "$TB32_TOOL" in
+    ksu) TB32_SRC=KSU TB32_TOOL_NAME=KernelSU ;;
+    apatch) TB32_SRC=APatch TB32_TOOL_NAME=APatch ;;
+    magisk) TB32_SRC=magisk TB32_TOOL_NAME=Magisk ;;
+    *) TB32_SRC= TB32_TOOL_NAME= ;;
+  esac
+  [ -n "$TB32_TOOL" ]
+}
+
+# Centiseconds since boot, from /proc/uptime ("123.45 ..."); shell only. The fraction is read with a leading 1
+# so that "07" is not taken for octal.
+tb32_uptime_cs() {
+  read -r up _ < /proc/uptime
+  echo $((${up%.*} * 100 + 1${up#*.} - 100))
+}
+
+# Logs how long the calling script has run since it set TB32_T0 (tb32_uptime_cs). APatch kills post-fs-data
+# after 10 s (apatch.dev/apm-guide.html), so a run over 5 s is logged as slow.
+tb32_log_elapsed() {
+  _ms=$((($(tb32_uptime_cs) - TB32_T0) * 10))
+  _slow=
+  [ "$_ms" -gt 5000 ] && _slow=" SLOW: over 5 s, APatch stops the stage at 10 s"
+  tb32_log "$1: took $_ms ms (root tool ${TB32_TOOL:-none})$_slow"
+}
+
+# Applies sepolicy.rule to the running policy, for Magisk and APatch (post-fs-data.sh). Both load the file
+# themselves; saying it again before init starts zygote_tango costs little, and the log shows whether this
+# tool could. KernelSU is left alone: its own loading is what the phone tests proved.
+tb32_sepolicy_live() {
+  if ! command -v magiskpolicy > /dev/null 2>&1; then
+    tb32_log "sepolicy: no magiskpolicy; relying on the tool loading sepolicy.rule"
+    return 0
+  fi
+  if magiskpolicy --live --apply "$MODDIR/sepolicy.rule" > /dev/null 2>&1; then
+    tb32_log "sepolicy: sepolicy.rule applied live"
+  else
+    tb32_log "sepolicy: live apply failed; relying on the tool loading sepolicy.rule"
+  fi
   return 0
 }

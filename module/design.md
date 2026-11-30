@@ -80,14 +80,16 @@ packages (WebView, Play services) and failed. Without it, dex of `arm` apps is c
 
 Kept stock: `ro.zygote=zygote64`, `ro.product.cpu.abilist64=arm64-v8a`, `ro.dalvik.vm.native.bridge=0`.
 
-## Files placed (self mode overlay, like tango32: tmpfs stage `/mnt/tb32`, source `KSU`)
+## Files placed (self mode overlay, like tango32: tmpfs stage `/mnt/tb32`, source = root tool's name)
 
 - `/system/bin/app_process32` launcher (`zygote_exec`)
 - `/system/bin/tb32_app_process64` copy of stock app_process64 made at each boot (`zygote_exec`)
 - `/system/lib64/libtb32nb.so` NativeBridgeItf (`system_lib_file`)
 - `/system/lib64/libtb32_runtime.so` translator (`system_lib_file`), dlopened in app children only
 
-Source `KSU`: NeoZygisk unmounts these in zygote64's namespace for 64-bit apps, so banking apps never see them.
+Source `KSU` (`APatch` on APatch, `magisk` on Magisk; `tb32_root_tool` in `ksu/common.sh` picks it): NeoZygisk
+unmounts every mount whose source is the root tool's name (`unmount.cpp`, `mount_source_name`) in zygote64's
+namespace for 64-bit apps, so banking apps never see them. A mount under any other name would stay visible.
 
 ## Safety
 
