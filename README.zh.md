@@ -156,16 +156,33 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 
 需要 Android 12 或更新版本的 arm64 手机。依赖 Google Play 服务的游戏可能无法运行。
 
+## 已 root 的手机：root 模块
+
+在已 root 的 OnePlus 13 上可以省去导入这一步：装上 Throwback32 root 模块后，32 位游戏像普通应用一样安装，
+有自己的图标。这是早期预览版。
+
+- 已在 OnePlus 13（OxygenOS 16）上用 KernelSU-Next 测试。
+- Magisk 和 APatch：测试版，尚未在真机上测试。
+- 目前仅支持 OnePlus 手机。
+
+从 [Releases](https://github.com/Khang5687/throwback32/releases) 下载模块 zip，在你的 root 管理器中安装。
+详细说明、已知问题和卸载方法见 [module/README.md](module/README.md)（英文）。
+
 ## 报告问题
 
 游戏崩溃时，Throwback32 会保存一份崩溃报告并显示一条通知。点击通知即可查看报告。
 报告离开手机之前，你能看到其中的全部内容，也可以写下你当时在做什么。然后：
 
-- 点击 **Open GitHub issue**，浏览器会打开一个已填好报告的新 issue。
+- 点击 **Send report**，报告会发到项目的报告列表，不含个人文件或账号信息。你会得到一个报告 ID。
+- 或者点击 **Open GitHub issue**，浏览器会打开一个已填好报告的新 issue。
 - 或者点击 **Share**，用其他方式发送报告。
 
+在设置中，崩溃报告可以设为每次询问、自动发送或关闭。
+
+每个游戏页面还有 **Does this game work?**：选择 Works、Partly 或 Doesn't work。
+这些回答（不含你的备注）会显示在公开的[游戏列表](https://throwback32.netlify.app/works/)上。
+
 你也可以自己[提交 GitHub issue](https://github.com/Khang5687/throwback32/issues/new/choose)。
-崩溃报告可以在设置中关闭。
 
 构建、许可和致谢见[英文 README](README.md)。
 
