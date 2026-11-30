@@ -101,23 +101,11 @@ class CrashWatchService : Service() {
             exit = CrashReports.exitOf(this, session.pid)
         }
         CrashReports.clearSession(this, key)
-        val mode = CrashReports.mode(this)
-        if (mode == CrashReports.Mode.OFF) {
+        if (CrashReports.mode(this) == CrashReports.Mode.OFF) {
             return
         }
         val report = CrashReports.build(this, session, exit) ?: return
-        CrashReports.save(this, report)
-        val shown = if (mode == CrashReports.Mode.AUTO) {
-            CrashReports.send(this, report).getOrElse { report }
-        } else {
-            report
-        }
-        // Without notifications the user would never hear of the report;
-        // the shell asks for them the next time it is on screen.
-        if (!CrashReports.notificationsAllowed(this)) {
-            CrashReports.markPending(this, report.id)
-        }
-        CrashReports.notify(this, shown)
+        CrashReports.deliver(this, report)
     }
 
     /** Main thread: nothing left to watch and no report being made. */

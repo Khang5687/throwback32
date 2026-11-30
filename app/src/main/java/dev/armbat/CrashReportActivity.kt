@@ -201,7 +201,7 @@ class CrashReportActivity : ComponentActivity() {
 }
 
 @Composable
-private fun GameIcon(path: String?, label: String, modifier: Modifier = Modifier) {
+internal fun GameIcon(path: String?, label: String, modifier: Modifier = Modifier) {
     val icon by produceState<ImageBitmap?>(null, path) {
         value = withContext(Dispatchers.IO) {
             path?.let { runCatching { BitmapFactory.decodeFile(it) }.getOrNull() }?.asImageBitmap()

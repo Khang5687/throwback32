@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps; KILL_BACKGROUND_PROCESSES for archives that declare it; the optional android.test.base library (junit.framework) for archives that target below 29; the normal permissions the top-50 archives declare; USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API 32) for the exact alarms GuestAlarms lets an archive set; GuestDexStoreProvider serves stored dex rewrites to same-key builds; CrashWatchService and CrashReportActivity make and show crash reports in their own ":report" process; GuestProviderBroker hands slot processes the main process's guest providers. -->
+<!-- Modified for Throwback32: the pool carries android.permission.NFC; eight guest service slots, each its own process; contacts, calendar, phone-call, SMS, call-log, phone-number and Bluetooth scan/advertise permissions for archives that declare them; GuestBroadcastReceiver takes the guest's own broadcast PendingIntents; GuestJobService runs the guest's scheduled jobs; GuestUriProxy serves the guest's own content URIs to other apps; KILL_BACKGROUND_PROCESSES for archives that declare it; the optional android.test.base library (junit.framework) for archives that target below 29; the normal permissions the top-50 archives declare; USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API 32) for the exact alarms GuestAlarms lets an archive set; GuestDexStoreProvider serves stored dex rewrites to same-key builds; CrashWatchService and CrashReportActivity make and show crash reports in their own ":report" process; GuestProviderBroker hands slot processes the main process's guest providers; RootCrashReceiver takes the root module's "a crash was kept" broadcast (senders holding DUMP only). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -360,5 +360,21 @@
             android:excludeFromRecents="true"
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Throwback32.Report" />
+
+        <!--
+            Root mode: the module's crash watcher (module/ksu/crashwatch.sh)
+            sends this once it kept a crash. Only a sender holding DUMP (root,
+            the adb shell) gets through; the import runs beside the review
+            screen, away from the shell's process.
+        -->
+        <receiver
+            android:name=".RootCrashReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:process=":report">
+            <intent-filter>
+                <action android:name="dev.throwback32.action.ROOT_CRASH" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

@@ -1,5 +1,5 @@
 // Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it.
-// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name.
+// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card); Settings has a Theme row (system, light, dark).
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package dev.armbat
@@ -177,6 +177,8 @@ fun HomeScreen(
     onDetails: (ApkInfo) -> Unit,
     onAddApk: () -> Unit,
     onSettings: () -> Unit,
+    /** Above the list: the root mode banner when the module is there but root is not allowed. */
+    banner: @Composable () -> Unit = {},
 ) {
     var searching by rememberSaveable { mutableStateOf(query.isNotEmpty()) }
     val searchFocus = remember { FocusRequester() }
@@ -278,6 +280,7 @@ fun HomeScreen(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+            banner()
             if (message.isNotEmpty()) {
                 Text(
                     message,
@@ -362,7 +365,7 @@ private fun GameRow(app: ApkInfo, starting: Boolean, showPackage: Boolean, onLau
 }
 
 @Composable
-private fun SectionTitle(text: String) {
+internal fun SectionTitle(text: String) {
     Text(
         text,
         color = MaterialTheme.colorScheme.primary,
@@ -461,13 +464,22 @@ private fun languageName(tag: String): String = when (tag) {
 }
 
 @Composable
+private fun themeName(mode: AppNightMode.Mode): String = when (mode) {
+    AppNightMode.Mode.SYSTEM -> stringResource(R.string.language_system)
+    AppNightMode.Mode.LIGHT -> stringResource(R.string.theme_light)
+    AppNightMode.Mode.DARK -> stringResource(R.string.theme_dark)
+}
+
+@Composable
 fun SettingsScreen(
     localeTag: String,
     logLevel: Int,
     widescreen: Boolean,
     version: String,
     updateStatus: Updates.Status,
+    nightMode: AppNightMode.Mode,
     onLocale: (String) -> Unit,
+    onNightMode: (AppNightMode.Mode) -> Unit,
     onLogLevel: (Int) -> Unit,
     onWidescreen: (Boolean) -> Unit,
     crashMode: CrashReports.Mode,
@@ -477,6 +489,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     var languageOpen by remember { mutableStateOf(false) }
+    var themeOpen by remember { mutableStateOf(false) }
     var logLevelOpen by remember { mutableStateOf(false) }
     var crashModeOpen by remember { mutableStateOf(false) }
 
@@ -486,6 +499,11 @@ fun SettingsScreen(
                 title = stringResource(R.string.language),
                 summary = languageName(localeTag),
                 onClick = { languageOpen = true },
+            )
+            SettingsRow(
+                title = stringResource(R.string.theme),
+                summary = themeName(nightMode),
+                onClick = { themeOpen = true },
             )
             // The log is the only diagnostic channel there is, so how much
             // of it is kept belongs next to the language, not behind a
@@ -536,6 +554,19 @@ fun SettingsScreen(
                 onLocale(it)
             },
             onDismiss = { languageOpen = false },
+        )
+    }
+
+    if (themeOpen) {
+        ChoiceDialog(
+            title = stringResource(R.string.theme),
+            options = AppNightMode.Mode.entries.map { Choice(it, themeName(it)) },
+            selected = nightMode,
+            onPick = {
+                themeOpen = false
+                onNightMode(it)
+            },
+            onDismiss = { themeOpen = false },
         )
     }
 

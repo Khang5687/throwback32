@@ -1,5 +1,5 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
-// Also: the shell is Material 3 inside AppTheme (light or dark as the system is) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start.
+// Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner).
 package dev.armbat
 
 import android.app.Activity
@@ -83,6 +83,9 @@ class MainActivity : ComponentActivity() {
      * again on every resume rather than once at start.
      */
     private var storageReady by mutableStateOf(false)
+
+    /** Counts resumes, so the shell can read again what may have changed while it was away (root mode). */
+    private var resumes by mutableStateOf(0)
 
     /** Extras of a dev-hook start, handed to the guest's own start intent once. */
     private var devLaunchExtras: Bundle? = null
@@ -263,6 +266,7 @@ class MainActivity : ComponentActivity() {
             hideSystemNav()
         }
         onResumed?.invoke()
+        resumes++
     }
 
     /**
@@ -516,9 +520,22 @@ class MainActivity : ComponentActivity() {
         var launchError by remember { mutableStateOf("") }
         var waitingForPermission by remember { mutableStateOf<ApkInfo?>(null) }
         var localeTag by remember { mutableStateOf(AppLocale.current(context)) }
+        var nightMode by remember { mutableStateOf(AppNightMode.current(context)) }
         var logLevel by remember { mutableStateOf(ArmbatLog.level()) }
         var widescreen by remember { mutableStateOf(GuestScreen.widescreen(context)) }
         var crashMode by remember { mutableStateOf(CrashReports.mode(context)) }
+        // Root mode: the module's state once `su` answered (null: the shell's own home).
+        val rootLikely = remember { RootModule.likely(context) }
+        var root by remember { mutableStateOf<RootModule.State?>(null) }
+        // The module is there but root is not allowed: the shell's home says how to allow it.
+        var rootRefused by remember { mutableStateOf(false) }
+        // The KernelSU manager the banner opens (null: no button).
+        var rootManager by remember { mutableStateOf<Intent?>(null) }
+        var rootChecked by remember { mutableStateOf(!rootLikely) }
+        var rootApps by remember { mutableStateOf<List<RootApps.App>?>(null) }
+        var waitingReports by remember { mutableStateOf<List<CrashReport>>(emptyList()) }
+        var rootSwitching by remember { mutableStateOf(false) }
+        var rootMessage by remember { mutableStateOf("") }
         var updateStatus by remember { mutableStateOf<Updates.Status>(Updates.Status.Idle) }
         var updateOffer by remember { mutableStateOf<Updates.Update?>(null) }
         // -1 when nothing is being fetched; the dialog reads it as a percentage.
@@ -752,11 +769,76 @@ class MainActivity : ComponentActivity() {
             return true
         }
 
-        LaunchedEffect(storageReady) {
+        // A crash report waits that the user could not be told about. Not
+        // for the dev hook: its runs have nobody to answer a dialog.
+        fun askForPendingReport() {
+            if (CrashReports.hasPending(context) && intent?.getStringExtra("launch") == null) {
+                // Notifications switched off in the system's settings, with
+                // the permission held, are the user's answer already.
+                if (!askForNotifications()) {
+                    CrashReports.takePending(context)
+                }
+            }
+        }
+
+        // Root mode (RootModule): known before the shell asks for the shared
+        // storage, which root mode has no use for. Read again on every resume:
+        // the review screen may have sent a report, the switch may have moved.
+        suspend fun refreshRoot() {
+            val probe = withContext(Dispatchers.IO) { RootModule.probe(context) }
+            val state = (probe as? RootModule.Probe.Found)?.state
+            root = state
+            rootRefused = probe == RootModule.Probe.NoRoot
+            if (rootRefused && rootManager == null) {
+                rootManager = withContext(Dispatchers.IO) { RootModule.managerIntent(context) }
+            }
+            rootChecked = true
+            if (state == null) {
+                return
+            }
+            val reports = withContext(Dispatchers.IO) {
+                runCatching { RootCrashes.collect(context) }
+                    .onFailure { ArmbatLog.w("CrashReport", "root crash import failed: $it") }
+                CrashReports.all(context)
+            }
+            waitingReports = reports.filter { it.sent == null }
+            rootApps = withContext(Dispatchers.IO) { RootApps.installed(context, reports) }
+        }
+
+        LaunchedEffect(resumes) { refreshRoot() }
+
+        fun switchRoot(on: Boolean) {
+            val state = root ?: return
+            rootMessage = ""
+            // As module/phone/toggle.sh: on needs tango32 off (same OnePlus service).
+            if (on && state.tango32On) {
+                rootMessage = context.getString(R.string.root_tango32_on)
+                return
+            }
+            rootSwitching = true
+            scope.launch {
+                val done = withContext(Dispatchers.IO) { RootModule.setOn(on) }
+                if (!done) {
+                    rootMessage = context.getString(R.string.root_switch_failed)
+                }
+                val probe = withContext(Dispatchers.IO) { RootModule.probe(context) }
+                root = (probe as? RootModule.Probe.Found)?.state ?: root
+                rootSwitching = false
+            }
+        }
+
+        LaunchedEffect(storageReady, rootChecked) {
+            if (!rootChecked) {
+                return@LaunchedEffect
+            }
             if (!storageReady) {
-                // Asked once the shell exists, so the answer comes back to a
-                // resumed activity rather than to a window still being built.
-                GuestStorage.request(this@MainActivity)
+                if (root == null) {
+                    // Asked once the shell exists, so the answer comes back to a
+                    // resumed activity rather than to a window still being built.
+                    GuestStorage.request(this@MainActivity)
+                } else {
+                    askForPendingReport()
+                }
                 return@LaunchedEffect
             }
             devImport?.let { path ->
@@ -806,15 +888,7 @@ class MainActivity : ComponentActivity() {
                 ArmbatLog.w("Armbat", "launch: $path to restore is not in the library")
                 guest.dropRestore()
             }
-            // A crash report waits that the user could not be told about. Not
-            // for the dev hook: its runs have nobody to answer a dialog.
-            if (CrashReports.hasPending(context) && intent?.getStringExtra("launch") == null) {
-                // Notifications switched off in the system's settings, with
-                // the permission held, are the user's answer already.
-                if (!askForNotifications()) {
-                    CrashReports.takePending(context)
-                }
-            }
+            askForPendingReport()
             // Dev hook: `am start -e launch <package>` starts an application
             // without a tap, which is how the launcher is checked over adb.
             // Every other extra of that intent reaches the archive's activity,
@@ -930,18 +1004,43 @@ class MainActivity : ComponentActivity() {
                     .semantics { testTagsAsResourceId = true },
             ) {
                 when (val current = screen) {
-                    Screen.Home -> HomeScreen(
-                        apps = visible,
-                        query = query,
-                        onQueryChange = { query = it },
-                        running = running,
-                        busy = busy,
-                        message = launchError,
-                        onLaunch = { run(it) },
-                        onDetails = { screen = Screen.Details(it) },
-                        onAddApk = { picker.launch(arrayOf("*/*")) },
-                        onSettings = { screen = Screen.Settings },
-                    )
+                    Screen.Home -> {
+                        val rootState = root
+                        when {
+                            rootState != null -> RootHomeScreen(
+                                state = rootState,
+                                apps = rootApps,
+                                waiting = waitingReports,
+                                switching = rootSwitching,
+                                message = rootMessage,
+                                onSwitch = { switchRoot(it) },
+                                onOpenApp = { RootApps.open(context, it.info.packageName) },
+                                onOpenReport = { startActivity(CrashReportActivity.intent(context, it.id)) },
+                                onSettings = { screen = Screen.Settings },
+                            )
+
+                            // A second at most: the shell's own home must not flash first.
+                            !rootChecked -> Unit
+
+                            else -> HomeScreen(
+                                apps = visible,
+                                query = query,
+                                onQueryChange = { query = it },
+                                running = running,
+                                busy = busy,
+                                message = launchError,
+                                onLaunch = { run(it) },
+                                onDetails = { screen = Screen.Details(it) },
+                                onAddApk = { picker.launch(arrayOf("*/*")) },
+                                onSettings = { screen = Screen.Settings },
+                                banner = {
+                                    if (rootRefused) {
+                                        RootAccessBanner(onOpenManager = rootManager?.let { intent -> { startActivity(intent) } })
+                                    }
+                                },
+                            )
+                        }
+                    }
 
                     is Screen.Details -> DetailsScreen(
                         app = current.app,
@@ -969,6 +1068,11 @@ class MainActivity : ComponentActivity() {
                         onLocale = { tag ->
                             localeTag = tag
                             AppLocale.set(this@MainActivity, tag)
+                        },
+                        nightMode = nightMode,
+                        onNightMode = { mode ->
+                            nightMode = mode
+                            AppNightMode.set(this@MainActivity, mode)
                         },
                         onLogLevel = { level ->
                             logLevel = level

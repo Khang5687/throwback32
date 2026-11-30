@@ -157,6 +157,22 @@ object CrashReports {
         )?.copy(iconPath = session.iconPath)
     }
 
+    /**
+     * A new report reaches the user: kept, sent first when the user chose
+     * "send automatically", then announced. Blocking (the send): off the
+     * main thread. The caller has already checked that the mode is not OFF.
+     */
+    fun deliver(context: Context, report: CrashReport) {
+        save(context, report)
+        val shown = if (mode(context) == Mode.AUTO) send(context, report).getOrElse { report } else report
+        // Without notifications the user would never hear of the report;
+        // the shell asks for them the next time it is on screen.
+        if (!notificationsAllowed(context)) {
+            markPending(context, report.id)
+        }
+        notify(context, shown)
+    }
+
     /** The platform's exit record of a process of this app, once it exists. */
     fun exitOf(context: Context, pid: Int): ApplicationExitInfo? {
         val manager = context.getSystemService(ActivityManager::class.java) ?: return null
@@ -199,7 +215,7 @@ object CrashReports {
         }.getOrDefault(emptyList())
     }
 
-    private fun newId(): String {
+    fun newId(): String {
         val bytes = ByteArray(4).also { SecureRandom().nextBytes(it) }
         return bytes.joinToString("") { "%02X".format(it) }
     }
@@ -244,6 +260,13 @@ object CrashReports {
     fun load(context: Context, id: String): CrashReport? = runCatching {
         CrashReport.fromJson(JSONObject(File(dir(context), "$id.json").readText()))
     }.getOrNull()
+
+    /** Every report the phone keeps, newest first. */
+    fun all(context: Context): List<CrashReport> =
+        dir(context).listFiles { file -> file.name.endsWith(".json") && !file.name.startsWith(SESSION_PREFIX) }
+            .orEmpty()
+            .mapNotNull { file -> runCatching { CrashReport.fromJson(JSONObject(file.readText())) }.getOrNull() }
+            .sortedByDescending { it.time }
 
     /** The plain-text file Share attaches. */
     fun textFile(context: Context, id: String): File = File(dir(context), "$id.txt")

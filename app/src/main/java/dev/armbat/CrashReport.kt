@@ -393,12 +393,27 @@ object CrashReportBuilder {
         val process: String = "",
     )
 
+    // logcat trims the line, so an empty frame list ends in ", frames:". The
+    // root module (0.2.1) also ends a guest crash with abort() and this text as
+    // the abort message, which its tombstone quotes: "Abort message: '...'".
     private val NATIVE = Regex(
-        """signal: guest killed by signal (\d+) \(([^,)]*)[^)]*\) on tid \d+, sender tid \d+, pc (\S+(?: \([^)]*\))?)(?:, frames: (.*))?$""",
+        """guest killed by signal (\d+) \(([^,)]*)[^)]*\) on tid \d+, sender (?:tid|timer) \d+(?: \(kill\))?, pc (\S+(?: \([^)]*\))?)(?:, frames:\s*(.*?))?'?\s*$""",
     )
     private val FRAME = Regex("""(?:\S+\+0x[0-9a-fA-F]+|0x[0-9a-fA-F]+)(?: \([^)]*\))?""")
     private val JNI_FATAL = Regex("""jni: FatalError called by the guest at (0x[0-9a-fA-F]+): (.*)$""")
     private val UNCAUGHT = Regex("""uncaught in (.+)$""")
+
+    // The root module's reports carry the process's logcat (threadtime) instead
+    // of the container's log: ART's uncaught-exception record and bionic's
+    // line for a fatal signal in 64-bit code (the guest's own signals are the
+    // runtime's NATIVE line above, in either log), and for a native crash the
+    // head of its tombstone, each line marked TOMBSTONE (RootCrashes).
+    private val FATAL_EXCEPTION = Regex("""AndroidRuntime\s*: FATAL EXCEPTION: """)
+    private val FATAL_SIGNAL = Regex("""Fatal signal (\d+) \(([A-Z0-9]+)\)(.*)$""")
+    private val BACKTRACE = Regex("""^${RootCrashes.TOMBSTONE}\s*#\d+ pc (.*?)(?:\s*\(BuildId: [0-9a-f]+\))?\s*$""")
+
+    /** How many frames of a tombstone's backtrace a report keeps. */
+    private const val NATIVE_FRAMES = 40
 
     /** Signals whose default action ends the process with a core dump. */
     private val FATAL_SIGNALS = setOf(4, 5, 6, 7, 8, 11, 31)
@@ -443,8 +458,14 @@ object CrashReportBuilder {
         return lines.subList(first, lines.size)
     }
 
-    /** The last fatal event the log recorded, with its frames. */
+    /**
+     * The last fatal event the log recorded, with its frames. Bionic's "Fatal
+     * signal" line is taken only when nothing else is there: a guest crash
+     * logs it too, after the guest line (the root module ends the process
+     * with abort(), so it is a SIGABRT there).
+     */
     private fun fromLog(lines: List<String>): Pair<CrashReport.Crash, List<String>>? {
+        var fatalSignal: MatchResult? = null
         for (index in lines.indices.reversed()) {
             val line = lines[index]
             NATIVE.find(line)?.let { match ->
@@ -458,20 +479,36 @@ object CrashReportBuilder {
                 return CrashReport.Crash(CrashKind.ABORT, 6, point.take(300), "") to emptyList()
             }
             UNCAUGHT.find(line)?.let { match -> return javaCrash(lines, index, match.range.first) }
+            FATAL_EXCEPTION.find(line)?.let { match ->
+                // The marker's prefix ends after "AndroidRuntime: "; the record's
+                // first line names the process, which the report has already.
+                return javaCrash(lines, index, match.range.last + 1 - "FATAL EXCEPTION: ".length)
+            }
+            if (fatalSignal == null) {
+                fatalSignal = FATAL_SIGNAL.find(line)
+            }
         }
-        return null
+        val match = fatalSignal ?: return null
+        val signal = match.groupValues[1].toInt()
+        val kind = if (signal == 6) CrashKind.ABORT else CrashKind.NATIVE
+        val point = CrashRedaction.line("${match.groupValues[2]}${match.groupValues[3]}").take(300)
+        // The tombstone's backtrace of the thread that died, when there is one.
+        val frames = lines.mapNotNull { BACKTRACE.find(it)?.groupValues?.get(1) }.take(NATIVE_FRAMES)
+        return CrashReport.Crash(kind, signal, point, "") to frames
     }
 
     /**
      * An uncaught exception: the container logs it as one record, the
      * exception and its stack trace on the lines after the marker, each with
-     * the marker line's prefix (time, level, tag, thread).
+     * the marker line's prefix (time, level, tag, thread). ART's own record in
+     * logcat has a "Process: <name>, PID: <pid>" line first, which is dropped.
      */
     private fun javaCrash(lines: List<String>, index: Int, messageAt: Int): Pair<CrashReport.Crash, List<String>> {
         val prefix = lines[index].take(messageAt)
         val record = lines.drop(index + 1)
             .takeWhile { it.startsWith(prefix) }
             .map { it.substring(prefix.length) }
+            .filterNot { it.startsWith("Process: ") }
         val exception = record.firstOrNull()?.trim().orEmpty()
         val frames = record.drop(1).map { it.trim() }.filter { it.startsWith("at ") || it.startsWith("Caused by") }
             .take(JAVA_FRAMES)

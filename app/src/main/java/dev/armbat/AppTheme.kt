@@ -1,6 +1,8 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.app.UiModeManager
+import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -22,7 +24,8 @@ import androidx.compose.ui.platform.LocalContext
 /**
  * The container's own look, in one place: Material 3 with the phone's
  * wallpaper colours (dynamic colour is there on every release minSdk 31
- * allows), light or dark as the system is set. Every screen of the shell and
+ * allows), light or dark as the system is set or as Settings > Theme picks
+ * ([AppNightMode]). Every screen of the shell and
  * of the crash report reads its colours, type and shapes from [MaterialTheme],
  * so a later restyle is a change here and nowhere else.
  *
@@ -37,6 +40,37 @@ fun AppTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> U
         if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
     }
     MaterialTheme(colorScheme = colors, content = content)
+}
+
+/**
+ * Settings > Theme: the shell light or dark whatever the phone is set to, or
+ * as the phone is. Android 12 keeps a night mode per application
+ * (UiModeManager.setApplicationNightMode) and puts it in the app's own
+ * configuration, where [AppTheme] reads it, and recreates the activity when it
+ * changes. The platform has no getter for it, so the choice is also kept in the
+ * app's preferences. It is the whole application's: a game the container runs
+ * sees it as the phone's night mode too.
+ */
+object AppNightMode {
+    enum class Mode(val platform: Int) {
+        // MODE_NIGHT_AUTO clears the app's own mode: the phone's applies.
+        SYSTEM(UiModeManager.MODE_NIGHT_AUTO),
+        LIGHT(UiModeManager.MODE_NIGHT_NO),
+        DARK(UiModeManager.MODE_NIGHT_YES),
+    }
+
+    private const val PREFS = "armbat"
+    private const val KEY = "night_mode"
+
+    fun current(context: Context): Mode =
+        preferences(context).getString(KEY, null)?.let { name -> Mode.entries.firstOrNull { it.name == name } } ?: Mode.SYSTEM
+
+    fun set(context: Context, mode: Mode) {
+        preferences(context).edit().putString(KEY, mode.name).apply()
+        context.getSystemService(UiModeManager::class.java)?.setApplicationNightMode(mode.platform)
+    }
+
+    private fun preferences(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 }
 
 /**
