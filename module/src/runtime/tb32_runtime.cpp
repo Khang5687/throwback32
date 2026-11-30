@@ -4,11 +4,17 @@
 // It runs the container's guest world (GuestContainer: Android 7 guest bionic + Dynarmic) inside the real app
 // process. The app's own APK is the "archive": its ARMv7 libraries are mapped with LoadApk, its Java_* exports
 // are registered on its classes with JniBridge (host arm64 trampolines), and its JNI_OnLoad runs when ART asks
-// for it. Log tags: tb32nb (this glue) and Armbat (the runtime).
+// for it. android.app.NativeActivity gets the archive's entry point through a host shim (HostNativeActivityOnCreate)
+// that wires the platform's activity callbacks and input queue to the guest's. Log tags: tb32nb (this glue) and
+// Armbat (the runtime).
 #include <jni.h>
 
 #include <android/dlext.h>
+#include <android/input.h>
 #include <android/log.h>
+#include <android/looper.h>
+#include <android/native_activity.h>
+#include <android/native_window.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <limits.h>
@@ -16,6 +22,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <exception>
 #include <map>
 #include <memory>
@@ -24,8 +31,10 @@
 #include <vector>
 
 #include "armbat/guest_container.h"
+#include "armbat/guest_input.h"
 #include "armbat/guest_signal.h"
 #include "armbat/guest_stdio.h"
+#include "armbat/hle.h"
 #include "armbat/jni_bridge.h"
 #include "armbat/log.h"
 
@@ -434,6 +443,227 @@ jint HostJniOnLoad(JavaVM* vm, void* /*reserved*/) {
     return version == 0 ? JNI_ERR : static_cast<jint>(version);
 }
 
+// ---- android.app.NativeActivity -----------------------------------------------------------------------------
+// The platform's NativeActivity loads the archive through us (loadNativeCode -> LoadLibrary) and asks for its entry
+// point (the manifest's android.app.func_name, ANativeActivity_onCreate by default) with getTrampoline and no
+// shorty. ART never calls that entry itself: NativeActivity calls it with the platform's ANativeActivity. The
+// answer is HostNativeActivityOnCreate, which builds the guest's own ANativeActivity and runs the archive's entry
+// (GuestContainer::StartNativeActivity), then fills the platform's callback table with the Host* functions below;
+// each hands its callback to the guest's table (GuestContainer::NotifyNative). The platform's input queue is read
+// on the UI thread's looper and every event goes to the queue the guest reads (GuestInputQueue). NativeActivity
+// makes every one of these calls on the UI thread, so they need no lock of their own.
+
+std::string& g_activity_entry = *new std::string("ANativeActivity_onCreate");
+
+void LogReport(const std::string& report) {
+    if (!report.empty()) {
+        ARMBAT_LOG_TEXT(armbat::LogLevel::Info, "Armbat", report);
+    }
+}
+
+void Notify(int index, std::uint32_t argument, bool has_argument) {
+    if (g_container != nullptr) {
+        LogReport(g_container->NotifyNative(index, argument, has_argument));
+    }
+}
+
+// One platform input event, copied into the guest queue's form. The NDK gives times in nanoseconds, the queue
+// keeps milliseconds (MotionEvent's unit). False when the guest has not taken its queue or the event is of a
+// kind it cannot read: the platform then handles the event itself (Back finishes the activity).
+bool PushHostEvent(const AInputEvent* event) {
+    constexpr std::int64_t kNanosPerMilli = 1000000;
+    armbat::InputEvent input;
+    input.type = AInputEvent_getType(event);
+    input.source = AInputEvent_getSource(event);
+    input.device_id = AInputEvent_getDeviceId(event);
+    if (input.type == AINPUT_EVENT_TYPE_KEY) {
+        input.action = AKeyEvent_getAction(event);
+        input.key_code = AKeyEvent_getKeyCode(event);
+        input.meta_state = AKeyEvent_getMetaState(event);
+        input.repeat_count = AKeyEvent_getRepeatCount(event);
+        input.flags = AKeyEvent_getFlags(event);
+        input.scan_code = AKeyEvent_getScanCode(event);
+        input.down_time = AKeyEvent_getDownTime(event) / kNanosPerMilli;
+        input.event_time = AKeyEvent_getEventTime(event) / kNanosPerMilli;
+    } else if (input.type == AINPUT_EVENT_TYPE_MOTION) {
+        input.action = AMotionEvent_getAction(event);
+        input.meta_state = AMotionEvent_getMetaState(event);
+        input.button_state = AMotionEvent_getButtonState(event);
+        input.flags = AMotionEvent_getFlags(event);
+        input.edge_flags = AMotionEvent_getEdgeFlags(event);
+        input.down_time = AMotionEvent_getDownTime(event) / kNanosPerMilli;
+        input.event_time = AMotionEvent_getEventTime(event) / kNanosPerMilli;
+        const std::size_t count = std::min<std::size_t>(AMotionEvent_getPointerCount(event), 10);
+        for (std::size_t index = 0; index < count; ++index) {
+            armbat::InputPointer pointer;
+            pointer.id = AMotionEvent_getPointerId(event, index);
+            pointer.x = AMotionEvent_getX(event, index);
+            pointer.y = AMotionEvent_getY(event, index);
+            pointer.raw_x = AMotionEvent_getRawX(event, index);
+            pointer.raw_y = AMotionEvent_getRawY(event, index);
+            pointer.pressure = AMotionEvent_getPressure(event, index);
+            pointer.size = AMotionEvent_getSize(event, index);
+            pointer.touch_major = AMotionEvent_getTouchMajor(event, index);
+            pointer.touch_minor = AMotionEvent_getTouchMinor(event, index);
+            pointer.tool_type = AMotionEvent_getToolType(event, index);
+            input.pointers.push_back(pointer);
+        }
+        if (input.pointers.empty()) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return armbat::GuestInputQueue::Instance().Push(std::move(input));
+}
+
+// The platform's input queue has events: hand each to the guest and tell the platform whether it was taken.
+int HostInputReady(int /*fd*/, int /*events*/, void* data) {
+    auto* queue = static_cast<AInputQueue*>(data);
+    AInputEvent* event = nullptr;
+    while (AInputQueue_getEvent(queue, &event) >= 0) {
+        if (AInputQueue_preDispatchEvent(queue, event) != 0) {
+            continue;  // an input method took it
+        }
+        AInputQueue_finishEvent(queue, event, PushHostEvent(event) ? 1 : 0);
+    }
+    return 1;  // keep the callback
+}
+
+void HostOnStart(ANativeActivity*) { Notify(0, 0, false); }
+void HostOnResume(ANativeActivity*) { Notify(1, 0, false); }
+
+// The guest's saved state lives in guest memory and NotifyNative has no answer to give back: the activity saves
+// nothing, as an archive without this callback would.
+void* HostOnSaveInstanceState(ANativeActivity*, size_t* size) {
+    *size = 0;
+    return nullptr;
+}
+
+void HostOnPause(ANativeActivity*) { Notify(3, 0, false); }
+void HostOnStop(ANativeActivity*) { Notify(4, 0, false); }
+
+void HostOnDestroy(ANativeActivity*) {
+    Notify(5, 0, false);
+    armbat::SetHostNativeActivity(nullptr);  // the platform frees its activity after this returns
+}
+
+void HostOnWindowFocusChanged(ANativeActivity*, int has_focus) { Notify(6, has_focus != 0 ? 1 : 0, true); }
+
+void HostOnNativeWindowCreated(ANativeActivity*, ANativeWindow* window) {
+    if (g_container == nullptr) {
+        return;
+    }
+    // SetNativeWindow gives one reference back after onNativeWindowDestroyed; the platform keeps its own.
+    ANativeWindow_acquire(window);
+    LogReport(g_container->SetNativeWindow(window));
+}
+
+void HostOnNativeWindowResized(ANativeActivity*, ANativeWindow*) {
+    if (g_container != nullptr && g_container->NativeWindow() != 0) {
+        Notify(8, g_container->NativeWindow(), true);
+    }
+}
+
+void HostOnNativeWindowRedrawNeeded(ANativeActivity*, ANativeWindow*) {
+    if (g_container != nullptr && g_container->NativeWindow() != 0) {
+        Notify(9, g_container->NativeWindow(), true);
+    }
+}
+
+void HostOnNativeWindowDestroyed(ANativeActivity*, ANativeWindow*) {
+    if (g_container != nullptr) {
+        LogReport(g_container->SetNativeWindow(nullptr));
+    }
+}
+
+void HostOnInputQueueCreated(ANativeActivity*, AInputQueue* queue) {
+    AInputQueue_attachLooper(queue, ALooper_forThread(), ALOOPER_POLL_CALLBACK, &HostInputReady, queue);
+    // The guest's own queue is announced with the window (SetNativeWindow): the glue waits for its thread to take
+    // it, and that thread only gets there once it has a window. A window that came first gets it now.
+    if (g_container != nullptr && g_container->NativeWindow() != 0) {
+        LogReport(g_container->SetNativeInputQueue());
+    }
+}
+
+void HostOnInputQueueDestroyed(ANativeActivity*, AInputQueue* queue) { AInputQueue_detachLooper(queue); }
+
+void HostOnConfigurationChanged(ANativeActivity*) { Notify(14, 0, false); }
+void HostOnLowMemory(ANativeActivity*) { Notify(15, 0, false); }
+
+// The class loader of an object's class (an activity's: the app's PathClassLoader). Null for a boot class.
+jobject ClassLoaderOf(JNIEnv* env, jobject object) {
+    jclass type = env->GetObjectClass(object);
+    jclass class_class = env->FindClass("java/lang/Class");
+    jmethodID get_loader =
+        class_class != nullptr ? env->GetMethodID(class_class, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+    jobject loader = type != nullptr && get_loader != nullptr ? env->CallObjectMethod(type, get_loader) : nullptr;
+    ClearException(env);
+    if (class_class != nullptr) {
+        env->DeleteLocalRef(class_class);
+    }
+    if (type != nullptr) {
+        env->DeleteLocalRef(type);
+    }
+    return loader;
+}
+
+// NativeActivity calls this as the archive's entry point, on the UI thread, during onCreate.
+void HostNativeActivityOnCreate(ANativeActivity* activity, void* /*saved_state*/, size_t /*saved_size*/) {
+    if (g_container == nullptr) {
+        RT_WARN("native activity: no guest world");
+        ANativeActivity_finish(activity);
+        return;
+    }
+    armbat::GuestContainer& container = *g_container;
+    container.SetActivityObject(container.Jni().KeepObject(activity->env, activity->clazz));
+    {
+        // An archive that never went through System.loadLibrary had no JNI_OnLoad from ART, so its Java_* methods
+        // (a NativeActivity subclass's natives) are bound here, on the activity's class loader.
+        const std::lock_guard lock(g_mutex);
+        if (!g_exports_registered) {
+            jobject loader = ClassLoaderOf(activity->env, activity->clazz);
+            LogReport(container.Jni().RegisterExports(activity->env, loader));
+            RT_LOG("RegisterExports: loader=%p from the native activity", loader);
+            if (loader != nullptr) {
+                activity->env->DeleteLocalRef(loader);
+            }
+            g_exports_registered = true;
+            container.Jni().DropGuestException("after RegisterExports");
+        }
+    }
+    armbat::SetHostNativeActivity(activity);
+    const std::string report = container.StartNativeActivity(std::string(), g_activity_entry);
+    LogReport(report);
+    container.Jni().DropGuestException("after the native activity's entry");
+    // StartNativeActivity's report starts with this line only when the entry ran; otherwise it names why not
+    // (no such export, no guest memory).
+    if (report.rfind("native activity: on_create", 0) != 0) {
+        RT_WARN("native activity: %s did not run; the activity finishes", g_activity_entry.c_str());
+        armbat::SetHostNativeActivity(nullptr);
+        ANativeActivity_finish(activity);
+        return;
+    }
+    ANativeActivityCallbacks* callbacks = activity->callbacks;
+    callbacks->onStart = &HostOnStart;
+    callbacks->onResume = &HostOnResume;
+    callbacks->onSaveInstanceState = &HostOnSaveInstanceState;
+    callbacks->onPause = &HostOnPause;
+    callbacks->onStop = &HostOnStop;
+    callbacks->onDestroy = &HostOnDestroy;
+    callbacks->onWindowFocusChanged = &HostOnWindowFocusChanged;
+    callbacks->onNativeWindowCreated = &HostOnNativeWindowCreated;
+    callbacks->onNativeWindowResized = &HostOnNativeWindowResized;
+    callbacks->onNativeWindowRedrawNeeded = &HostOnNativeWindowRedrawNeeded;
+    callbacks->onNativeWindowDestroyed = &HostOnNativeWindowDestroyed;
+    callbacks->onInputQueueCreated = &HostOnInputQueueCreated;
+    callbacks->onInputQueueDestroyed = &HostOnInputQueueDestroyed;
+    callbacks->onConfigurationChanged = &HostOnConfigurationChanged;
+    callbacks->onLowMemory = &HostOnLowMemory;
+    // onContentRectChanged stays null: its ARect would have to live in guest memory, and the glue only records it.
+    RT_LOG("native activity: %s ran; platform callbacks wired", g_activity_entry.c_str());
+}
+
 // ---- table for libtb32nb.so -----------------------------------------------------------------------------
 
 bool Initialize(const char* private_dir, const char* /*instruction_set*/) {
@@ -534,8 +764,7 @@ void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
     return handle;
 }
 
-void* GetTrampoline(void* handle, const char* name, const char* /*shorty*/, uint32_t /*len*/,
-                    int /*call_type*/) {
+void* GetTrampoline(void* handle, const char* name, const char* shorty, uint32_t /*len*/, int /*call_type*/) {
     if (handle == nullptr || name == nullptr) {
         return nullptr;
     }
@@ -552,6 +781,11 @@ void* GetTrampoline(void* handle, const char* name, const char* /*shorty*/, uint
         // ART calls the answer at once, on this thread (JavaVMExt::LoadNativeLibrary).
         t_pending_on_load = library;
         return reinterpret_cast<void*>(&HostJniOnLoad);
+    }
+    if (shorty == nullptr && strncmp(name, "Java_", 5) != 0) {
+        // android.app.NativeActivity's entry point: it calls the answer with its own ANativeActivity.
+        g_activity_entry = name;
+        return reinterpret_cast<void*>(&HostNativeActivityOnCreate);
     }
     // Java_* methods were bound with RegisterNatives at JNI_OnLoad time; a lookup here is a method that was
     // not (class missing then). Lazy trampolines are Phase 2.

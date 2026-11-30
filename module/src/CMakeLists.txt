@@ -18,9 +18,10 @@ add_executable(tb32_launcher launcher/tb32_launcher.c)
 target_link_libraries(tb32_launcher PRIVATE log)
 target_compile_options(tb32_launcher PRIVATE -Wall -Wextra)
 
-# The translator, dlopened by libtb32nb.so in app children only.
+# The translator, dlopened by libtb32nb.so in app children only. libandroid: the NativeActivity shim (input queue,
+# window, activity calls).
 add_library(tb32_runtime SHARED runtime/tb32_runtime.cpp)
-target_link_libraries(tb32_runtime PRIVATE armbat_core log nativehelper armbat_warnings)
+target_link_libraries(tb32_runtime PRIVATE armbat_core android log nativehelper armbat_warnings)
 target_compile_options(tb32_runtime PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
 # Only tb32_runtime_v1 is exported (runtime/tb32_runtime.map); armbat_core and Dynarmic stay local.
 target_link_options(tb32_runtime PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL

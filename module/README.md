@@ -109,6 +109,13 @@ app's normal home shows a banner that says to allow Throwback32 in KernelSU > Su
 Check it: `adb shell am start -n dev.throwback32.nbtest/.MainActivity --es crash native` (or `java`); within
 a few seconds a "stopped" notification, and the report under "Reports waiting to send" on the app's home.
 
+## Apps built on NativeActivity
+
+Apps whose main screen is `android.app.NativeActivity` (OGRE, Minetest, RetroArch) start and draw: the
+translator runs the 32-bit `ANativeActivity_onCreate` and passes the window, touch, keys and lifecycle calls on.
+Two limits: the guest owns every key, so Back does only what the app does with it (some apps ignore it; use the
+home gesture), and saved instance state is not passed on (the app starts fresh after the system kills it).
+
 ## Restore
 
 - Stock: switch the module off (or `ksud module uninstall throwback32`; Magisk: remove it in the manager;

@@ -62,6 +62,19 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
    `isNativeBridgeFunctionPointer=false`.
 9. **Callbacks version: 8** (`native_bridge.cc:121-138`). Android 16 needs >= 3; 7 and 8 are required here
    because `RegisterNatives` in a bridged namespace calls the v7 function-pointer hook.
+10. **NativeActivity apps.** `android.app.NativeActivity` loads the app's library through the bridge and asks
+    `NativeBridgeGetTrampoline(handle, func_name, nullptr, 0)` for its entry point (`android_app_NativeActivity.cpp`,
+    `loadNativeCode_native`); then it calls that entry itself with the platform's `ANativeActivity`. A lookup with
+    no shorty that is neither `JNI_OnLoad` nor `Java_*` gets `HostNativeActivityOnCreate` (`tb32_runtime.cpp`). It
+    binds the app's `Java_*` exports on the activity's class loader if no `JNI_OnLoad` did yet, builds the guest's
+    own 32-bit `ANativeActivity` and runs the guest entry (`GuestContainer::StartNativeActivity`, the container's
+    code), then fills the platform's callback table with host functions that forward each callback to the guest's
+    table (`NotifyNative`): lifecycle, focus, window (`SetNativeWindow`, one extra window reference that it gives
+    back on destroy), configuration, low memory. The platform's `AInputQueue` is read on the UI thread's looper and
+    each event is copied into the guest's queue (`GuestInputQueue`). `ANativeActivity_finish`, `_setWindowFlags`
+    and `_setWindowFormat` from the guest reach the platform's activity (`armbat::SetHostNativeActivity`). Not
+    forwarded: saved instance state (the guest's buffer lives in guest memory; nothing is saved) and
+    `onContentRectChanged`.
 
 ## Props (resetprop -n in post-fs-data; nothing else global)
 
