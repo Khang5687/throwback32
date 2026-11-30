@@ -32,8 +32,8 @@ KernelSU, Magisk's `magisk` binary = Magisk); a phone that still has files of an
 | Tool | Status | Notes |
 |---|---|---|
 | KernelSU / KernelSU-Next | works (OnePlus 13) | mount source `KSU`; loads `sepolicy.rule` itself |
-| Magisk | **beta: not tested on a real phone** (pending the label decision, owner Q776) | mount source `magisk`; `sepolicy.rule` also applied live with `magiskpolicy` |
-| APatch | **beta: not tested on a real phone** (pending the label decision, owner Q776) | mount source `APatch`; `sepolicy.rule` also applied live with `magiskpolicy`; post-fs-data is stopped after 10 s |
+| Magisk | **beta: not tested on a real phone yet** | mount source `magisk`; `sepolicy.rule` also applied live with `magiskpolicy` |
+| APatch | **beta: not tested on a real phone yet** | mount source `APatch`; `sepolicy.rule` also applied live with `magiskpolicy`; post-fs-data is stopped after 10 s |
 
 What differs per tool, all in `ksu/common.sh` (`tb32_root_tool`) and `ksu/customize.sh`:
 
