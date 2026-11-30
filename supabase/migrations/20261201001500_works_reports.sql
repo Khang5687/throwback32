@@ -53,6 +53,9 @@ create table public.works_reports (
     -- The user's own words, private; the app stops at 300 characters.
     note text not null default '' check (char_length(note) <= 300),
     received_at timestamptz not null default now(),
+    -- "player" for reports from the app; "us" for rows the project tested
+    -- itself (inserted with the secret key). anon cannot set it.
+    source text not null default 'player' check (source in ('player', 'us')),
     -- A whole report stays under 8 KiB.
     constraint works_reports_size check (
         octet_length(id) + octet_length(game::text) + octet_length(verdict)
@@ -92,7 +95,8 @@ select
     app ->> 'version' as throwback32_version,
     app ->> 'mode' as mode,
     count(*) as reports,
-    (max(received_at) at time zone 'utc')::date as last_seen
+    (max(received_at) at time zone 'utc')::date as last_seen,
+    bool_or(source = 'us') as tested_by_us
 from public.works_reports
 group by
     game ->> 'label', game ->> 'package', game ->> 'version', verdict,
