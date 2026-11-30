@@ -1,0 +1,75 @@
+<!-- Throwback32 file, GPL-3.0-or-later; see LICENSE. -->
+# Launch bench
+
+`soak.sh` and `msoak.sh` give fps per minute. The launch bench measures what
+they do not: how long a cold start takes, how smooth the first three minutes
+are, and where the time goes (JIT translation, GL shaders).
+
+```bash
+export PHONE_LOCK=/path/to/phone.lock            # the lock every phone user shares
+# container mode: the game is imported into the app first (APK is optional once it is in the library)
+APK=<apk folder> APP_PKG=dev.armbat.debug.a1 RUNS=3 \
+  tools/phone/launchbench.sh com.azurgames.stackball 190 tools/phone/soak/com.azurgames.stackball.taps
+# module mode (game installed as a normal app, root module on)
+RUNS=3 module/tools/mlaunchbench.sh com.azurgames.stackball 190 tools/phone/soak/com.azurgames.stackball.taps
+```
+
+190 s covers the 180 s window. Each run force-stops the game, waits until the
+phone is cool (`COOL_C`, default battery 38 C and thermal status 0, at most
+`COOL_MAX` 600 s, no lock held), then takes the lock for the run. Switches are
+files, never `setprop`.
+
+## What you get (result folder)
+
+| file | what |
+|---|---|
+| `summary.md`, `results.csv` | one row per run and the median; column meanings are the top comment of `launchbench_report.py` |
+| `<game id>.csv`, `<game id>.png` | frame times of the median-fps run: `time_s,frame_ms`, one row per frame (ids: `subway`, `hillclimb`, `stackball`, `ppsspp`, `helix`), and its graph |
+| `run-N/frames.raw` | SurfaceFlinger's frame times as polled (every ~0.6 s; polls overlap and are de-duplicated) |
+| `run-N/frames.csv`, `frametimes.png` | the same run's frame times and graph: ms per frame over time, 16.7 and 33.3 ms lines, fps and 1% low in the title |
+| `run-N/app-logs/` or `logcat.txt` | the app log (container) or the runtime's logcat lines (module) the numbers come from |
+| `run-N/run.json`, `metrics.json`, `taps.log`, `shots/end.png` | the run's facts, numbers, taps and last screen |
+
+## Where the numbers come from
+
+- Frame times: `dumpsys SurfaceFlinger --latency <layer>` (the second column, when
+  the frame reached the screen). A frame interval is kept only when one poll saw
+  both frames, so a missed poll is a counted gap, never one huge frame.
+- First frame and frame 600 (container): the runtime's `gfx: first eglSwapBuffers`
+  and `gfx: eglSwapBuffers 600` log lines against the phone clock taken in the same
+  shell call as `am start`. Module: `am start -W` TotalTime, and SurfaceFlinger's
+  time between the first and 600th frame.
+- Translate time and block count: the dynarmic patch
+  `patches/dynarmic/0026-arm64-translation-time-counters.patch` times guest-to-IR
+  plus host emit in `AddressSpace::GetOrEmit` (AArch64 backend only; summed over
+  all guest threads).
+- Shader time: the HLE dispatch (`runtime/src/hle/hle.cpp`) times
+  `glCompileShader`, `glLinkProgram` and `glProgramBinary` (container mode only).
+- Frame histogram: `eglSwapBuffers` gaps per thread (container mode only), a
+  cross-check of the SurfaceFlinger numbers.
+- `runtime/src/runtime/bench.cpp` writes the counters to the app log as one
+  `bench: up_ms=... translate_blocks=... compile_ms=...` line every 2 s while
+  anything changes (`runtime/include/armbat/bench.h`).
+
+`frametimes.py <run folder>` redraws one run's graph; it needs matplotlib
+(`pip install matplotlib`), the numbers and the CSV do not.
+
+## Limits
+
+- The ad guard is lighter than `soak.sh`'s: it reads only the newest guest
+  activity (container) or the resumed activity (module) and sends BACK on an ad,
+  web or store page. A run whose game was not in front at the end says so in
+  `summary.md`.
+- The module twin's translate columns need a module zip built with these
+  counters; its shader columns stay empty (the game talks to the GL driver
+  directly).
+- The 1% low is over the first 180 s, so it describes the launch, not a long
+  session.
+- `fps` is frames per second of the whole window, so loading and ad pauses
+  count against it; `fps_playing` leaves out pauses over 250 ms (the speed while
+  the game draws). The graph breaks its line at a pause.
+- Shader numbers differ between a first run and later runs: later runs load the
+  driver's cached program binaries (`glProgramBinary`) instead of compiling.
+- The frame source is the game's SurfaceView layer, picked again every ~30 s
+  (`run-N/layers.txt` lists the picks). While an ad covers the game the layer
+  can disappear; those seconds show as a gap, not as slow frames.
