@@ -131,3 +131,35 @@ Source `KSU`: NeoZygisk unmounts these in zygote64's namespace for 64-bit apps, 
   and runs one line of JavaScript; `tools/webview64-check.sh` wants its PASS line, WebView's 64-bit RELRO and
   oat mapped, none of the 32-bit ones, and 0 "is 32-bit instead of 64-bit" lines. `msoak.sh` runs it before and
   after every game.
+
+## Crash reports (rooted app)
+
+- **Abort, so the platform sees the crash (0.2.1).** A guest crash ends in `KillGuestProcess`
+  (`runtime/src/kernel/guest_signal.cpp`): it logs `signal: guest killed by signal ...` (tag `Armbat`). Up to
+  0.2.0 it then sent itself SIGKILL: no tombstone, and Android relaunched the top activity at once (a crash in
+  `onCreate` looped). Since 0.2.1 the module runtime calls `SetGuestFatalAbort(true)`, so the same text becomes
+  the abort message and the process ends in `abort()`: crash_dump writes a tombstone, ActivityManager records
+  `crash-native`, shows its usual dialog and does not relaunch. The module runtime logs to logcat only.
+- **Which processes are ours.** `crashwatch.sh` reads `am_proc_start` / `am_proc_died` from the events
+  buffer; a started pid whose `PPid` is `init.svc_debug_pid.zygote_tango` is ours. On its death it waits a
+  second, then saves `logcat --pid` (main, system, crash) and the matching `ApplicationExitInfo` block
+  (retried for 5 s: the record lands after the death event). For a native crash (exit reason 5 or a bionic
+  `Fatal signal` line) it also saves the head of the tombstone whose `pid:` line matches, written since the
+  process started (up to the memory dumps; the tombstone's own crash_dump log lines carry crash_dump's pid,
+  so `logcat --pid` misses them). Ordinary ends (exit-self, low memory, user stop, a swipe) are dropped; Java
+  and bionic crashes of the app's 64-bit side are kept too.
+- **The app builds the report.** The module keeps raw files only; `RootCrashes.collect` (app, through `su`)
+  turns them into the schema-1 `CrashReport` with the same `CrashReportBuilder` and redaction the container
+  uses (logcat lines parse like the container's log), then `CrashReports.deliver`: save, notify or auto-send
+  as the user chose. Of the tombstone the report keeps the pid, signal, abort message and the crashing
+  thread's backtrace (lines marked `tombstone:` at the end of the log), never registers or memory. The
+  guest line wins over bionic's `Fatal signal 6 (SIGABRT)` that the abort adds; for a crash in 64-bit code
+  the `Fatal signal` line is the crash point and the backtrace the frames. The table `public.crash_reports`
+  is unchanged.
+- **Who can wake the app.** `RootCrashReceiver` is exported only to senders holding `DUMP` (root, shell).
+  A forged broadcast could only make the app look at the root-owned folder.
+- **How the app finds the module without root.** post-fs-data sets `ro.throwback32.module=<version>` right
+  after the bootloop guard (before the tango32 gate). The app reads it (`SystemProperties`, a `default_prop`
+  every app may read), or sees `/system/lib64/libtb32nb.so`, or remembers an earlier answer through `su` (a
+  module switched off for this boot sets nothing, and its switch must stay reachable). Only then it runs
+  `su`; refused: the normal home with the "allow root" banner; module gone: the mark is cleared.

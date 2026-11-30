@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
-# Late start, non-blocking: clear the bootloop guard once the boot completed, then write a status report.
+# Late start, non-blocking: clear the bootloop guard once the boot completed, write a status report, then
+# start the crash watcher (crashwatch.sh) when our zygote runs with the bridge.
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"
 # Guard test (post-fs-data.sh): end this boot before it completes.
@@ -29,5 +30,11 @@ fi
     echo "props: abilist32=$(getprop ro.product.cpu.abilist32) isa.arm=$(getprop ro.dalvik.vm.isa.arm) native.bridge=$(getprop ro.dalvik.vm.native.bridge)"
   } > "$TB32_STATE/status.txt" 2>&1
   tb32_log "service: boot completed, guard cleared"
+  # Only our zygote: with tango32 on (gate in post-fs-data) the same service runs tango32's files.
+  if [ -n "$ztango" ] && grep -q libtb32nb.so "/proc/$ztango/maps"; then
+    sh "$MODDIR/crashwatch.sh" </dev/null >/dev/null 2>&1 &
+  else
+    tb32_log "service: zygote_tango does not run our bridge; no crash watcher"
+  fi
 ) &
 exit 0

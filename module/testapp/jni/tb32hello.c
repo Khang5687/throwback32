@@ -1,5 +1,5 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
-// ARMv7 test library: one JNI method and a JNI_OnLoad, built for armeabi-v7a only.
+// ARMv7 test library: two JNI methods (hello, and crash for the crash test) and a JNI_OnLoad, armeabi-v7a only.
 #include <jni.h>
 #include <stdio.h>
 
@@ -19,4 +19,11 @@ JNIEXPORT jstring JNICALL Java_dev_throwback32_nbtest_MainActivity_hello(JNIEnv*
     snprintf(text, sizeof(text), "sum=%d arch=%d onload=%d ptr=%d", a + b, __ARM_ARCH, g_on_load,
              (int)sizeof(void*));
     return (*env)->NewStringUTF(env, text);
+}
+
+// Crash test: a store to address 0 in ARMv7 code, which the runtime turns into a guest SIGSEGV.
+JNIEXPORT void JNICALL Java_dev_throwback32_nbtest_MainActivity_crash(JNIEnv* env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    *(volatile int*)0 = 42;
 }

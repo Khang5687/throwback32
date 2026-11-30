@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
-# Blocking stage, before zygote-start. Order: bootloop guard, safety gates, props, files (tmpfs + overlays).
+# Blocking stage, before zygote-start. Order: bootloop guard, the module's own prop, safety gates, props, files
+# (tmpfs + overlays).
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"
 mkdir -p "$TB32_STATE"
@@ -32,6 +33,12 @@ if [ "$n" -gt 0 ]; then
   : > "$TB32_STATE/test_reboot"
   tb32_log "guard test: this boot will be cut short ($((n - 1)) more after it)"
 fi
+
+# --- the module is on this boot: its version, for the Throwback32 app, which reads it without root
+# (RootModule.PROP) and only then asks for root. Set before the gates: an idle module (tango32 on) still has
+# a switch the app shows.
+resetprop -n ro.throwback32.module "$(sed -n 's/^version=//p' "$MODDIR/module.prop")" ||
+  tb32_log "props: resetprop ro.throwback32.module failed"
 
 # --- gates: each one leaves the phone stock.
 if tb32_tango32_on; then

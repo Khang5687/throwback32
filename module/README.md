@@ -38,6 +38,7 @@ Props, set with `resetprop -n` in post-fs-data (not saved; gone after a reboot w
 | `ro.product.cpu.abilist32` (+ system/vendor copies) | `armeabi-v7a,armeabi` | 32-bit APKs install |
 | `ro.product.cpu.abilist` (+ system/vendor copies) | `arm64-v8a,armeabi-v7a,armeabi` | same |
 | `debug.wm.disable_deprecated_abi_dialog` | `true` | no "This is a 32-bit app" box on each app's first start |
+| `ro.throwback32.module` | the module's version | the Throwback32 app knows the module is there without root; set even while tango32 keeps the module idle |
 
 Files, overlaid on `/system` for this boot: `bin/app_process32` (launcher), `bin/tb32_app_process64` (the
 boot-time copy of the stock app_process64), `lib64/libtb32nb.so` (native bridge), `lib64/libtb32_runtime.so`
@@ -60,6 +61,25 @@ guard test from a computer (5 reboots).
 
 It crashes the normal Android way: a tombstone in `/data/tombstones` (the abort message holds the 32-bit
 frames) and the system's "app keeps stopping" box. It is not restarted in a loop.
+
+## Crash reports
+
+service.sh starts `crashwatch.sh` once the boot completed (only when `zygote_tango` runs our bridge). It
+watches `logcat -b events` for processes our zygote forks; when one of them dies of a crash (its log has a
+guest signal, `FATAL EXCEPTION` or `Fatal signal`, or its exit record says crash, native crash, ANR or a
+core-dump signal) it keeps its logcat, its `dumpsys activity exit-info` block and, for a native crash, the
+head of its tombstone in `/data/adb/throwback32/crashes/<time ms>-<pid>/` (newest 20) and sends
+`dev.throwback32.action.ROOT_CRASH`. The Throwback32 app (allowed in KernelSU's Superuser list) reads the
+record through `su`, deletes it, and makes the same crash report as in the container: notification, review
+screen, Send. Nothing leaves the phone without the app's crash-report choice. A swipe from recents or a
+low-memory kill keeps nothing.
+
+The app finds the module through `ro.throwback32.module` (or the bridge library, or an earlier answer through
+`su`) before it asks for root; on a phone without the module it never calls `su`. Root not allowed yet: the
+app's normal home shows a banner that says to allow Throwback32 in KernelSU > Superuser.
+
+Check it: `adb shell am start -n dev.throwback32.nbtest/.MainActivity --es crash native` (or `java`); within
+a few seconds a "stopped" notification, and the report under "Reports waiting to send" on the app's home.
 
 ## Restore
 
