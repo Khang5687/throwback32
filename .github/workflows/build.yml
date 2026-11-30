@@ -5,7 +5,7 @@ on:
     branches: [master, main]
     # A release is cut by pushing a version tag; the workflow then builds exactly
     # that commit and names the APK after the tag.
-    tags: ["v*"]
+    tags: ["v*", "module-v*"]
   pull_request:
   workflow_dispatch:
 
@@ -19,6 +19,8 @@ permissions:
 
 jobs:
   apk:
+    # A module-v* tag is a module release (module-release below), not an app release.
+    if: ${{ !startsWith(github.ref, 'refs/tags/module-v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     # A tag publishes a release, and a release writes to the repo.
@@ -225,4 +227,127 @@ jobs:
               --title "Armbat nightly" \
               --prerelease \
               --notes-file out/nightly-notes.md
+          fi
+
+  module-check:
+    # The root module (module/): its release gate and its install scripts under a fake phone, for KernelSU,
+    # Magisk and APatch. No NDK; fast.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Release gate
+        # update.json must say what module.prop says: a bad update reaches every installed copy at once.
+        # On a module-v* tag the tag name is checked too.
+        env:
+          MODULE_TAG: ${{ startsWith(github.ref, 'refs/tags/module-v') && github.ref_name || '' }}
+        run: python3 module/tools/check-update-json.py ${MODULE_TAG:+--tag "$MODULE_TAG"}
+
+      - name: Fake-phone tests
+        # module/tools/fakeenv-test.sh runs the module scripts in a user-namespace sandbox with real mounts.
+        run: |
+          sudo apt-get install -y --no-install-recommends bubblewrap busybox-static
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sh module/tools/fakeenv-test.sh
+
+      - name: Release exists for update.json
+        # update.json goes to main last (module/README.md, Updates). While the repo is private the raw file is
+        # dead anyway; the check reads the release through the token, so it works either way. A warning, not a
+        # failure: the release may be made from this very push.
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version=//p' module/ksu/module.prop)
+          if gh release view "module-v$version" --json assets --jq '.assets[].name' | grep -qx "throwback32-$version.zip"; then
+            echo "release module-v$version has the zip"
+          else
+            echo "::warning::update.json points at module-v$version, whose release has no throwback32-$version.zip yet"
+          fi
+
+  module-release:
+    # A tag module-v<version> builds the module zip from that commit and publishes it with its sha256.
+    # The tag is pushed before update.json reaches main, so the button never points at a missing zip.
+    if: startsWith(github.ref, 'refs/tags/module-v')
+    needs: module-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Android cmdline tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: SDK components
+        run: |
+          sdkmanager --install \
+            "ndk;29.0.13113456" \
+            "cmake;3.31.6"
+
+      - name: Build the module
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.13113456"
+          export ARMBAT_NINJA="$ANDROID_HOME/cmake/3.31.6/bin/ninja"
+          "$ANDROID_HOME/cmake/3.31.6/bin/cmake" --preset arm64
+          "$ARMBAT_NINJA" -C build/arm64 tb32nb tb32_launcher tb32_runtime
+          sh module/build-zip.sh build/arm64 module/out
+
+      - name: Check the zip
+        run: |
+          python3 module/tools/check-update-json.py \
+            --tag "$GITHUB_REF_NAME" \
+            --zip "module/out/throwback32-${GITHUB_REF_NAME#module-v}.zip"
+
+      - name: Publish
+        # --latest=false: the app's updater reads releases/latest (Updates.kt), and a module release is not
+        # an app release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#module-v}
+          zip="module/out/throwback32-$version.zip"
+          awk -v v="$version" '$0 == "## " v { on = 1; next } /^## / { on = 0 } on' module/CHANGELOG.md > module/out/notes.md
+          {
+            echo
+            echo "sha256: \`$(cut -d' ' -f1 "$zip.sha256")\`"
+          } >> module/out/notes.md
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$zip" "$zip.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" \
+              --title "Throwback32 root module $version" \
+              --latest=false \
+              --notes-file module/out/notes.md
+          fi
+
+      - name: Check the published zip
+        # What people get must be what was built: download the asset and compare it with its sha256 file.
+        # The anonymous link check only works once the repo is public.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#module-v}
+          mkdir -p module/out/published
+          gh release download "$GITHUB_REF_NAME" --dir module/out/published \
+            --pattern "throwback32-$version.zip" --pattern "throwback32-$version.zip.sha256" --clobber
+          (cd module/out/published && sha256sum -c "throwback32-$version.zip.sha256")
+          cmp "module/out/throwback32-$version.zip" "module/out/published/throwback32-$version.zip"
+          if [ "${{ github.event.repository.private }}" = false ]; then
+            url=$(python3 -c 'import json; print(json.load(open("module/update.json"))["zipUrl"])')
+            code=$(curl -sL -o /dev/null -w '%{http_code}' "$url")
+            [ "$code" = 200 ] || { echo "::error::$url returns $code"; exit 1; }
+          else
+            echo "::notice::repo is private: the zipUrl link check is skipped"
           fi

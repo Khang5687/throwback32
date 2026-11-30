@@ -129,9 +129,18 @@ KernelSU, Magisk and APatch show an update button when `module.prop` has an `upd
 asset `module-v<version>/throwback32-<version>.zip`) and `changelog` (the raw URL of `CHANGELOG.md`). The
 manager compares `versionCode` with the installed one.
 
-At release time: `sh tools/bump-update-json.sh <version> <versionCode>`, set the same two values in
-`ksu/module.prop`, add a `CHANGELOG.md` entry, build the zip, attach it to the release `module-v<version>`,
-then push `update.json` last (the button must not point at a zip that is not there yet).
+Release (a bad update reaches every installed copy at once, and the URL is baked into each of them):
+
+1. On a branch: `sh tools/bump-update-json.sh <version> <versionCode>`, set the same two values in
+   `ksu/module.prop`, add a `## <version>` entry to `CHANGELOG.md`. `python3 tools/check-update-json.py`
+   must say `ok`; CI runs it on every push (`module-check`) and fails when `update.json` and `module.prop`
+   disagree.
+2. Tag that commit `module-v<version>` and push the tag. CI (`module-release`) builds the zip, runs the gate
+   with `--zip` and `--tag`, publishes the release `module-v<version>` with the zip and its `.sha256` (not as
+   the "latest" release: the app's updater reads that one), downloads both again and compares them, and, once
+   the repository is public, checks that `zipUrl` answers 200.
+3. Only then merge the branch to `main`: the button reads `update.json` from `main`, so it never points at a
+   zip that is not there yet. A push to `main` whose release has no zip yet shows a CI warning.
 
 ## Checks (`tools/`, `testapp/`)
 
@@ -140,7 +149,8 @@ then push `update.json` last (the button must not point at a zip that is not the
   `resetprop`, `magiskpolicy`, `ksud`, `magisk`, `apd`) once per root tool: the install gate, the mount source
   name, props, files, live sepolicy, timing log, status file, install and toggle commands. `--ref` also
   compares every effect of the KernelSU path with the scripts at that ref, byte for byte. Needs `bwrap` and
-  `busybox` (Ubuntu: `bubblewrap busybox-static`).
+  `busybox` (Ubuntu: `bubblewrap busybox-static`). CI runs it on every push (`module-check`).
+- `python3 tools/check-update-json.py [--zip <zip>] [--tag module-v<version>]`: the release gate (Updates).
 - `tools/msoak.sh <package> <minutes> [tap file]`: play test of one 32-bit game (pid, fps, memory, crashes,
   screenshots, proof that it runs in our zygote), plus the 64-bit check below before and after.
 - `tools/webview64-check.sh`: the 64-bit app `testapp/webview64` must still load WebView with the module on.
