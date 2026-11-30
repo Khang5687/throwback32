@@ -16,12 +16,12 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
    KernelSU cannot add rc files anyway.
 2. **What the launcher does.** It execs `/system/bin/tb32_app_process64` (a boot-time copy of the stock
    `app_process64`, label `zygote_exec`) with:
-   `-XX:NativeBridge=libtb32nb.so -Xzygote /system/bin --zygote --nice-name=zygote --socket-name=zygote_secondary --abi-list=armeabi-v7a`.
+   `-XX:NativeBridge=libtb32nb.so -Xzygote /system/bin --zygote --nice-name=zygote --socket-name=zygote_secondary --abi-list=armeabi-v7a,armeabi`.
    - `app_main.cpp:205-250`: every arg before the parent dir that starts with `-` is a VM option, so ART gets
      `-XX:NativeBridge=` from argv; the global `ro.dalvik.vm.native.bridge` stays `0` (`AndroidRuntime.cpp:1113`
      adds nothing for `0`).
    - `app_main.cpp:313-327`: app_process64 adds `--abi-list=<ro.product.cpu.abilist64>` and then appends the
-     remaining args; `ZygoteInit.java:853` keeps the **last** `--abi-list=`, so ours (`armeabi-v7a`) wins.
+     remaining args; `ZygoteInit.java:853` keeps the **last** `--abi-list=`, so ours (`armeabi-v7a,armeabi`) wins.
      `abilist64` stays `arm64-v8a`.
    - `--nice-name=zygote` (`app_main.cpp:273`): the name a stock secondary zygote has; zygote64 keeps its name.
    - Why a copy instead of `/system/bin/app_process64`: NeoZygisk injects into every exec of exactly
@@ -33,9 +33,11 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
    `isCompatibleWith(3)`. State `kOpened`. Nothing runs in the zygote besides this dlopen, so `libtb32nb.so`
    only needs libc/libdl/liblog: no threads, no fds (the zygote fd allowlist and single-thread fork check stay
    happy). The translator (`libtb32_runtime.so`) is dlopened only in the app child.
-4. **system_server picks our zygote.** `ProcessList` passes `abi=armeabi-v7a`, `instructionSet=arm`;
-   `ZygoteProcess.openZygoteSocketIfNeeded` (`ZygoteProcess.java:1082-1102`) tries zygote64 (`arm64-v8a`), then
-   `zygote_secondary` (ours, `armeabi-v7a`): match.
+4. **system_server picks our zygote.** `ProcessList` passes `abi=armeabi-v7a` (or `armeabi` for an app whose
+   primaryCpuAbi is armeabi), `instructionSet=arm`; `ZygoteProcess.openZygoteSocketIfNeeded`
+   (`ZygoteProcess.java:1082-1102`) tries zygote64 (`arm64-v8a`), then `zygote_secondary` (ours,
+   `armeabi-v7a,armeabi`): match. Without `armeabi` in the list an armeabi app fails to start with
+   "Unsupported zygote ABI: armeabi".
 5. **App child.** `SpecializeCommon` (`com_android_internal_os_Zygote.cpp:1930`) sees isa `arm` != `arm64`:
    `PreInitializeNativeBridge` (code cache dir, optional `/proc/cpuinfo` bind from `/system/etc/cpuinfo.arm.txt`;
    failure is only a warning). `ZygoteHooks.postForkChild` (`dalvik_system_ZygoteHooks.cc:428-434`) ->
