@@ -23,7 +23,7 @@ void Loop() {
         const std::uint64_t frames[4] = {
             g_frames[0].load(std::memory_order_relaxed), g_frames[1].load(std::memory_order_relaxed),
             g_frames[2].load(std::memory_order_relaxed), g_frames[3].load(std::memory_order_relaxed)};
-        const std::uint64_t sum = t.blocks + t.cache_clears + g_shader_compile.count.load() +
+        const std::uint64_t sum = t.blocks + t.shared_copied + t.cache_clears + g_shader_compile.count.load() +
                                   g_shader_link.count.load() + g_shader_binary.count.load() +
                                   frames[0] + frames[1] + frames[2] + frames[3];
         if (sum == last_sum) {
@@ -41,7 +41,13 @@ void Loop() {
             "bench: up_ms=%llu translate_blocks=%llu translate_ir_ms=%llu translate_emit_ms=%llu "
             "translate_code_kb=%llu cache_clears=%llu compile_n=%llu compile_ms=%llu link_n=%llu "
             "link_ms=%llu binary_n=%llu binary_ms=%llu frames_le16=%llu frames_le33=%llu "
-            "frames_le100=%llu frames_gt100=%llu frame_max_ms=%llu",
+            "frames_le100=%llu frames_gt100=%llu frame_max_ms=%llu translate_unique=%llu "
+            "translate_unique_pcs=%llu translate_other_cache=%llu translate_again=%llu "
+            "invalidated_blocks=%llu code_caches=%llu machines=%llu invalidate_calls=%llu "
+            "invalidate_kb=%llu shared_copied=%llu shared_copy_ms=%llu shared_published=%llu "
+            "shared_stale=%llu shared_private=%llu verify_checked=%llu verify_mismatch=%llu "
+            "verify_last_pc=0x%llx verify_last_offset=%llu shared_waits=%llu shared_wait_ms=%llu "
+            "verify_guest_changed=%llu verify_ir_differs=%llu verify_host_differs=%llu",
             static_cast<unsigned long long>(up_ms), static_cast<unsigned long long>(t.blocks),
             static_cast<unsigned long long>(Ms(t.ir_ns)),
             static_cast<unsigned long long>(Ms(t.emit_ns)),
@@ -55,7 +61,30 @@ void Loop() {
             static_cast<unsigned long long>(Ms(g_shader_binary.ns.load())),
             static_cast<unsigned long long>(frames[0]), static_cast<unsigned long long>(frames[1]),
             static_cast<unsigned long long>(frames[2]), static_cast<unsigned long long>(frames[3]),
-            static_cast<unsigned long long>(Ms(g_frame_max_ns.load())));
+            static_cast<unsigned long long>(Ms(g_frame_max_ns.load())),
+            static_cast<unsigned long long>(t.unique_blocks),
+            static_cast<unsigned long long>(t.unique_pcs),
+            static_cast<unsigned long long>(t.other_cache),
+            static_cast<unsigned long long>(t.again_same_cache),
+            static_cast<unsigned long long>(t.invalidated_blocks),
+            static_cast<unsigned long long>(t.code_caches),
+            static_cast<unsigned long long>(g_machines_live.load()),
+            static_cast<unsigned long long>(g_invalidate_calls.load()),
+            static_cast<unsigned long long>(g_invalidate_bytes.load() / 1024),
+            static_cast<unsigned long long>(t.shared_copied),
+            static_cast<unsigned long long>(Ms(t.shared_copy_ns)),
+            static_cast<unsigned long long>(t.shared_published),
+            static_cast<unsigned long long>(t.shared_stale),
+            static_cast<unsigned long long>(t.shared_private),
+            static_cast<unsigned long long>(t.verify_checked),
+            static_cast<unsigned long long>(t.verify_mismatch),
+            static_cast<unsigned long long>(t.verify_last_pc),
+            static_cast<unsigned long long>(t.verify_last_offset),
+            static_cast<unsigned long long>(t.shared_waits),
+            static_cast<unsigned long long>(Ms(t.shared_wait_ns)),
+            static_cast<unsigned long long>(t.verify_guest_changed),
+            static_cast<unsigned long long>(t.verify_ir_differs),
+            static_cast<unsigned long long>(t.verify_host_differs));
     }
 }
 

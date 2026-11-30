@@ -1,4 +1,4 @@
-// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again.
+// Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again. Every Jit with the same settings shares translated blocks (Dynarmic::A32::SharedCode; switch debug.armbat.sharedcode).
 // Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 #include "armbat/a32_machine.h"
@@ -31,6 +31,11 @@
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+#include <dynarmic/interface/A32/shared_code.h>
+#include <map>
+#include <memory>
+#include <string>
+#include <tuple>
 #include "armbat/bench.h"
 
 // The memory callbacks' guest-memory accessors, and ReadGuestWord (a thread's
@@ -746,6 +751,41 @@ namespace {
 std::mutex g_machines_mutex;
 std::vector<A32Machine*> g_machines;
 
+// Every guest thread has its own Jits, and each Jit its own code cache. Without
+// sharing, each thread translated the same library code again: a Unity game
+// made most of its blocks several times over in its first minute. Jits whose
+// settings make the same code share one store of translated blocks and copy a
+// block in instead of translating it (dynarmic interface/A32/shared_code.h).
+// The switch debug.armbat.sharedcode: "0" turns it off, "verify" copies
+// nothing and compares every repeat translation with the shared one instead,
+// describing the first mismatches in the log.
+std::shared_ptr<Dynarmic::A32::SharedCode> SharedCodeFor(std::uintptr_t fastmem_pointer,
+                                                          const A32Machine::Config& config) {
+    static const int mode = [] {
+        const std::string value = LogSwitch("debug.armbat.sharedcode");
+        const int chosen = value == "0" ? 0 : value == "verify" ? 2 : 1;
+        ARMBAT_LOG_INFO("Armbat", "jit: shared code %s",
+                        chosen == 0 ? "off" : chosen == 2 ? "verify" : "on");
+        return chosen;
+    }();
+    if (mode == 0) {
+        return nullptr;
+    }
+    static std::mutex mutex;
+    static std::map<std::tuple<std::uintptr_t, bool, bool, bool>,
+                    std::shared_ptr<Dynarmic::A32::SharedCode>>
+        stores;
+    const std::lock_guard lock(mutex);
+    auto& store = stores[{fastmem_pointer, config.block_linking, config.neon_guest_fpcr,
+                          config.cycle_counting}];
+    if (store == nullptr) {
+        store = std::make_shared<Dynarmic::A32::SharedCode>(mode == 2, [](const std::string& text) {
+            LogText(LogLevel::Info, "Armbat", text);
+        });
+    }
+    return store;
+}
+
 }  // namespace
 
 struct A32Machine::Impl {
@@ -811,6 +851,7 @@ struct A32Machine::Impl {
         // cp15 must be installed before the Jit is built: the coprocessor table is
         // read when blocks are compiled, and `mrc p15` appears in ordinary code.
         user_config.coprocessors[15] = std::make_shared<Cp15>(&tls_base);
+        user_config.shared_code = SharedCodeFor(user_config.fastmem_pointer.value_or(0), config);
         auto jit = std::make_unique<Dynarmic::A32::Jit>(user_config);
         jit->SetCpsr(kUserModeCpsr);
         callbacks->Attach(jit.get());
@@ -1237,6 +1278,7 @@ A32Machine::A32Machine(GuestArena& arena, Config config)
     armbat::bench::StartBenchStats();
     const std::lock_guard lock(g_machines_mutex);
     g_machines.push_back(this);
+    armbat::bench::g_machines_live.store(g_machines.size(), std::memory_order_relaxed);
 }
 
 A32Machine::~A32Machine() {
@@ -1244,6 +1286,7 @@ A32Machine::~A32Machine() {
         const std::lock_guard lock(g_machines_mutex);
         g_machines.erase(std::remove(g_machines.begin(), g_machines.end(), this),
                          g_machines.end());
+        armbat::bench::g_machines_live.store(g_machines.size(), std::memory_order_relaxed);
     }
 }
 
@@ -2084,6 +2127,8 @@ void A32Machine::InvalidateCacheRange(std::uint32_t addr, std::size_t len) {
     if (len == 0) {
         return;
     }
+    armbat::bench::g_invalidate_calls.fetch_add(1, std::memory_order_relaxed);
+    armbat::bench::g_invalidate_bytes.fetch_add(len, std::memory_order_relaxed);
     const std::lock_guard lock(g_machines_mutex);
     for (A32Machine* machine : g_machines) {
         for (auto& jit : machine->impl_->jits) {

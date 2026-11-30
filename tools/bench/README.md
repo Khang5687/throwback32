@@ -50,6 +50,18 @@ again), as in `soak.sh`.
   `patches/dynarmic/0026-arm64-translation-time-counters.patch` times guest-to-IR
   plus host emit in `AddressSpace::GetOrEmit` (AArch64 backend only; summed over
   all guest threads).
+- Where the blocks come from: patch `0027-arm64-translation-source-counters.patch`
+  splits them into first-in-the-process (`translate_unique`), made again by
+  another thread's code cache (`translate_other_cache`) and made again by the
+  same cache after an invalidation (`translate_again`). Patch
+  `0028-arm64-share-translated-blocks-between-jits.patch` lets a thread copy a
+  block another thread already made (`shared_copied`). The switch file
+  `debug.armbat.sharedcode` in the app's `files/logs/switches/` turns that off
+  (`0`) or into verify mode (`verify`: no copies; every repeat translation is
+  compared with the shared one, `verify_mismatch` must stay 0; the app log
+  describes the first 12 as `verify mismatch:` lines, and
+  `verify_guest_changed` / `verify_ir_differs` / `verify_host_differs` say
+  where each began).
 - Shader time: the HLE dispatch (`runtime/src/hle/hle.cpp`) times
   `glCompileShader`, `glLinkProgram` and `glProgramBinary` (container mode only).
 - Frame histogram: `eglSwapBuffers` gaps per thread (container mode only), a

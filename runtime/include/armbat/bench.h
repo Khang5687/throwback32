@@ -33,6 +33,12 @@ inline Timer g_shader_binary;   // glProgramBinary, glProgramBinaryOES
 inline std::atomic<std::uint64_t> g_frames[4];
 inline std::atomic<std::uint64_t> g_frame_max_ns{0};
 
+// Guest code-cache invalidations (cacheflush, an executable mremap, a probe):
+// calls, bytes, and how many guest threads (A32Machines) each one reached.
+inline std::atomic<std::uint64_t> g_invalidate_calls{0};
+inline std::atomic<std::uint64_t> g_invalidate_bytes{0};
+inline std::atomic<std::uint64_t> g_machines_live{0};
+
 // Called by the swap handler with the interval since this thread's last swap.
 inline void NoteFrame(std::uint64_t interval_ns) {
     const int bucket = interval_ns <= 16'700'000 ? 0 : interval_ns <= 33'400'000 ? 1

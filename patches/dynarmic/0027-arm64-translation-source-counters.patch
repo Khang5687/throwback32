@@ -1,0 +1,127 @@
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index beab7b4d..f0db56bf 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <chrono>
+ #include <cstdio>
++#include <mutex>
+ 
+ #include <mcl/bit_cast.hpp>
+ 
+@@ -22,6 +23,17 @@
+ 
+ namespace Dynarmic::Backend::Arm64 {
+ 
++namespace {
++
++// Throwback32: which descriptors any code cache of this process has emitted,
++// for the unique/other_cache split in translation_stats.h. A lock per emitted
++// block; a block costs tens of microseconds, so it is not measurable.
++std::mutex g_seen_mutex;
++tsl::robin_set<u64> g_seen_descriptors;
++tsl::robin_set<u32> g_seen_pcs;
++
++}  // namespace
++
+ AddressSpace::AddressSpace(size_t code_cache_size)
+         : code_cache_size(code_cache_size)
+         , mem(code_cache_size)
+@@ -33,6 +45,7 @@ AddressSpace::AddressSpace(size_t code_cache_size)
+     exception_handler.SetFastmemCallback([this](u64 host_pc) {
+         return FastmemCallback(host_pc);
+     });
++    TranslationStatsCounters::code_caches.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ AddressSpace::~AddressSpace() = default;
+@@ -79,6 +92,20 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     Stats::ir_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count(), std::memory_order_relaxed);
+     Stats::emit_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count(), std::memory_order_relaxed);
+     Stats::code_bytes.fetch_add(block_info.size, std::memory_order_relaxed);
++    const u64 value = descriptor.Value();
++    if (!emitted_here.insert(value).second) {
++        Stats::again_same_cache.fetch_add(1, std::memory_order_relaxed);
++    } else {
++        const std::lock_guard lock{g_seen_mutex};
++        if (g_seen_descriptors.insert(value).second) {
++            Stats::unique_blocks.fetch_add(1, std::memory_order_relaxed);
++            if (g_seen_pcs.insert(static_cast<u32>(value)).second) {
++                Stats::unique_pcs.fetch_add(1, std::memory_order_relaxed);
++            }
++        } else {
++            Stats::other_cache.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
+     return block_info.entry_point;
+ }
+ 
+@@ -96,6 +123,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+         RelinkForDescriptor(descriptor, nullptr);
+ 
+         block_entries.erase(iter);
++        TranslationStatsCounters::invalidated_blocks.fetch_add(1, std::memory_order_relaxed);
+     }
+ 
+     ProtectCodeMemory();
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 835566bd..d412c928 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -79,6 +79,9 @@ protected:
+     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
+     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
+     tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
++    // Throwback32: every descriptor this cache has emitted, flushes included
++    // (translation_stats.h again_same_cache).
++    tsl::robin_set<u64> emitted_here;
+ 
+     ExceptionHandler exception_handler;
+     FastmemManager fastmem_manager;
+diff --git a/src/dynarmic/interface/translation_stats.h b/src/dynarmic/interface/translation_stats.h
+index 6a4e38e7..e8654c53 100644
+--- a/src/dynarmic/interface/translation_stats.h
++++ b/src/dynarmic/interface/translation_stats.h
+@@ -21,6 +21,16 @@ struct TranslationStats {
+     std::uint64_t emit_ns = 0;      // host code emit + link
+     std::uint64_t code_bytes = 0;   // host code emitted
+     std::uint64_t cache_clears = 0; // full code-cache flushes
++    // Where the blocks come from. Every emitted block is exactly one of:
++    // first anywhere in the process (unique_blocks), first in its own code
++    // cache but already made by another one (other_cache), or made again by
++    // the same cache after an invalidation or flush (again_same_cache).
++    std::uint64_t unique_blocks = 0;
++    std::uint64_t other_cache = 0;
++    std::uint64_t again_same_cache = 0;
++    std::uint64_t unique_pcs = 0;          // distinct guest pcs among unique_blocks
++    std::uint64_t invalidated_blocks = 0;  // blocks dropped by range invalidation
++    std::uint64_t code_caches = 0;         // code caches (one per Jit) created
+ };
+ 
+ namespace TranslationStatsCounters {
+@@ -29,13 +39,21 @@ inline std::atomic<std::uint64_t> ir_ns{0};
+ inline std::atomic<std::uint64_t> emit_ns{0};
+ inline std::atomic<std::uint64_t> code_bytes{0};
+ inline std::atomic<std::uint64_t> cache_clears{0};
++inline std::atomic<std::uint64_t> unique_blocks{0};
++inline std::atomic<std::uint64_t> other_cache{0};
++inline std::atomic<std::uint64_t> again_same_cache{0};
++inline std::atomic<std::uint64_t> unique_pcs{0};
++inline std::atomic<std::uint64_t> invalidated_blocks{0};
++inline std::atomic<std::uint64_t> code_caches{0};
+ }  // namespace TranslationStatsCounters
+ 
+ inline TranslationStats GetTranslationStats() {
+     using namespace TranslationStatsCounters;
+-    return {blocks.load(std::memory_order_relaxed), ir_ns.load(std::memory_order_relaxed),
+-            emit_ns.load(std::memory_order_relaxed), code_bytes.load(std::memory_order_relaxed),
+-            cache_clears.load(std::memory_order_relaxed)};
++    constexpr auto r = std::memory_order_relaxed;
++    return {blocks.load(r), ir_ns.load(r), emit_ns.load(r), code_bytes.load(r),
++            cache_clears.load(r), unique_blocks.load(r), other_cache.load(r),
++            again_same_cache.load(r), unique_pcs.load(r), invalidated_blocks.load(r),
++            code_caches.load(r)};
+ }
+ 
+ }  // namespace Dynarmic

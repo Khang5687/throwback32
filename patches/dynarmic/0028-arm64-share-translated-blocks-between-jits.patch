@@ -1,0 +1,914 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index 91c6517d..4c5af404 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -180,6 +180,9 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         interface/A32/coprocessor.h
+         interface/A32/coprocessor_util.h
+         interface/A32/disassembler.h
++        interface/A32/shared_code.h
++        common/shared_code.cpp
++        common/shared_code.h
+         ir/opt/a32_constant_memory_reads_pass.cpp
+         ir/opt/a32_get_set_elimination_pass.cpp
+     )
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 9312fc49..135e6595 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -158,6 +158,9 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+         : AddressSpace(conf.code_cache_size)
+         , conf(conf) {
++    if (conf.shared_code) {
++        shared = conf.shared_code->impl.get();
++    }
+     EmitPrelude();
+ }
+ 
+@@ -423,10 +426,24 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+ }
+ 
+ void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
+-    const A32::LocationDescriptor descriptor{block.Location()};
+-    const A32::LocationDescriptor end_location{block.EndLocation()};
++    RegisterCopiedBlock(block.Location(), block.EndLocation());
++}
++
++void A32AddressSpace::RegisterCopiedBlock(IR::LocationDescriptor location, IR::LocationDescriptor end) {
++    const A32::LocationDescriptor descriptor{location};
++    const A32::LocationDescriptor end_location{end};
+     const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
+     block_ranges.AddRange(range, descriptor);
+ }
+ 
++u64 A32AddressSpace::GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const {
++    const u32 first = A32::LocationDescriptor{start}.PC() & ~3u;
++    const u32 last = A32::LocationDescriptor{end}.PC();
++    u64 hash = 0xcbf29ce484222325;  // FNV-1a
++    for (u32 pc = first; pc < last && pc - first < 0x10000; pc += 4) {
++        hash = (hash ^ conf.callbacks->MemoryRead32(pc)) * 0x100000001b3;
++    }
++    return hash;
++}
++
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+index 3b9e9fb2..15cac411 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -27,6 +27,8 @@ protected:
+     void EmitPrelude();
+     EmitConfig GetEmitConfig() override;
+     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
++    void RegisterCopiedBlock(IR::LocationDescriptor location, IR::LocationDescriptor end_location) override;
++    u64 GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
+ 
+     const A32::UserConfig conf;
+     BlockRangeInformation<u32> block_ranges;
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+index 6bb24fd8..1c0f972c 100644
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -16,6 +16,7 @@
+ #include "dynarmic/backend/arm64/a32_jitstate.h"
+ #include "dynarmic/common/atomic.h"
+ #include "dynarmic/interface/A32/a32.h"
++#include "dynarmic/common/shared_code.h"
+ 
+ namespace Dynarmic::A32 {
+ 
+@@ -100,12 +101,20 @@ struct Jit::Impl final {
+     }
+ 
+     void ClearCache() {
++        // Throwback32: the shared blocks stay. A whole flush does not mean the
++        // guest code changed (the runtime's sampler flushes to stop a Jit, a
++        // few times a minute); changed code comes through InvalidateCacheRange.
+         std::unique_lock lock{invalidation_mutex};
+         invalidate_entire_cache = true;
+         HaltExecution(HaltReason::CacheInvalidation);
+     }
+ 
+     void InvalidateCacheRange(std::uint32_t start_address, std::size_t length) {
++        // Throwback32: dropped from the shared blocks at once, so no Jit
++        // copies the old code in while this one has not run yet.
++        if (conf.shared_code) {
++            conf.shared_code->impl->Invalidate(start_address, length);
++        }
+         std::unique_lock lock{invalidation_mutex};
+         invalid_cache_ranges.add(boost::icl::discrete_interval<u32>::closed(start_address, static_cast<u32>(start_address + length - 1)));
+         HaltExecution(HaltReason::CacheInvalidation);
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index f0db56bf..50768470 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -3,9 +3,12 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <mutex>
++#include <optional>
++#include <string>
+ 
+ #include <mcl/bit_cast.hpp>
+ 
+@@ -20,6 +23,7 @@
+ #include "dynarmic/common/llvm_disassemble.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
+ #include "dynarmic/interface/translation_stats.h"
++#include "dynarmic/ir/opcodes.h"
+ 
+ namespace Dynarmic::Backend::Arm64 {
+ 
+@@ -32,6 +36,170 @@ std::mutex g_seen_mutex;
+ tsl::robin_set<u64> g_seen_descriptors;
+ tsl::robin_set<u32> g_seen_pcs;
+ 
++using Clock = std::chrono::steady_clock;
++
++u64 Ns(Clock::duration d) {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
++}
++
++// A coprocessor access bakes the coprocessor's own pointers into the block
++// (emit_arm64_a32_coprocessor.cpp), and each Jit has its own (cp15 holds the
++// thread's TLS pointer), so such a block stays in the cache that made it.
++bool UsesCoprocessor(const IR::Block& block) {
++    for (const auto& inst : block) {
++        switch (inst.GetOpcode()) {
++        case IR::Opcode::A32CoprocInternalOperation:
++        case IR::Opcode::A32CoprocSendOneWord:
++        case IR::Opcode::A32CoprocSendTwoWords:
++        case IR::Opcode::A32CoprocGetOneWord:
++        case IR::Opcode::A32CoprocGetTwoWords:
++        case IR::Opcode::A32CoprocLoadWords:
++        case IR::Opcode::A32CoprocStoreWords:
++            return true;
++        default:
++            break;
++        }
++    }
++    return false;
++}
++
++A32::SharedBlock Snapshot(const EmittedBlockInfo& info, IR::LocationDescriptor end_location, bool fastmem_marked) {
++    A32::SharedBlock block;
++    block.end_descriptor = end_location.Value();
++    block.fastmem_marked = fastmem_marked;
++    const auto* words = reinterpret_cast<const u32*>(info.entry_point);
++    block.code.assign(words, words + info.size / sizeof(u32));
++    for (const auto& r : info.relocations) {
++        block.relocations.push_back({r.code_offset, static_cast<int>(r.target)});
++    }
++    for (const auto& [target, list] : info.block_relocations) {
++        for (const auto& r : list) {
++            block.block_relocations.push_back({target.Value(), r.code_offset, static_cast<int>(r.type)});
++        }
++    }
++    std::sort(block.block_relocations.begin(), block.block_relocations.end(),
++              [](const auto& a, const auto& b) { return a.offset < b.offset; });
++    const u64 entry = mcl::bit_cast<u64>(info.entry_point);
++    for (const auto& [offset, patch] : info.fastmem_patch_info) {
++        block.fastmem.push_back({offset, std::get<0>(patch.marker).Value(), std::get<1>(patch.marker),
++                                 static_cast<std::ptrdiff_t>(patch.fc.call_pc - entry), patch.recompile});
++    }
++    std::sort(block.fastmem.begin(), block.fastmem.end(),
++              [](const auto& a, const auto& b) { return a.offset < b.offset; });
++    return block;
++}
++
++// Verify mode: where a fresh translation differs from the published one,
++// apart from the spots Link() rewrites in every copy. A metadata difference
++// reports an offset past the code: size + 1 relocations, + 2 block links,
++// + 3 fastmem patches.
++std::optional<u64> FirstDifference(const A32::SharedBlock& published, const A32::SharedBlock& fresh) {
++    const u64 bytes = fresh.code.size() * sizeof(u32);
++    if (published.code.size() != fresh.code.size()) {
++        return std::min(published.code.size(), fresh.code.size()) * sizeof(u32);
++    }
++    if (published.relocations != fresh.relocations) {
++        return bytes + 1;
++    }
++    if (published.block_relocations != fresh.block_relocations) {
++        return bytes + 2;
++    }
++    if (published.fastmem != fresh.fastmem) {
++        return bytes + 3;
++    }
++    std::vector<bool> linked(fresh.code.size(), false);
++    for (const auto& r : fresh.relocations) {
++        linked[r.offset / sizeof(u32)] = true;
++    }
++    for (const auto& r : fresh.block_relocations) {
++        linked[r.offset / sizeof(u32)] = true;
++        if (static_cast<BlockRelocationType>(r.type) == BlockRelocationType::MoveToScratch1) {
++            linked[r.offset / sizeof(u32) + 1] = true;
++        }
++    }
++    for (size_t i = 0; i < fresh.code.size(); ++i) {
++        if (!linked[i] && published.code[i] != fresh.code[i]) {
++            return i * sizeof(u32);
++        }
++    }
++    return std::nullopt;
++}
++
++// Verify mode: the IR text cut into lines, one per instruction, with the host
++// addresses DumpBlock prints (each instruction's own, and an unnamed
++// argument's) masked, so equal IR gives equal lines.
++std::vector<std::string> IrLines(const std::string& text) {
++    static constexpr std::string_view kUnnamed = "%<unnamed inst ";
++    std::vector<std::string> lines;
++    size_t start = 0;
++    while (start < text.size()) {
++        size_t end = text.find('\n', start);
++        if (end == std::string::npos) {
++            end = text.size();
++        }
++        std::string line = text.substr(start, end - start);
++        if (line.size() > 19 && line[0] == '[' && line[17] == ']') {
++            line.erase(0, 19);
++        }
++        for (size_t at = line.find(kUnnamed); at != std::string::npos; at = line.find(kUnnamed, at + 1)) {
++            const size_t close = line.find('>', at);
++            if (close != std::string::npos) {
++                line.replace(at, close + 1 - at, "%<unnamed>");
++            }
++        }
++        lines.push_back(std::move(line));
++        start = end + 1;
++    }
++    return lines;
++}
++
++std::string Hex(u64 value) {
++    char buffer[24];
++    std::snprintf(buffer, sizeof(buffer), "%llx", static_cast<unsigned long long>(value));
++    return buffer;
++}
++
++// Verify mode: what one mismatch looks like, for the log (SharedCode report).
++std::string MismatchReport(u64 descriptor, const A32::SharedBlock& published, const A32::SharedBlock& fresh,
++                           u64 offset) {
++    std::string out = "verify mismatch: descriptor=0x" + Hex(descriptor) + " offset=" + std::to_string(offset)
++                    + " words=" + std::to_string(published.code.size()) + "/" + std::to_string(fresh.code.size())
++                    + " end=0x" + Hex(published.end_descriptor) + "/0x" + Hex(fresh.end_descriptor)
++                    + " relocs=" + std::to_string(published.relocations.size()) + "/" + std::to_string(fresh.relocations.size())
++                    + " links=" + std::to_string(published.block_relocations.size()) + "/" + std::to_string(fresh.block_relocations.size())
++                    + " fastmem=" + std::to_string(published.fastmem.size()) + "/" + std::to_string(fresh.fastmem.size())
++                    + " guest=" + (published.guest_hash == fresh.guest_hash ? "same" : "changed")
++                    + " ir_lines=" + std::to_string(published.ir_lines.size()) + "/" + std::to_string(fresh.ir_lines.size());
++    size_t line = 0;
++    while (line < published.ir_lines.size() && line < fresh.ir_lines.size()
++           && published.ir_lines[line] == fresh.ir_lines[line]) {
++        ++line;
++    }
++    out += " first_ir_diff=" + std::to_string(line) + "\n";
++    const auto excerpt = [&](const char* name, const A32::SharedBlock& block) {
++        if (block.ir_text.empty()) {
++            out += std::string(name) + " ir: not kept\n";
++            return;
++        }
++        const std::vector<std::string> lines = IrLines(block.ir_text);
++        const size_t from = line > 6 ? line - 6 : 0;
++        for (size_t i = from; i < lines.size() && i < line + 6; ++i) {
++            out += std::string(name) + " ir " + std::to_string(i) + ": " + lines[i] + "\n";
++        }
++    };
++    excerpt("published", published);
++    excerpt("fresh", fresh);
++    const size_t word = offset / sizeof(u32);
++    for (const auto* block : {&published, &fresh}) {
++        out += block == &published ? "published host:" : "fresh host:";
++        for (size_t i = word > 8 ? word - 8 : 0; i < block->code.size() && i < word + 8; ++i) {
++            out += (i == word ? " [" : " ") + Hex(block->code[i]) + (i == word ? "]" : "");
++        }
++        out += "\n";
++    }
++    return out;
++}
++
+ }  // namespace
+ 
+ AddressSpace::AddressSpace(size_t code_cache_size)
+@@ -80,17 +248,61 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+         return block_entry;
+     }
+ 
++    namespace Stats = TranslationStatsCounters;
++    // A miss copies the block when another Jit has published it, waits when
++    // another Jit is making it, and claims it otherwise. A block this cache
++    // took fastmem off for is never copied (CopyShared), so it skips the claim.
++    // Three rounds bound the loop when invalidations keep dropping the block.
++    struct ClaimGuard {
++        A32::SharedCode::Impl* store = nullptr;
++        u64 descriptor = 0;
++        ~ClaimGuard() {
++            if (store != nullptr) {
++                store->Release(descriptor);
++            }
++        }
++    } claim_guard;
++    // After a flush the next block is translated, not copied: the runtime's
++    // sampler flushes a Jit and names the block it fetches code for next.
++    const bool translate_next = std::exchange(translate_after_flush, false);
++    if (shared != nullptr && !shared->verify && !translate_next && !fastmem_manager.HasMarkerIn(descriptor)) {
++        for (int round = 0; round < 3; ++round) {
++            if (CodePtr copied = CopyShared(descriptor)) {
++                return copied;
++            }
++            u64 waited_ns = 0;
++            const auto claim = shared->ClaimOrWait(descriptor.Value(), std::chrono::milliseconds{1}, waited_ns);
++            if (waited_ns != 0) {
++                Stats::shared_waits.fetch_add(1, std::memory_order_relaxed);
++                Stats::shared_wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
++            }
++            if (claim == A32::SharedCode::Impl::Claim::Mine) {
++                claim_guard.store = shared;
++                claim_guard.descriptor = descriptor.Value();
++                break;
++            }
++            if (claim == A32::SharedCode::Impl::Claim::Unclaimed) {
++                break;
++            }
++        }
++    }
++    const u64 started_epoch = shared != nullptr ? shared->Epoch() : 0;
++
+     // Throwback32: translation timers (interface/translation_stats.h).
+-    using Clock = std::chrono::steady_clock;
+     const auto t0 = Clock::now();
+     IR::Block ir_block = GenerateIR(descriptor);
+     const auto t1 = Clock::now();
++    const bool shareable = shared != nullptr && !UsesCoprocessor(ir_block);
++    const IR::LocationDescriptor end_location = ir_block.EndLocation();
++    std::string ir_text;
++    if (shareable && shared->verify) {
++        ir_text = IR::DumpBlock(ir_block);
++    }
+     const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+     const auto t2 = Clock::now();
+-    namespace Stats = TranslationStatsCounters;
+     Stats::blocks.fetch_add(1, std::memory_order_relaxed);
+-    Stats::ir_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count(), std::memory_order_relaxed);
+-    Stats::emit_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count(), std::memory_order_relaxed);
++    Stats::ir_ns.fetch_add(Ns(t1 - t0), std::memory_order_relaxed);
++    Stats::emit_ns.fetch_add(Ns(t2 - t1), std::memory_order_relaxed);
+     Stats::code_bytes.fetch_add(block_info.size, std::memory_order_relaxed);
+     const u64 value = descriptor.Value();
+     if (!emitted_here.insert(value).second) {
+@@ -106,9 +318,141 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+             Stats::other_cache.fetch_add(1, std::memory_order_relaxed);
+         }
+     }
++    if (shared != nullptr) {
++        if (shareable) {
++            ShareEmitted(descriptor, end_location, block_info, started_epoch, std::move(ir_text));
++        } else {
++            Stats::shared_private.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
+     return block_info.entry_point;
+ }
+ 
++CodePtr AddressSpace::CopyShared(IR::LocationDescriptor descriptor) {
++    // This cache stopped fastmem for an access in this block; a copy from a
++    // cache that did not would fault the same way again, forever.
++    if (fastmem_manager.HasMarkerIn(descriptor)) {
++        return nullptr;
++    }
++    const auto t0 = Clock::now();
++    std::unique_lock lock{shared->mutex};
++    const auto iter = shared->blocks.find(descriptor.Value());
++    if (iter == shared->blocks.end()) {
++        return nullptr;
++    }
++    const A32::SharedBlock& block = iter->second;
++    const size_t size = block.code.size() * sizeof(u32);
++    if (GetRemainingSize() < 1024 * 1024 + size) {
++        ClearCache();
++    }
++
++    UnprotectCodeMemory();
++
++    EmittedBlockInfo block_info;
++    block_info.entry_point = code.xptr<CodePtr>();
++    block_info.size = size;
++    for (const u32 word : block.code) {
++        code.dw(word);
++    }
++    for (const auto& r : block.relocations) {
++        block_info.relocations.push_back(Relocation{r.offset, static_cast<LinkTarget>(r.target)});
++    }
++    for (const auto& r : block.block_relocations) {
++        block_info.block_relocations[IR::LocationDescriptor{r.target_descriptor}].push_back(
++            BlockRelocation{r.offset, static_cast<BlockRelocationType>(r.type)});
++    }
++    for (const auto& f : block.fastmem) {
++        block_info.fastmem_patch_info.emplace(
++            f.offset,
++            FastmemPatchInfo{
++                .marker = {IR::LocationDescriptor{f.marker_descriptor}, f.marker_index},
++                .fc = FakeCall{.call_pc = mcl::bit_cast<u64>(block_info.entry_point + f.call_offset)},
++                .recompile = f.recompile,
++            });
++    }
++    const IR::LocationDescriptor end_location{block.end_descriptor};
++    lock.unlock();
++
++    ASSERT(block_entries.insert({descriptor, block_info.entry_point}).second);
++    ASSERT(reverse_block_entries.insert({block_info.entry_point, descriptor}).second);
++    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
++
++    Link(block_info);
++    RelinkForDescriptor(descriptor, block_info.entry_point);
++
++    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++    ProtectCodeMemory();
++
++    RegisterCopiedBlock(descriptor, end_location);
++    emitted_here.insert(descriptor.Value());
++
++    namespace Stats = TranslationStatsCounters;
++    Stats::shared_copied.fetch_add(1, std::memory_order_relaxed);
++    Stats::shared_copy_ns.fetch_add(Ns(Clock::now() - t0), std::memory_order_relaxed);
++    return block_info.entry_point;
++}
++
++void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
++                                const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text) {
++    namespace Stats = TranslationStatsCounters;
++    const bool marked = fastmem_manager.HasMarkerIn(descriptor);
++    A32::SharedBlock block = Snapshot(block_info, end_location, marked);
++    if (shared->verify) {
++        // The first mismatches are described in the log; the IR text is kept
++        // with long blocks only, where every mismatch so far was.
++        static constexpr size_t kVerifyKeepIrLines = 150;
++        static constexpr u32 kVerifyReports = 12;
++        block.guest_hash = GuestCodeHash(descriptor, end_location);
++        for (const std::string& line : IrLines(ir_text)) {
++            block.ir_lines.push_back(static_cast<u32>(std::hash<std::string>{}(line)));
++        }
++        block.ir_text = std::move(ir_text);
++        std::string report;
++        {
++            std::unique_lock lock{shared->mutex};
++            const auto iter = shared->blocks.find(descriptor.Value());
++            if (iter != shared->blocks.end()) {
++                // Blocks with fastmem turned off for an access legitimately
++                // differ from the fastmem version; and a translation that an
++                // invalidation overtook may hold old code.
++                if (!marked && !iter->second.fastmem_marked && shared->Epoch() == started_epoch) {
++                    Stats::verify_checked.fetch_add(1, std::memory_order_relaxed);
++                    if (const auto offset = FirstDifference(iter->second, block)) {
++                        Stats::verify_mismatch.fetch_add(1, std::memory_order_relaxed);
++                        Stats::verify_last_pc.store(descriptor.Value(), std::memory_order_relaxed);
++                        Stats::verify_last_offset.store(*offset, std::memory_order_relaxed);
++                        if (iter->second.guest_hash != block.guest_hash) {
++                            Stats::verify_guest_changed.fetch_add(1, std::memory_order_relaxed);
++                        } else if (iter->second.ir_lines != block.ir_lines) {
++                            Stats::verify_ir_differs.fetch_add(1, std::memory_order_relaxed);
++                        } else {
++                            Stats::verify_host_differs.fetch_add(1, std::memory_order_relaxed);
++                        }
++                        if (shared->report && shared->reports.fetch_add(1) < kVerifyReports) {
++                            report = MismatchReport(descriptor.Value(), iter->second, block, *offset);
++                        }
++                    }
++                }
++            }
++            if (iter != shared->blocks.end() && report.empty()) {
++                return;
++            }
++        }
++        if (!report.empty()) {
++            shared->report(report);
++            return;
++        }
++        if (block.ir_lines.size() < kVerifyKeepIrLines) {
++            block.ir_text = {};
++        }
++    }
++    if (shared->Publish(descriptor.Value(), std::move(block), started_epoch)) {
++        Stats::shared_published.fetch_add(1, std::memory_order_relaxed);
++    } else {
++        Stats::shared_stale.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
+ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
+     UnprotectCodeMemory();
+ 
+@@ -136,6 +480,7 @@ void AddressSpace::ClearCache() {
+     block_infos.clear();
+     block_references.clear();
+     code.set_offset(prelude_info.end_of_prelude);
++    translate_after_flush = true;
+ }
+ 
+ void AddressSpace::DumpDisassembly() const {
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index d412c928..8df51b67 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -16,6 +16,7 @@
+ 
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ #include "dynarmic/backend/arm64/fastmem.h"
++#include "dynarmic/common/shared_code.h"
+ #include "dynarmic/interface/halt_reason.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/location_descriptor.h"
+@@ -49,6 +50,17 @@ protected:
+     virtual EmitConfig GetEmitConfig() = 0;
+     virtual void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) = 0;
+ 
++    // Throwback32: blocks shared with other caches (A32::SharedCode). `shared`
++    // is null when the Jit has none.
++    virtual void RegisterCopiedBlock(IR::LocationDescriptor, IR::LocationDescriptor /*end_location*/) {}
++    // Verify mode: a hash of the guest code from `start` to `end`.
++    virtual u64 GuestCodeHash(IR::LocationDescriptor /*start*/, IR::LocationDescriptor /*end*/) const { return 0; }
++    CodePtr CopyShared(IR::LocationDescriptor descriptor);
++    void ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
++                      const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text);
++    A32::SharedCode::Impl* shared = nullptr;
++    bool translate_after_flush = false;
++
+     void ProtectCodeMemory() {
+ #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
+         mem.protect();
+diff --git a/src/dynarmic/backend/arm64/fastmem.h b/src/dynarmic/backend/arm64/fastmem.h
+index 8ed686ae..10350a99 100644
+--- a/src/dynarmic/backend/arm64/fastmem.h
++++ b/src/dynarmic/backend/arm64/fastmem.h
+@@ -46,11 +46,19 @@ public:
+ 
+     void MarkDoNotFastmem(DoNotFastmemMarker marker) {
+         do_not_fastmem.insert(marker);
++        marked_blocks.insert(std::get<0>(marker).Value());
++    }
++
++    // Throwback32: a block with an access this cache stopped fastmem for is
++    // translated here, never copied from another cache (A32::SharedCode).
++    bool HasMarkerIn(IR::LocationDescriptor block) const {
++        return marked_blocks.count(block.Value()) != 0;
+     }
+ 
+ private:
+     ExceptionHandler& exception_handler;
+     tsl::robin_set<DoNotFastmemMarker, DoNotFastmemMarkerHash> do_not_fastmem;
++    tsl::robin_set<u64> marked_blocks;
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index 3a2d5388..f34dbbfe 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -157,8 +157,12 @@ class RegAlloc final {
+ public:
+     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
+ 
++    // Throwback32: a fixed seed for the spill choice, so the same IR always
++    // gives the same code. Verify mode of the shared blocks compares two
++    // translations byte for byte (common/shared_code.h), and a seed from
++    // std::random_device made large blocks differ in which register spilled.
+     explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order)
+-            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, rand_gen{std::random_device{}()} {}
++            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order} {}
+ 
+     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
+     bool WasValueDefined(IR::Inst* inst) const;
+diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
+new file mode 100644
+index 00000000..3d43e1c7
+--- /dev/null
++++ b/src/dynarmic/common/shared_code.cpp
+@@ -0,0 +1,79 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE. See common/shared_code.h. */
++
++#include "dynarmic/common/shared_code.h"
++
++namespace Dynarmic::A32 {
++
++SharedCode::SharedCode(bool verify, std::function<void(const std::string&)> report)
++        : impl(std::make_unique<Impl>(verify, std::move(report))) {}
++
++SharedCode::~SharedCode() = default;
++
++SharedCode::Impl::Claim SharedCode::Impl::ClaimOrWait(u64 descriptor, std::chrono::microseconds limit,
++                                                      u64& waited_ns) {
++    std::unique_lock lock{mutex};
++    if (blocks.contains(descriptor)) {
++        return Claim::Copy;
++    }
++    if (in_flight.insert(descriptor).second) {
++        return Claim::Mine;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    ++waiters;
++    const bool done = released.wait_for(lock, limit, [&] { return !in_flight.contains(descriptor); });
++    --waiters;
++    waited_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                     std::chrono::steady_clock::now() - t0)
++                                     .count());
++    return done ? Claim::Copy : Claim::Unclaimed;
++}
++
++void SharedCode::Impl::Release(u64 descriptor) {
++    const std::lock_guard lock{mutex};
++    if (in_flight.erase(descriptor) != 0 && waiters != 0) {
++        released.notify_all();
++    }
++}
++
++bool SharedCode::Impl::Publish(u64 descriptor, SharedBlock&& block, u64 started_epoch) {
++    const std::lock_guard lock{mutex};
++    if (epoch.load(std::memory_order_relaxed) != started_epoch) {
++        return false;
++    }
++    const u32 pc = static_cast<u32>(descriptor);
++    const u32 end = static_cast<u32>(block.end_descriptor);
++    if (end > pc && end - pc > longest) {
++        longest = end - pc;
++    }
++    const auto [iter, inserted] = blocks.insert_or_assign(descriptor, std::move(block));
++    if (inserted) {
++        by_pc.emplace(pc, descriptor);
++    }
++    if (in_flight.erase(descriptor) != 0 && waiters != 0) {
++        released.notify_all();
++    }
++    return true;
++}
++
++void SharedCode::Impl::Invalidate(u32 start, std::size_t length) {
++    const std::lock_guard lock{mutex};
++    epoch.fetch_add(1, std::memory_order_acq_rel);
++    const u64 end = static_cast<u64>(start) + length;
++    auto iter = by_pc.lower_bound(start > longest ? start - longest : 0);
++    while (iter != by_pc.end() && iter->first < end) {
++        const auto block = blocks.find(iter->second);
++        const u64 block_end = block == blocks.end() ? 0 : static_cast<u32>(block->second.end_descriptor);
++        // A block whose end wrapped past 4 GiB counts as reaching the top.
++        const u64 reach = block_end > iter->first ? block_end : u64{1} << 32;
++        if (reach > start) {
++            if (block != blocks.end()) {
++                blocks.erase(block);
++            }
++            iter = by_pc.erase(iter);
++        } else {
++            ++iter;
++        }
++    }
++}
++
++}  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
+new file mode 100644
+index 00000000..67b82702
+--- /dev/null
++++ b/src/dynarmic/common/shared_code.h
+@@ -0,0 +1,105 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
++ *
++ * The store behind A32::SharedCode (interface/A32/shared_code.h): published
++ * blocks as plain bytes plus the spots a copy must fix, kept free of backend
++ * types. The AArch64 backend fills and reads it (backend/arm64/address_space.cpp).
++ */
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include <mcl/stdint.hpp>
++
++#include "dynarmic/interface/A32/shared_code.h"
++
++namespace Dynarmic::A32 {
++
++struct SharedBlock {
++    struct Relocation {
++        std::ptrdiff_t offset;
++        int target;  // Backend::Arm64::LinkTarget
++        bool operator==(const Relocation&) const = default;
++    };
++    struct BlockRelocation {
++        u64 target_descriptor;
++        std::ptrdiff_t offset;
++        int type;  // Backend::Arm64::BlockRelocationType
++        bool operator==(const BlockRelocation&) const = default;
++    };
++    struct FastmemPatch {
++        std::ptrdiff_t offset;       // of the faulting access
++        u64 marker_descriptor;
++        unsigned marker_index;
++        std::ptrdiff_t call_offset;  // FakeCall::call_pc, from the entry point
++        bool recompile;
++        bool operator==(const FastmemPatch&) const = default;
++    };
++
++    u64 end_descriptor = 0;
++    bool fastmem_marked = false;  // the maker had stopped fastmem for an access in it
++    std::vector<u32> code;  // as linked by the Jit that made it
++    std::vector<Relocation> relocations;
++    std::vector<BlockRelocation> block_relocations;  // sorted
++    std::vector<FastmemPatch> fastmem;               // sorted by offset
++    // Verify mode only: what the block was made from, to sort a mismatch into
++    // guest code changed / IR differs / host code differs, and to show it.
++    u64 guest_hash = 0;
++    std::vector<u32> ir_lines;  // hash of each IR line
++    std::string ir_text;        // kept for long blocks only (kVerifyKeepIrLines)
++};
++
++struct SharedCode::Impl {
++    Impl(bool verify, std::function<void(const std::string&)> report)
++            : verify(verify), report(std::move(report)) {}
++
++    const bool verify;
++    /// Verify mode: where the first mismatches are described (kVerifyReports).
++    const std::function<void(const std::string&)> report;
++    std::atomic<u32> reports{0};
++
++    /// Bumped by every invalidation. A block translated across a bump may hold
++    /// code from before it and is not published.
++    std::atomic<u64> epoch{0};
++
++    std::mutex mutex;
++    std::unordered_map<u64, SharedBlock> blocks;  // by IR::LocationDescriptor value
++    std::multimap<u32, u64> by_pc;                // guest start pc -> descriptor
++    u32 longest = 0;                              // longest guest span published
++
++    /// Blocks some Jit is translating right now. Unity starts its worker
++    /// threads on the same code at once; without this each made the block.
++    std::unordered_set<u64> in_flight;
++    std::condition_variable released;
++    unsigned waiters = 0;
++
++    u64 Epoch() const { return epoch.load(std::memory_order_acquire); }
++
++    enum class Claim {
++        Copy,       // published now (or the maker gave up): try the copy again
++        Mine,       // the caller translates it and must Release it
++        Unclaimed,  // still being made after the wait: translate without a claim
++    };
++    /// A miss that no Jit is making claims the block. A miss on one another
++    /// Jit is making waits up to `limit` for it, so one slow maker (or one
++    /// waiting on this thread) only costs the time it would take to translate.
++    Claim ClaimOrWait(u64 descriptor, std::chrono::microseconds limit, u64& waited_ns);
++    void Release(u64 descriptor);
++
++    /// False when an invalidation came in after `started_epoch` was read.
++    bool Publish(u64 descriptor, SharedBlock&& block, u64 started_epoch);
++
++    void Invalidate(u32 start, std::size_t length);
++};
++
++}  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 360df06e..70a629f5 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -25,6 +25,7 @@ namespace A32 {
+ using VAddr = std::uint32_t;
+ 
+ class Coprocessor;
++class SharedCode;
+ 
+ enum class Exception {
+     /// An UndefinedFault occured due to executing instruction with an unallocated encoding
+@@ -201,6 +202,9 @@ struct UserConfig {
+     // Coprocessors
+     std::array<std::shared_ptr<Coprocessor>, 16> coprocessors{};
+ 
++    /// Throwback32: blocks shared with other Jits (interface/A32/shared_code.h).
++    std::shared_ptr<SharedCode> shared_code;
++
+     /// When set to true, UserCallbacks::InstructionSynchronizationBarrierRaised will be
+     /// called when an ISB instruction is executed.
+     /// When set to false, ISB will be treated as a NOP instruction.
+diff --git a/src/dynarmic/interface/A32/shared_code.h b/src/dynarmic/interface/A32/shared_code.h
+new file mode 100644
+index 00000000..82818fdd
+--- /dev/null
++++ b/src/dynarmic/interface/A32/shared_code.h
+@@ -0,0 +1,41 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
++ *
++ * Translated blocks shared between Jits. Every guest thread has its own Jit,
++ * and so its own code cache; without sharing, each thread translates the same
++ * library code again. A Jit that holds a SharedCode publishes each block it
++ * translates there, and on a miss in its own cache copies a published block in
++ * and links it to its own prelude and blocks instead of translating it.
++ *
++ * Every Jit that holds the same SharedCode must have the same configuration,
++ * apart from callbacks, processor_id, code_cache_size and coprocessors (blocks
++ * that use a coprocessor bake its pointers into the code and are never shared).
++ * Invalidating a range in any of them drops the published blocks there too.
++ * Clearing one Jit's cache (Jit::ClearCache) leaves them: it does not mean the
++ * guest code changed. AArch64 backend only; the x64 backend ignores it.
++ */
++
++#pragma once
++
++#include <functional>
++#include <memory>
++#include <string>
++
++namespace Dynarmic::A32 {
++
++class SharedCode final {
++public:
++    /// verify: copy nothing; every block a Jit translates that is already
++    /// published is compared with the published copy instead, apart from the
++    /// spots linking fixes (TranslationStats::verify_*). report, when set,
++    /// gets a text description of the first few mismatches.
++    explicit SharedCode(bool verify = false, std::function<void(const std::string&)> report = {});
++    ~SharedCode();
++
++    SharedCode(const SharedCode&) = delete;
++    SharedCode& operator=(const SharedCode&) = delete;
++
++    struct Impl;
++    const std::unique_ptr<Impl> impl;
++};
++
++}  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/interface/translation_stats.h b/src/dynarmic/interface/translation_stats.h
+index 2c506791..3f380d86 100644
+--- a/src/dynarmic/interface/translation_stats.h
++++ b/src/dynarmic/interface/translation_stats.h
+@@ -31,6 +31,25 @@ struct TranslationStats {
+     std::uint64_t unique_pcs = 0;          // distinct guest pcs among unique_blocks
+     std::uint64_t invalidated_blocks = 0;  // blocks dropped by range invalidation
+     std::uint64_t code_caches = 0;         // code caches (one per Jit) created
++    // Shared blocks (interface/A32/shared_code.h). A copied block is not
++    // counted in `blocks` or the unique/other/again split above.
++    std::uint64_t shared_copied = 0;     // blocks copied in instead of translated
++    std::uint64_t shared_copy_ns = 0;    // time spent copying and linking them
++    std::uint64_t shared_published = 0;  // blocks offered to other Jits
++    std::uint64_t shared_stale = 0;      // not offered: an invalidation came in during translation
++    std::uint64_t shared_private = 0;    // not offered: the block uses a coprocessor
++    std::uint64_t verify_checked = 0;    // verify mode: blocks compared with the shared copy
++    std::uint64_t verify_mismatch = 0;   // ... that differed
++    std::uint64_t verify_last_pc = 0;    // descriptor of the last mismatch
++    std::uint64_t verify_last_offset = 0;  // host code byte offset of its first difference
++    std::uint64_t shared_waits = 0;      // misses that waited for another Jit making the block
++    std::uint64_t shared_wait_ns = 0;    // time spent waiting
++    // Verify mismatches sorted by cause: the guest code under the block changed
++    // since the published translation, the IR differs from the same guest
++    // code, or only the host code differs.
++    std::uint64_t verify_guest_changed = 0;
++    std::uint64_t verify_ir_differs = 0;
++    std::uint64_t verify_host_differs = 0;
+ };
+ 
+ namespace TranslationStatsCounters {
+@@ -45,6 +64,20 @@ inline std::atomic<std::uint64_t> again_same_cache{0};
+ inline std::atomic<std::uint64_t> unique_pcs{0};
+ inline std::atomic<std::uint64_t> invalidated_blocks{0};
+ inline std::atomic<std::uint64_t> code_caches{0};
++inline std::atomic<std::uint64_t> shared_copied{0};
++inline std::atomic<std::uint64_t> shared_copy_ns{0};
++inline std::atomic<std::uint64_t> shared_published{0};
++inline std::atomic<std::uint64_t> shared_stale{0};
++inline std::atomic<std::uint64_t> shared_private{0};
++inline std::atomic<std::uint64_t> verify_checked{0};
++inline std::atomic<std::uint64_t> verify_mismatch{0};
++inline std::atomic<std::uint64_t> verify_last_pc{0};
++inline std::atomic<std::uint64_t> verify_last_offset{0};
++inline std::atomic<std::uint64_t> shared_waits{0};
++inline std::atomic<std::uint64_t> shared_wait_ns{0};
++inline std::atomic<std::uint64_t> verify_guest_changed{0};
++inline std::atomic<std::uint64_t> verify_ir_differs{0};
++inline std::atomic<std::uint64_t> verify_host_differs{0};
+ }  // namespace TranslationStatsCounters
+ 
+ inline TranslationStats GetTranslationStats() {
+@@ -53,7 +86,11 @@ inline TranslationStats GetTranslationStats() {
+     return {blocks.load(r), ir_ns.load(r), emit_ns.load(r), code_bytes.load(r),
+             cache_clears.load(r), unique_blocks.load(r), other_cache.load(r),
+             again_same_cache.load(r), unique_pcs.load(r), invalidated_blocks.load(r),
+-            code_caches.load(r)};
++            code_caches.load(r), shared_copied.load(r), shared_copy_ns.load(r),
++            shared_published.load(r), shared_stale.load(r), shared_private.load(r),
++            verify_checked.load(r), verify_mismatch.load(r), verify_last_pc.load(r),
++            verify_last_offset.load(r), shared_waits.load(r), shared_wait_ns.load(r),
++            verify_guest_changed.load(r), verify_ir_differs.load(r), verify_host_differs.load(r)};
+ }
+ 
+ }  // namespace Dynarmic

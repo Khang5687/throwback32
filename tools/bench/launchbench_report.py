@@ -31,6 +31,23 @@
 #                      guest threads, up to the end of the WINDOW (the last
 #                      "bench:" log line at or before it); translate_blocks and
 #                      translate_total_ms (whole run) alongside.
+#   translate_unique   of translate_blocks: blocks no guest thread had made
+#                      before; the rest were made again by another thread's
+#                      code cache (translate_other_cache) or by the same one
+#                      after an invalidation (translate_again).
+#   shared_copied      blocks a thread copied from another thread's translation
+#                      instead of translating (switch debug.armbat.sharedcode),
+#                      and shared_copy_ms, the time that took. shared_waits and
+#                      shared_wait_ms: misses that waited for another thread
+#                      already making the same block, instead of making it too.
+#   verify_checked, verify_mismatch
+#                      verify mode (debug.armbat.sharedcode = verify): repeat
+#                      translations compared with the shared copy, and how many
+#                      differed, over the whole run. Must be 0. A mismatch is
+#                      sorted by cause: verify_guest_changed (the guest code
+#                      under the block changed since), verify_ir_differs (same
+#                      guest code, other IR), verify_host_differs (same IR,
+#                      other host code).
 #   shader_*_ms        time inside glCompileShader / glLinkProgram /
 #                      glProgramBinary as the GLES thunks saw it (container
 #                      mode; the module's guest talks to the driver directly,
@@ -165,15 +182,27 @@ def metrics(run):
                  shader_compile_ms=d["compile_ms"], shader_link_ms=d["link_ms"], shader_binary_ms=d["binary_ms"],
                  shader_ms=d["compile_ms"] + d["link_ms"] + d["binary_ms"],
                  shader_programs=d["link_n"], app_over_100ms=d["frames_gt100"])
+        # Builds from before these counters leave them out.
+        for key in ("translate_unique", "translate_other_cache", "translate_again", "shared_copied",
+                    "shared_copy_ms", "shared_waits", "shared_wait_ms"):
+            if key in d:
+                m[key] = d[key]
     if at_end:
         m["translate_total_ms"] = at_end["translate_ir_ms"] + at_end["translate_emit_ms"]
+        # Verify counts cover the whole run, not only the window.
+        for key in ("verify_checked", "verify_mismatch", "verify_guest_changed", "verify_ir_differs",
+                    "verify_host_differs"):
+            if key in at_end:
+                m[key] = at_end[key]
     json.dump(m, open(os.path.join(run, "metrics.json"), "w"), indent=1)
     return m
 
 
 COLUMNS = ["first_frame_ms", "frame600_ms", "fps", "fps_playing", "low1_fps", "over_33ms", "over_100ms", "translate_ms",
-           "translate_blocks", "translate_code_kb", "translate_total_ms", "shader_ms", "shader_compile_ms",
-           "shader_link_ms", "shader_binary_ms", "shader_programs", "app_over_100ms"]
+           "translate_blocks", "translate_code_kb", "translate_total_ms", "translate_unique", "translate_other_cache",
+           "translate_again", "shared_copied", "shared_copy_ms", "shared_waits", "shared_wait_ms", "verify_checked",
+           "verify_mismatch", "verify_guest_changed", "verify_ir_differs", "verify_host_differs", "shader_ms",
+           "shader_compile_ms", "shader_link_ms", "shader_binary_ms", "shader_programs", "app_over_100ms"]
 
 # Game ids for the files the website reads: <id>.csv (time_s,frame_ms) and <id>.png.
 GAME_IDS = {"com.kiloo.subwaysurf": "subway", "com.fingersoft.hillclimb": "hillclimb",
