@@ -1,7 +1,7 @@
 id=throwback32
 name=Throwback32
-version=0.2.1
-versionCode=3
+version=0.2.2
+versionCode=4
 author=Throwback32
 updateJson=https://raw.githubusercontent.com/Khang5687/throwback32/main/module/update.json
 description=32-bit ARM apps in a second arm64 zygote with the Throwback32 native bridge. OnePlus 13 (OxygenOS 16) only. Turn tango32 off first. Two failed boots in a row turn this module off.
