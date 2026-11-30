@@ -63,7 +63,7 @@ index 00000000..6a4e38e7
 --- /dev/null
 +++ b/src/dynarmic/interface/translation_stats.h
 @@ -0,0 +1,41 @@
-+/* Throwback32 file, 0BSD like the rest of dynarmic's interface headers.
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
 + *
 + * Counters for how long the AArch64 backend spends turning guest code into
 + * host code: guest-to-IR translation plus the IR passes, emitting host
