@@ -1,6 +1,6 @@
 id=throwback32
 name=Throwback32
-version=0.2.0
-versionCode=2
+version=0.2.1
+versionCode=3
 author=Throwback32
 description=32-bit ARM apps in a second arm64 zygote with the Throwback32 native bridge. OnePlus 13 (OxygenOS 16) only. Turn tango32 off first. Two failed boots in a row turn this module off.
