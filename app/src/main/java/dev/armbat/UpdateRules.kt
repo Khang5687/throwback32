@@ -1,3 +1,4 @@
+// Modified for Throwback32: the once-a-day rule of the launch checks (due), shared by the app's updater and the root module's update notice.
 package dev.armbat
 
 /**
@@ -50,6 +51,13 @@ internal object UpdateRules {
         return local.startsWith(remote, ignoreCase = true) ||
             remote.startsWith(local, ignoreCase = true)
     }
+
+    /**
+     * Whether a check last made at [last] (0: never) may ask again at [now].
+     * A clock set back since then asks too, so a wrong date never mutes the
+     * check for good.
+     */
+    fun due(last: Long, now: Long, period: Long): Boolean = last <= 0L || now - last >= period || now < last
 
     private fun parts(version: String): List<Int> =
         version.trim()

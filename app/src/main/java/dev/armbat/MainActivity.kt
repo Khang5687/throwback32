@@ -1,5 +1,5 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
-// Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner).
+// Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner); a game's page and each root mode app row open the "Does this game work?" sheet (WorksSheet).
 package dev.armbat
 
 import android.app.Activity
@@ -22,6 +22,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -34,6 +35,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.core.view.WindowCompat
@@ -531,6 +533,12 @@ class MainActivity : ComponentActivity() {
         var rootRefused by remember { mutableStateOf(false) }
         // The KernelSU manager the banner opens (null: no button).
         var rootManager by remember { mutableStateOf<Intent?>(null) }
+        // The game the "Does this game work?" sheet is open for, or null.
+        var works by remember { mutableStateOf<WorksTarget?>(null) }
+        // The launch checks of the app and of the root module (Settings, on by default).
+        var autoUpdates by remember { mutableStateOf(Updates.auto(context)) }
+        // A newer root module than the installed one (root home notice), or null.
+        var moduleUpdate by remember { mutableStateOf<ModuleUpdates.Info?>(null) }
         var rootChecked by remember { mutableStateOf(!rootLikely) }
         var rootApps by remember { mutableStateOf<List<RootApps.App>?>(null) }
         var waitingReports by remember { mutableStateOf<List<CrashReport>>(emptyList()) }
@@ -557,21 +565,22 @@ class MainActivity : ComponentActivity() {
         /**
          * Asks the channel this build came from whether something newer exists.
          *
-         * The launch check is quiet unless there is something to offer; the
-         * settings row shows the answer either way, so a tap that finds nothing
-         * still says so. Answers are cached for a few minutes and a turned-down
-         * offer is not repeated in the same run, so coming back from a guest
-         * does not put the same panel on screen again.
+         * The launch check runs only while Settings lets it, asks GitHub at
+         * most once a day (Updates.check keeps the answer), and opens nothing:
+         * a found update shows as a card on top of home, whose tap opens the
+         * offer. The settings row shows the answer either way and its tap
+         * always asks now and opens the offer, so a tap that finds nothing
+         * still says so.
          */
         suspend fun checkUpdates(manual: Boolean) {
-            if (!Updates.enabled) {
+            if (!Updates.enabled || (!manual && !Updates.auto(context))) {
                 return
             }
             updateStatus = Updates.Status.Checking
-            val result = Updates.check(fresh = manual)
+            val result = Updates.check(context, fresh = manual)
             updateStatus = result
             val found = (result as? Updates.Status.Available)?.update ?: return
-            if (manual || Updates.shouldAnnounce(found)) {
+            if (manual) {
                 updateOffer = found
             }
         }
@@ -595,7 +604,6 @@ class MainActivity : ComponentActivity() {
             if (Updates.install(this@MainActivity, file)) {
                 pendingInstall = null
                 updateOffer = null
-                Updates.dismiss(update)
                 return
             }
             // The platform wants its own switch flipped before it opens the
@@ -803,6 +811,12 @@ class MainActivity : ComponentActivity() {
             }
             waitingReports = reports.filter { it.sent == null }
             rootApps = withContext(Dispatchers.IO) { RootApps.installed(context, reports) }
+            // The module's update notice: asked at most once a day; its tap
+            // opens the root manager, which installs modules.
+            moduleUpdate = if (Updates.auto(context)) withContext(Dispatchers.IO) { ModuleUpdates.check(context, state) } else null
+            if (moduleUpdate != null && rootManager == null) {
+                rootManager = withContext(Dispatchers.IO) { RootModule.managerIntent(context) }
+            }
         }
 
         LaunchedEffect(resumes) { refreshRoot() }
@@ -1003,6 +1017,8 @@ class MainActivity : ComponentActivity() {
                     .background(MaterialTheme.colorScheme.background)
                     .semantics { testTagsAsResourceId = true },
             ) {
+                // The update the homes' card offers: whatever the last check found.
+                val appUpdate = (updateStatus as? Updates.Status.Available)?.update
                 when (val current = screen) {
                     Screen.Home -> {
                         val rootState = root
@@ -1015,8 +1031,21 @@ class MainActivity : ComponentActivity() {
                                 message = rootMessage,
                                 onSwitch = { switchRoot(it) },
                                 onOpenApp = { RootApps.open(context, it.info.packageName) },
+                                onWorks = { works = WorksTarget(it.info, WorksReport.Mode.MODULE) },
                                 onOpenReport = { startActivity(CrashReportActivity.intent(context, it.id)) },
                                 onSettings = { screen = Screen.Settings },
+                                banner = {
+                                    Column {
+                                        appUpdate?.let { offer ->
+                                            UpdateNotice(stringResource(R.string.update_notice, offer.version)) { updateOffer = offer }
+                                        }
+                                        moduleUpdate?.let { module ->
+                                            UpdateNotice(stringResource(R.string.module_update_notice, module.version)) {
+                                                rootManager?.let { startActivity(it) }
+                                            }
+                                        }
+                                    }
+                                },
                             )
 
                             // A second at most: the shell's own home must not flash first.
@@ -1037,6 +1066,9 @@ class MainActivity : ComponentActivity() {
                                     if (rootRefused) {
                                         RootAccessBanner(onOpenManager = rootManager?.let { intent -> { startActivity(intent) } })
                                     }
+                                    appUpdate?.let { offer ->
+                                        UpdateNotice(stringResource(R.string.update_notice, offer.version)) { updateOffer = offer }
+                                    }
                                 },
                             )
                         }
@@ -1056,6 +1088,7 @@ class MainActivity : ComponentActivity() {
                                 refresh()
                             }
                         },
+                        onWorks = { works = WorksTarget(current.app, WorksReport.Mode.APP) },
                         onBack = ::back,
                     )
 
@@ -1090,6 +1123,11 @@ class MainActivity : ComponentActivity() {
                             widescreen = on
                             GuestScreen.setWidescreen(this@MainActivity, on)
                         },
+                        autoUpdates = autoUpdates,
+                        onAutoUpdates = { on ->
+                            autoUpdates = on
+                            Updates.setAuto(this@MainActivity, on)
+                        },
                         onCheckUpdates = { scope.launch { checkUpdates(manual = true) } },
                         onAbout = { screen = Screen.About },
                         onBack = ::back,
@@ -1102,6 +1140,8 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                works?.let { target -> WorksSheet(target, onDismiss = { works = null }) }
+
                 updateOffer?.let { offer ->
                     UpdateDialog(
                         version = offer.version,
@@ -1110,7 +1150,6 @@ class MainActivity : ComponentActivity() {
                         onDismiss = {
                             if (updateDownload < 0) {
                                 updateOffer = null
-                                Updates.dismiss(offer)
                             }
                         },
                     )

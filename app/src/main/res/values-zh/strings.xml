@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting. -->
+<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
 <resources>
     <string name="app_name">Throwback32</string>
 
@@ -83,6 +83,11 @@
     <string name="update_up_to_date">%1$s · 已是最新</string>
     <string name="update_available">有 %1$s 版本可用</string>
     <string name="update_failed">无法检查更新</string>
+    <string name="update_auto">检查更新</string>
+    <string name="update_auto_on">每天一次，在打开应用时</string>
+    <string name="update_auto_off">已关闭</string>
+    <string name="update_notice">新版本 %1$s，点按获取</string>
+    <string name="module_update_notice">模块更新 %1$s 已就绪：请打开 root 管理器进行更新</string>
     <string name="update_title">有可用更新</string>
     <string name="update_detail">有更新的构建版本：%1$s。</string>
     <string name="update_downloading">正在下载… %1$d%%</string>
@@ -90,4 +95,16 @@
     <string name="update_later">稍后</string>
     <string name="install_permission_title">允许安装更新</string>
     <string name="install_permission_detail">请在系统设置中允许 Throwback32 安装未知应用，然后再次点按“更新”。</string>
+
+    <string name="works_ask">这个游戏能玩吗？</string>
+    <string name="works_title">%1$s 能玩吗？</string>
+    <string name="works_works">能玩</string>
+    <string name="works_partly">部分可用</string>
+    <string name="works_broken">不能玩</string>
+    <string name="works_note">哪些正常，哪些不正常（可选）</string>
+    <string name="works_privacy">为公开的游戏列表发送游戏及其版本、手机型号、Android 版本和 Throwback32 版本。不含设备标识。你的备注不会公开。</string>
+    <string name="works_no_server">此版本没有报告服务器，无法发送。</string>
+    <string name="works_send">发送</string>
+    <string name="works_sent">谢谢！你的回答会进入游戏列表。</string>
+    <string name="works_failed">无法发送：%1$s</string>
 </resources>

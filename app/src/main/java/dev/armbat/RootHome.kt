@@ -22,7 +22,9 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,7 +51,8 @@ import androidx.compose.ui.unit.dp
  * like the Magisk and KernelSU managers: the module's status card with its
  * switch, the installed 32-bit apps it runs, and the crash reports that wait
  * to be sent. No import: in root mode a game is installed like any app.
- * Without the module the shell keeps its own home ([HomeScreen]).
+ * Without the module the shell keeps its own home ([HomeScreen]). [banner]
+ * sits above the status card: the app's and the module's update notices.
  */
 @Composable
 fun RootHomeScreen(
@@ -60,8 +63,10 @@ fun RootHomeScreen(
     message: String,
     onSwitch: (Boolean) -> Unit,
     onOpenApp: (RootApps.App) -> Unit,
+    onWorks: (RootApps.App) -> Unit,
     onOpenReport: (CrashReport) -> Unit,
     onSettings: () -> Unit,
+    banner: @Composable () -> Unit = {},
 ) {
     Scaffold(
         topBar = {
@@ -77,6 +82,7 @@ fun RootHomeScreen(
         },
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item(key = "banner") { banner() }
             item(key = "status") { StatusCard(state, switching, message, onSwitch) }
             item(key = "apps-title") { SectionTitle(stringResource(R.string.root_apps)) }
             when {
@@ -93,7 +99,9 @@ fun RootHomeScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
-                else -> items(apps, key = { "app:" + it.info.packageName }) { app -> RootAppRow(app) { onOpenApp(app) } }
+                else -> items(apps, key = { "app:" + it.info.packageName }) { app ->
+                    RootAppRow(app, onOpen = { onOpenApp(app) }, onWorks = { onWorks(app) })
+                }
             }
             if (waiting.isNotEmpty()) {
                 item(key = "reports-title") { SectionTitle(stringResource(R.string.root_reports)) }
@@ -160,7 +168,7 @@ private fun StatusCard(state: RootModule.State, switching: Boolean, message: Str
 }
 
 @Composable
-private fun RootAppRow(app: RootApps.App, onOpen: () -> Unit) {
+private fun RootAppRow(app: RootApps.App, onOpen: () -> Unit, onWorks: () -> Unit) {
     ListItem(
         modifier = Modifier.clickable(onClick = onOpen),
         leadingContent = { AppIcon(app.info, Modifier.size(48.dp)) },
@@ -179,10 +187,15 @@ private fun RootAppRow(app: RootApps.App, onOpen: () -> Unit) {
             }
         },
         trailingContent = {
-            FilledTonalButton(onClick = onOpen) {
-                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.launch))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onWorks) {
+                    Icon(Icons.Filled.ThumbUp, contentDescription = stringResource(R.string.works_ask))
+                }
+                FilledTonalButton(onClick = onOpen) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.launch))
+                }
             }
         },
     )
@@ -231,6 +244,41 @@ fun RootAccessBanner(onOpenManager: (() -> Unit)?) {
             if (onOpenManager != null) {
                 TextButton(onClick = onOpenManager) { Text(stringResource(R.string.root_open_kernelsu)) }
             }
+        }
+    }
+}
+
+/**
+ * An update notice at the top of a home: a newer app ("New version X, tap to
+ * get it", both homes) or a newer root module (root home only). The whole
+ * card is the button.
+ */
+@Composable
+fun UpdateNotice(text: String, onClick: () -> Unit) {
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Row(Modifier.padding(start = 20.dp, end = 12.dp, top = 16.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Filled.Refresh,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(Modifier.width(16.dp))
+            Text(
+                text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+            )
         }
     }
 }

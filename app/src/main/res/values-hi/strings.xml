@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting. -->
+<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
 <resources>
     <string name="search_hint">खोजें</string>
     <string name="empty_title">कोई ऐप नहीं</string>
@@ -81,6 +81,11 @@
     <string name="update_up_to_date">%1$s · नवीनतम</string>
     <string name="update_available">संस्करण %1$s उपलब्ध है</string>
     <string name="update_failed">अपडेट की जाँच नहीं हो सकी</string>
+    <string name="update_auto">अपडेट जाँचें</string>
+    <string name="update_auto_on">दिन में एक बार, ऐप खुलने पर</string>
+    <string name="update_auto_off">बंद</string>
+    <string name="update_notice">नया संस्करण %1$s, पाने के लिए टैप करें</string>
+    <string name="module_update_notice">मॉड्यूल अपडेट %1$s तैयार है: अपडेट करने के लिए अपना रूट मैनेजर खोलें</string>
     <string name="update_title">अपडेट उपलब्ध है</string>
     <string name="update_detail">एक नया बिल्ड उपलब्ध है: %1$s।</string>
     <string name="update_downloading">डाउनलोड हो रहा है… %1$d%%</string>
@@ -88,4 +93,16 @@
     <string name="update_later">बाद में</string>
     <string name="install_permission_title">अपडेट इंस्टॉल करने की अनुमति दें</string>
     <string name="install_permission_detail">सिस्टम सेटिंग्स में Throwback32 को अज्ञात ऐप इंस्टॉल करने की अनुमति दें, फिर दोबारा अपडेट करें चुनें।</string>
+
+    <string name="works_ask">क्या यह गेम चलता है?</string>
+    <string name="works_title">क्या %1$s चलता है?</string>
+    <string name="works_works">चलता है</string>
+    <string name="works_partly">कुछ हद तक</string>
+    <string name="works_broken">नहीं चलता</string>
+    <string name="works_note">क्या चलता है, क्या नहीं (वैकल्पिक)</string>
+    <string name="works_privacy">सार्वजनिक गेम सूची के लिए गेम और उसका संस्करण, आपके फ़ोन का मॉडल, Android और Throwback32 का संस्करण भेजता है। कोई डिवाइस ID नहीं। आपका नोट निजी रहता है।</string>
+    <string name="works_no_server">इस बिल्ड में रिपोर्ट सर्वर नहीं है, इसलिए यह भेज नहीं सकता।</string>
+    <string name="works_send">भेजें</string>
+    <string name="works_sent">धन्यवाद! आपका जवाब गेम सूची में जुड़ गया।</string>
+    <string name="works_failed">भेजा नहीं जा सका: %1$s</string>
 </resources>

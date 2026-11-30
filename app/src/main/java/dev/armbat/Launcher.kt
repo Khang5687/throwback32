@@ -1,5 +1,5 @@
 // Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it.
-// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card); Settings has a Theme row (system, light, dark).
+// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet).
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package dev.armbat
@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -177,7 +178,7 @@ fun HomeScreen(
     onDetails: (ApkInfo) -> Unit,
     onAddApk: () -> Unit,
     onSettings: () -> Unit,
-    /** Above the list: the root mode banner when the module is there but root is not allowed. */
+    /** Above the list: the root mode banner when the module is there but root is not allowed, and the update card. */
     banner: @Composable () -> Unit = {},
 ) {
     var searching by rememberSaveable { mutableStateOf(query.isNotEmpty()) }
@@ -389,6 +390,7 @@ fun DetailsScreen(
     launchError: String,
     onLaunch: () -> Unit,
     onDelete: () -> Unit,
+    onWorks: () -> Unit,
     onBack: () -> Unit,
 ) {
     Scaffold(topBar = { SubScreenBar(app.label, onBack) }) { padding ->
@@ -403,6 +405,14 @@ fun DetailsScreen(
                         Text("${app.packageName} · ${app.version}", maxLines = 2, overflow = TextOverflow.Ellipsis)
                     },
                 )
+                OutlinedButton(
+                    onClick = onWorks,
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                ) {
+                    Icon(Icons.Filled.ThumbUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.works_ask))
+                }
                 HorizontalDivider()
                 InfoLine(stringResource(R.string.size), sizeLabel(app.sizeBytes))
                 InfoLine(stringResource(R.string.version), app.version)
@@ -482,6 +492,8 @@ fun SettingsScreen(
     onNightMode: (AppNightMode.Mode) -> Unit,
     onLogLevel: (Int) -> Unit,
     onWidescreen: (Boolean) -> Unit,
+    autoUpdates: Boolean,
+    onAutoUpdates: (Boolean) -> Unit,
     crashMode: CrashReports.Mode,
     onCrashMode: (CrashReports.Mode) -> Unit,
     onCheckUpdates: () -> Unit,
@@ -536,6 +548,15 @@ fun SettingsScreen(
                     onClick = onCheckUpdates,
                 )
             }
+            // Also the root module's update notice, so it shows in every build.
+            ListItem(
+                modifier = Modifier.clickable(role = Role.Switch) { onAutoUpdates(!autoUpdates) },
+                headlineContent = { Text(stringResource(R.string.update_auto)) },
+                supportingContent = {
+                    Text(stringResource(if (autoUpdates) R.string.update_auto_on else R.string.update_auto_off))
+                },
+                trailingContent = { Switch(checked = autoUpdates, onCheckedChange = onAutoUpdates) },
+            )
             SettingsRow(
                 title = stringResource(R.string.about),
                 summary = "${stringResource(R.string.version_label)} $version",

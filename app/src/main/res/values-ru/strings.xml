@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting. -->
+<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
 <resources>
     <string name="search_hint">Поиск</string>
     <string name="empty_title">ПУСТО</string>
@@ -84,6 +84,11 @@
     <string name="update_up_to_date">%1$s · обновлений нет</string>
     <string name="update_available">Доступна версия %1$s</string>
     <string name="update_failed">Не удалось проверить обновления</string>
+    <string name="update_auto">Проверять обновления</string>
+    <string name="update_auto_on">Раз в день, при открытии приложения</string>
+    <string name="update_auto_off">Выключено</string>
+    <string name="update_notice">Новая версия %1$s, нажмите, чтобы получить</string>
+    <string name="module_update_notice">Готово обновление модуля %1$s: откройте root-менеджер, чтобы обновить</string>
     <string name="update_title">Доступно обновление</string>
     <string name="update_detail">Доступна новая сборка: %1$s.</string>
     <string name="update_downloading">Загрузка… %1$d%%</string>
@@ -91,4 +96,16 @@
     <string name="update_later">ПОЗЖЕ</string>
     <string name="install_permission_title">Разрешите установку обновлений</string>
     <string name="install_permission_detail">Разрешите Throwback32 устанавливать неизвестные приложения в настройках системы и снова нажмите «ОБНОВИТЬ».</string>
+
+    <string name="works_ask">Эта игра работает?</string>
+    <string name="works_title">%1$s работает?</string>
+    <string name="works_works">Работает</string>
+    <string name="works_partly">Частично</string>
+    <string name="works_broken">Не работает</string>
+    <string name="works_note">Что работает, а что нет (необязательно)</string>
+    <string name="works_privacy">Отправляет игру и её версию, модель телефона, версии Android и Throwback32 для общего списка игр. Без идентификаторов устройства. Ваша заметка остаётся закрытой.</string>
+    <string name="works_no_server">В этой сборке нет сервера отчётов, отправка невозможна.</string>
+    <string name="works_send">Отправить</string>
+    <string name="works_sent">Спасибо! Ваш ответ попадёт в список игр.</string>
+    <string name="works_failed">Не удалось отправить: %1$s</string>
 </resources>

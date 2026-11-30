@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner; the Theme setting. -->
+<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
 <resources>
     <string name="app_name">Throwback32</string>
     <!-- The home top bar's title: the product name, without the debug build's " Debug". -->
@@ -98,6 +98,11 @@
     <string name="update_up_to_date">%1$s · up to date</string>
     <string name="update_available">Version %1$s available</string>
     <string name="update_failed">Could not check for updates</string>
+    <string name="update_auto">Check for updates</string>
+    <string name="update_auto_on">Once a day, when the app opens</string>
+    <string name="update_auto_off">Off</string>
+    <string name="update_notice">New version %1$s, tap to get it</string>
+    <string name="module_update_notice">Module update %1$s ready: open your root manager to update</string>
     <string name="update_title">Update available</string>
     <string name="update_detail">A newer build is available: %1$s.</string>
     <string name="update_downloading">Downloading… %1$d%%</string>
@@ -179,4 +184,17 @@
     <string name="root_review">Review</string>
     <string name="root_access_banner">Root module found. Allow Throwback32 in KernelSU &gt; Superuser to manage it.</string>
     <string name="root_open_kernelsu">Open KernelSU</string>
+
+    <!-- "Does this game work?": a game's page and each root mode app row open a sheet (WorksSheet). -->
+    <string name="works_ask">Does this game work?</string>
+    <string name="works_title">Does %1$s work?</string>
+    <string name="works_works">Works</string>
+    <string name="works_partly">Partly</string>
+    <string name="works_broken">Doesn\'t work</string>
+    <string name="works_note">What works, what doesn\'t (optional)</string>
+    <string name="works_privacy">Sends the game and its version, your phone model, Android version and Throwback32 version for the public works list. No device IDs. Your note stays private.</string>
+    <string name="works_no_server">This build has no report server, so it cannot send.</string>
+    <string name="works_send">Send</string>
+    <string name="works_sent">Thanks! Your answer goes into the works list.</string>
+    <string name="works_failed">Could not send: %1$s</string>
 </resources>

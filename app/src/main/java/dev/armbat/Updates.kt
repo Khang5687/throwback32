@@ -1,4 +1,5 @@
 // Modified for Throwback32: updates come from the Throwback32 repository, and only the release package (BuildConfig.RELEASE_APPLICATION_ID, dev.throwback32 unless the build named another) offers them.
+// Also: the launch check asks GitHub at most once a day and keeps its answer across starts (a tap in Settings still asks now); Settings can turn the launch check off.
 package dev.armbat
 
 import android.content.Context
@@ -39,8 +40,15 @@ object Updates {
     private const val NIGHTLY_TAG = "nightly"
     private const val TIMEOUT_MS = 15_000
 
-    /** How long an answer is reused before GitHub is asked again. */
-    private const val FRESH_MS = 10 * 60 * 1000L
+    /** How long a launch reuses the last answer before GitHub is asked again. */
+    private const val DAY_MS = 24 * 60 * 60 * 1000L
+
+    private const val PREFS = "updates"
+    private const val AUTO = "auto"
+    private const val CHECKED_AT = "checked_at"
+    private const val CHECKED_BY = "checked_by"
+    private const val OFFER = "offer"
+    private const val FAILED = "failed"
 
     /** The channel this APK was built for; set by the workflow, see build.gradle.kts. */
     val channel: String
@@ -73,27 +81,35 @@ object Updates {
         data class Failed(val reason: String) : Status
     }
 
-    private var cachedAt = 0L
-    private var cached: Status? = null
-    private var dismissed: String? = null
-
     /**
      * One question at a time: two checks launched together would both miss the
      * cache and spend two of the hour's requests on the same answer.
      */
     private val asking = Mutex()
 
+    /** Whether a start of the launcher asks for updates (Settings; on unless turned off). */
+    fun auto(context: Context): Boolean = prefs(context).getBoolean(AUTO, true)
+
+    fun setAuto(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean(AUTO, on).apply()
+    }
+
     /**
      * Asks GitHub for the newest build of this channel.
      *
-     * A result younger than [FRESH_MS] is returned without a request: the
-     * launcher recomposes on every return from a guest, and a check on each of
-     * those would spend the unauthenticated rate limit for nothing.
+     * Without [fresh] (a start of the launcher) GitHub is asked at most once a
+     * day: the answer is kept across starts, and a failed request counts as
+     * the day's question too. A tap in Settings passes [fresh] and always asks.
+     * A kept answer is only reused by the build that got it: after an update
+     * the old offer would name the installed version.
      */
-    suspend fun check(fresh: Boolean): Status = asking.withLock {
-        val last = cached
-        if (!fresh && last != null && System.currentTimeMillis() - cachedAt < FRESH_MS) {
-            return@withLock last
+    suspend fun check(context: Context, fresh: Boolean): Status = asking.withLock {
+        val prefs = prefs(context)
+        val now = System.currentTimeMillis()
+        if (!fresh && prefs.getString(CHECKED_BY, null) == thisBuild &&
+            !UpdateRules.due(prefs.getLong(CHECKED_AT, 0L), now, DAY_MS)
+        ) {
+            return@withLock kept(prefs.getString(OFFER, null), prefs.getBoolean(FAILED, false))
         }
         val result = withContext(Dispatchers.IO) {
             runCatching { query() }.getOrElse { error ->
@@ -102,17 +118,49 @@ object Updates {
             }
         }
         ArmbatLog.i("Armbat", "update check: $channel -> $result")
-        cached = result
-        cachedAt = System.currentTimeMillis()
+        prefs.edit().apply {
+            putLong(CHECKED_AT, now)
+            putString(CHECKED_BY, thisBuild)
+            putBoolean(FAILED, result is Status.Failed)
+            when (result) {
+                is Status.Available -> putString(OFFER, toJson(result.update))
+                Status.UpToDate -> remove(OFFER)
+                else -> Unit
+            }
+        }.apply()
         result
     }
 
-    /** Whether an offer of [update] has not been turned down in this process yet. */
-    fun shouldAnnounce(update: Update): Boolean = update.version != dismissed
+    private val thisBuild: String
+        get() = "${BuildConfig.VERSION_CODE}:${BuildConfig.BUILD_ID}"
 
-    fun dismiss(update: Update) {
-        dismissed = update.version
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** The kept answer: the offer, else "tap to check" after a failed question, else up to date. */
+    private fun kept(json: String?, failed: Boolean): Status {
+        val update = json?.let { runCatching { fromJson(JSONObject(it)) }.getOrNull() }
+        return when {
+            update != null -> Status.Available(update)
+            failed -> Status.Idle
+            else -> Status.UpToDate
+        }
     }
+
+    private fun toJson(update: Update): String = JSONObject()
+        .put("version", update.version)
+        .put("assetName", update.assetName)
+        .put("url", update.url)
+        .put("size", update.size)
+        .put("digest", update.digest ?: "")
+        .toString()
+
+    private fun fromJson(json: JSONObject) = Update(
+        version = json.getString("version"),
+        assetName = json.getString("assetName"),
+        url = json.getString("url"),
+        size = json.getLong("size"),
+        digest = json.optString("digest").takeIf { it.isNotEmpty() },
+    )
 
     /**
      * Downloads the new build into the cache and verifies it against the size
