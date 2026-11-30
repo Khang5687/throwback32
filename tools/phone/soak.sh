@@ -23,7 +23,9 @@
 #   LAUNCH_EXTRAS  more `am start` arguments, e.g. RetroArch's core and ROM
 #   SWITCHES       debug switches for this run, "name[=value] ...", e.g.
 #                  "debug.armbat.vulkan": each is written to the app's switch
-#                  folder before the launch and deleted at the end
+#                  folder before the launch and deleted at the end (made
+#                  readable for all: adb's shell makes it shell:ext_data_rw
+#                  0660, which the app's own uid cannot read)
 #   IMPORT_APKS    default import-apks.sh next to this script
 #   TAP            default tap.sh next to this script
 #   TIMEOUT        import wait in seconds, passed to import-apks.sh
@@ -562,9 +564,9 @@ if [ -n "${SWITCHES:-}" ]; then
         [[ $name =~ ^debug\.armbat\.[A-Za-z0-9_.]+$ ]] || die "switch '$name': must be debug.armbat.<name>"
         [[ $val =~ ^[A-Za-z0-9_.,:=-]*$ ]] || die "switch '$name': value '$val' has odd characters"
         if [ -z "$val" ]; then
-            A shell "mkdir -p $SW && touch $SW/$name" || die "cannot write switch $name"
+            A shell "mkdir -p $SW && touch $SW/$name && chmod 666 $SW/$name" || die "cannot write switch $name"
         else
-            A shell "mkdir -p $SW && echo $val > $SW/$name" || die "cannot write switch $name"
+            A shell "mkdir -p $SW && echo $val > $SW/$name && chmod 666 $SW/$name" || die "cannot write switch $name"
         fi
         SWITCHED="$SWITCHED $name"
         echo "== switch $name=${val:-on}"

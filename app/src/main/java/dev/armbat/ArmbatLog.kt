@@ -186,7 +186,9 @@ object ArmbatLog {
 
     /**
      * A debugging switch, read like the native `LogSwitch`: the file
-     * `<log directory>/switches/<name>` (adb can push it, no root), its first
+     * `<log directory>/switches/<name>` (adb can push it, no root, then
+     * `chmod 666` it: a file adb makes there is shell:ext_data_rw 0660, which
+     * the app cannot read), its first
      * word, or "1" when it is empty; null when there is no such file.
      */
     @JvmStatic
