@@ -166,18 +166,41 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 Needs Android 12 or newer on an arm64 phone. Games that need Google Play
 services may not work.
 
+## Rooted phone? The root module
+
+On a rooted OnePlus 13 you can skip the import step: the Throwback32 root
+module lets 32-bit games install like normal apps, with their own icon. It is
+an early preview.
+
+- Tested with KernelSU-Next on a OnePlus 13 (OxygenOS 16).
+- Magisk and APatch: beta, not tested on a real phone yet.
+- OnePlus phones only for now.
+
+Download the module zip from [Releases](https://github.com/Khang5687/throwback32/releases)
+and install it in your root manager. Details, known issues and how to undo it:
+[module/README.md](module/README.md).
+
 ## Report a problem
 
 When a game crashes, Throwback32 keeps a crash report and shows a
 notification. Tap it to see the report. You see everything in it before it
 leaves your phone, and you can add what you were doing. Then:
 
-- Tap **Open GitHub issue**. Your browser opens a new issue with the report
+- Tap **Send report**. It goes to the project's report list, with no
+  personal files or account info. You get a report ID.
+- Or tap **Open GitHub issue**. Your browser opens a new issue with the report
   filled in.
 - Or tap **Share** to send the report another way.
 
+Crash reports can be set to ask each time, send on their own, or off, in
+Settings.
+
+Each game page also has **Does this game work?**: pick Works, Partly or
+Doesn't work. The answers (never your note) show up on the public
+[game list](https://throwback32.netlify.app/works/).
+
 You can also [open an issue](https://github.com/Khang5687/throwback32/issues/new/choose)
-yourself. Crash reports can be turned off in Settings.
+yourself.
 
 Security problems: see [SECURITY.md](SECURITY.md).
 
