@@ -1,0 +1,28 @@
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+index a5ff2454..b798abb7 100644
+--- a/src/dynarmic/common/saved_code.cpp
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -5,6 +5,7 @@
+ #include <cstring>
+ 
+ #include <fcntl.h>
++#include <sys/file.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -77,6 +78,15 @@ SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bo
+     if (fd < 0) {
+         return;
+     }
++    // One process per file: a second process of the same app (the root module
++    // runs every process of a 32-bit app through the translator) would cut
++    // the file under this one's mapping (SIGBUS) and mix its records in. The
++    // one that comes second runs without saved translations.
++    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
++        ::close(fd);
++        fd = -1;
++        return;
++    }
+     struct stat about {};
+     if (::fstat(fd, &about) != 0) {
+         ::close(fd);

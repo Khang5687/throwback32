@@ -125,6 +125,31 @@ logcat). Uninstalling the app removes both. `tools/phone/selftest.sh` uses this.
 app after another (90 s each, safe first-run taps only), and writes one CSV row
 per app; `tools/phone/app-sweep-summary.py` turns the CSV into a table.
 
+### Saved translations
+
+The JIT keeps the blocks it translates in one file per game, and the next launch
+loads a block from there instead of translating it again. The file is
+`translations/<package>-f<n>l<n>n<n>c<n>.tb32code` in the code cache of the
+process that runs the game: `/data/user/0/<app>/code_cache/` for the container,
+the game's own `/data/user/0/<package>/code_cache/` under the root module. The
+four digits are the JIT settings the blocks were made with. Android empties
+`code_cache` when the app is updated. The file header holds the runtime
+library's GNU build id: a different build empties the file and starts over.
+Each block carries a hash of the guest code it came from and is loaded only
+when the code at its address hashes the same, so the game's libraries are
+opened at the same guest address every launch (`SetGuestLibraryZone`). A file
+stops growing at 256 MB. One process uses a file at a time (`flock`); a second
+process of the same app runs without one. A file that can't be opened or
+written means no saved translations, nothing else. The switch
+`debug.armbat.savedcode` (in the container a file in the switch folder, see
+`tools/phone/launchbench.sh`; under the root module only the system property
+of that name):
+`0` turns it off, `verify` loads nothing and compares each fresh translation
+with its saved copy (`saved_verify_mismatch` in the `bench:` line must stay 0;
+the first 12 mismatches are logged as `saved verify mismatch:` lines). The
+Dynarmic side is `patches/dynarmic/0029-arm64-saved-translations.patch` and
+`0030-saved-translations-one-process-per-file.patch`.
+
 ## Build requirements
 
 JDK 21, Android SDK with NDK 29.0.13113456 and CMake 3.31.6, Python 3.8+. NDK and
