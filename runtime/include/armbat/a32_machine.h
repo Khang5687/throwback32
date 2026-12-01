@@ -1,6 +1,7 @@
 // Modified for Throwback32: cycle counting off in release builds; neon_guest_fpcr option (on); guest signal state (masks, origins, interrupted syscalls) and RunGuestContext for kernel-style signal frames; ptrace-style trace stops (RequestTraceStop, host call tracking); NoteInstructionTrap (UDF/BKPT become guest signals); the entry gate of a borrowed machine; a library call lends the thread's signals to a proxy's stand-in machine.
 // Also: kSignalFromTimer origins (a POSIX timer's signal), TakePendingSignalIn and WaitForSignalFor for rt_sigtimedwait.
 // Also: Executing() covers every run of the machine on the calling thread (between slices and inside a signal handler's level too).
+// Also: SaveTranslations keeps translated blocks in a file per game for the next run (switch debug.armbat.savedcode).
 #pragma once
 
 #include <array>
@@ -434,5 +435,13 @@ private:
 // inside guest code. A callback that Java makes into a guest image has to use
 // this machine: a Jit belongs to the thread that is running it.
 A32Machine* CurrentGuestMachine();
+
+// Saved translations: from now on the Jits' shared block stores also keep
+// their blocks in `directory`, one file per game and Jit settings, and load the
+// blocks an earlier run of the game saved instead of translating them again
+// (dynarmic SharedCode::SaveTo). The switch debug.armbat.savedcode: "0" turns
+// it off, "verify" loads nothing and compares each translation with the saved
+// copy instead. Off whenever shared code is off.
+void SaveTranslations(const std::string& directory, const std::string& game);
 
 }  // namespace armbat

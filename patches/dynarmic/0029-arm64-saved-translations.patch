@@ -1,0 +1,744 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index 4c5af404..c378910b 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -183,6 +183,8 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         interface/A32/shared_code.h
+         common/shared_code.cpp
+         common/shared_code.h
++        common/saved_code.cpp
++        common/saved_code.h
+         ir/opt/a32_constant_memory_reads_pass.cpp
+         ir/opt/a32_get_set_elimination_pass.cpp
+     )
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 50768470..063ec4eb 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -21,6 +21,7 @@
+ #include "dynarmic/common/cast_util.h"
+ #include "dynarmic/common/fp/fpcr.h"
+ #include "dynarmic/common/llvm_disassemble.h"
++#include "dynarmic/common/saved_code.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
+ #include "dynarmic/interface/translation_stats.h"
+ #include "dynarmic/ir/opcodes.h"
+@@ -67,6 +68,7 @@ A32::SharedBlock Snapshot(const EmittedBlockInfo& info, IR::LocationDescriptor e
+     A32::SharedBlock block;
+     block.end_descriptor = end_location.Value();
+     block.fastmem_marked = fastmem_marked;
++    block.process_only = info.host_pointer;
+     const auto* words = reinterpret_cast<const u32*>(info.entry_point);
+     block.code.assign(words, words + info.size / sizeof(u32));
+     for (const auto& r : info.relocations) {
+@@ -279,6 +281,9 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+             if (claim == A32::SharedCode::Impl::Claim::Mine) {
+                 claim_guard.store = shared;
+                 claim_guard.descriptor = descriptor.Value();
++                if (CodePtr loaded = LoadSaved(descriptor)) {
++                    return loaded;
++                }
+                 break;
+             }
+             if (claim == A32::SharedCode::Impl::Claim::Unclaimed) {
+@@ -392,11 +397,94 @@ CodePtr AddressSpace::CopyShared(IR::LocationDescriptor descriptor) {
+     return block_info.entry_point;
+ }
+ 
++CodePtr AddressSpace::LoadSaved(IR::LocationDescriptor descriptor) {
++    namespace Stats = TranslationStatsCounters;
++    A32::SavedCode* const saved = shared->saved.load(std::memory_order_acquire);
++    if (saved == nullptr || saved->verify || !saved->Has(descriptor.Value())) {
++        return nullptr;
++    }
++    const auto t0 = Clock::now();
++    const u64 epoch = shared->Epoch();
++    std::optional<A32::SharedBlock> block = saved->Find(descriptor.Value());
++    if (!block) {
++        Stats::saved_bad.fetch_add(1, std::memory_order_relaxed);
++        saved->MarkStale(descriptor.Value());
++        return nullptr;
++    }
++    if (block->guest_hash != GuestCodeHash(descriptor, IR::LocationDescriptor{block->end_descriptor})) {
++        Stats::saved_stale.fetch_add(1, std::memory_order_relaxed);
++        saved->MarkStale(descriptor.Value());
++        return nullptr;
++    }
++    // Published like a fresh translation, then copied in like any shared block.
++    if (!shared->Publish(descriptor.Value(), std::move(*block), epoch)) {
++        return nullptr;
++    }
++    CodePtr copied = CopyShared(descriptor);
++    if (copied != nullptr) {
++        Stats::saved_loaded.fetch_add(1, std::memory_order_relaxed);
++        Stats::saved_load_ns.fetch_add(Ns(Clock::now() - t0), std::memory_order_relaxed);
++    }
++    return copied;
++}
++
++void AddressSpace::SaveEmitted(IR::LocationDescriptor descriptor, A32::SharedBlock& block, u64 started_epoch) {
++    namespace Stats = TranslationStatsCounters;
++    static constexpr u32 kVerifyReports = 12;
++    A32::SavedCode* const saved = shared->saved.load(std::memory_order_acquire);
++    if (saved == nullptr || block.fastmem_marked) {
++        return;
++    }
++    if (block.process_only) {
++        if (!saved->verify) {
++            Stats::saved_dropped.fetch_add(1, std::memory_order_relaxed);
++        }
++        return;
++    }
++    block.guest_hash = GuestCodeHash(descriptor, IR::LocationDescriptor{block.end_descriptor});
++    if (shared->Epoch() != started_epoch) {
++        return;  // an invalidation overtook the translation: it may hold old code
++    }
++    if (saved->verify) {
++        if (!saved->Has(descriptor.Value())) {
++            return;
++        }
++        const std::optional<A32::SharedBlock> copy = saved->Find(descriptor.Value());
++        if (!copy) {
++            Stats::saved_bad.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        if (copy->guest_hash != block.guest_hash) {
++            Stats::saved_stale.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        Stats::saved_verify_checked.fetch_add(1, std::memory_order_relaxed);
++        if (const auto offset = FirstDifference(*copy, block)) {
++            Stats::saved_verify_mismatch.fetch_add(1, std::memory_order_relaxed);
++            if (shared->report && shared->reports.fetch_add(1) < kVerifyReports) {
++                shared->report("saved " + MismatchReport(descriptor.Value(), *copy, block, *offset));
++            }
++        }
++        return;
++    }
++    switch (saved->Save(descriptor.Value(), block)) {
++    case A32::SavedCode::SaveResult::Written:
++        Stats::saved_written.fetch_add(1, std::memory_order_relaxed);
++        break;
++    case A32::SavedCode::SaveResult::Dropped:
++        Stats::saved_dropped.fetch_add(1, std::memory_order_relaxed);
++        break;
++    case A32::SavedCode::SaveResult::Known:
++        break;
++    }
++}
++
+ void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
+                                 const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text) {
+     namespace Stats = TranslationStatsCounters;
+     const bool marked = fastmem_manager.HasMarkerIn(descriptor);
+     A32::SharedBlock block = Snapshot(block_info, end_location, marked);
++    SaveEmitted(descriptor, block, started_epoch);
+     if (shared->verify) {
+         // The first mismatches are described in the log; the IR text is kept
+         // with long blocks only, where every mismatch so far was.
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 8df51b67..dcdb56fe 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -53,11 +53,17 @@ protected:
+     // Throwback32: blocks shared with other caches (A32::SharedCode). `shared`
+     // is null when the Jit has none.
+     virtual void RegisterCopiedBlock(IR::LocationDescriptor, IR::LocationDescriptor /*end_location*/) {}
+-    // Verify mode: a hash of the guest code from `start` to `end`.
++    // Verify mode and saved blocks: a hash of the guest code from `start` to `end`.
+     virtual u64 GuestCodeHash(IR::LocationDescriptor /*start*/, IR::LocationDescriptor /*end*/) const { return 0; }
+     CodePtr CopyShared(IR::LocationDescriptor descriptor);
++    // A block missing from the shared store, taken from the saved file
++    // (SharedCode::SaveTo) when its guest code still hashes the same.
++    CodePtr LoadSaved(IR::LocationDescriptor descriptor);
+     void ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
+                       const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text);
++    // Appends a fresh translation to the saved file, or in its verify mode
++    // compares it with the saved copy.
++    void SaveEmitted(IR::LocationDescriptor descriptor, A32::SharedBlock& block, u64 started_epoch);
+     A32::SharedCode::Impl* shared = nullptr;
+     bool translate_after_flush = false;
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index 58ccb0e4..bc10f354 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -104,6 +104,9 @@ struct EmittedBlockInfo {
+     std::vector<Relocation> relocations;
+     tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
+     tsl::robin_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
++    // Throwback32: the code holds a host address that only this process
++    // knows (a float fallback's function); such a block is never saved.
++    bool host_pointer = false;
+ };
+ 
+ struct EmitConfig {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+index f95ffa15..bdff5a6d 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+@@ -271,6 +271,7 @@ static void EmitTwoOpFallbackWithoutRegAlloc(oaknut::CodeGenerator& code, EmitCo
+     ABI_PushRegisters(code, ABI_CALLER_SAVE & ~(1ull << Qresult.index()), stack_size);
+ 
+     code.MOV(Xscratch0, mcl::bit_cast<u64>(fn));
++    ctx.ebi.host_pointer = true;  // Throwback32: see EmittedBlockInfo
+     code.ADD(X0, SP, 0 * 16);
+     code.ADD(X1, SP, 1 * 16);
+     code.MOV(X2, fpcr);
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+new file mode 100644
+index 00000000..a5ff2454
+--- /dev/null
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -0,0 +1,289 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE. See common/saved_code.h. */
++
++#include "dynarmic/common/saved_code.h"
++
++#include <cstring>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace Dynarmic::A32 {
++
++namespace {
++
++constexpr u64 kFileMagic = 0x45564153'32334254ull;  // "TB32SAVE"
++constexpr u32 kFormat = 1;
++constexpr std::size_t kHeaderSize = 32;
++constexpr u32 kRecordTag = 0x4B4C4254;  // "TBLK"
++constexpr std::size_t kRecordHead = 16;  // tag, payload size, checksum
++constexpr u32 kMaxPayload = 16u << 20;
++constexpr std::size_t kFlushBytes = 256 * 1024;
++constexpr auto kFlushEvery = std::chrono::seconds{1};
++
++u64 Checksum(const u8* data, std::size_t size) {
++    u64 hash = 0xcbf29ce484222325ull;
++    for (std::size_t i = 0; i < size; ++i) {
++        hash = (hash ^ data[i]) * 0x100000001b3ull;
++    }
++    return hash;
++}
++
++template<typename T>
++void Put(std::vector<u8>& out, T value) {
++    const std::size_t at = out.size();
++    out.resize(at + sizeof(T));
++    std::memcpy(out.data() + at, &value, sizeof(T));
++}
++
++struct Reader {
++    const u8* data;
++    std::size_t size;
++    std::size_t at = 0;
++    bool ok = true;
++
++    template<typename T>
++    T Get() {
++        T value{};
++        if (!ok || size - at < sizeof(T)) {
++            ok = false;
++            return value;
++        }
++        std::memcpy(&value, data + at, sizeof(T));
++        at += sizeof(T);
++        return value;
++    }
++};
++
++bool WriteAll(int fd, const u8* data, std::size_t size, u64 offset) {
++    while (size != 0) {
++        const ssize_t wrote = ::pwrite(fd, data, size, static_cast<off_t>(offset));
++        if (wrote <= 0) {
++            return false;
++        }
++        data += wrote;
++        size -= static_cast<std::size_t>(wrote);
++        offset += static_cast<u64>(wrote);
++    }
++    return true;
++}
++
++}  // namespace
++
++SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bool verify)
++        : verify(verify), cap(cap_bytes), last_flush(std::chrono::steady_clock::now()) {
++    fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++    if (fd < 0) {
++        return;
++    }
++    struct stat about {};
++    if (::fstat(fd, &about) != 0) {
++        ::close(fd);
++        fd = -1;
++        return;
++    }
++    const std::size_t size = static_cast<std::size_t>(about.st_size);
++    u8 header[kHeaderSize] = {};
++    bool same = size >= kHeaderSize && ::pread(fd, header, kHeaderSize, 0) == static_cast<ssize_t>(kHeaderSize);
++    if (same) {
++        Reader r{header, kHeaderSize};
++        same = r.Get<u64>() == kFileMagic && r.Get<u32>() == kFormat && r.Get<u32>() == 0 && r.Get<u64>() == key;
++    }
++    if (!same) {
++        std::vector<u8> fresh;
++        Put(fresh, kFileMagic);
++        Put(fresh, kFormat);
++        Put(fresh, u32{0});
++        Put(fresh, key);
++        Put(fresh, u64{0});
++        if (::ftruncate(fd, 0) != 0 || !WriteAll(fd, fresh.data(), fresh.size(), 0)) {
++            ::close(fd);
++            fd = -1;
++            return;
++        }
++        file_end = kHeaderSize;
++        return;
++    }
++
++    if (size > kHeaderSize) {
++        void* mapped = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
++        if (mapped != MAP_FAILED) {
++            map = static_cast<const u8*>(mapped);
++            map_size = size;
++        }
++    }
++    u64 at = kHeaderSize;
++    while (map != nullptr && map_size - at >= kRecordHead) {
++        Reader r{map + at, kRecordHead};
++        const u32 tag = r.Get<u32>();
++        const u32 payload = r.Get<u32>();
++        if (tag != kRecordTag || payload < sizeof(u64) || payload > kMaxPayload ||
++            map_size - at - kRecordHead < payload) {
++            break;
++        }
++        u64 descriptor;
++        std::memcpy(&descriptor, map + at + kRecordHead, sizeof(descriptor));
++        index.insert_or_assign(descriptor, at);  // a later record replaces an earlier one
++        at += kRecordHead + payload;
++    }
++    file_end = at;
++    if (at < size) {
++        // A record cut off when the process was killed: new ones go over it.
++        if (::ftruncate(fd, static_cast<off_t>(at)) != 0) {
++            full = true;
++        }
++    }
++    full = full || file_end >= cap;
++}
++
++SavedCode::~SavedCode() {
++    if (fd >= 0) {
++        Flush();
++        ::close(fd);
++    }
++    if (map != nullptr) {
++        ::munmap(const_cast<u8*>(map), map_size);
++    }
++}
++
++std::optional<SharedBlock> SavedCode::Find(u64 descriptor) const {
++    const auto iter = index.find(descriptor);
++    if (iter == index.end()) {
++        return std::nullopt;
++    }
++    const u64 at = iter->second;
++    Reader head{map + at, kRecordHead};
++    head.Get<u32>();
++    const u32 payload = head.Get<u32>();
++    const u64 checksum = head.Get<u64>();
++    const u8* data = map + at + kRecordHead;
++    if (Checksum(data, payload) != checksum) {
++        return std::nullopt;
++    }
++    Reader r{data, payload};
++    SharedBlock block;
++    r.Get<u64>();  // descriptor
++    block.end_descriptor = r.Get<u64>();
++    block.guest_hash = r.Get<u64>();
++    const u32 code_words = r.Get<u32>();
++    const u32 relocations = r.Get<u32>();
++    const u32 block_relocations = r.Get<u32>();
++    const u32 fastmem = r.Get<u32>();
++    if (!r.ok || code_words > payload / 4 || relocations > payload / 12 ||
++        block_relocations > payload / 20 || fastmem > payload / 29) {
++        return std::nullopt;
++    }
++    block.code.resize(code_words);
++    for (u32& word : block.code) {
++        word = r.Get<u32>();
++    }
++    block.relocations.resize(relocations);
++    for (auto& rel : block.relocations) {
++        rel.offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
++        rel.target = r.Get<s32>();
++    }
++    block.block_relocations.resize(block_relocations);
++    for (auto& rel : block.block_relocations) {
++        rel.target_descriptor = r.Get<u64>();
++        rel.offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
++        rel.type = r.Get<s32>();
++    }
++    block.fastmem.resize(fastmem);
++    for (auto& patch : block.fastmem) {
++        patch.offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
++        patch.marker_descriptor = r.Get<u64>();
++        patch.marker_index = r.Get<u32>();
++        patch.call_offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
++        patch.recompile = r.Get<u8>() != 0;
++    }
++    if (!r.ok || r.at != payload) {
++        return std::nullopt;
++    }
++    return block;
++}
++
++void SavedCode::MarkStale(u64 descriptor) {
++    const std::lock_guard lock{write_mutex};
++    stale.insert(descriptor);
++}
++
++SavedCode::SaveResult SavedCode::Save(u64 descriptor, const SharedBlock& block) {
++    {
++        const std::lock_guard lock{write_mutex};
++        if ((index.contains(descriptor) && !stale.contains(descriptor)) || written.contains(descriptor)) {
++            return SaveResult::Known;
++        }
++    }
++    std::vector<u8> payload;
++    payload.reserve(48 + block.code.size() * 4 + block.relocations.size() * 12 +
++                    block.block_relocations.size() * 20 + block.fastmem.size() * 29);
++    Put(payload, descriptor);
++    Put(payload, block.end_descriptor);
++    Put(payload, block.guest_hash);
++    Put(payload, static_cast<u32>(block.code.size()));
++    Put(payload, static_cast<u32>(block.relocations.size()));
++    Put(payload, static_cast<u32>(block.block_relocations.size()));
++    Put(payload, static_cast<u32>(block.fastmem.size()));
++    for (const u32 word : block.code) {
++        Put(payload, word);
++    }
++    for (const auto& rel : block.relocations) {
++        Put(payload, static_cast<s64>(rel.offset));
++        Put(payload, static_cast<s32>(rel.target));
++    }
++    for (const auto& rel : block.block_relocations) {
++        Put(payload, rel.target_descriptor);
++        Put(payload, static_cast<s64>(rel.offset));
++        Put(payload, static_cast<s32>(rel.type));
++    }
++    for (const auto& patch : block.fastmem) {
++        Put(payload, static_cast<s64>(patch.offset));
++        Put(payload, patch.marker_descriptor);
++        Put(payload, static_cast<u32>(patch.marker_index));
++        Put(payload, static_cast<s64>(patch.call_offset));
++        Put(payload, static_cast<u8>(patch.recompile ? 1 : 0));
++    }
++    if (payload.size() > kMaxPayload) {
++        return SaveResult::Dropped;
++    }
++
++    const std::lock_guard lock{write_mutex};
++    const u64 record = kRecordHead + payload.size();
++    if (full || fd < 0 || file_end + pending.size() + record > cap) {
++        full = true;
++        return SaveResult::Dropped;
++    }
++    if (!written.insert(descriptor).second) {
++        return SaveResult::Known;  // another Jit saved it meanwhile
++    }
++    Put(pending, kRecordTag);
++    Put(pending, static_cast<u32>(payload.size()));
++    Put(pending, Checksum(payload.data(), payload.size()));
++    pending.insert(pending.end(), payload.begin(), payload.end());
++    if (pending.size() >= kFlushBytes || std::chrono::steady_clock::now() - last_flush >= kFlushEvery) {
++        FlushLocked();
++    }
++    return SaveResult::Written;
++}
++
++void SavedCode::Flush() {
++    const std::lock_guard lock{write_mutex};
++    FlushLocked();
++}
++
++void SavedCode::FlushLocked() {
++    last_flush = std::chrono::steady_clock::now();
++    if (pending.empty() || fd < 0) {
++        return;
++    }
++    if (WriteAll(fd, pending.data(), pending.size(), file_end)) {
++        file_end += pending.size();
++    } else {
++        // Whatever part went out is cut at the next open (a short record).
++        full = true;
++    }
++    pending.clear();
++}
++
++}  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/common/saved_code.h b/src/dynarmic/common/saved_code.h
+new file mode 100644
+index 00000000..f70e9708
+--- /dev/null
++++ b/src/dynarmic/common/saved_code.h
+@@ -0,0 +1,79 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
++ *
++ * Saved translations (SharedCode::SaveTo): published blocks in a file, so the
++ * next run of the same game copies them instead of translating them again.
++ *
++ * File: a header (magic, format, key) and records appended one after another.
++ * A record is a tag, its length, a checksum and one SharedBlock with its
++ * descriptor. Opening reads only the record heads to index them; a block is
++ * read and checked when a Jit asks for it. A record cut off by a kill ends the
++ * file there. The guest code hash in each record is compared with the live
++ * guest code by the caller before the block is used.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <cstddef>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include <mcl/stdint.hpp>
++
++#include "dynarmic/common/shared_code.h"
++
++namespace Dynarmic::A32 {
++
++class SavedCode final {
++public:
++    SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bool verify);
++    ~SavedCode();
++
++    SavedCode(const SavedCode&) = delete;
++    SavedCode& operator=(const SavedCode&) = delete;
++
++    const bool verify;
++
++    bool Usable() const { return fd >= 0; }
++    /// Records indexed when the file was opened.
++    std::size_t Indexed() const { return index.size(); }
++    /// The block saved for `descriptor` (guest_hash set), or nothing: not
++    /// saved, or its record fails the checksum.
++    std::optional<SharedBlock> Find(u64 descriptor) const;
++    bool Has(u64 descriptor) const { return index.contains(descriptor); }
++    /// A saved block whose guest code hashes otherwise now: the next
++    /// translation of it is saved again, over it.
++    void MarkStale(u64 descriptor);
++
++    enum class SaveResult {
++        Written,  // appended (it reaches the file at the next flush)
++        Known,    // the file holds it already
++        Dropped,  // the file is full or can't be written
++    };
++    /// Appends a block made in this run (guest_hash set).
++    SaveResult Save(u64 descriptor, const SharedBlock& block);
++    void Flush();
++
++private:
++    void FlushLocked();
++
++    int fd = -1;
++    const u8* map = nullptr;  // the file as it was opened, read only
++    std::size_t map_size = 0;
++    std::unordered_map<u64, u64> index;  // descriptor -> record offset in map; fixed after open
++
++    const std::size_t cap;
++    std::mutex write_mutex;
++    std::vector<u8> pending;
++    u64 file_end = 0;  // where the next record goes
++    bool full = false;
++    std::chrono::steady_clock::time_point last_flush;
++    std::unordered_set<u64> stale;    // under write_mutex
++    std::unordered_set<u64> written;  // saved this run; under write_mutex
++};
++
++}  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
+index 3d43e1c7..6d7caf09 100644
+--- a/src/dynarmic/common/shared_code.cpp
++++ b/src/dynarmic/common/shared_code.cpp
+@@ -2,6 +2,9 @@
+ 
+ #include "dynarmic/common/shared_code.h"
+ 
++#include "dynarmic/common/saved_code.h"
++#include "dynarmic/interface/translation_stats.h"
++
+ namespace Dynarmic::A32 {
+ 
+ SharedCode::SharedCode(bool verify, std::function<void(const std::string&)> report)
+@@ -9,6 +12,30 @@ SharedCode::SharedCode(bool verify, std::function<void(const std::string&)> repo
+ 
+ SharedCode::~SharedCode() = default;
+ 
++SharedCode::Impl::~Impl() {
++    delete saved.load();
++}
++
++bool SharedCode::SaveTo(const std::string& path, std::uint64_t key, std::size_t cap_bytes, bool verify) {
++    const std::lock_guard lock{impl->saved_mutex};
++    if (impl->saved.load() != nullptr) {
++        return true;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    auto saved = std::make_unique<SavedCode>(path, key, cap_bytes, verify);
++    if (!saved->Usable()) {
++        return false;
++    }
++    namespace Stats = TranslationStatsCounters;
++    Stats::saved_indexed.store(saved->Indexed(), std::memory_order_relaxed);
++    Stats::saved_open_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                                    std::chrono::steady_clock::now() - t0)
++                                                    .count()),
++                               std::memory_order_relaxed);
++    impl->saved.store(saved.release(), std::memory_order_release);
++    return true;
++}
++
+ SharedCode::Impl::Claim SharedCode::Impl::ClaimOrWait(u64 descriptor, std::chrono::microseconds limit,
+                                                       u64& waited_ns) {
+     std::unique_lock lock{mutex};
+diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
+index 67b82702..7b982aa3 100644
+--- a/src/dynarmic/common/shared_code.h
++++ b/src/dynarmic/common/shared_code.h
+@@ -48,26 +48,37 @@ struct SharedBlock {
+ 
+     u64 end_descriptor = 0;
+     bool fastmem_marked = false;  // the maker had stopped fastmem for an access in it
++    bool process_only = false;    // holds a host address of this process: never saved
+     std::vector<u32> code;  // as linked by the Jit that made it
+     std::vector<Relocation> relocations;
+     std::vector<BlockRelocation> block_relocations;  // sorted
+     std::vector<FastmemPatch> fastmem;               // sorted by offset
+-    // Verify mode only: what the block was made from, to sort a mismatch into
+-    // guest code changed / IR differs / host code differs, and to show it.
++    // Hash of the guest code the block was made from (GuestCodeHash): set for
++    // blocks going to the saved file and in verify mode. A saved block whose
++    // guest code hashes otherwise now is stale.
+     u64 guest_hash = 0;
++    // Verify mode only: to sort a mismatch into guest code changed / IR
++    // differs / host code differs, and to show it.
+     std::vector<u32> ir_lines;  // hash of each IR line
+     std::string ir_text;        // kept for long blocks only (kVerifyKeepIrLines)
+ };
+ 
++class SavedCode;
++
+ struct SharedCode::Impl {
+     Impl(bool verify, std::function<void(const std::string&)> report)
+             : verify(verify), report(std::move(report)) {}
++    ~Impl();
+ 
+     const bool verify;
+     /// Verify mode: where the first mismatches are described (kVerifyReports).
+     const std::function<void(const std::string&)> report;
+     std::atomic<u32> reports{0};
+ 
++    /// Saved translations (SaveTo), set once and owned here; null until then.
++    std::atomic<SavedCode*> saved{nullptr};
++    std::mutex saved_mutex;  // SaveTo only
++
+     /// Bumped by every invalidation. A block translated across a bump may hold
+     /// code from before it and is not published.
+     std::atomic<u64> epoch{0};
+diff --git a/src/dynarmic/interface/A32/shared_code.h b/src/dynarmic/interface/A32/shared_code.h
+index 82818fdd..9081f1df 100644
+--- a/src/dynarmic/interface/A32/shared_code.h
++++ b/src/dynarmic/interface/A32/shared_code.h
+@@ -12,10 +12,17 @@
+  * Invalidating a range in any of them drops the published blocks there too.
+  * Clearing one Jit's cache (Jit::ClearCache) leaves them: it does not mean the
+  * guest code changed. AArch64 backend only; the x64 backend ignores it.
++ *
++ * Saved translations (SaveTo): the blocks also go to a file, and a later run
++ * that holds the same file loads them instead of translating them again. A
++ * block is only loaded when the guest code at its address still hashes the
++ * same, so a changed library or one loaded at another address is a miss.
+  */
+ 
+ #pragma once
+ 
++#include <cstddef>
++#include <cstdint>
+ #include <functional>
+ #include <memory>
+ #include <string>
+@@ -34,6 +41,14 @@ public:
+     SharedCode(const SharedCode&) = delete;
+     SharedCode& operator=(const SharedCode&) = delete;
+ 
++    /// Saved translations in `path`. `key` names everything the code depends
++    /// on besides the guest bytes (runtime build, Jit settings); a file saved
++    /// under another key is started over. The file stops growing at
++    /// `cap_bytes`. verify: load nothing; each block translated that the file
++    /// holds is compared with the saved copy (TranslationStats::saved_verify_*).
++    /// Once per store; later calls do nothing. False when the file can't be used.
++    bool SaveTo(const std::string& path, std::uint64_t key, std::size_t cap_bytes, bool verify);
++
+     struct Impl;
+     const std::unique_ptr<Impl> impl;
+ };
+diff --git a/src/dynarmic/interface/translation_stats.h b/src/dynarmic/interface/translation_stats.h
+index 3f380d86..61cf4e6c 100644
+--- a/src/dynarmic/interface/translation_stats.h
++++ b/src/dynarmic/interface/translation_stats.h
+@@ -50,6 +50,17 @@ struct TranslationStats {
+     std::uint64_t verify_guest_changed = 0;
+     std::uint64_t verify_ir_differs = 0;
+     std::uint64_t verify_host_differs = 0;
++    // Saved translations (SharedCode::SaveTo).
++    std::uint64_t saved_indexed = 0;    // blocks in the file when it was opened
++    std::uint64_t saved_open_ns = 0;    // time opening and indexing it
++    std::uint64_t saved_loaded = 0;     // blocks taken from it instead of translated
++    std::uint64_t saved_load_ns = 0;    // time reading and checking them
++    std::uint64_t saved_stale = 0;      // saved blocks whose guest code hashes otherwise now
++    std::uint64_t saved_bad = 0;        // saved records failing their checksum
++    std::uint64_t saved_written = 0;    // blocks appended this run
++    std::uint64_t saved_dropped = 0;    // blocks not appended: file full, or process-only code
++    std::uint64_t saved_verify_checked = 0;   // verify mode: translations compared with the saved copy
++    std::uint64_t saved_verify_mismatch = 0;  // ... that differed
+ };
+ 
+ namespace TranslationStatsCounters {
+@@ -78,6 +89,16 @@ inline std::atomic<std::uint64_t> shared_wait_ns{0};
+ inline std::atomic<std::uint64_t> verify_guest_changed{0};
+ inline std::atomic<std::uint64_t> verify_ir_differs{0};
+ inline std::atomic<std::uint64_t> verify_host_differs{0};
++inline std::atomic<std::uint64_t> saved_indexed{0};
++inline std::atomic<std::uint64_t> saved_open_ns{0};
++inline std::atomic<std::uint64_t> saved_loaded{0};
++inline std::atomic<std::uint64_t> saved_load_ns{0};
++inline std::atomic<std::uint64_t> saved_stale{0};
++inline std::atomic<std::uint64_t> saved_bad{0};
++inline std::atomic<std::uint64_t> saved_written{0};
++inline std::atomic<std::uint64_t> saved_dropped{0};
++inline std::atomic<std::uint64_t> saved_verify_checked{0};
++inline std::atomic<std::uint64_t> saved_verify_mismatch{0};
+ }  // namespace TranslationStatsCounters
+ 
+ inline TranslationStats GetTranslationStats() {
+@@ -90,7 +111,10 @@ inline TranslationStats GetTranslationStats() {
+             shared_published.load(r), shared_stale.load(r), shared_private.load(r),
+             verify_checked.load(r), verify_mismatch.load(r), verify_last_pc.load(r),
+             verify_last_offset.load(r), shared_waits.load(r), shared_wait_ns.load(r),
+-            verify_guest_changed.load(r), verify_ir_differs.load(r), verify_host_differs.load(r)};
++            verify_guest_changed.load(r), verify_ir_differs.load(r), verify_host_differs.load(r),
++            saved_indexed.load(r), saved_open_ns.load(r), saved_loaded.load(r), saved_load_ns.load(r),
++            saved_stale.load(r), saved_bad.load(r), saved_written.load(r), saved_dropped.load(r),
++            saved_verify_checked.load(r), saved_verify_mismatch.load(r)};
+ }
+ 
+ }  // namespace Dynarmic

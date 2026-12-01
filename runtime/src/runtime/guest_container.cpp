@@ -41,6 +41,7 @@
 // Also: the guest's $TMPDIR is its data tree's cache directory, the folder its getCacheDir() answers, as the platform sets $TMPDIR for an application.
 // Also: SetNativeLibraryDir names an installed app's own library folder; a guest dlopen of a file there by full path gets the copy the container already loaded, not a second instance (the root module, module/).
 // Also: StartNativeActivity takes the entry point's name (the manifest's android.app.func_name); NativeWindow answers the window's guest handle (the root module's NativeActivity shim).
+// Also: startup names the game for saved translations (SaveTranslations, code_cache/translations) and opens each of the archive's libraries in a fixed slot of a zone at the top of the mmap window (SetGuestLibraryZone, ElfLoadSpan), so it loads at the same address every run.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -125,6 +126,23 @@ constexpr std::uint32_t kMmapBase = 0x20000000;
 constexpr std::uint32_t kMmapEnd = 0xC0000000;
 constexpr std::uint32_t kBrkBase = 0xC0000000;       // 256 MiB of brk
 constexpr std::uint32_t kBrkEnd = 0xD0000000;
+// The libraries the container opens at startup get fixed slots here, at the
+// top of the mmap window (SetGuestLibraryZone): each its load span rounded to
+// a megabyte plus room for what its dlopen maps after it.
+constexpr std::uint32_t kLibraryZoneStart = kMmapEnd - 0x20000000;
+constexpr std::uint32_t kLibrarySlotRoom = 8u << 20;
+
+// ElfLoadSpan of a file by path; 0 when it can't be opened.
+std::uint32_t ElfFileLoadSpan(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    const std::uint32_t span = ElfLoadSpan(fd);
+    ::close(fd);
+    return span;
+}
+
 constexpr std::uint32_t kThreadStackBase = 0xD0000000;
 constexpr std::uint32_t kThreadStackSize = 1u << 20;  // bionic's default
 constexpr std::uint32_t kThreadStackCount = 64;
@@ -2211,6 +2229,8 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         return report + line + "bionic: failed: " + *error + impl_->kernel->RecentPaths() + "\n";
     }
     report += impl_->bionic->Describe() + "\n";
+    // Blocks an earlier run of this game translated, before its libraries load.
+    SaveTranslations(cache_dir + "/translations", impl_->package_name);
 
     // Startup cost is the container's own problem: a phone kills an activity
     // whose main thread is busy for five seconds, and one number per step says
@@ -2371,6 +2391,9 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         }
     }
 
+    // Each library opened here gets the next slot of the library zone, in the
+    // order they are opened, so it lands at the same address every run.
+    std::uint64_t zone_next = kLibraryZoneStart;
     // Opens one library: the guest linker maps it, the container collects the
     // Java_* entry points the JNI bridge has to register.
     auto open_library = [&](std::size_t index) {
@@ -2380,7 +2403,15 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         // and the two routinely differ.
         const std::string path = impl_->app_lib_dir + "/" + library.file;
         const auto library_started = std::chrono::steady_clock::now();
+        const std::uint32_t span = ElfFileLoadSpan(path);
+        const std::uint64_t slot_end =
+            zone_next + ((std::uint64_t(span) + 0xFFFFFu) & ~std::uint64_t{0xFFFFFu}) + kLibrarySlotRoom;
+        if (span != 0 && slot_end <= kMmapEnd) {
+            SetGuestLibraryZone(static_cast<std::uint32_t>(zone_next), static_cast<std::uint32_t>(slot_end));
+            zone_next = slot_end;
+        }
         const std::uint32_t handle = impl_->bionic->Dlopen(path, 2 /*RTLD_NOW*/);
+        SetGuestLibraryZone(0, 0);
         if (handle == 0) {
             const std::string reason = impl_->bionic->LastError();
             char line[320];

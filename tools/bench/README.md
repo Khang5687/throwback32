@@ -62,6 +62,19 @@ again), as in `soak.sh`.
   describes the first 12 as `verify mismatch:` lines, and
   `verify_guest_changed` / `verify_ir_differs` / `verify_host_differs` say
   where each began).
+- Saved translations: patch `0029-arm64-saved-translations.patch` also writes
+  the shared blocks to `code_cache/translations/<game>-<settings>.tb32code`
+  (up to 256 MB a file; keyed on the runtime library's build id, so a new
+  build starts the file over), and the next launch of the game loads a block
+  from there instead of translating it when the guest code at its address
+  hashes the same (`saved_loaded`; `saved_stale` when it did not). The game's
+  own libraries are placed at the same guest addresses every launch for this
+  (`SetGuestLibraryZone`). The switch file `debug.armbat.savedcode` turns it
+  off (`0`) or into verify mode (`verify`: nothing is loaded; each fresh
+  translation the file holds is compared with the saved copy,
+  `saved_verify_mismatch` must stay 0, the first 12 are logged as
+  `saved verify mismatch:` lines). Measure a second launch: the first one
+  after an install fills the file.
 - Shader time: the HLE dispatch (`runtime/src/hle/hle.cpp`) times
   `glCompileShader`, `glLinkProgram` and `glProgramBinary` (container mode only).
 - Frame histogram: `eglSwapBuffers` gaps per thread (container mode only), a

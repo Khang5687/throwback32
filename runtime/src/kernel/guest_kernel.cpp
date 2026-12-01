@@ -1,4 +1,5 @@
 ﻿// Modified for Throwback32: rt_sigqueueinfo (178) and rt_tgsigqueueinfo (363) deliver like tkill/tgkill, so bionic's crash handler can re-raise; a dropped kill/tkill/tgkill is logged; exit_group flushes the log, logs "guest exited code N at <frame>" and ends the process through the exit-group handler; full sigaction/rt_sigaction actions and old actions, per-thread sigprocmask/rt_sigprocmask, sigpending/rt_sigpending, rt_sigsuspend with its mask, sigreturn/rt_sigreturn and sigaltstack through guest_signal; clone() children inherit the mask; stat/lstat/fstat (106-108) write the kernel's 64-byte struct stat; ioctl RNDGETENTCNT on the random devices; the guest has a working directory (chdir 12, fchdir 133, getcwd 183) that every path call resolves a relative name against. pselect6 is 335 (was 400); select, pselect6 and ppoll copy fd sets through host words and write the time left back; select normalises microseconds of a second or more as Linux does and clamps a count past 65536; pselect6 and ppoll put their signal mask in place for the wait; /dev/ashmem (and /dev/ashmem<boot id>) is a close-on-exec memfd that fstat answers as the ashmem character device, and ASHMEM_SET_SIZE refuses a region that already has a size; CreateAshmemRegion makes the same region, sized, for ASharedMemory_create, and AshmemRegionSize answers ASharedMemory_getSize/setProt. mmap2 passes its protection, mprotect goes to GuestMemory::Protect (PROT_NONE faults), msync (144) to GuestMemory::Sync, personality keeps a persona that starts as PER_LINUX32, and /proc/self/maps (also by pid, thread-self and task/<tid>) is the guest's own view. A clone() without CLONE_VM and without an exit signal (a crash dumper's child) runs as a fake process through guest_ptrace: getpid/getppid, exit, close, wait4 (114) and ptrace (26) answer for it; /proc/self/auxv is the guest's auxiliary vector and /proc/self/task lists only guest threads. ftruncate (93) takes a 32-bit length and truncate64/ftruncate64 (193/194) read it from r2:r3 (was r1:r2, which gave EFBIG). setitimer (104) and getitimer (105) run through guest_itimer (alarm() is setitimer); every file mapping, small ones too, is registered as a guest module so exit and fault frames name it, and a mapping of a file's offset 0 arms the debug.armbat.probe code probes for that file. memfd_create (385) hands the guest a host memfd. The old getdents (141) repacks getdents64 entries into 32-bit linux_dirent records (Breakpad lists /proc/<pid>/task with it), and a crash dumper's child logs its first 64 failing calls. umask (60) is the host's process umask; getpriority/setpriority (96/97) go to the host; mincore (219) reports every page of a guest mapping resident; process_vm_readv (376) copies within this process. Debug switch debug.armbat.syscallerrors logs every failed call (not retries or waits) with the path it named, capped at 4000; set to 2 it also logs every successful open/openat with its path. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (the word after its main thread's tid), so the guest's getpid() is the process's pid, not the boot thread's tid (Firefox's IPC hello must match Java's Process.myPid()). recvmsg gives the host a control buffer sized from the guest's capacity instead of translating the guest's empty one, so SCM_RIGHTS descriptors arrive; received descriptors are tracked, ones the guest buffer cannot hold are closed. futex reads its fourth and fifth arguments per operation (a wake ignores them), so a three-argument wake from Rust no longer fails with EFAULT on stack junk. Private trap 0x102 answers a system property from the host's bionic for libthrowback32_props.so, with the ABI properties answered as the armeabi-v7a device the guest sees. The syscall counter and last call number are relaxed atomics (ThreadSanitizer, host build). pipe (42) is pipe2 without flags; flock (143) is the host's flock; mremap (163) goes to GuestMemory::Remap and moves the range's module name; getpgid/setpgid (132/57) keep process groups for the guest's own processes without changing the host's.
+// Also: SetGuestLibraryZone: a PROT_NONE anonymous mmap without an address from a thread with a zone set (the linker reserving a library) goes to the range the zone gave the ELF file of that size when the linker read it (ElfLoadSpan), else the zone's next range.
 // Also: prctl PR_SET_NAME/PR_GET_NAME name the calling host thread; close_range (436) closes the guest's own descriptors (or marks them close-on-exec); copy_file_range (391) runs on the host with the guest's offsets; a logd record the guest's libc writes keeps its tag and priority; debug.armbat.netio logs each Internet socket's connect, SO_ERROR, sends, receives and close. inotify_init (316), inotify_init1 (360), inotify_add_watch (317) and inotify_rm_watch (318) run on the host.
 // Also: epoll_wait/epoll_pwait serve a maxevents above 4096 as 4096 (the kernel may always return fewer) instead of refusing it, answer an unmapped event buffer with EFAULT, and log the first failures other than EINTR with what the descriptor is on the host.
 // Also: the guest's epoll descriptors carry an fdsan owner tag while it holds them, their creation and the guest's close are logged with the guest frames, and a failed epoll_wait says whether the guest still holds the descriptor; dup2/dup3 answer the new descriptor, not 0.
@@ -1174,6 +1175,19 @@ thread_local A32Machine* t_calling_machine = nullptr;
 // hang. bionic's _exit has no code after it that is meant to run.
 thread_local bool t_halt_requested = false;
 
+// SetGuestLibraryZone, for the calling host thread: the next free address of
+// the slot and its end (both 0 when off), and the range each ELF file read in
+// the slot got.
+thread_local std::uint32_t t_zone_next = 0;
+thread_local std::uint32_t t_zone_end = 0;
+struct ZoneRange {
+    std::string path;
+    std::uint64_t pages;
+    std::uint32_t address;
+    bool used;
+};
+thread_local std::vector<ZoneRange> t_zone_ranges;
+
 A32Machine& CallingMachine(A32Machine& fallback) {
     return t_calling_machine != nullptr ? *t_calling_machine : fallback;
 }
@@ -1379,6 +1393,43 @@ void SetGuestAuxv(const void* bytes, std::size_t size) {
     const auto* begin = static_cast<const std::uint8_t*>(bytes);
     const std::lock_guard lock(g_auxv_mutex);
     g_auxv.assign(begin, begin + size);
+}
+
+void SetGuestLibraryZone(std::uint32_t start, std::uint32_t end) {
+    t_zone_next = start < end ? start : 0;
+    t_zone_end = start < end ? end : 0;
+    t_zone_ranges.clear();
+}
+
+std::uint32_t ElfLoadSpan(int fd) {
+    std::uint64_t low = UINT64_MAX;
+    std::uint64_t high = 0;
+    unsigned char header[52];
+    if (::pread(fd, header, sizeof(header), 0) == static_cast<ssize_t>(sizeof(header)) &&
+        std::memcmp(header, "\x7f" "ELF", 4) == 0 && header[4] == 1 /*ELFCLASS32*/) {
+        std::uint32_t phoff;
+        std::uint16_t phentsize;
+        std::uint16_t phnum;
+        std::memcpy(&phoff, header + 28, 4);
+        std::memcpy(&phentsize, header + 42, 2);
+        std::memcpy(&phnum, header + 44, 2);
+        for (std::uint32_t i = 0; i < phnum && phentsize >= 32; ++i) {
+            unsigned char ph[32];
+            if (::pread(fd, ph, sizeof(ph), static_cast<off_t>(phoff) + off_t(i) * phentsize) !=
+                static_cast<ssize_t>(sizeof(ph))) {
+                break;
+            }
+            std::uint32_t type, vaddr, memsz;
+            std::memcpy(&type, ph, 4);
+            std::memcpy(&vaddr, ph + 8, 4);
+            std::memcpy(&memsz, ph + 20, 4);
+            if (type == 1 /*PT_LOAD*/ && memsz != 0) {
+                low = std::min<std::uint64_t>(low, vaddr & ~0xFFFu);
+                high = std::max<std::uint64_t>(high, std::uint64_t(vaddr) + memsz);
+            }
+        }
+    }
+    return high > low && high - low < 0x40000000 ? static_cast<std::uint32_t>(high - low) : 0;
 }
 
 GuestKernel::GuestKernel(A32Machine& machine, GuestArena& arena, KernelConfig config)
@@ -2815,9 +2866,45 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysMmap2: {
         std::int32_t error = 0;
-        const std::uint32_t mapped = memory_.Map(args[0], args[1], static_cast<int>(args[3]),
-                                                 static_cast<int>(args[4]), args[5], &error,
-                                                 static_cast<int>(args[2]));
+        // SetGuestLibraryZone: a PROT_NONE anonymous reservation without an
+        // address (the guest linker's, for a whole library) asks for the
+        // range the slot gave the ELF file of its size, else the slot's next
+        // range; GuestMemory honours either as a hint when it is free. Other
+        // mappings stay out: the constructors that run inside dlopen allocate
+        // as other threads let them, which differs per run.
+        constexpr std::uint32_t kFixedFlags = 0x10u /*MAP_FIXED*/ | 0x100000u /*MAP_FIXED_NOREPLACE*/;
+        const std::uint64_t pages = (std::uint64_t(args[1]) + 0xFFFu) & ~std::uint64_t{0xFFFu};
+        std::uint32_t zone_hint = 0;
+        ZoneRange* zone_range = nullptr;
+        if (t_zone_next != 0 && args[0] == 0 && args[2] == 0 /*PROT_NONE*/ &&
+            (args[3] & 0x20u /*MAP_ANONYMOUS*/) != 0 && (args[3] & kFixedFlags) == 0 && args[1] != 0) {
+            for (ZoneRange& range : t_zone_ranges) {
+                if (!range.used && range.pages == pages) {
+                    zone_range = &range;
+                    zone_hint = range.address;
+                    break;
+                }
+            }
+            if (zone_range == nullptr && t_zone_next + pages <= t_zone_end) {
+                zone_hint = t_zone_next;
+            }
+        }
+        const std::uint32_t mapped = memory_.Map(zone_hint != 0 ? zone_hint : args[0], args[1],
+                                                 static_cast<int>(args[3]), static_cast<int>(args[4]),
+                                                 args[5], &error, static_cast<int>(args[2]));
+        if (zone_range != nullptr) {
+            zone_range->used = true;
+        }
+        if (zone_hint != 0 && mapped == zone_hint) {
+            if (zone_range == nullptr) {
+                t_zone_next = static_cast<std::uint32_t>(zone_hint + pages);
+            }
+        } else if (zone_hint != 0) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) {
+                ARMBAT_LOG_WARN("Armbat", "mmap: library zone 0x%08x taken, got 0x%08x", zone_hint, mapped);
+            }
+        }
         // Every file mapping is registered, small ones too: a 100 KB library is
         // still a module, and an exit or a fault inside it needs its name and
         // offset (the frame list of an exit only shows module addresses).
@@ -2828,6 +2915,21 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             const ssize_t read = ::readlink(link, origin, sizeof(origin) - 1);
             if (read > 0) {
                 origin[read] = '\0';
+            }
+        }
+        // SetGuestLibraryZone: the linker reads every new library of a dlopen
+        // (in a fixed order) before it reserves them (in a random one), so
+        // each ELF file it maps a piece of gets its range of the slot now.
+        if (t_zone_next != 0 && mapped != 0 && (args[3] & kFixedFlags) == 0 && std::strcmp(origin, "-") != 0 &&
+            std::none_of(t_zone_ranges.begin(), t_zone_ranges.end(),
+                         [&](const ZoneRange& range) { return range.path == origin; })) {
+            const std::uint64_t span = ElfLoadSpan(static_cast<int>(args[4]));
+            const std::uint64_t span_pages = (span + 0xFFFu) & ~std::uint64_t{0xFFFu};
+            if (span_pages != 0 && t_zone_next + span_pages <= t_zone_end) {
+                t_zone_ranges.push_back(ZoneRange{origin, span_pages, t_zone_next, false});
+                t_zone_next = static_cast<std::uint32_t>(t_zone_next + span_pages);
+            } else {
+                t_zone_ranges.push_back(ZoneRange{origin, 0, 0, true});
             }
         }
         if (args[1] >= 0x40000) {

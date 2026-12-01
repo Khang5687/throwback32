@@ -48,6 +48,17 @@
 #                      under the block changed since), verify_ir_differs (same
 #                      guest code, other IR), verify_host_differs (same IR,
 #                      other host code).
+#   saved_loaded       blocks taken from the saved translations of an earlier
+#                      run (debug.armbat.savedcode) instead of translated, up to
+#                      the end of the WINDOW; saved_indexed is how many the file
+#                      held at launch, saved_open_ms the time opening it took,
+#                      saved_load_ms the time reading and checking the loaded
+#                      ones, saved_stale saved blocks whose guest code was
+#                      different this run, saved_written blocks this run added.
+#   saved_verify_checked, saved_verify_mismatch
+#                      verify mode (debug.armbat.savedcode = verify): fresh
+#                      translations compared with the saved copy, and how many
+#                      differed, over the whole run. Must be 0.
 #   shader_*_ms        time inside glCompileShader / glLinkProgram /
 #                      glProgramBinary as the GLES thunks saw it (container
 #                      mode; the module's guest talks to the driver directly,
@@ -120,8 +131,13 @@ def metrics(run):
         if f600 is None and re.search(r"gfx: (eglSwapBuffers|vkQueuePresentKHR) 600$", text.strip()):
             f600 = (ts - t0).total_seconds() * 1000
         if "bench: up_ms=" in text:
-            at_end = kv(text)
-            benches.append((ts, at_end))
+            # a sample can take two lines with the same up_ms (the log cuts a line at about 1 KB)
+            sample = kv(text)
+            if benches and benches[-1][1].get("up_ms") == sample.get("up_ms"):
+                benches[-1][1].update(sample)
+            else:
+                benches.append((ts, sample))
+            at_end = benches[-1][1]
     m = {"mode": meta["mode"], "package": meta["package"], "seconds": meta["seconds"], "first_frame_ms": first,
          "frame600_ms": f600, "front_at_end": meta.get("front_at_end")}
     if meta["mode"] == "module":
@@ -184,14 +200,15 @@ def metrics(run):
                  shader_programs=d["link_n"], app_over_100ms=d["frames_gt100"])
         # Builds from before these counters leave them out.
         for key in ("translate_unique", "translate_other_cache", "translate_again", "shared_copied",
-                    "shared_copy_ms", "shared_waits", "shared_wait_ms"):
+                    "shared_copy_ms", "shared_waits", "shared_wait_ms", "saved_indexed", "saved_open_ms",
+                    "saved_loaded", "saved_load_ms", "saved_stale", "saved_written"):
             if key in d:
                 m[key] = d[key]
     if at_end:
         m["translate_total_ms"] = at_end["translate_ir_ms"] + at_end["translate_emit_ms"]
         # Verify counts cover the whole run, not only the window.
         for key in ("verify_checked", "verify_mismatch", "verify_guest_changed", "verify_ir_differs",
-                    "verify_host_differs"):
+                    "verify_host_differs", "saved_verify_checked", "saved_verify_mismatch"):
             if key in at_end:
                 m[key] = at_end[key]
     json.dump(m, open(os.path.join(run, "metrics.json"), "w"), indent=1)
@@ -201,7 +218,9 @@ def metrics(run):
 COLUMNS = ["first_frame_ms", "frame600_ms", "fps", "fps_playing", "low1_fps", "over_33ms", "over_100ms", "translate_ms",
            "translate_blocks", "translate_code_kb", "translate_total_ms", "translate_unique", "translate_other_cache",
            "translate_again", "shared_copied", "shared_copy_ms", "shared_waits", "shared_wait_ms", "verify_checked",
-           "verify_mismatch", "verify_guest_changed", "verify_ir_differs", "verify_host_differs", "shader_ms",
+           "verify_mismatch", "verify_guest_changed", "verify_ir_differs", "verify_host_differs", "saved_indexed",
+           "saved_open_ms", "saved_loaded", "saved_load_ms", "saved_stale", "saved_written", "saved_verify_checked",
+           "saved_verify_mismatch", "shader_ms",
            "shader_compile_ms", "shader_link_ms", "shader_binary_ms", "shader_programs", "app_over_100ms"]
 
 # Game ids for the files the website reads: <id>.csv (time_s,frame_ms) and <id>.png.

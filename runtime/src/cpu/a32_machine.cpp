@@ -1,6 +1,7 @@
 // Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again. Every Jit with the same settings shares translated blocks (Dynarmic::A32::SharedCode; switch debug.armbat.sharedcode).
 // Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
+// Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -32,9 +33,13 @@
 #include <dynarmic/interface/A32/coprocessor.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/A32/shared_code.h>
+#include <dynarmic/interface/translation_stats.h>
+#include <link.h>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <sys/stat.h>
 #include <tuple>
 #include "armbat/bench.h"
 
@@ -751,6 +756,114 @@ namespace {
 std::mutex g_machines_mutex;
 std::vector<A32Machine*> g_machines;
 
+// The shared block stores (SharedCodeFor), one per Jit settings.
+std::mutex g_stores_mutex;
+std::map<std::tuple<std::uintptr_t, bool, bool, bool>, std::shared_ptr<Dynarmic::A32::SharedCode>>
+    g_stores;  // under g_stores_mutex
+
+// SaveTranslations: where the files go once the container names the game, and
+// the Jit settings that already have a file (one store per file).
+std::string g_saved_directory;  // under g_stores_mutex
+std::string g_saved_game;
+std::set<std::tuple<bool, bool, bool, bool>> g_saved_settings;
+
+// The GNU build id of the library this code is in, hashed: a saved block is
+// only valid for the build that made it. 0 when there is none.
+std::uint64_t RuntimeBuildKey() {
+    struct Search {
+        std::uintptr_t address;
+        std::uint64_t hash;
+    } search{reinterpret_cast<std::uintptr_t>(&RuntimeBuildKey), 0};
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, std::size_t, void* data) -> int {
+            auto& search = *static_cast<Search*>(data);
+            bool inside = false;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& ph = info->dlpi_phdr[i];
+                const std::uintptr_t start = info->dlpi_addr + ph.p_vaddr;
+                if (ph.p_type == PT_LOAD && search.address >= start && search.address < start + ph.p_memsz) {
+                    inside = true;
+                }
+            }
+            if (!inside) {
+                return 0;
+            }
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_NOTE) {
+                    continue;
+                }
+                const auto* at = reinterpret_cast<const unsigned char*>(info->dlpi_addr + ph.p_vaddr);
+                const auto* end = at + ph.p_memsz;
+                while (end - at >= 12) {
+                    std::uint32_t name_size, desc_size, type;
+                    std::memcpy(&name_size, at, 4);
+                    std::memcpy(&desc_size, at + 4, 4);
+                    std::memcpy(&type, at + 8, 4);
+                    const std::size_t name_room = (name_size + 3u) & ~3u;
+                    const std::size_t desc_room = (desc_size + 3u) & ~3u;
+                    if (static_cast<std::size_t>(end - at) < 12 + name_room + desc_room) {
+                        break;
+                    }
+                    if (type == 3 /*NT_GNU_BUILD_ID*/ && name_size == 4 && std::memcmp(at + 12, "GNU", 4) == 0) {
+                        std::uint64_t hash = 0xcbf29ce484222325ull;
+                        for (std::size_t b = 0; b < desc_size; ++b) {
+                            hash = (hash ^ at[12 + name_room + b]) * 0x100000001b3ull;
+                        }
+                        search.hash = hash;
+                        return 1;
+                    }
+                    at += 12 + name_room + desc_room;
+                }
+            }
+            return 1;
+        },
+        &search);
+    return search.hash;
+}
+
+// Gives `store` the saved-translations file for its settings. Called with
+// g_stores_mutex held, once the game is known.
+void AttachSavedCode(const std::tuple<std::uintptr_t, bool, bool, bool>& settings,
+                     Dynarmic::A32::SharedCode& store) {
+    static const int mode = [] {
+        const std::string value = LogSwitch("debug.armbat.savedcode");
+        const int chosen = value == "0" ? 0 : value == "verify" ? 2 : 1;
+        ARMBAT_LOG_INFO("Armbat", "jit: saved translations %s",
+                        chosen == 0 ? "off" : chosen == 2 ? "verify" : "on");
+        return chosen;
+    }();
+    static const std::uint64_t build = RuntimeBuildKey();
+    if (mode == 0 || g_saved_game.empty()) {
+        return;
+    }
+    if (build == 0) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            ARMBAT_LOG_WARN("Armbat", "jit: saved translations off: this build has no build id");
+        }
+        return;
+    }
+    const auto& [fastmem_pointer, block_linking, neon_guest_fpcr, cycle_counting] = settings;
+    // Two stores that differ only in the fastmem arena would write one file.
+    if (!g_saved_settings.insert({fastmem_pointer != 0, block_linking, neon_guest_fpcr, cycle_counting}).second) {
+        return;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "-f%dl%dn%dc%d.tb32code", fastmem_pointer != 0 ? 1 : 0,
+                  block_linking ? 1 : 0, neon_guest_fpcr ? 1 : 0, cycle_counting ? 1 : 0);
+    const std::string path = g_saved_directory + "/" + g_saved_game + name;
+    // The settings are in the name; the key adds the build that made the code.
+    constexpr std::size_t kCap = 256u << 20;
+    if (!store.SaveTo(path, build, kCap, mode == 2)) {
+        ARMBAT_LOG_WARN("Armbat", "jit: saved translations: can't use %s", path.c_str());
+        return;
+    }
+    const Dynarmic::TranslationStats stats = Dynarmic::GetTranslationStats();
+    ARMBAT_LOG_INFO("Armbat", "jit: saved translations in %s: %llu blocks, opened in %.1f ms", path.c_str(),
+                    static_cast<unsigned long long>(stats.saved_indexed), stats.saved_open_ns / 1e6);
+}
+
 // Every guest thread has its own Jits, and each Jit its own code cache. Without
 // sharing, each thread translated the same library code again: a Unity game
 // made most of its blocks several times over in its first minute. Jits whose
@@ -771,17 +884,15 @@ std::shared_ptr<Dynarmic::A32::SharedCode> SharedCodeFor(std::uintptr_t fastmem_
     if (mode == 0) {
         return nullptr;
     }
-    static std::mutex mutex;
-    static std::map<std::tuple<std::uintptr_t, bool, bool, bool>,
-                    std::shared_ptr<Dynarmic::A32::SharedCode>>
-        stores;
-    const std::lock_guard lock(mutex);
-    auto& store = stores[{fastmem_pointer, config.block_linking, config.neon_guest_fpcr,
-                          config.cycle_counting}];
+    const std::lock_guard lock(g_stores_mutex);
+    const std::tuple settings{fastmem_pointer, config.block_linking, config.neon_guest_fpcr,
+                              config.cycle_counting};
+    auto& store = g_stores[settings];
     if (store == nullptr) {
         store = std::make_shared<Dynarmic::A32::SharedCode>(mode == 2, [](const std::string& text) {
             LogText(LogLevel::Info, "Armbat", text);
         });
+        AttachSavedCode(settings, *store);
     }
     return store;
 }
@@ -1432,6 +1543,22 @@ std::uint32_t A32Machine::Cpsr() const { return impl_->Current().Cpsr(); }
 void A32Machine::SetCpsr(std::uint32_t value) { impl_->Current().SetCpsr(value); }
 
 A32Machine* CurrentGuestMachine() { return t_current_machine; }
+
+void SaveTranslations(const std::string& directory, const std::string& game) {
+    if (game.empty() || game.find('/') != std::string::npos) {
+        return;
+    }
+    ::mkdir(directory.c_str(), 0700);
+    const std::lock_guard lock(g_stores_mutex);
+    if (!g_saved_game.empty()) {
+        return;
+    }
+    g_saved_directory = directory;
+    g_saved_game = game;
+    for (const auto& [settings, store] : g_stores) {
+        AttachSavedCode(settings, *store);
+    }
+}
 
 std::uint32_t A32Machine::CallNested(std::uint32_t entry,
                                      const std::vector<std::uint32_t>& args) {

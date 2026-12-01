@@ -1,4 +1,5 @@
 // Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread; the guest has its own working directory; a clone() without CLONE_VM (a crash dumper's fork) carries its fake process, which PrepareThread adopts; SetGuestAuxv records the guest's auxiliary vector for /proc/self/auxv; CreateAshmemRegion gives ASharedMemory_create a guest ashmem descriptor. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (FixCachedPid): the guest's getpid() answers the process, not the boot thread. The call counter and last call number are relaxed atomics (ThreadSanitizer, host build).
+// Also: SetGuestLibraryZone places the linker's library reservations of the container's startup dlopen calls at fixed guest addresses, so saved translations match the next run.
 // Also: SetSocketDirectory gives the guest's filesystem-named AF_UNIX sockets a short private host directory.
 // Also: SetFifoDirectory gives the guest's FIFOs a private host directory; MapPath sends their guest paths there.
 #pragma once
@@ -29,6 +30,23 @@ struct Process;
 // The auxiliary vector the guest was started with (key/value word pairs up to
 // and including AT_NULL), which /proc/self/auxv answers with.
 void SetGuestAuxv(const void* bytes, std::size_t size);
+
+// From now on, a PROT_NONE anonymous mmap without an address from this host
+// thread (the guest linker reserving a library) goes into [start, end);
+// start 0 turns it off. The container gives each library it opens at startup
+// a slot of its own, so a library lands at the same address every run
+// whatever other threads and earlier libraries' constructors mapped, and
+// translations saved by an earlier run (SharedCode::SaveTo) match the code.
+// Inside a slot each ELF file the linker reads gets its range in the order it
+// is read, and a reservation goes to the unused range of its size: the
+// Android 7 linker reserves a library and its new dependencies in random
+// order. A range already taken, or one past `end`, falls back to the usual
+// placement.
+void SetGuestLibraryZone(std::uint32_t start, std::uint32_t end);
+
+// The guest address span a 32-bit ELF's PT_LOAD segments cover, read from
+// its program headers with pread; 0 when the file is not one.
+std::uint32_t ElfLoadSpan(int fd);
 
 // Address ranges the kernel hands out. The defaults fit the 4 GiB runtime arena;
 // the selftest uses a smaller arena and passes its own ranges.

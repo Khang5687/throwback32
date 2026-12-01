@@ -85,6 +85,24 @@ void Loop() {
             static_cast<unsigned long long>(t.verify_guest_changed),
             static_cast<unsigned long long>(t.verify_ir_differs),
             static_cast<unsigned long long>(t.verify_host_differs));
+        // The saved-translation fields on a second line with the same up_ms
+        // (the log cuts a line at about 1 KB); the report merges the two.
+        ARMBAT_LOG_INFO(
+            "Armbat",
+            "bench: up_ms=%llu saved_indexed=%llu saved_open_ms=%llu saved_loaded=%llu "
+            "saved_load_ms=%llu saved_stale=%llu saved_bad=%llu saved_written=%llu "
+            "saved_dropped=%llu saved_verify_checked=%llu saved_verify_mismatch=%llu",
+            static_cast<unsigned long long>(up_ms),
+            static_cast<unsigned long long>(t.saved_indexed),
+            static_cast<unsigned long long>(Ms(t.saved_open_ns)),
+            static_cast<unsigned long long>(t.saved_loaded),
+            static_cast<unsigned long long>(Ms(t.saved_load_ns)),
+            static_cast<unsigned long long>(t.saved_stale),
+            static_cast<unsigned long long>(t.saved_bad),
+            static_cast<unsigned long long>(t.saved_written),
+            static_cast<unsigned long long>(t.saved_dropped),
+            static_cast<unsigned long long>(t.saved_verify_checked),
+            static_cast<unsigned long long>(t.saved_verify_mismatch));
     }
 }
 
