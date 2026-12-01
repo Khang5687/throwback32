@@ -10,10 +10,12 @@ import java.io.File
  * A game's saved translations: the blocks the runtime keeps for the game's
  * next start (SaveTranslations in runtime/src/cpu/a32_machine.cpp). One file
  * per game and Jit settings, `<codeCacheDir>/translations/<package>-f1l1n0c0.tb32code`,
- * each up to 256 MB. Package names cannot hold a '-', so "<package>-" never
- * matches another game's files.
+ * each up to 256 MB; the runtime drops the least recently played games' files
+ * to keep the folder under 1 GB. Package names cannot hold a '-', so
+ * "<package>-" never matches another game's files.
  *
- * Only the container saves them; the root module's runtime does not.
+ * These are the container's files; under the root module each game keeps its
+ * own in its own code cache, which this app does not touch.
  */
 object SavedTranslations {
     private const val SUFFIX = ".tb32code"

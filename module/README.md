@@ -102,6 +102,11 @@ record through `su`, deletes it, and makes the same crash report as in the conta
 screen, Send. Nothing leaves the phone without the app's crash-report choice. A swipe from recents or a
 low-memory kill keeps nothing.
 
+The same watcher keeps all games' saved translations together under 1 GB: `savedtrim.sh` deletes the least
+recently played games' `code_cache/translations/*.tb32code` files first, never one a running game holds. It
+runs in the background once at the watcher's start and after each exit of one of our processes
+(DEVELOPING.md, "Saved translations").
+
 The app finds the module through `ro.throwback32.module` (or the bridge library, or an earlier answer through
 `su`) before it asks for root; on a phone without the module it never calls `su`. Root not allowed yet: the
 app's normal home shows a banner that says to allow Throwback32 in KernelSU > Superuser.

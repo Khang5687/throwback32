@@ -11,6 +11,9 @@
 # record into a crash report under the user's choice (review screen, Send). Nothing leaves the phone here.
 # A swipe from recents, a low-memory kill or a normal exit leaves no record.
 #
+# It also keeps all games' saved translations together under 1 GB (savedtrim.sh): once at its start, and in
+# the background after each exit of one of our processes, once that exit's record has been started.
+#
 # Usage: crashwatch.sh [state dir]   (default /data/adb/throwback32; tests pass another)
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"
@@ -148,14 +151,24 @@ watch_events() {
         start=${start%% *}
         ours=$(echo "$ours" | sed "s/ $pid:[0-9]* / /")
         record "$pid" "$proc" "$start" "$(event_ms "$line")" </dev/null &
+        trim_saved
         ;;
     esac
   done
 }
 
+# Background: all games' saved translations under 1 GB. savedtrim.sh runs one at a time and returns at once
+# while another runs.
+trim_saved() {
+  sh "$MODDIR/savedtrim.sh" "$TB32_STATE" </dev/null >/dev/null 2>&1 &
+}
+
 mkdir -p "$CRASHES"
 rm -rf "$CRASHES"/.new-*
+# A trim cut off with the last watcher (a module update, a kill) leaves its guard behind.
+rmdir "$TB32_STATE/savedtrim.run" 2>/dev/null
 tb32_log "crashwatch: started"
+trim_saved
 # logcat ends when logd restarts; start again.
 while :; do
   watch_events

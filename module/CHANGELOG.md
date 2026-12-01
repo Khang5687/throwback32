@@ -4,6 +4,13 @@
 The module manager (KernelSU, Magisk, APatch) shows this file when it offers an update.
 `update.json` points at the newest zip; `tools/bump-update-json.sh` rewrites it at release time.
 
+## Unreleased
+
+- Saved translations of all games together stay under 1 GB: the crash watcher deletes the least recently
+  played games' files first, never the file of a game that runs.
+- Saved translations take less space: a new file format (Stack Ball's file: 138 MB to 46 MB). Files of the
+  old format start over once.
+
 ## 0.2.2
 
 - Apps built on NativeActivity (OGRE, Minetest, RetroArch) start, draw and take touch and keys.

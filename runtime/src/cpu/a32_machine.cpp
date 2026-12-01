@@ -1,7 +1,7 @@
 // Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again. Every Jit with the same settings shares translated blocks (Dynarmic::A32::SharedCode; switch debug.armbat.sharedcode).
 // Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
-// Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id.
+// Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id; it first drops other games' files, least recently played first, to keep the folder under 1 GB.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -34,11 +34,14 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/A32/shared_code.h>
 #include <dynarmic/interface/translation_stats.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <link.h>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <tuple>
 #include "armbat/bench.h"
@@ -767,6 +770,68 @@ std::string g_saved_directory;  // under g_stores_mutex
 std::string g_saved_game;
 std::set<std::tuple<bool, bool, bool, bool>> g_saved_settings;
 
+// One saved-translations file stops growing at kSavedCap; all of them in one
+// folder (the container's: every game it runs) stay under kSavedTotal.
+constexpr std::size_t kSavedCap = 256u << 20;
+constexpr std::uint64_t kSavedTotal = 1ull << 30;
+
+// Deletes other games' saved translations in `directory`, least recently
+// played first (a file's time is set when its game opens it), until they and
+// a full file of `game` fit in kSavedTotal. A file a running game holds
+// (flock) stays. Under the root module the folder is the game's own, so
+// there is nothing of other games to drop here; module/ksu/savedtrim.sh
+// trims across games there.
+void TrimSavedTranslations(const std::string& directory, const std::string& game) {
+    struct File {
+        std::string path;
+        std::uint64_t bytes;
+        std::int64_t played_ns;
+    };
+    std::vector<File> others;
+    std::uint64_t total = kSavedCap;
+    DIR* dir = ::opendir(directory.c_str());
+    if (dir == nullptr) {
+        return;
+    }
+    const std::string mine = game + "-";
+    static constexpr char kSuffix[] = ".tb32code";
+    constexpr std::size_t kSuffixLength = sizeof(kSuffix) - 1;
+    while (const dirent* entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name.size() <= kSuffixLength || name.compare(name.size() - kSuffixLength, kSuffixLength, kSuffix) != 0 ||
+            name.compare(0, mine.size(), mine) == 0) {
+            continue;
+        }
+        struct stat about {};
+        const std::string path = directory + "/" + name;
+        if (::stat(path.c_str(), &about) != 0 || !S_ISREG(about.st_mode)) {
+            continue;
+        }
+        total += static_cast<std::uint64_t>(about.st_size);
+        others.push_back({path, static_cast<std::uint64_t>(about.st_size),
+                          static_cast<std::int64_t>(about.st_mtim.tv_sec) * 1000000000 + about.st_mtim.tv_nsec});
+    }
+    ::closedir(dir);
+    std::sort(others.begin(), others.end(), [](const File& a, const File& b) { return a.played_ns < b.played_ns; });
+    for (const File& file : others) {
+        if (total <= kSavedTotal) {
+            break;
+        }
+        const int fd = ::open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        const bool idle = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+        if (idle && ::unlink(file.path.c_str()) == 0) {
+            total -= file.bytes;
+            ARMBAT_LOG_INFO("Armbat", "jit: saved translations over %llu MB in all: dropped %s (%llu MB)",
+                            static_cast<unsigned long long>(kSavedTotal >> 20), file.path.c_str(),
+                            static_cast<unsigned long long>(file.bytes >> 20));
+        }
+        ::close(fd);
+    }
+}
+
 // The GNU build id of the library this code is in, hashed: a saved block is
 // only valid for the build that made it. 0 when there is none.
 std::uint64_t RuntimeBuildKey() {
@@ -854,8 +919,7 @@ void AttachSavedCode(const std::tuple<std::uintptr_t, bool, bool, bool>& setting
                   block_linking ? 1 : 0, neon_guest_fpcr ? 1 : 0, cycle_counting ? 1 : 0);
     const std::string path = g_saved_directory + "/" + g_saved_game + name;
     // The settings are in the name; the key adds the build that made the code.
-    constexpr std::size_t kCap = 256u << 20;
-    if (!store.SaveTo(path, build, kCap, mode == 2)) {
+    if (!store.SaveTo(path, build, kSavedCap, mode == 2)) {
         ARMBAT_LOG_WARN("Armbat", "jit: saved translations: can't use %s", path.c_str());
         return;
     }
@@ -1553,6 +1617,7 @@ void SaveTranslations(const std::string& directory, const std::string& game) {
     if (!g_saved_game.empty()) {
         return;
     }
+    TrimSavedTranslations(directory, game);
     g_saved_directory = directory;
     g_saved_game = game;
     for (const auto& [settings, store] : g_stores) {

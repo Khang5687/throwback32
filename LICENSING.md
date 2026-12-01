@@ -19,6 +19,7 @@ and its notice travels with it:
 | armbat by dima-xd (all files Throwback32 started from) | Apache-2.0 | most of the tree | `LICENSES/Apache-2.0.txt`, `NOTICE`; files changed for Throwback32 carry a "Modified for Throwback32" note |
 | Dynarmic (dima-xd fork), original code | 0BSD | `third_party/dynarmic` | `NOTICE`, `third_party/dynarmic/LICENSE.txt` |
 | {fmt}, mcl, oaknut, robin-map (Dynarmic externals) | MIT | `third_party/dynarmic/externals` | `NOTICE` |
+| LZ4 1.10.0 (the library: `lz4.c`, `lz4.h`) | BSD-2-Clause | `third_party/lz4` | `NOTICE`, `third_party/lz4/LICENSE`, `PROVENANCE.md` there |
 | Boost (Vita3K/ext-boost), source tree only | BSL-1.0 | `third_party/boost` | its own files |
 | AOSP bionic guest sysroot, byte-for-byte copies | Apache-2.0 | `runtime/sysroot` | `runtime/sysroot/NOTICE` |
 | ICU 76.1 (icu4c, downloaded and built from source; the guest's libicuuc.so/libicui18n.so) | Unicode-3.0 | `third_party/icu` | `third_party/icu/LICENSE`, `PROVENANCE.md` there |

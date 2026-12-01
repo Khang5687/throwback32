@@ -277,6 +277,103 @@ scn_service() {
   check "status.txt names the tool and source" has /data/adb/throwback32/status.txt "^root tool: $tool (mount source $(src_of "$tool"))\$"
 }
 
+# --- savedtrim.sh: all games' saved translations under 1 GB, oldest first, never a running game's file.
+# saved_file <user> <package> <MB> <touch -t time>: a sparse saved-translations file of that size and time.
+saved_path() { echo "/data/user/$1/$2/code_cache/translations/$2-f1l1n1c0.tb32code"; }
+saved_file() {
+  mkdir -p "/data/user/$1/$2/code_cache/translations"
+  truncate -s "$3"M "$(saved_path "$1" "$2")"
+  touch -t "$4" "$(saved_path "$1" "$2")"
+}
+kept() { for p in "$@"; do [ -f "$(saved_path ${p%%/*} ${p#*/})" ] || return 1; done; } # kept <user>/<package>...
+gone() { for p in "$@"; do [ ! -e "$(saved_path ${p%%/*} ${p#*/})" ] || return 1; done; }
+scn_savedtrim() {
+  fake_phone
+  st=/data/adb/throwback32
+  mkdir -p $st
+  # flock: refuses the files in /data/held (a running runtime's lock). This BusyBox has no flock applet; on
+  # the phone the root tool's BusyBox or toybox has one.
+  printf '#!/busybox ash\nf=$(readlink /proc/$$/fd/8)\n! grep -qxF "$f" /data/held 2> /dev/null\n' > /fake/bin/flock
+  chmod 755 /fake/bin/flock
+  trim() { ( ash "$M/savedtrim.sh" $st /data/user ) > /data/trim.out 2>&1; }
+  # 900 MB in all: nothing goes.
+  saved_file 0 com.a 250 202601010100
+  saved_file 0 com.b 250 202601020100
+  saved_file 0 com.c 200 202601030100
+  saved_file 10 com.d 200 202601040100
+  trim
+  check "under 1 GB: every file stays" kept 0/com.a 0/com.b 0/com.c 10/com.d
+  # 1300 MB: the two oldest go (com.a, then com.b), the newer ones stay.
+  saved_file 0 com.e 200 202601050100
+  saved_file 0 com.f 200 202601060100
+  trim
+  check "over 1 GB: the two oldest files go" gone 0/com.a 0/com.b
+  check "over 1 GB: newer files stay, other user too" kept 0/com.c 10/com.d 0/com.e 0/com.f
+  check "the drop is logged" has $st/tb32.log "savedtrim: dropped $(saved_path 0 com.a) (250 MB"
+  # 1300 MB again; the oldest game runs (a process named com.a, found by the real pidof), the next oldest is
+  # held (flock): the two after them go.
+  saved_file 0 com.a 250 202512010100
+  saved_file 0 com.b 250 202512020100
+  : > /data/running
+  (printf com.a > /proc/self/comm && while [ -e /data/running ]; do sleep 0.1; done) &
+  r=$!
+  i=0
+  until pidof com.a > /dev/null || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+  saved_path 0 com.b > /data/held
+  trim
+  check "a running game's file stays" kept 0/com.a
+  check "a file held by a runtime stays" kept 0/com.b
+  check "the oldest files not in use go instead" gone 0/com.c 10/com.d
+  check "the running game is logged" has $st/tb32.log "savedtrim: kept $(saved_path 0 com.a), com.a runs"
+  rm /data/running
+  wait $r
+  : > /data/held
+  # Files that are not <user>/<package>/code_cache/translations/*.tb32code stay, however old and big.
+  g=/data/user/0/com.g
+  mkdir -p $g/code_cache/translations/sub $g/cache $g/code_cache/other
+  others="$g/code_cache/translations/x.tb32code.bak $g/code_cache/translations/sub/y.tb32code $g/cache/z.tb32code
+    $g/code_cache/other/w.tb32code $g/code_cache/translations/notes"
+  for f in $others; do
+    truncate -s 600M "$f"
+    touch -t 202001010000 "$f"
+  done
+  ln -s $g/cache/z.tb32code $g/code_cache/translations/link.tb32code
+  saved_file 0 com.h 600 202602010100
+  trim
+  ok=1
+  for f in $others $g/code_cache/translations/link.tb32code; do [ -e "$f" ] || ok=0; done
+  check "non-matching files and a symlink stay" [ $ok = 1 ]
+  check "matching files still trim around them" gone 0/com.a 0/com.b
+  # One run at a time: a guard left in place makes a second run do nothing.
+  saved_file 0 com.i 900 202601070100
+  mkdir $st/savedtrim.run
+  trim
+  check "a run while another runs does nothing" kept 0/com.e
+  check "the other run's guard stays" [ -d $st/savedtrim.run ]
+  rmdir $st/savedtrim.run
+  trim
+  check "the next run trims" gone 0/com.e
+  check "the guard is gone after a run" [ ! -e $st/savedtrim.run ]
+}
+
+# --- crashwatch.sh: a trim in the background at its start, past a guard a killed run left.
+scn_crashwatch_trim() {
+  fake_phone
+  st=/fake/state
+  mkdir -p $st/savedtrim.run
+  printf '#!/busybox ash\nexit 0\n' > /fake/bin/logcat
+  chmod 755 /fake/bin/logcat
+  saved_file 0 com.a 700 202601010100
+  saved_file 0 com.b 700 202601020100
+  ash "$M/crashwatch.sh" $st > /dev/null 2>&1 &
+  w=$!
+  i=0
+  while [ -e "$(saved_path 0 com.a)" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  kill $w 2> /dev/null
+  check "the start trim ran past a stale guard" gone 0/com.a
+  check "the start trim kept the newer file" kept 0/com.b
+}
+
 # The driver's probe: can this sandbox mount a tmpfs and an overlay, as uid 0? Prints why not.
 scn_canmount() {
   [ "$(id -u)" = 0 ] || { echo "not uid 0 (uid $(id -u))"; exit 1; }

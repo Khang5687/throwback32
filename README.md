@@ -159,7 +159,9 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - Apps that need Google Play services (YouTube, and Play billing) show a box
   and stop. Throwback32 does not fake Google Play.
 - Saved translations (they make a game's next start faster) can take up to
-  256 MB per game. The game's page shows the size and can clear them.
+  256 MB per game, and 1 GB for all games together (the least recently
+  played game's go first). The game's page shows the size and can clear
+  them.
 
 ## Install
 

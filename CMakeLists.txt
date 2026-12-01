@@ -1,4 +1,4 @@
-# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such. Also configures as an x86_64 Linux host build (tools/host/README.md), and adds the root module's native parts (module/src) to Android builds.
+# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such. Also configures as an x86_64 Linux host build (tools/host/README.md), and adds the root module's native parts (module/src) to Android builds. Also builds the vendored LZ4 (third_party/lz4) for Dynarmic's saved translations.
 cmake_minimum_required(VERSION 3.22)
 project(armbat LANGUAGES C CXX ASM)
 
@@ -140,6 +140,11 @@ foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
     endif()
     message(STATUS "Applied dynarmic patch ${_tb32_patch_name}")
 endforeach()
+# LZ4 (third_party/lz4, BSD-2-Clause): Dynarmic's saved translations compress
+# each block with it (patches/dynarmic/0031).
+add_library(tb32_lz4 STATIC third_party/lz4/lz4.c)
+target_include_directories(tb32_lz4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4")
+set_target_properties(tb32_lz4 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_subdirectory(third_party/dynarmic EXCLUDE_FROM_ALL)
 
 # The selftest binary is cross-compiled for the device, so CTest cannot run it;

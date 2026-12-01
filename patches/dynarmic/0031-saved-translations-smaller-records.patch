@@ -1,0 +1,598 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index c378910b..e74d0f19 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -188,6 +188,10 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         ir/opt/a32_constant_memory_reads_pass.cpp
+         ir/opt/a32_get_set_elimination_pass.cpp
+     )
++    # Throwback32: saved translations (common/saved_code.cpp) compress each
++    # block with LZ4 (tb32_lz4, from the Throwback32 tree, so build tree only)
++    # and check it with crc32.
++    target_link_libraries(dynarmic PRIVATE $<BUILD_INTERFACE:tb32_lz4> z)
+ endif()
+ 
+ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 063ec4eb..d4b8b006 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -91,10 +91,26 @@ A32::SharedBlock Snapshot(const EmittedBlockInfo& info, IR::LocationDescriptor e
+     return block;
+ }
+ 
++// The code words Link() rewrites in every copy: the relocations and the
++// block links (two words for MoveToScratch1).
++std::vector<bool> LinkedWords(const A32::SharedBlock& block) {
++    std::vector<bool> linked(block.code.size(), false);
++    for (const auto& r : block.relocations) {
++        linked[r.offset / sizeof(u32)] = true;
++    }
++    for (const auto& r : block.block_relocations) {
++        linked[r.offset / sizeof(u32)] = true;
++        if (static_cast<BlockRelocationType>(r.type) == BlockRelocationType::MoveToScratch1) {
++            linked[r.offset / sizeof(u32) + 1] = true;
++        }
++    }
++    return linked;
++}
++
+ // Verify mode: where a fresh translation differs from the published one,
+-// apart from the spots Link() rewrites in every copy. A metadata difference
+-// reports an offset past the code: size + 1 relocations, + 2 block links,
+-// + 3 fastmem patches.
++// apart from the spots Link() rewrites in every copy (LinkedWords). A
++// metadata difference reports an offset past the code: size + 1 relocations,
++// + 2 block links, + 3 fastmem patches.
+ std::optional<u64> FirstDifference(const A32::SharedBlock& published, const A32::SharedBlock& fresh) {
+     const u64 bytes = fresh.code.size() * sizeof(u32);
+     if (published.code.size() != fresh.code.size()) {
+@@ -109,16 +125,7 @@ std::optional<u64> FirstDifference(const A32::SharedBlock& published, const A32:
+     if (published.fastmem != fresh.fastmem) {
+         return bytes + 3;
+     }
+-    std::vector<bool> linked(fresh.code.size(), false);
+-    for (const auto& r : fresh.relocations) {
+-        linked[r.offset / sizeof(u32)] = true;
+-    }
+-    for (const auto& r : fresh.block_relocations) {
+-        linked[r.offset / sizeof(u32)] = true;
+-        if (static_cast<BlockRelocationType>(r.type) == BlockRelocationType::MoveToScratch1) {
+-            linked[r.offset / sizeof(u32) + 1] = true;
+-        }
+-    }
++    const std::vector<bool> linked = LinkedWords(fresh);
+     for (size_t i = 0; i < fresh.code.size(); ++i) {
+         if (!linked[i] && published.code[i] != fresh.code[i]) {
+             return i * sizeof(u32);
+@@ -467,7 +474,7 @@ void AddressSpace::SaveEmitted(IR::LocationDescriptor descriptor, A32::SharedBlo
+         }
+         return;
+     }
+-    switch (saved->Save(descriptor.Value(), block)) {
++    switch (saved->Save(descriptor.Value(), block, LinkedWords(block))) {
+     case A32::SavedCode::SaveResult::Written:
+         Stats::saved_written.fetch_add(1, std::memory_order_relaxed);
+         break;
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+index b798abb7..d44b96a1 100644
+--- a/src/dynarmic/common/saved_code.cpp
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -5,31 +5,34 @@
+ #include <cstring>
+ 
+ #include <fcntl.h>
++#include <lz4.h>
+ #include <sys/file.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <zlib.h>
+ 
+ namespace Dynarmic::A32 {
+ 
+ namespace {
+ 
+ constexpr u64 kFileMagic = 0x45564153'32334254ull;  // "TB32SAVE"
+-constexpr u32 kFormat = 1;
++// 1: fixed-size fields, code as linked (patch 0029). 2: varints, linked words
++// as 0, each record compressed with LZ4. A file in another format is started over.
++constexpr u32 kFormat = 2;
+ constexpr std::size_t kHeaderSize = 32;
+-constexpr u32 kRecordTag = 0x4B4C4254;  // "TBLK"
+-constexpr std::size_t kRecordHead = 16;  // tag, payload size, checksum
+-constexpr u32 kMaxPayload = 16u << 20;
++constexpr std::size_t kRecordHead = 16;  // descriptor, crc32 of the body, body size
++constexpr u32 kMaxBody = 16u << 20;
+ constexpr std::size_t kFlushBytes = 256 * 1024;
+ constexpr auto kFlushEvery = std::chrono::seconds{1};
++// LZ4 reaches 64 KB back, so a bigger dictionary would not be used.
++constexpr std::size_t kDictionaryBytes = 64 * 1024;
+ 
+-u64 Checksum(const u8* data, std::size_t size) {
+-    u64 hash = 0xcbf29ce484222325ull;
+-    for (std::size_t i = 0; i < size; ++i) {
+-        hash = (hash ^ data[i]) * 0x100000001b3ull;
+-    }
+-    return hash;
+-}
++// First byte of a record body.
++constexpr u8 kStored = 0;      // the payload as is
++constexpr u8 kLz4 = 1;         // varint payload size, then the payload as an LZ4 block
++constexpr u8 kLz4Dict = 2;     // the same, compressed against the file's dictionary
++constexpr u8 kDictionary = 3;  // the file's dictionary (the descriptor field is unused)
+ 
+ template<typename T>
+ void Put(std::vector<u8>& out, T value) {
+@@ -38,6 +41,20 @@ void Put(std::vector<u8>& out, T value) {
+     std::memcpy(out.data() + at, &value, sizeof(T));
+ }
+ 
++void PutVarint(std::vector<u8>& out, u64 value) {
++    while (value >= 0x80) {
++        out.push_back(static_cast<u8>(value | 0x80));
++        value >>= 7;
++    }
++    out.push_back(static_cast<u8>(value));
++}
++
++// Signed differences (zigzag): small either way is a short varint.
++void PutDelta(std::vector<u8>& out, u64 value, u64 base) {
++    const s64 d = static_cast<s64>(value - base);
++    PutVarint(out, (static_cast<u64>(d) << 1) ^ static_cast<u64>(d >> 63));
++}
++
+ struct Reader {
+     const u8* data;
+     std::size_t size;
+@@ -55,8 +72,33 @@ struct Reader {
+         at += sizeof(T);
+         return value;
+     }
++
++    u64 Varint() {
++        u64 value = 0;
++        for (unsigned shift = 0; shift < 64; shift += 7) {
++            if (!ok || at == size) {
++                break;
++            }
++            const u8 byte = data[at++];
++            value |= static_cast<u64>(byte & 0x7f) << shift;
++            if ((byte & 0x80) == 0) {
++                return value;
++            }
++        }
++        ok = false;
++        return 0;
++    }
++
++    u64 Delta(u64 base) {
++        const u64 z = Varint();
++        return base + ((z >> 1) ^ (0 - (z & 1)));
++    }
+ };
+ 
++u32 Crc(const u8* data, std::size_t size) {
++    return static_cast<u32>(::crc32(::crc32(0, nullptr, 0), data, static_cast<uInt>(size)));
++}
++
+ bool WriteAll(int fd, const u8* data, std::size_t size, u64 offset) {
+     while (size != 0) {
+         const ssize_t wrote = ::pwrite(fd, data, size, static_cast<off_t>(offset));
+@@ -72,6 +114,19 @@ bool WriteAll(int fd, const u8* data, std::size_t size, u64 offset) {
+ 
+ }  // namespace
+ 
++// The dictionary new blocks are compressed against: its bytes and the LZ4
++// state made from them once, which each compression borrows read-only
++// (LZ4_attach_dictionary).
++struct SavedCode::Dictionary {
++    std::vector<u8> bytes;
++    LZ4_stream_t stream;
++
++    explicit Dictionary(std::vector<u8> from) : bytes(std::move(from)) {
++        LZ4_initStream(&stream, sizeof(stream));
++        LZ4_loadDict(&stream, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()));
++    }
++};
++
+ SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bool verify)
+         : verify(verify), cap(cap_bytes), last_flush(std::chrono::steady_clock::now()) {
+     fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+@@ -93,6 +148,9 @@ SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bo
+         fd = -1;
+         return;
+     }
++    // Opened by this game now: the file's time is when it was last played
++    // (the runtime drops the least recently played files first).
++    ::futimens(fd, nullptr);
+     const std::size_t size = static_cast<std::size_t>(about.st_size);
+     u8 header[kHeaderSize] = {};
+     bool same = size >= kHeaderSize && ::pread(fd, header, kHeaderSize, 0) == static_cast<ssize_t>(kHeaderSize);
+@@ -126,16 +184,23 @@ SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bo
+     u64 at = kHeaderSize;
+     while (map != nullptr && map_size - at >= kRecordHead) {
+         Reader r{map + at, kRecordHead};
+-        const u32 tag = r.Get<u32>();
+-        const u32 payload = r.Get<u32>();
+-        if (tag != kRecordTag || payload < sizeof(u64) || payload > kMaxPayload ||
+-            map_size - at - kRecordHead < payload) {
++        const u64 descriptor = r.Get<u64>();
++        const u32 crc = r.Get<u32>();
++        const u32 body = r.Get<u32>();
++        if (body == 0 || body > kMaxBody || map_size - at - kRecordHead < body) {
+             break;
+         }
+-        u64 descriptor;
+-        std::memcpy(&descriptor, map + at + kRecordHead, sizeof(descriptor));
+-        index.insert_or_assign(descriptor, at);  // a later record replaces an earlier one
+-        at += kRecordHead + payload;
++        const u8* data = map + at + kRecordHead;
++        if (data[0] == kDictionary) {
++            // The first one counts; it is checked here, as every block after it needs it.
++            if (map_dictionary == nullptr && body - 1 <= kDictionaryBytes && Crc(data, body) == crc) {
++                map_dictionary = data + 1;
++                map_dictionary_size = body - 1;
++            }
++        } else {
++            index.insert_or_assign(descriptor, at);  // a later record replaces an earlier one
++        }
++        at += kRecordHead + body;
+     }
+     file_end = at;
+     if (at < size) {
+@@ -145,6 +210,11 @@ SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bo
+         }
+     }
+     full = full || file_end >= cap;
++    if (map_dictionary != nullptr) {
++        dictionary_owner = std::make_unique<Dictionary>(
++            std::vector<u8>(map_dictionary, map_dictionary + map_dictionary_size));
++        dictionary.store(dictionary_owner.get(), std::memory_order_release);
++    }
+ }
+ 
+ SavedCode::~SavedCode() {
+@@ -164,52 +234,85 @@ std::optional<SharedBlock> SavedCode::Find(u64 descriptor) const {
+     }
+     const u64 at = iter->second;
+     Reader head{map + at, kRecordHead};
+-    head.Get<u32>();
+-    const u32 payload = head.Get<u32>();
+-    const u64 checksum = head.Get<u64>();
++    head.Get<u64>();
++    const u32 crc = head.Get<u32>();
++    const u32 body = head.Get<u32>();
+     const u8* data = map + at + kRecordHead;
+-    if (Checksum(data, payload) != checksum) {
++    if (Crc(data, body) != crc) {
+         return std::nullopt;
+     }
+-    Reader r{data, payload};
++    // The payload: in the record (stored) or decompressed into this thread's buffer.
++    thread_local std::vector<u8> unpacked;
++    const u8* payload = data + 1;
++    std::size_t payload_size = body - 1;
++    if (data[0] == kLz4 || data[0] == kLz4Dict) {
++        Reader r{data, body, 1};
++        const u64 raw = r.Varint();
++        if (!r.ok || raw > kMaxBody * 8ull || (data[0] == kLz4Dict && map_dictionary == nullptr)) {
++            return std::nullopt;
++        }
++        unpacked.resize(raw);
++        const char* in = reinterpret_cast<const char*>(data + r.at);
++        char* out = reinterpret_cast<char*>(unpacked.data());
++        const int in_size = static_cast<int>(body - r.at);
++        const int got = data[0] == kLz4
++                          ? LZ4_decompress_safe(in, out, in_size, static_cast<int>(raw))
++                          : LZ4_decompress_safe_usingDict(in, out, in_size, static_cast<int>(raw),
++                                                          reinterpret_cast<const char*>(map_dictionary),
++                                                          static_cast<int>(map_dictionary_size));
++        if (got != static_cast<int>(raw)) {
++            return std::nullopt;
++        }
++        payload = unpacked.data();
++        payload_size = raw;
++    } else if (data[0] != kStored) {
++        return std::nullopt;
++    }
++
++    Reader r{payload, payload_size};
+     SharedBlock block;
+-    r.Get<u64>();  // descriptor
+-    block.end_descriptor = r.Get<u64>();
++    block.end_descriptor = r.Delta(descriptor);
+     block.guest_hash = r.Get<u64>();
+-    const u32 code_words = r.Get<u32>();
+-    const u32 relocations = r.Get<u32>();
+-    const u32 block_relocations = r.Get<u32>();
+-    const u32 fastmem = r.Get<u32>();
+-    if (!r.ok || code_words > payload / 4 || relocations > payload / 12 ||
+-        block_relocations > payload / 20 || fastmem > payload / 29) {
++    const u64 code_words = r.Varint();
++    const u64 relocations = r.Varint();
++    const u64 block_relocations = r.Varint();
++    const u64 fastmem = r.Varint();
++    // Each entry takes at least one byte per field: bounds before resizing.
++    if (!r.ok || code_words > payload_size / 4 || relocations > payload_size / 2 ||
++        block_relocations > payload_size / 3 || fastmem > payload_size / 4) {
+         return std::nullopt;
+     }
+-    block.code.resize(code_words);
+-    for (u32& word : block.code) {
+-        word = r.Get<u32>();
+-    }
++    u64 offset = 0;
+     block.relocations.resize(relocations);
+     for (auto& rel : block.relocations) {
+-        rel.offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
+-        rel.target = r.Get<s32>();
++        offset = r.Delta(offset);
++        rel.offset = static_cast<std::ptrdiff_t>(offset);
++        rel.target = static_cast<int>(r.Varint());
+     }
++    offset = 0;
+     block.block_relocations.resize(block_relocations);
+     for (auto& rel : block.block_relocations) {
+-        rel.target_descriptor = r.Get<u64>();
+-        rel.offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
+-        rel.type = r.Get<s32>();
++        rel.target_descriptor = r.Delta(descriptor);
++        offset = r.Delta(offset);
++        rel.offset = static_cast<std::ptrdiff_t>(offset);
++        rel.type = static_cast<int>(r.Varint());
+     }
++    offset = 0;
+     block.fastmem.resize(fastmem);
+     for (auto& patch : block.fastmem) {
+-        patch.offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
+-        patch.marker_descriptor = r.Get<u64>();
+-        patch.marker_index = r.Get<u32>();
+-        patch.call_offset = static_cast<std::ptrdiff_t>(r.Get<s64>());
+-        patch.recompile = r.Get<u8>() != 0;
+-    }
+-    if (!r.ok || r.at != payload) {
++        offset = r.Delta(offset);
++        patch.offset = static_cast<std::ptrdiff_t>(offset);
++        patch.marker_descriptor = r.Delta(descriptor);
++        const u64 index_and_flag = r.Varint();
++        patch.marker_index = static_cast<unsigned>(index_and_flag >> 1);
++        patch.recompile = (index_and_flag & 1) != 0;
++        patch.call_offset = static_cast<std::ptrdiff_t>(r.Delta(offset));
++    }
++    if (!r.ok || r.size - r.at != code_words * 4) {
+         return std::nullopt;
+     }
++    block.code.resize(code_words);
++    std::memcpy(block.code.data(), payload + r.at, code_words * 4);
+     return block;
+ }
+ 
+@@ -218,65 +321,124 @@ void SavedCode::MarkStale(u64 descriptor) {
+     stale.insert(descriptor);
+ }
+ 
+-SavedCode::SaveResult SavedCode::Save(u64 descriptor, const SharedBlock& block) {
++SavedCode::SaveResult SavedCode::Save(u64 descriptor, const SharedBlock& block, const std::vector<bool>& linked) {
+     {
+         const std::lock_guard lock{write_mutex};
+         if ((index.contains(descriptor) && !stale.contains(descriptor)) || written.contains(descriptor)) {
+             return SaveResult::Known;
+         }
+     }
+-    std::vector<u8> payload;
+-    payload.reserve(48 + block.code.size() * 4 + block.relocations.size() * 12 +
+-                    block.block_relocations.size() * 20 + block.fastmem.size() * 29);
+-    Put(payload, descriptor);
+-    Put(payload, block.end_descriptor);
++    thread_local std::vector<u8> payload;
++    thread_local std::vector<u8> body;
++    payload.clear();
++    PutDelta(payload, block.end_descriptor, descriptor);
+     Put(payload, block.guest_hash);
+-    Put(payload, static_cast<u32>(block.code.size()));
+-    Put(payload, static_cast<u32>(block.relocations.size()));
+-    Put(payload, static_cast<u32>(block.block_relocations.size()));
+-    Put(payload, static_cast<u32>(block.fastmem.size()));
+-    for (const u32 word : block.code) {
+-        Put(payload, word);
+-    }
++    PutVarint(payload, block.code.size());
++    PutVarint(payload, block.relocations.size());
++    PutVarint(payload, block.block_relocations.size());
++    PutVarint(payload, block.fastmem.size());
++    u64 offset = 0;
+     for (const auto& rel : block.relocations) {
+-        Put(payload, static_cast<s64>(rel.offset));
+-        Put(payload, static_cast<s32>(rel.target));
++        PutDelta(payload, static_cast<u64>(rel.offset), offset);
++        offset = static_cast<u64>(rel.offset);
++        PutVarint(payload, static_cast<u32>(rel.target));
+     }
++    offset = 0;
+     for (const auto& rel : block.block_relocations) {
+-        Put(payload, rel.target_descriptor);
+-        Put(payload, static_cast<s64>(rel.offset));
+-        Put(payload, static_cast<s32>(rel.type));
++        PutDelta(payload, rel.target_descriptor, descriptor);
++        PutDelta(payload, static_cast<u64>(rel.offset), offset);
++        offset = static_cast<u64>(rel.offset);
++        PutVarint(payload, static_cast<u32>(rel.type));
+     }
++    offset = 0;
+     for (const auto& patch : block.fastmem) {
+-        Put(payload, static_cast<s64>(patch.offset));
+-        Put(payload, patch.marker_descriptor);
+-        Put(payload, static_cast<u32>(patch.marker_index));
+-        Put(payload, static_cast<s64>(patch.call_offset));
+-        Put(payload, static_cast<u8>(patch.recompile ? 1 : 0));
+-    }
+-    if (payload.size() > kMaxPayload) {
++        PutDelta(payload, static_cast<u64>(patch.offset), offset);
++        offset = static_cast<u64>(patch.offset);
++        PutDelta(payload, patch.marker_descriptor, descriptor);
++        PutVarint(payload, (static_cast<u64>(patch.marker_index) << 1) | (patch.recompile ? 1 : 0));
++        PutDelta(payload, static_cast<u64>(patch.call_offset), static_cast<u64>(patch.offset));
++    }
++    // The words a copy links again are written as 0: they point into the
++    // maker's code cache, and every block's differ.
++    const std::size_t code_at = payload.size();
++    payload.resize(code_at + block.code.size() * 4);
++    for (std::size_t i = 0; i < block.code.size(); ++i) {
++        const u32 word = i < linked.size() && linked[i] ? 0 : block.code[i];
++        std::memcpy(payload.data() + code_at + i * 4, &word, 4);
++    }
++    if (payload.size() > kMaxBody / 2) {
+         return SaveResult::Dropped;
+     }
+ 
++    // Compressed outside the lock; against the dictionary once there is one.
++    const Dictionary* const dict = dictionary.load(std::memory_order_acquire);
++    body.clear();
++    body.push_back(dict != nullptr ? kLz4Dict : kLz4);
++    PutVarint(body, payload.size());
++    const std::size_t at = body.size();
++    const int bound = LZ4_compressBound(static_cast<int>(payload.size()));
++    body.resize(at + static_cast<std::size_t>(bound));
++    const char* in = reinterpret_cast<const char*>(payload.data());
++    char* out = reinterpret_cast<char*>(body.data() + at);
++    const int in_size = static_cast<int>(payload.size());
++    int packed;
++    if (dict != nullptr) {
++        // Set up once per thread; each block then starts from a fast reset.
++        struct Stream {
++            LZ4_stream_t state;
++            Stream() { LZ4_initStream(&state, sizeof(state)); }
++        };
++        thread_local Stream stream;
++        LZ4_resetStream_fast(&stream.state);
++        LZ4_attach_dictionary(&stream.state, &dict->stream);
++        packed = LZ4_compress_fast_continue(&stream.state, in, out, in_size, bound, 1);
++    } else {
++        packed = LZ4_compress_default(in, out, in_size, bound);
++    }
++    if (packed > 0 && static_cast<std::size_t>(packed) + at < payload.size() + 1) {
++        body.resize(at + static_cast<std::size_t>(packed));
++    } else {
++        body.clear();
++        body.push_back(kStored);
++        body.insert(body.end(), payload.begin(), payload.end());
++    }
++
+     const std::lock_guard lock{write_mutex};
+-    const u64 record = kRecordHead + payload.size();
+-    if (full || fd < 0 || file_end + pending.size() + record > cap) {
++    if (full || fd < 0 || file_end + pending.size() + kRecordHead + body.size() > cap) {
+         full = true;
+         return SaveResult::Dropped;
+     }
+     if (!written.insert(descriptor).second) {
+         return SaveResult::Known;  // another Jit saved it meanwhile
+     }
+-    Put(pending, kRecordTag);
+-    Put(pending, static_cast<u32>(payload.size()));
+-    Put(pending, Checksum(payload.data(), payload.size()));
+-    pending.insert(pending.end(), payload.begin(), payload.end());
++    Append(descriptor, body);
++    // A file with no dictionary yet takes the first blocks as one.
++    if (dictionary_owner == nullptr) {
++        sample.insert(sample.end(), payload.begin(), payload.end());
++        if (sample.size() >= kDictionaryBytes) {
++            std::vector<u8> bytes(sample.end() - kDictionaryBytes, sample.end());
++            std::vector<u8> record;
++            record.push_back(kDictionary);
++            record.insert(record.end(), bytes.begin(), bytes.end());
++            Append(0, record);
++            dictionary_owner = std::make_unique<Dictionary>(std::move(bytes));
++            dictionary.store(dictionary_owner.get(), std::memory_order_release);
++            sample = {};
++        }
++    }
+     if (pending.size() >= kFlushBytes || std::chrono::steady_clock::now() - last_flush >= kFlushEvery) {
+         FlushLocked();
+     }
+     return SaveResult::Written;
+ }
+ 
++void SavedCode::Append(u64 descriptor, const std::vector<u8>& body) {
++    Put(pending, descriptor);
++    Put(pending, Crc(body.data(), body.size()));
++    Put(pending, static_cast<u32>(body.size()));
++    pending.insert(pending.end(), body.begin(), body.end());
++}
++
+ void SavedCode::Flush() {
+     const std::lock_guard lock{write_mutex};
+     FlushLocked();
+diff --git a/src/dynarmic/common/saved_code.h b/src/dynarmic/common/saved_code.h
+index f70e9708..9d472ae6 100644
+--- a/src/dynarmic/common/saved_code.h
++++ b/src/dynarmic/common/saved_code.h
+@@ -4,17 +4,24 @@
+  * next run of the same game copies them instead of translating them again.
+  *
+  * File: a header (magic, format, key) and records appended one after another.
+- * A record is a tag, its length, a checksum and one SharedBlock with its
+- * descriptor. Opening reads only the record heads to index them; a block is
+- * read and checked when a Jit asks for it. A record cut off by a kill ends the
+- * file there. The guest code hash in each record is compared with the live
+- * guest code by the caller before the block is used.
++ * A record head is the block's descriptor, a crc32 and the body's length; the
++ * body is the block (varints and deltas, then the code words) compressed on
++ * its own with LZ4, so one block reads without its neighbours. Code words a
++ * copy links again are saved as 0. Blocks are alike, so the file carries one
++ * dictionary: the first 64 KB of blocks a fresh file got, in a record of its
++ * own; every block after it is compressed against it. Opening reads only the
++ * record heads to index them; a block is read and checked when a Jit asks for
++ * it. A record cut off by a kill ends the file there. The guest code hash in
++ * each record is compared with the live guest code by the caller before the
++ * block is used.
+  */
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cstddef>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <string>
+@@ -54,17 +61,23 @@ public:
+         Known,    // the file holds it already
+         Dropped,  // the file is full or can't be written
+     };
+-    /// Appends a block made in this run (guest_hash set).
+-    SaveResult Save(u64 descriptor, const SharedBlock& block);
++    /// Appends a block made in this run (guest_hash set). `linked`: the code
++    /// words a copy links again (Link), saved as 0.
++    SaveResult Save(u64 descriptor, const SharedBlock& block, const std::vector<bool>& linked);
+     void Flush();
+ 
+ private:
++    struct Dictionary;
+     void FlushLocked();
++    void Append(u64 descriptor, const std::vector<u8>& body);  // under write_mutex
+ 
+     int fd = -1;
+     const u8* map = nullptr;  // the file as it was opened, read only
+     std::size_t map_size = 0;
+     std::unordered_map<u64, u64> index;  // descriptor -> record offset in map; fixed after open
++    // The file's dictionary as it was opened (in map), for reading; null when it had none.
++    const u8* map_dictionary = nullptr;
++    std::size_t map_dictionary_size = 0;
+ 
+     const std::size_t cap;
+     std::mutex write_mutex;
+@@ -74,6 +87,11 @@ private:
+     std::chrono::steady_clock::time_point last_flush;
+     std::unordered_set<u64> stale;    // under write_mutex
+     std::unordered_set<u64> written;  // saved this run; under write_mutex
++    // Writing: the dictionary new blocks are compressed against, set once (at
++    // open from the file, or when `sample` reaches its size) and kept.
++    std::unique_ptr<Dictionary> dictionary_owner;  // under write_mutex
++    std::atomic<const Dictionary*> dictionary{nullptr};
++    std::vector<u8> sample;  // under write_mutex
+ };
+ 
+ }  // namespace Dynarmic::A32

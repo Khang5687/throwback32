@@ -137,8 +137,43 @@ four digits are the JIT settings the blocks were made with. Android empties
 library's GNU build id: a different build empties the file and starts over.
 Each block carries a hash of the guest code it came from and is loaded only
 when the code at its address hashes the same, so the game's libraries are
-opened at the same guest address every launch (`SetGuestLibraryZone`). A file
-stops growing at 256 MB. One process uses a file at a time (`flock`); a second
+opened at the same guest address every launch (`SetGuestLibraryZone`).
+
+File format (version 2, `common/saved_code.cpp`): a 32-byte header (magic,
+format version, build id), then one record per block, appended. A record head
+is 16 bytes: the block's guest descriptor, a crc32 of the body and the body's
+length. The body is the block on its own, compressed with LZ4
+(`third_party/lz4`): the bookkeeping as varints (offsets as deltas,
+descriptors as the difference from the block's own), then the host code
+words. Words the loading JIT links again (branches to the dispatcher, the
+memory helpers and other blocks) are saved as 0: they point into the maker's
+code cache, so they differ in every block and would not compress. Blocks are
+small and alike, so each file has one dictionary: the first 64 KB of blocks a
+new file gets go into a record of their own, and every later block is
+compressed against it. Opening reads only the record heads; a block is
+decompressed when a JIT asks for it, so blocks load on demand and one bad
+record costs only that block. A file of another format version or build id
+is emptied and started over. zlib was the first choice (Android ships it),
+but inflating one small block cost about 9 µs on the build machine against
+0.1 µs for LZ4, and a second launch reads some 300,000 blocks.
+
+Limits: a file stops growing at 256 MB, and all games' files together stay
+under 1 GB, least recently played dropped first (a file's time is set when
+its game opens it; a file a running game holds stays).
+- Container: every game's file sits in the app's own folder. When a game
+  starts, the runtime deletes other games' files there until they and a full
+  file of this game fit in 1 GB.
+- Root module: each game's file is in that game's own code cache, so a game
+  can't see the others. `module/ksu/savedtrim.sh` trims across them: the
+  crash watcher (`crashwatch.sh`) runs it in the background once at its
+  start and after each exit of one of our processes. It touches only
+  `/data/user/*/*/code_cache/translations/*.tb32code`, skips a file whose
+  game runs (`pidof`) or that a runtime holds (`flock -n`), and runs one at
+  a time (guard directory `savedtrim.run` in the module's state folder).
+  Fake-phone tests: `module/tools/fakeenv-test.sh` (`savedtrim`,
+  `crashwatch-trim`).
+
+One process uses a file at a time (`flock`); a second
 process of the same app runs without one. A file that can't be opened or
 written means no saved translations, nothing else. The switch
 `debug.armbat.savedcode` (in the container a file in the switch folder, see
@@ -147,8 +182,9 @@ of that name):
 `0` turns it off, `verify` loads nothing and compares each fresh translation
 with its saved copy (`saved_verify_mismatch` in the `bench:` line must stay 0;
 the first 12 mismatches are logged as `saved verify mismatch:` lines). The
-Dynarmic side is `patches/dynarmic/0029-arm64-saved-translations.patch` and
-`0030-saved-translations-one-process-per-file.patch`.
+Dynarmic side is `patches/dynarmic/0029-arm64-saved-translations.patch`,
+`0030-saved-translations-one-process-per-file.patch` and
+`0031-saved-translations-smaller-records.patch`.
 
 ## Build requirements
 
