@@ -100,7 +100,7 @@
     <string name="works_partly">कुछ हद तक</string>
     <string name="works_broken">नहीं चलता</string>
     <string name="works_note">क्या चलता है, क्या नहीं (वैकल्पिक)</string>
-    <string name="works_privacy">सार्वजनिक गेम सूची के लिए गेम और उसका संस्करण, आपके फ़ोन का मॉडल, Android और Throwback32 का संस्करण भेजता है। कोई डिवाइस ID नहीं। आपका नोट निजी रहता है।</string>
+    <string name="works_privacy">सार्वजनिक गेम सूची के लिए गेम और उसका संस्करण, आपके फ़ोन का मॉडल, Android और Throwback32 का संस्करण, और इस ऐप का बनाया एक रैंडम नंबर भेजता है, ताकि हर इंस्टॉल एक बार गिना जाए। कोई डिवाइस ID नहीं। आपका नोट निजी रहता है।</string>
     <string name="works_no_server">इस बिल्ड में रिपोर्ट सर्वर नहीं है, इसलिए यह भेज नहीं सकता।</string>
     <string name="works_send">भेजें</string>
     <string name="works_sent">धन्यवाद! आपका जवाब गेम सूची में जुड़ गया।</string>

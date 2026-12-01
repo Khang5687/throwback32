@@ -196,7 +196,7 @@
     <string name="works_partly">Partly</string>
     <string name="works_broken">Doesn\'t work</string>
     <string name="works_note">What works, what doesn\'t (optional)</string>
-    <string name="works_privacy">Sends the game and its version, your phone model, Android version and Throwback32 version for the public works list. No device IDs. Your note stays private.</string>
+    <string name="works_privacy">Sends the game and its version, your phone model, Android version, Throwback32 version and a random number made by this app, so each install counts once, for the public works list. No device IDs. Your note stays private.</string>
     <string name="works_no_server">This build has no report server, so it cannot send.</string>
     <string name="works_send">Send</string>
     <string name="works_sent">Thanks! Your answer goes into the works list.</string>

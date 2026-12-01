@@ -197,7 +197,9 @@ Settings.
 
 Each game page also has **Does this game work?**: pick Works, Partly or
 Doesn't work. The answers (never your note) show up on the public
-[game list](https://throwback32.netlify.app/works/).
+[game list](https://throwback32.netlify.app/works/). Each install counts once
+per game version: the app sends a random number it made itself (never a
+device ID), and a new answer replaces your old one.
 
 You can also [open an issue](https://github.com/Khang5687/throwback32/issues/new/choose)
 yourself.

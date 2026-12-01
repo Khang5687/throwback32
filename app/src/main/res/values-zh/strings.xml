@@ -102,7 +102,7 @@
     <string name="works_partly">部分可用</string>
     <string name="works_broken">不能玩</string>
     <string name="works_note">哪些正常，哪些不正常（可选）</string>
-    <string name="works_privacy">为公开的游戏列表发送游戏及其版本、手机型号、Android 版本和 Throwback32 版本。不含设备标识。你的备注不会公开。</string>
+    <string name="works_privacy">为公开的游戏列表发送游戏及其版本、手机型号、Android 版本、Throwback32 版本，以及本应用生成的一个随机数（每次安装只计一次）。不含设备标识。你的备注不会公开。</string>
     <string name="works_no_server">此版本没有报告服务器，无法发送。</string>
     <string name="works_send">发送</string>
     <string name="works_sent">谢谢！你的回答会进入游戏列表。</string>

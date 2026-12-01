@@ -181,6 +181,7 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 
 每个游戏页面还有 **Does this game work?**：选择 Works、Partly 或 Doesn't work。
 这些回答（不含你的备注）会显示在公开的[游戏列表](https://throwback32.netlify.app/works/)上。
+每个安装对每个游戏版本只计一次：应用会发送一个它自己生成的随机数（绝不是设备标识），新的回答会替换你之前的回答。
 
 你也可以自己[提交 GitHub issue](https://github.com/Khang5687/throwback32/issues/new/choose)。
 

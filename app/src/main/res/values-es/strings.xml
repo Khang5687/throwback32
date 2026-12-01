@@ -101,7 +101,7 @@
     <string name="works_partly">A medias</string>
     <string name="works_broken">No funciona</string>
     <string name="works_note">Qué funciona y qué no (opcional)</string>
-    <string name="works_privacy">Envía el juego y su versión, el modelo del teléfono, la versión de Android y la de Throwback32 para la lista pública de juegos. Sin identificadores del dispositivo. Tu nota es privada.</string>
+    <string name="works_privacy">Envía el juego y su versión, el modelo del teléfono, la versión de Android, la de Throwback32 y un número al azar creado por esta app, para que cada instalación cuente una vez, a la lista pública de juegos. Sin identificadores del dispositivo. Tu nota es privada.</string>
     <string name="works_no_server">Esta compilación no tiene servidor de informes y no puede enviar.</string>
     <string name="works_send">Enviar</string>
     <string name="works_sent">¡Gracias! Tu respuesta entra en la lista de juegos.</string>

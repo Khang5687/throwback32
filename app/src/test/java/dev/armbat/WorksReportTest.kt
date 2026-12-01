@@ -1,17 +1,20 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.content.Context
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
@@ -49,19 +52,27 @@ class WorksReportTest {
         phone = WorksReport.Phone("OnePlus", "CPH2653", "16", 36),
         app = WorksReport.App("0.1.3", WorksReport.Mode.MODULE),
         note = note,
+        installId = "3f2b8c1e-7d4a-4e5f-9a6b-0c1d2e3f4a5b",
     )
+
+    /** The table's check on install_id (supabase/migrations/20261201011500_works_install_id.sql). */
+    private val tableInstallId = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
     @Test
     fun rowHasTheTablesFieldsAndNoMore() {
         val json = report(note = "sound cuts out").toJson()
-        assertEquals(setOf("id", "schema", "game", "verdict", "phone", "app", "note"), json.keys().asSequence().toSet())
-        assertEquals(1, json.getInt("schema"))
+        assertEquals(
+            setOf("id", "schema", "game", "verdict", "phone", "app", "note", "install_id"),
+            json.keys().asSequence().toSet(),
+        )
+        assertEquals(2, json.getInt("schema"))
         assertEquals("partly", json.getString("verdict"))
         assertEquals("com.rovio.angrybirds", json.getJSONObject("game").getString("package"))
         assertEquals("CPH2653", json.getJSONObject("phone").getString("model"))
         assertEquals(36, json.getJSONObject("phone").getInt("sdk"))
         assertEquals("module", json.getJSONObject("app").getString("mode"))
         assertEquals("sound cuts out", json.getString("note"))
+        assertEquals("3f2b8c1e-7d4a-4e5f-9a6b-0c1d2e3f4a5b", json.getString("install_id"))
     }
 
     @Test
@@ -73,11 +84,26 @@ class WorksReportTest {
     @Test
     fun answerFromThisPhoneCutsAndRedactsTheNote() {
         val game = WorksReport.Game("com.rovio.angrybirds", "Angry Birds", "2.9.1")
-        val long = WorksReport.of(game, WorksReport.Verdict.WORKS, WorksReport.Mode.APP, "x".repeat(400))
+        val id = "3f2b8c1e-7d4a-4e5f-9a6b-0c1d2e3f4a5b"
+        val long = WorksReport.of(game, WorksReport.Verdict.WORKS, WorksReport.Mode.APP, "x".repeat(400), id)
         assertEquals(WorksReport.NOTE_MAX, long.note.length)
         assertTrue(Regex("^[0-9A-F]{8}$").matches(long.id))
-        val mail = WorksReport.of(game, WorksReport.Verdict.WORKS, WorksReport.Mode.APP, "  crashes, mail me at a.b@example.com ")
+        assertEquals(id, long.installId)
+        val mail = WorksReport.of(game, WorksReport.Verdict.WORKS, WorksReport.Mode.APP, "  crashes, mail me at a.b@example.com ", id)
         assertEquals("crashes, mail me at <email>", mail.note)
+    }
+
+    @Test
+    fun installIdIsOneRandomUuidPerInstallUntilClearData() {
+        val context = RuntimeEnvironment.getApplication()
+        val first = WorksReport.installId(context)
+        assertTrue(first, tableInstallId.matches(first))
+        assertEquals(first, WorksReport.installId(context))
+        // "Clear data" empties the app's settings: the next answer gets a new number.
+        context.getSharedPreferences("works", Context.MODE_PRIVATE).edit().clear().commit()
+        val second = WorksReport.installId(context)
+        assertTrue(second, tableInstallId.matches(second))
+        assertNotEquals(first, second)
     }
 
     @Test

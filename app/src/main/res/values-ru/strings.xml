@@ -103,7 +103,7 @@
     <string name="works_partly">Частично</string>
     <string name="works_broken">Не работает</string>
     <string name="works_note">Что работает, а что нет (необязательно)</string>
-    <string name="works_privacy">Отправляет игру и её версию, модель телефона, версии Android и Throwback32 для общего списка игр. Без идентификаторов устройства. Ваша заметка остаётся закрытой.</string>
+    <string name="works_privacy">Отправляет игру и её версию, модель телефона, версии Android и Throwback32 и случайное число, созданное этим приложением (чтобы каждая установка считалась один раз), для общего списка игр. Без идентификаторов устройства. Ваша заметка остаётся закрытой.</string>
     <string name="works_no_server">В этой сборке нет сервера отчётов, отправка невозможна.</string>
     <string name="works_send">Отправить</string>
     <string name="works_sent">Спасибо! Ваш ответ попадёт в список игр.</string>
