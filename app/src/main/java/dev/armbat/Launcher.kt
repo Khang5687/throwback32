@@ -1,5 +1,5 @@
 // Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it.
-// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet).
+// Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet) and a "Clear saved translations" row with their size (SavedTranslations), greyed out while the game starts or when nothing is saved.
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package dev.armbat
@@ -37,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -383,6 +384,29 @@ private fun InfoLine(label: String, value: String) {
     )
 }
 
+/**
+ * "Clear saved translations": the size of the blocks the runtime saved for
+ * this game's next start ([savedBytes], -1 while it is read); a tap deletes
+ * them. Greyed out while the game starts and when nothing is saved.
+ */
+@Composable
+private fun SavedTranslationsRow(savedBytes: Long, enabled: Boolean, onClear: () -> Unit) {
+    val supporting = when {
+        savedBytes < 0 -> null
+        savedBytes == 0L -> stringResource(R.string.saved_code_none)
+        !enabled -> stringResource(R.string.saved_code_running)
+        else -> stringResource(R.string.saved_code_size, sizeLabel(savedBytes))
+    }
+    ListItem(
+        leadingContent = { Icon(Icons.Filled.Delete, contentDescription = null) },
+        headlineContent = { Text(stringResource(R.string.saved_code_clear)) },
+        supportingContent = supporting?.let { { Text(it) } },
+        modifier = Modifier
+            .clickable(enabled = enabled, onClick = onClear)
+            .alpha(if (enabled) 1f else 0.38f),
+    )
+}
+
 @Composable
 fun DetailsScreen(
     app: ApkInfo,
@@ -392,6 +416,8 @@ fun DetailsScreen(
     onDelete: () -> Unit,
     onWorks: () -> Unit,
     onBack: () -> Unit,
+    savedBytes: Long,
+    onClearSaved: () -> Unit,
 ) {
     Scaffold(topBar = { SubScreenBar(app.label, onBack) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
@@ -418,6 +444,7 @@ fun DetailsScreen(
                 InfoLine(stringResource(R.string.version), app.version)
                 InfoLine("ARMv7", arm32Label(app))
                 InfoLine("ARM64", arm64Label(app))
+                SavedTranslationsRow(savedBytes, enabled = !launching && savedBytes > 0, onClear = onClearSaved)
                 SectionTitle(stringResource(R.string.libraries))
                 val libraries = app.arm32 + app.arm64
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
+<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row. -->
 <resources>
     <string name="search_hint">खोजें</string>
     <string name="empty_title">कोई ऐप नहीं</string>
@@ -105,4 +105,8 @@
     <string name="works_send">भेजें</string>
     <string name="works_sent">धन्यवाद! आपका जवाब गेम सूची में जुड़ गया।</string>
     <string name="works_failed">भेजा नहीं जा सका: %1$s</string>
+    <string name="saved_code_clear">सहेजे गए ट्रांसलेशन मिटाएँ</string>
+    <string name="saved_code_size">%1$s। गेम की अगली शुरुआत धीमी होगी, क्योंकि उसे फिर से ट्रांसलेट किया जाएगा।</string>
+    <string name="saved_code_none">अभी कुछ सहेजा नहीं गया</string>
+    <string name="saved_code_running">गेम शुरू होते समय नहीं</string>
 </resources>

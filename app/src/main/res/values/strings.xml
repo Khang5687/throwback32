@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner, which name the root tool (KernelSU, Magisk or APatch); the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
+<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner, which name the root tool (KernelSU, Magisk or APatch); the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row. -->
 <resources>
     <string name="app_name">Throwback32</string>
     <!-- The home top bar's title: the product name, without the debug build's " Debug". -->
@@ -201,4 +201,8 @@
     <string name="works_send">Send</string>
     <string name="works_sent">Thanks! Your answer goes into the works list.</string>
     <string name="works_failed">Could not send: %1$s</string>
+    <string name="saved_code_clear">Clear saved translations</string>
+    <string name="saved_code_size">%1$s. The game\'s next start is slower while it is translated again.</string>
+    <string name="saved_code_none">Nothing saved yet</string>
+    <string name="saved_code_running">Not while the game is starting</string>
 </resources>

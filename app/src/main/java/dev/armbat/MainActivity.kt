@@ -1,5 +1,5 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
-// Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner); a game's page and each root mode app row open the "Does this game work?" sheet (WorksSheet).
+// Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner); a game's page and each root mode app row open the "Does this game work?" sheet (WorksSheet); a game's page clears the game's saved translations (SavedTranslations, after ending leftover slot processes), and deleting a game deletes them too.
 package dev.armbat
 
 import android.app.Activity
@@ -1077,23 +1077,46 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    is Screen.Details -> DetailsScreen(
-                        app = current.app,
-                        launching = running == current.app.path,
-                        launchError = launchError,
-                        onLaunch = { run(current.app) },
-                        onDelete = {
-                            scope.launch {
-                                busy = true
-                                withContext(Dispatchers.IO) { library.delete(current.app) }
-                                busy = false
-                                screen = Screen.Home
-                                refresh()
+                    is Screen.Details -> {
+                        val game = current.app.packageName
+                        var savedBytes by remember(game) { mutableStateOf(-1L) }
+                        LaunchedEffect(game, running) {
+                            savedBytes = withContext(Dispatchers.IO) {
+                                SavedTranslations.size(SavedTranslations.directory(this@MainActivity), game)
                             }
-                        },
-                        onWorks = { works = WorksTarget(current.app, WorksReport.Mode.APP) },
-                        onBack = ::back,
-                    )
+                        }
+                        DetailsScreen(
+                            app = current.app,
+                            launching = running == current.app.path,
+                            launchError = launchError,
+                            onLaunch = { run(current.app) },
+                            onDelete = {
+                                scope.launch {
+                                    busy = true
+                                    withContext(Dispatchers.IO) {
+                                        library.delete(current.app)
+                                        SavedTranslations.clear(SavedTranslations.directory(this@MainActivity), game)
+                                    }
+                                    busy = false
+                                    screen = Screen.Home
+                                    refresh()
+                                }
+                            },
+                            onWorks = { works = WorksTarget(current.app, WorksReport.Mode.APP) },
+                            onBack = ::back,
+                            savedBytes = savedBytes,
+                            onClearSaved = {
+                                scope.launch {
+                                    savedBytes = withContext(Dispatchers.IO) {
+                                        SavedTranslations.stopGameProcesses(this@MainActivity)
+                                        val directory = SavedTranslations.directory(this@MainActivity)
+                                        SavedTranslations.clear(directory, game)
+                                        SavedTranslations.size(directory, game)
+                                    }
+                                }
+                            },
+                        )
+                    }
 
                     Screen.Settings -> SettingsScreen(
                         localeTag = localeTag,

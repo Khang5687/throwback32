@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch. -->
+<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row. -->
 <resources>
     <string name="app_name">Throwback32</string>
 
@@ -107,4 +107,8 @@
     <string name="works_send">发送</string>
     <string name="works_sent">谢谢！你的回答会进入游戏列表。</string>
     <string name="works_failed">无法发送：%1$s</string>
+    <string name="saved_code_clear">清除已保存的转译</string>
+    <string name="saved_code_size">%1$s。游戏下次启动会较慢，因为要重新转译。</string>
+    <string name="saved_code_none">尚未保存任何内容</string>
+    <string name="saved_code_running">游戏启动时不可用</string>
 </resources>
