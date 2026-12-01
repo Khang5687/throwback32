@@ -97,6 +97,13 @@ scn_boot() {
   ms=$(sed -n "s/.*took \([0-9]*\) ms.*/\1/p" /data/adb/throwback32/tb32.log)
   check "post-fs-data under 5000 ms (took $ms)" [ "$ms" -lt 5000 ]
   check "boot marked pending for the guard" [ -f /data/adb/throwback32/boot_pending ]
+  if [ "$FAILED" = 1 ]; then
+    echo "--- $LABEL: what the script said (output, log, mounts)"
+    cat /data/boot.out
+    state_log
+    grep -E ' /(mnt|system)' /proc/mounts
+    echo "---"
+  fi
 }
 
 scn_boot_precedence() { # APatch's env also has MAGISK_VER_CODE; leftover ksud must not win over a variable
@@ -270,7 +277,17 @@ scn_service() {
   check "status.txt names the tool and source" has /data/adb/throwback32/status.txt "^root tool: $tool (mount source $(src_of "$tool"))\$"
 }
 
+# The driver's probe: can this sandbox mount a tmpfs and an overlay, as uid 0? Prints why not.
+scn_canmount() {
+  [ "$(id -u)" = 0 ] || { echo "not uid 0 (uid $(id -u))"; exit 1; }
+  mkdir -p /fake/t /fake/l /fake/u /fake/w /fake/m
+  mount -t tmpfs probe /fake/t || { echo "tmpfs: mount refused"; exit 1; }
+  mount -t overlay -o lowerdir=/fake/l,upperdir=/fake/u,workdir=/fake/w probe /fake/m ||
+    { echo "overlayfs: mount refused"; exit 1; }
+}
+
 # --- common.sh helpers.
+
 scn_uptime() { # UPTIME_EXPECT = centiseconds for the /proc/uptime the driver bound
   fake_phone
   . "$M/common.sh"

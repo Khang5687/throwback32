@@ -221,10 +221,10 @@ jobs:
           } > out/nightly-notes.md
           if gh release view nightly > /dev/null 2>&1; then
             gh release upload nightly out/armbat-latest.apk --clobber
-            gh release edit nightly --notes-file out/nightly-notes.md
+            gh release edit nightly --title "Throwback32 nightly" --notes-file out/nightly-notes.md
           else
             gh release create nightly out/armbat-latest.apk \
-              --title "Armbat nightly" \
+              --title "Throwback32 nightly" \
               --prerelease \
               --notes-file out/nightly-notes.md
           fi
@@ -249,25 +249,40 @@ jobs:
 
       - name: Fake-phone tests
         # module/tools/fakeenv-test.sh runs the module scripts in a user-namespace sandbox with real mounts.
+        # ubuntu-latest (26.04) confines bwrap's children with the AppArmor profile bwrap-userns-restrict, which
+        # denies CAP_SYS_ADMIN, so every mount(2) in the fake phone fails ("permission denied") while the
+        # scripts still exit 0. Unload that profile (not present on 24.04: the || true) and allow user
+        # namespaces. The driver probes a tmpfs and an overlay mount first and stops with the reason if not.
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap busybox-static
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          bwrap --version; busybox | head -1; uname -r
           sh module/tools/fakeenv-test.sh
 
-      - name: Release exists for update.json
-        # update.json goes to main last (module/README.md, Updates). While the repo is private the raw file is
-        # dead anyway; the check reads the release through the token, so it works either way. A warning, not a
-        # failure: the release may be made from this very push.
+      - name: Release for update.json has its zip
+        # update.json goes to main last (module/README.md, Updates), after the module-v<version> tag has made the
+        # release (module-release below). Before that tag the release does not exist yet and a main push is
+        # fine: nothing to check. When the release exists it must carry the zip and its sha256, or main would
+        # point the update button at a missing file. Tag builds are checked by module-release itself.
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(sed -n 's/^version=//p' module/ksu/module.prop)
-          if gh release view "module-v$version" --json assets --jq '.assets[].name' | grep -qx "throwback32-$version.zip"; then
-            echo "release module-v$version has the zip"
-          else
-            echo "::warning::update.json points at module-v$version, whose release has no throwback32-$version.zip yet"
+          tag="module-v$version"
+          if ! assets=$(gh release view "$tag" --json assets --jq '.assets[].name' 2> /dev/null); then
+            echo "no release $tag yet (it comes with the tag, before update.json reaches main): nothing to check"
+            exit 0
           fi
+          for f in "throwback32-$version.zip" "throwback32-$version.zip.sha256"; do
+            if printf '%s\n' "$assets" | grep -qx "$f"; then
+              echo "release $tag has $f"
+            else
+              echo "::error::release $tag exists but has no $f"
+              exit 1
+            fi
+          done
 
   module-release:
     # A tag module-v<version> builds the module zip from that commit and publishes it with its sha256.

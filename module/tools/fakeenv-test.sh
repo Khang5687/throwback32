@@ -45,8 +45,11 @@ if [ -n "$ref" ]; then
   refbind="--ro-bind $work/ref/module /ref/module"
 fi
 
-if ! sandbox -- slow > /dev/null 2>&1; then
-  echo "bwrap cannot start a user namespace here (on Ubuntu 24.04: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0)" >&2
+# Can this sandbox mount a tmpfs and an overlay as uid 0? If not, say why instead of failing every boot check.
+if ! probe=$(sandbox -- canmount 2>&1); then
+  echo "the fake phone cannot mount here: $probe" >&2
+  echo "Needs user namespaces. Ubuntu 24.04: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0" >&2
+  echo "Ubuntu 25.10 and later also confine bwrap's child: sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict" >&2
   exit 2
 fi
 

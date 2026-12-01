@@ -180,7 +180,11 @@ Release (a bad update reaches every installed copy at once, and the URL is baked
   `resetprop`, `magiskpolicy`, `ksud`, `magisk`, `apd`) once per root tool: the install gate, the mount source
   name, props, files, live sepolicy, timing log, status file, install and toggle commands. `--ref` also
   compares every effect of the KernelSU path with the scripts at that ref, byte for byte. Needs `bwrap` and
-  `busybox` (Ubuntu: `bubblewrap busybox-static`). CI runs it on every push (`module-check`).
+  `busybox` (Ubuntu: `bubblewrap busybox-static`). It first tries a tmpfs and an overlay mount and stops with the
+  reason if it cannot (exit 2), so a sandbox that refuses mounts never looks like a pass. Ubuntu 25.10 and later
+  confine bwrap with the AppArmor profile `bwrap-userns-restrict`, which refuses every mount: unload it
+  (`sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`); CI does. CI runs it on every push
+  (`module-check`).
 - `python3 tools/check-update-json.py [--zip <zip>] [--tag module-v<version>]`: the release gate (Updates).
 - `tools/msoak.sh <package> <minutes> [tap file]`: play test of one 32-bit game (pid, fps, memory, crashes,
   screenshots, proof that it runs in our zygote), plus the 64-bit check below before and after.
