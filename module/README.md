@@ -116,12 +116,24 @@ translator runs the 32-bit `ANativeActivity_onCreate` and passes the window, tou
 Two limits: the guest owns every key, so Back does only what the app does with it (some apps ignore it; use the
 home gesture), and saved instance state is not passed on (the app starts fresh after the system kills it).
 
+## Other phones
+
+The installer checks for OnePlus's 32-bit app slot (`/system_ext/etc/init/init.otranslator.zygote.rc`). If it is
+missing, it stops with "No OnePlus zygote_tango service on this build" and changes nothing, so trying is safe.
+Tried it? File a [phone report](https://github.com/Khang5687/throwback32/issues/new?template=phone_report.yml),
+whether it worked or not.
+
+| Phone | System | Root tool | Result |
+|---|---|---|---|
+| OnePlus 13 | OxygenOS 16 | KernelSU-Next | works |
+
 ## Known issues
 
 Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
 
-- **OnePlus only.** The module borrows the 32-bit app slot that OxygenOS has on the OnePlus 13. Other phones
-  do not have it.
+- **OnePlus 13 tested; other phones unknown.** The module borrows the 32-bit app slot that OnePlus ships in
+  OxygenOS. Other OnePlus, OPPO and realme phones may have it; Pixel, Samsung and Xiaomi phones are not
+  expected to. See [Other phones](#other-phones).
 - **Video in ads can stay black.** The ad still plays and closes; only its picture is missing.
 - **Apps that ask "am I 64-bit?" hear yes.** No app seen so far cares.
 - **Each 32-bit app takes about 1 extra second to start** (the translator sets up the 32-bit system libraries

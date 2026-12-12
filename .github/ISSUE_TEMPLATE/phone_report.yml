@@ -1,0 +1,87 @@
+name: Phone report (root module)
+description: You tried the root module on your phone. Tell us if it installed and if 32-bit games run.
+labels: ["phone"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The module needs the 32-bit app starter that OnePlus ships in OxygenOS. Other OnePlus,
+        OPPO and realme phones may have it too. The installer checks first and stops without
+        changing anything if your phone does not have it, so trying is safe.
+
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model
+      placeholder: OnePlus 12 (CPH2581)
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: System and Android version
+      description: Settings > About device. Region too, if you know it (EU, IN, Global, CN).
+      placeholder: OxygenOS 16.0.1.300 (EU), Android 16
+    validations:
+      required: true
+
+  - type: dropdown
+    id: root
+    attributes:
+      label: Root tool
+      options:
+        - KernelSU / KernelSU-Next
+        - Magisk
+        - APatch
+        - Other (say in notes)
+    validations:
+      required: true
+
+  - type: input
+    id: module
+    attributes:
+      label: Module version
+      placeholder: 0.2.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: What happened
+      options:
+        - The installer stopped (paste its message below)
+        - Installed, but 32-bit apps still do not install
+        - 32-bit apps install, but do not start
+        - 32-bit games run
+    validations:
+      required: true
+
+  - type: textarea
+    id: installer
+    attributes:
+      label: Installer output
+      description: The last lines your root manager showed while installing the zip.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Module log
+      description: |
+        If it installed: the contents of `/data/adb/throwback32/tb32.log` (needs root to read,
+        for example `su -c cat /data/adb/throwback32/tb32.log`).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Games you tried and how far they got.
+    validations:
+      required: false
