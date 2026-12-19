@@ -332,7 +332,8 @@ for s in ${SWITCHES:-}; do
     name=${s%%=*}; val=""; [ "$name" != "$s" ] && val=${s#*=}
     [[ $name =~ ^debug\.armbat\.[A-Za-z0-9_.]+$ ]] || die "switch '$name': must be debug.armbat.<name>"
     [[ $val =~ ^[A-Za-z0-9_.,:=-]*$ ]] || die "switch '$name': value '$val' has odd characters"
-    A shell "mkdir -p $LOGS/switches && echo $val > $LOGS/switches/$name" || die "cannot write switch $name"
+    # chmod: adb shell owns the file, and the app can't read it without it (soak.sh does the same).
+    A shell "mkdir -p $LOGS/switches && echo $val > $LOGS/switches/$name && chmod 666 $LOGS/switches/$name" || die "cannot write switch $name"
     echo "== switch $name=${val:-on}"
 done
 sleep 3
