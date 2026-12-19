@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="assets/icon.png" width="80" alt="Throwback32 图标">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/icon-dark.png">
+  <img src="assets/icon.png" width="80" alt="Throwback32 图标">
+</picture>
 
 # Throwback32
 
