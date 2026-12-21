@@ -25,9 +25,44 @@ It is based on [armbat](https://github.com/dima-xd/armbat) by dima-xd and the
 
 This is an early preview. Many games work, many do not yet. Reports help.
 
+<div align="center">
+
+<img src="assets/clips/pixel-9-pro-xl-angry-birds.webp" width="640" alt="Angry Birds playing in Throwback32 on a Pixel 9 Pro XL at 60 fps">
+
+Angry Birds on a Pixel 9 Pro XL. A script played it on a rented phone.
+
+<img src="assets/clips/oneplus-13-subway-surfers.webp" width="270" alt="Subway Surfers playing in Throwback32 on a OnePlus 13 at 60 fps, with a frame time graph">
+
+Subway Surfers on a OnePlus 13, played by hand. The graph shows frame times.
+
+</div>
+
+The clips here run at 20 to 24 fps to keep the files small. The fps number in
+each clip is the game's own speed on the phone.
+
 ## Works today
 
-Tested on a OnePlus 13 (Android 16) with old 32-bit APKs, November 2026.
+The tables below come from a OnePlus 13 (Android 16) with old 32-bit APKs,
+November 2026.
+
+### On a Pixel 9 Pro XL
+
+This phone has a Tensor G4 chip and Android 15, and lists no 32-bit support.
+We tested one game on it in December 2026, with a build newer than 0.1.3.
+
+| Game | What the test did | FPS | First frame |
+|---|---|---|---|
+| Angry Birds 8.0.3 | Cleared levels 1-1 and 1-2, 6 minutes, no crash | 58 on average | 5.5 s after launch |
+
+### Second start
+
+Throwback32 saves the code it translates, so the next start has less to do.
+Helix Jump on the OnePlus 13:
+
+| | First start | Second start |
+|---|---|---|
+| First frame | 16.1 s | 11.5 s |
+| Time spent translating | 15.6 s | 0.1 s |
 
 ### Plays for an hour
 
@@ -159,9 +194,10 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - Apps that need Google Play services (YouTube, and Play billing) show a box
   and stop. Throwback32 does not fake Google Play.
 - Saved translations (they make a game's next start faster) can take up to
-  256 MB per game, and 1 GB for all games together (the least recently
-  played game's go first). The game's page shows the size and can clear
-  them.
+  256 MB per game. The game's page shows the size and can clear them. The
+  release after 0.1.3 makes them about a third of the size and keeps all
+  games together under 1 GB. It deletes the least recently played game's
+  first.
 
 ## Install
 

@@ -9,7 +9,7 @@
 
 [![Releases](https://img.shields.io/github/v/release/Khang5687/throwback32?style=for-the-badge&color=111111&label=Releases)](https://github.com/Khang5687/throwback32/releases)
 [![Report a bug](https://img.shields.io/github/issues/Khang5687/throwback32?style=for-the-badge&color=111111&label=Report%20a%20bug)](https://github.com/Khang5687/throwback32/issues/new/choose)
-[![XDA thread](https://img.shields.io/badge/XDA-thread-111111?style=for-the-badge)](https://xdaforums.com/)
+[![XDA thread](https://img.shields.io/badge/XDA-thread-111111?style=for-the-badge)](https://xdaforums.com/t/app-12-open-source-root-throwback32-run-old-32-bit-games-on-64-bit-only-phones.4812514/)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-111111?style=for-the-badge)](LICENSING.md)
 
 **在只支持 64 位的新手机上玩旧的 32 位 Android 游戏，无需 root。**
@@ -24,9 +24,41 @@ dima-xd 的 [armbat](https://github.com/dima-xd/armbat) 和
 
 这是早期预览版。很多游戏能运行，也有很多还不行。欢迎反馈。
 
+<div align="center">
+
+<img src="assets/clips/pixel-9-pro-xl-angry-birds.webp" width="640" alt="Pixel 9 Pro XL 上以 60 fps 在 Throwback32 中运行的 Angry Birds">
+
+Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）。由脚本在租用的手机上操作。
+
+<img src="assets/clips/oneplus-13-subway-surfers.webp" width="270" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Subway Surfers，带帧时间图">
+
+OnePlus 13 上的 Subway Surfers（地铁跑酷），真人操作。图表显示帧时间。
+
+</div>
+
+为了减小文件，这里的动图只有 20 到 24 fps。画面里的 fps 数字是游戏在手机上的实际速度。
+
 ## 目前可运行
 
-2026 年 11 月在 OnePlus 13（Android 16）上用旧的 32 位 APK 测试。
+下面的表格来自 2026 年 11 月在 OnePlus 13（Android 16）上用旧的 32 位 APK 做的测试。
+
+### 在 Pixel 9 Pro XL 上
+
+这款手机使用 Tensor G4 芯片和 Android 15，系统不提供任何 32 位支持。
+2026 年 12 月我们用比 0.1.3 更新的构建在上面测试了一个游戏。
+
+| 游戏 | 测试内容 | FPS | 第一帧 |
+|---|---|---|---|
+| Angry Birds 8.0.3（愤怒的小鸟） | 通过 1-1 和 1-2 关，6 分钟，没有崩溃 | 平均 58 | 启动后 5.5 秒 |
+
+### 第二次启动
+
+Throwback32 会保存翻译好的代码，下次启动要做的事就更少。OnePlus 13 上的 Helix Jump：
+
+| | 第一次启动 | 第二次启动 |
+|---|---|---|
+| 第一帧 | 16.1 秒 | 11.5 秒 |
+| 翻译用时 | 15.6 秒 | 0.1 秒 |
 
 ### 能玩一小时
 
@@ -150,7 +182,7 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 - 游戏的原生代码崩溃时，游戏会关闭，但还不会显示崩溃通知或报告。Java 崩溃会显示。
 - 需要 Google Play 服务的应用（YouTube，以及 Play 结算）会显示提示框后停止。
   Throwback32 不会伪造 Google Play。
-- 已保存的翻译（让游戏下次启动更快）每个游戏最多可占 256 MB，所有游戏合计最多 1 GB（最久没玩的游戏的先删除）。游戏页面会显示大小，也可以清除。
+- 已保存的翻译（让游戏下次启动更快）每个游戏最多可占 256 MB。游戏页面会显示大小，也可以清除。0.1.3 之后的版本会把它们缩小到约三分之一，所有游戏合计不超过 1 GB，最久没玩的游戏的先删除。
 
 ## 安装
 
