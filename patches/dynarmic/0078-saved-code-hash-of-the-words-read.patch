@@ -1,0 +1,164 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 0ec51f3..3a09c17 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -189,6 +189,39 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+     EmitPrelude();
+ }
+ 
++namespace {
++
++// Throwback32: reads guest code for the translator and keeps each word, for the
++// hash the block is saved with. A word is read once: both halves of it come from
++// the same moment, whatever other threads write.
++struct CodeReader final : A32::TranslateCallbacks {
++    CodeReader(A32::UserCallbacks* callbacks, u32 pc, std::vector<u32>& words)
++            : callbacks(callbacks), first(pc & ~3u), words(words) {
++        words.clear();
++    }
++
++    std::optional<u32> MemoryReadCode(u32 vaddr) override {
++        const std::size_t index = (vaddr - first) / 4;
++        if (index < words.size()) {
++            return words[index];
++        }
++        const std::optional<u32> word = callbacks->MemoryReadCode(vaddr);
++        if (word && index == words.size()) {
++            words.push_back(*word);
++        }
++        return word;
++    }
++    bool PreCodeReadHook(bool is_thumb, u32 pc, A32::IREmitter& ir) override { return callbacks->PreCodeReadHook(is_thumb, pc, ir); }
++    void PreCodeTranslationHook(bool is_thumb, u32 pc, A32::IREmitter& ir) override { callbacks->PreCodeTranslationHook(is_thumb, pc, ir); }
++    u64 GetTicksForCode(bool is_thumb, u32 vaddr, u32 instruction) override { return callbacks->GetTicksForCode(is_thumb, vaddr, instruction); }
++
++    A32::UserCallbacks* const callbacks;
++    const u32 first;
++    std::vector<u32>& words;
++};
++
++}  // namespace
++
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+     u16 installed_coprocessors = 0;
+     for (size_t i = 0; i < conf.coprocessors.size(); ++i) {
+@@ -197,7 +230,8 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         }
+     }
+     const bool host_flags = conf.HasOptimization(OptimizationFlag::HostFlags);
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors, host_flags, conf.HasOptimization(OptimizationFlag::VectorMemory)});
++    CodeReader reader{conf.callbacks, A32::LocationDescriptor{descriptor}.PC(), read_words};
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, &reader, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors, host_flags, conf.HasOptimization(OptimizationFlag::VectorMemory)});
+ 
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+@@ -572,18 +606,15 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+     };
+ }
+ 
+-std::optional<u64> A32AddressSpace::GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const {
++// The guest words from `start` to `end`; 0 when there is nothing to hash: an end
++// that wrapped past 4 GiB, and code no compiler makes in one piece.
++static std::size_t GuestWords(IR::LocationDescriptor start, IR::LocationDescriptor end) {
+     const u32 first = A32::LocationDescriptor{start}.PC() & ~3u;
+     const u32 last = A32::LocationDescriptor{end}.PC();
+-    // An end that wrapped past 4 GiB, and code no compiler makes in one piece.
+-    if (last <= first || last - first > 0x10000) {
+-        return std::nullopt;
+-    }
+-    std::size_t words = (last - first + 3) / 4;
+-    const auto* at = reinterpret_cast<const u32*>(conf.callbacks->GuestCode(first, words * 4));
+-    if (at == nullptr) {
+-        return std::nullopt;
+-    }
++    return last <= first || last - first > 0x10000 ? 0 : (last - first + 3) / 4;
++}
++
++static u64 HashWords(const u32* at, std::size_t words) {
+     // Other guest threads may be writing here: every word is read once.
+     const auto word = [](const u32* from) { return u64{__atomic_load_n(from, __ATOMIC_RELAXED)}; };
+     // Every step can be undone given the word, so two pieces of code that
+@@ -602,4 +633,24 @@ std::optional<u64> A32AddressSpace::GuestCodeHash(IR::LocationDescriptor start,
+     return hash;
+ }
+ 
++std::optional<u64> A32AddressSpace::GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const {
++    const std::size_t words = GuestWords(start, end);
++    if (words == 0) {
++        return std::nullopt;
++    }
++    const auto* const at = reinterpret_cast<const u32*>(conf.callbacks->GuestCode(A32::LocationDescriptor{start}.PC() & ~3u, words * 4));
++    if (at == nullptr) {
++        return std::nullopt;
++    }
++    return HashWords(at, words);
++}
++
++std::optional<u64> A32AddressSpace::TranslatedCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const {
++    const std::size_t words = GuestWords(start, end);
++    if (words == 0 || words > read_words.size()) {
++        return std::nullopt;
++    }
++    return HashWords(read_words.data(), words);
++}
++
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+index d105798..4354263 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -5,6 +5,8 @@
+ 
+ #pragma once
+ 
++#include <vector>
++
+ #include <boost/icl/interval_set.hpp>
+ 
+ #include "dynarmic/backend/arm64/a32_pins.h"
+@@ -36,12 +38,17 @@ protected:
+     }
+     EmitConfig GetEmitConfig() override;
+     std::optional<u64> GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
++    std::optional<u64> TranslatedCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
+     // Throwback32: the current blocks made from guest code in `ranges`. The
+     // blocks are sorted into pages here, at an invalidation, and not when they
+     // are placed: most caches never see one.
+     tsl::robin_set<IR::LocationDescriptor> BlocksIn(const boost::icl::interval_set<u32>& ranges);
+ 
+     const A32::UserConfig conf;
++
++    // Throwback32: the guest code the last GenerateIR() read, from the word its
++    // block starts in.
++    mutable std::vector<u32> read_words;
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 93ae3bc..9ec9efe 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -495,7 +495,7 @@ void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationD
+         }
+     }
+     if (save || shared->verify) {
+-        const std::optional<u64> guest_hash = GuestCodeHash(descriptor, end_location);
++        const std::optional<u64> guest_hash = TranslatedCodeHash(descriptor, end_location);
+         block.guest_hash = guest_hash.value_or(0);
+         // An invalidation that overtook the translation: it may hold old code.
+         save = save && guest_hash.has_value() && shared->Epoch() == started_epoch;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 99f04ef..9d98003 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -60,6 +60,10 @@ protected:
+     // Verify mode and saved blocks: a hash of the guest code from `start` to
+     // `end`, or nothing when it can't all be read.
+     virtual std::optional<u64> GuestCodeHash(IR::LocationDescriptor /*start*/, IR::LocationDescriptor /*end*/) const { return std::nullopt; }
++    // The same hash, of the words the last GenerateIR() read. A block is saved
++    // with this one: another thread may have changed the code since, and not
++    // have invalidated it yet.
++    virtual std::optional<u64> TranslatedCodeHash(IR::LocationDescriptor /*start*/, IR::LocationDescriptor /*end*/) const { return std::nullopt; }
+     CodePtr CopyShared(IR::LocationDescriptor descriptor);
+     // The block from the saved file (SharedCode::SaveTo), when its guest code
+     // still hashes the same.

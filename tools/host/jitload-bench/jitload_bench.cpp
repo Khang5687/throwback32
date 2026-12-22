@@ -118,6 +118,7 @@ double Ns(Clock::duration d) { return std::chrono::duration<double, std::nano>(d
 // The reads cost what the runtime's do (a32_machine.cpp Read, GuestArena::IsMapped).
 struct Callbacks final : A32::UserCallbacks {
     u64 reads = 0;
+    std::function<void(u32)> after_code_read;  // another thread, at that moment
     template<typename T>
     T Read(u32 addr) {
         ++reads;
@@ -131,7 +132,13 @@ struct Callbacks final : A32::UserCallbacks {
         std::memcpy(&value, g_arena + addr, sizeof(T));
         return value;
     }
-    std::optional<u32> MemoryReadCode(u32 a) override { return __atomic_load_n(reinterpret_cast<u32*>(g_arena + (a & ~3u)), __ATOMIC_RELAXED); }
+    std::optional<u32> MemoryReadCode(u32 a) override {
+        const u32 word = __atomic_load_n(reinterpret_cast<u32*>(g_arena + (a & ~3u)), __ATOMIC_RELAXED);
+        if (after_code_read) {
+            after_code_read(a);
+        }
+        return word;
+    }
 #ifndef JITLOAD_BASE
     const u8* GuestCode(u32 start, size_t size) override {
         for (u64 page = start >> 12; page <= (u64{start} + size - 1) >> 12; ++page) {
@@ -864,15 +871,31 @@ int Check(const std::string& file, const std::vector<u64>& trace) {
         say("stale blocks translated again", b.saved_stale - a.saved_stale);
     }
     {
-        const TranslationStats a = GetTranslationStats();
         auto again = std::make_shared<A32::SharedCode>();
         again->SaveTo(file, 1, 256u << 20, false);
         Thread one{again};
-        GetAll(one, trace);
-        checker.Check(one, trace, "after saving the changed blocks");
-        if (GetTranslationStats().saved_stale != a.saved_stale) {
-            Wrong("a stale block was not saved again", 0);
+        size_t never_saved = 0;
+        for (const u64 value : trace) {
+            const TranslationStats a = GetTranslationStats();
+            one.space->GetOrEmit(IR::LocationDescriptor{value});
+            const TranslationStats b = GetTranslationStats();
+            if (b.saved_stale == a.saved_stale) {
+                continue;
+            }
+            // The change can make a block one that is never saved: it holds an
+            // address of this process, or ends where it starts and so has no
+            // guest code to hash. Its old entry is then refused each time.
+            bool empty = false;
+            again->impl->WithBlock(value, [&](const A32::PackedBlock& block) {
+                empty = static_cast<u32>(block.end_descriptor) == static_cast<u32>(value);
+            });
+            if (b.saved_dropped == a.saved_dropped && !empty) {
+                Wrong("a stale block was not saved again", value);
+            }
+            ++never_saved;
         }
+        checker.Check(one, trace, "after saving the changed blocks");
+        say("changed into blocks that are never saved", never_saved);
     }
     // A damaged file: bytes changed or the end cut off, at random.
     std::vector<u8> good;
@@ -955,6 +978,37 @@ void ChangeDuringCheck(const std::string& file) {
     }
 }
 
+// The code changes after the translator read it, and the run ends before the
+// writer has invalidated it. The next launch finds the new code there.
+void ChangeDuringTranslation(const std::string& file) {
+    const std::string own = file + ".change";
+    std::remove(own.c_str());
+    const IR::LocationDescriptor descriptor{DescriptorOf(5)};
+    WriteVersion(5, 0);
+    {
+        auto store = std::make_shared<A32::SharedCode>();
+        store->SaveTo(own, 1, 256u << 20, false);
+        Thread thread{store};
+        thread.callbacks.after_code_read = [](u32 pc) {
+            if (pc == PcOf(5)) {
+                WriteVersion(5, 1);
+            }
+        };
+        thread.space->GetOrEmit(descriptor);
+    }
+    auto store = std::make_shared<A32::SharedCode>();
+    store->SaveTo(own, 1, 256u << 20, false);
+    Thread thread{store};
+    const TranslationStats a = GetTranslationStats();
+    thread.space->GetOrEmit(descriptor);
+    const TranslationStats b = GetTranslationStats();
+    if (b.saved_stale - a.saved_stale != 1 || b.blocks - a.blocks != 1) {
+        Wrong("a translation of the old code was saved as one of the new", descriptor.Value());
+    }
+    WriteVersion(5, 0);
+    std::remove(own.c_str());
+}
+
 int Races(const std::string& file, double seconds) {
     for (u32 page = kFunctionBase >> 12; page <= PcOf(kFunctions + 1) >> 12; ++page) {
         g_pages[page] = 1;
@@ -976,6 +1030,7 @@ int Races(const std::string& file, double seconds) {
         GetAll(first, all);
     }
     ChangeDuringCheck(file);
+    ChangeDuringTranslation(file);
 
     // What Jit holds for this (a32_interface.cpp): ranges other threads dropped,
     // taken between two runs.

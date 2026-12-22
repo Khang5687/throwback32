@@ -67,6 +67,15 @@ if(NOT ARMBAT_HOST_BUILD)
 endif()
 target_compile_features(tb32-a32-difftest PRIVATE cxx_std_20)
 
+# Throwback32: random programs of linked blocks, with each arm64 code-quality
+# switch of the JIT on and off (tests/difftest/a32_blocktest.cpp).
+add_executable(tb32-a32-blocktest difftest/a32_blocktest.cpp)
+target_link_libraries(tb32-a32-blocktest PRIVATE dynarmic)
+if(NOT ARMBAT_HOST_BUILD)
+    target_link_options(tb32-a32-blocktest PRIVATE -static)
+endif()
+target_compile_features(tb32-a32-blocktest PRIVATE cxx_std_20)
+
 # Throwback32: `tb32-exclusive-aba [threads] [rounds] [delay]`: guest
 # LDREX/STREX on many threads through the JIT with one shared exclusive
 # monitor; a tagless lock-free stack must lose no update, and the exclusive

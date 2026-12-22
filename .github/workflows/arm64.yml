@@ -94,7 +94,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           export ARMBAT_NINJA="$(command -v ninja)"
-          cmake --build --preset host-arm64-plain --target tb32-a32-difftest throwback32-run tb32_bench_guests tb32_bench_static
+          cmake --build --preset host-arm64-plain --target tb32-a32-difftest tb32-a32-blocktest throwback32-run tb32_bench_guests tb32_bench_static
+
+      - name: Block test
+        # Names the JIT switch whose code went wrong.
+        if: ${{ !cancelled() }}
+        run: build/host-arm64-plain/tests/tb32-a32-blocktest --expect tests/difftest/a32_blocktest.x64
 
       - name: Pack the programs for the next jobs
         if: ${{ !cancelled() }}

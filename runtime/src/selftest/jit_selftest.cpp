@@ -1,5 +1,6 @@
 // Modified for Throwback32: the suite's machine runs NEON under the standard FPSCR; checks 64-bit VQADD/VQSUB lanes; VADDHN/VSUBHN checked at their real lane width; Thumb CMP T2 with two low registers runs as a CMP; neon.pinned holds single ASIMD encodings to reference results; the absent-coprocessor trap's expected error is cleared so jit.error reports only unexpected ones; checks the A32 unprivileged loads/stores and the CPS / STM-user-registers forms in User mode; checks that UQADD8 leaves FPSCR.QC alone and that MRS in Thumb state reads T as zero; checks that VCVT to 16-bit fixed point sets FPSCR.IXC when it drops a fraction. The host fills the unaligned buffer with memcpy (a misaligned uint32_t store is undefined in C++; UBSan flagged it).
 // Also: call.stack_args_below_sp (a call's stack arguments leave the caller's frame alone) and call.nested_at_safe_point (a call made at a safe point between slices nests and keeps the suspended run's registers).
+// Also: jit.fault_at_page_edge (an access over the edge of the mapped pages faults at the first byte past it).
 #include "armbat/selftest.h"
 
 #include <chrono>
@@ -238,6 +239,42 @@ SuiteReport RunJitSelftest() {
                             ended == A32Machine::ContextEnd::kReturned ? "returned" : "did not return",
                             executing ? 1 : 0, inner, fib, intact() ? "intact" : "overwritten",
                             calls.LastError().c_str()));
+    }
+
+    // An access over the end of the last mapped page faults at the first byte
+    // past it, not at its own address.
+    {
+        struct EdgeCase {
+            const char* name;
+            std::uint32_t word;
+            std::uint32_t before;  // how far below the edge r0 points
+            const char* error;
+        };
+        static constexpr EdgeCase kEdges[] = {
+            {"vstr d0", 0xED800B00u, 4, "write of 4 bytes to unmapped guest address 0x00500000"},
+            {"vldr d0", 0xED900B00u, 4, "read of 4 bytes from unmapped guest address 0x00500000"},
+            {"strd r2, r3", 0xE1C020F0u, 4, "write of 4 bytes to unmapped guest address 0x00500000"},
+            {"ldr r1", 0xE5901000u, 2, "read of 2 bytes from unmapped guest address 0x00500000"},
+            {"ldr r1 past it", 0xE5901000u, 0, "read of 4 bytes from unmapped guest address 0x00500000"},
+        };
+        static_assert(kBufferC + kBufferSize == 0x00500000u);
+        const std::uint32_t at = kCodeAddr + kCodeSize - 0x60;
+        A32Machine edge(arena, strict_config);
+        edge.SetSp(sp);
+        std::string wrong;
+        for (const EdgeCase& test : kEdges) {
+            const std::uint32_t code[] = {test.word, 0xE12FFF1Eu};  // bx lr
+            if (generated::kGuestBlobSize > kCodeSize - 0x60 || !edge.LoadCode(at, code, sizeof(code))) {
+                wrong = "no room for the code";
+                break;
+            }
+            edge.ClearError();
+            edge.Call(at, {kBufferC + kBufferSize - test.before});
+            if (edge.LastError().find(test.error) == std::string::npos) {
+                wrong += Format("%s: \"%s\"; ", test.name, edge.LastError().c_str());
+            }
+        }
+        report.Check("jit.fault_at_page_edge", wrong.empty(), wrong.empty() ? "five accesses" : wrong);
     }
 
     // LDRT, LDRBT, LDRSHT, STRT, STRBT and a register-offset LDRT (Dynarmic

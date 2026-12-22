@@ -1,0 +1,78 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 5507413a..b0a5d421 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -128,6 +128,22 @@ LinkTarget ExclusiveWriteMemoryLinkTarget(size_t bitsize) {
+     UNREACHABLE();
+ }
+ 
++// Throwback32 (from Vita3K/dynarmic a5e0f0b0): AAPCS64 leaves the upper bits of
++// a u8 or u16 return value unspecified, so a callback may leave them dirty. Of
++// a u32 as well, and what is in a general register has nothing above it.
++template<size_t bitsize>
++void EmitZeroExtendCallbackResult(oaknut::CodeGenerator& code, oaknut::WReg Wresult, oaknut::WReg Wreturned) {
++    if constexpr (bitsize == 8) {
++        code.UXTB(Wresult, Wreturned);
++    } else if constexpr (bitsize == 16) {
++        code.UXTH(Wresult, Wreturned);
++    } else if constexpr (bitsize == 32) {
++        code.MOV(Wresult, Wreturned);
++    } else if (Wresult.index() != Wreturned.index()) {
++        code.MOV(Wresult.toX(), Wreturned.toX());
++    }
++}
++
+ template<size_t bitsize>
+ void CallbackOnlyEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+@@ -151,6 +167,7 @@ void CallbackOnlyEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, I
+         code.MOV(Q8.B16(), Q0.B16());
+         ctx.reg_alloc.DefineAsRegister(inst, Q8);
+     } else {
++        EmitZeroExtendCallbackResult<bitsize>(code, W0, W0);
+         ctx.reg_alloc.DefineAsRegister(inst, X0);
+     }
+ }
+@@ -177,6 +194,7 @@ void CallbackOnlyEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContex
+         code.MOV(Q8.B16(), Q0.B16());
+         ctx.reg_alloc.DefineAsRegister(inst, Q8);
+     } else {
++        EmitZeroExtendCallbackResult<bitsize>(code, W0, W0);
+         ctx.reg_alloc.DefineAsRegister(inst, X0);
+     }
+ }
+@@ -454,7 +472,7 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
+         if constexpr (bitsize == 128) {
+             code.MOV(Rvalue.B16(), Q0.B16());
+         } else {
+-            code.MOV(Rvalue.toX(), Xscratch0);
++            EmitZeroExtendCallbackResult<bitsize>(code, Rvalue.toW(), Wscratch0);
+         }
+         ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
+         code.B(*end);
+@@ -583,7 +601,7 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
+         if constexpr (bitsize == 128) {
+             code.MOV(Rvalue.B16(), Q0.B16());
+         } else {
+-            code.MOV(Rvalue.toX(), Xscratch0);
++            EmitZeroExtendCallbackResult<bitsize>(code, Rvalue.toW(), Wscratch0);
+         }
+         ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
+         code.B(*end);
+diff --git a/src/dynarmic/frontend/A32/translate/translate_arm.cpp b/src/dynarmic/frontend/A32/translate/translate_arm.cpp
+index 24b5797d..445ea996 100644
+--- a/src/dynarmic/frontend/A32/translate/translate_arm.cpp
++++ b/src/dynarmic/frontend/A32/translate/translate_arm.cpp
+@@ -48,7 +48,11 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
+             } else if (const auto decoder = DecodeArm<TranslatorVisitor>(*arm_instruction)) {
+                 should_continue = decoder->get().call(visitor, *arm_instruction);
+             } else {
+-                should_continue = visitor.arm_UDF();
++                // Throwback32 (from dima-xd/dynarmic cb5a2288): an unallocated
++                // encoding whose condition is false does nothing. NV (0xF) is
++                // the unconditional space.
++                const Cond cond = static_cast<Cond>(*arm_instruction >> 28);
++                should_continue = (cond != Cond::NV && !visitor.ArmConditionPassed(cond)) || visitor.arm_UDF();
+             }
+         } else {
+             visitor.current_instruction_size = 4;

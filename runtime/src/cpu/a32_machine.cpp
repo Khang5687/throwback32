@@ -3,6 +3,7 @@
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 // Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id; it first drops other games' files, least recently played first, to keep the folder under 1 GB.
 // Also: GuestCode gives dynarmic a block's guest code in one piece, for the hash a saved or shared block is checked with; the switches inside dynarmic that change its code (CodeFlags) are part of the store's settings and of the file's key.
+// Also: a memory fault over a page edge reports the first byte that is not mapped, not the start of the access.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -590,7 +591,7 @@ private:
     ARMBAT_GUEST_MEMORY_ACCESS T Read(VAddr addr) {
         ++reads_;
         if (!arena_.IsMapped(addr, sizeof(T))) {
-            NoteFault(addr, sizeof(T), false);
+            NoteUnmapped(addr, sizeof(T), false);
             return 0;
         }
         T value;
@@ -602,7 +603,7 @@ private:
     ARMBAT_GUEST_MEMORY_ACCESS void Write(VAddr addr, T value) {
         ++writes_;
         if (!arena_.IsMapped(addr, sizeof(T))) {
-            NoteFault(addr, sizeof(T), true);
+            NoteUnmapped(addr, sizeof(T), true);
             return;
         }
         std::memcpy(arena_.Ptr(addr), &value, sizeof(value));
@@ -612,7 +613,7 @@ private:
     bool WriteExclusive(VAddr addr, T value, T expected) {
         ++writes_;
         if (!arena_.IsMapped(addr, sizeof(T))) {
-            NoteFault(addr, sizeof(T), true);
+            NoteUnmapped(addr, sizeof(T), true);
             return false;
         }
         // A compare and a store are one step: another guest thread's plain
@@ -718,6 +719,18 @@ private:
         // The report is the reason this run is being read at all, and the
         // process may die before the writer thread drains its queue.
         armbat::LogFlush();
+    }
+
+    // An access over a page edge faults at its first byte that is not mapped, as
+    // the kernel reports it: a handler that maps the page in reads that address.
+    void NoteUnmapped(VAddr addr, std::uint32_t size, bool write) {
+        constexpr auto kPage = static_cast<std::uint32_t>(GuestArena::kGuestPageSize);
+        const std::uint32_t here = kPage - addr % kPage;  // up to the edge
+        if (here < size && arena_.IsMapped(addr)) {
+            addr += here;
+            size -= here;
+        }
+        NoteFault(addr, size, write);
     }
 
     void NoteFault(VAddr addr, std::uint32_t size, bool write) {
@@ -1049,6 +1062,11 @@ struct A32Machine::Impl {
         // cp15 must be installed before the Jit is built: the coprocessor table is
         // read when blocks are compiled, and `mrc p15` appears in ordinary code.
         user_config.coprocessors[15] = std::make_shared<Cp15>(&tls_base);
+        // debug.armbat.jitoff: hex mask of dynarmic's arm64 code-quality switches
+        // to leave out (HostFlags 0x40 to ShiftedOperands 0x1000).
+        static const std::uint32_t jit_off =
+            static_cast<std::uint32_t>(std::strtoul(LogSwitch("debug.armbat.jitoff").c_str(), nullptr, 16)) & 0x1FC0u;
+        user_config.optimizations &= ~static_cast<Dynarmic::OptimizationFlag>(jit_off);
         user_config.shared_code = SharedCodeFor(user_config, config);
         auto jit = std::make_unique<Dynarmic::A32::Jit>(user_config);
         jit->SetCpsr(kUserModeCpsr);
