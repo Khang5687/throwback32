@@ -252,8 +252,8 @@ jobs:
           exit "$status"
 
       - name: Speed tests without each JIT switch
-        # The same machine, so the numbers compare: 0 is every switch on, 6000
-        # the default, 7fc0 every switch off, the others leave one out
+        # The same machine, so the numbers compare: 0 is every switch on (the
+        # default), 7fc0 every switch off, the others leave one out
         # (debug.armbat.jitoff in a32_machine.cpp).
         if: ${{ !cancelled() }}
         run: |

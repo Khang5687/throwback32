@@ -233,8 +233,7 @@ VectorMemory, `800` FpcrRuns, `1000` ShiftedOperands, `2000` PinLowVectors,
 `4000` PinSingles. The last two are two ways to keep q0 to q7: as whole Q
 registers, or s0 to s15 one by one. PinSingles goes first when both are on, so
 `0` has s0 to s15 one by one, `4000` whole Q registers and `6000` neither.
-Unset means `6000` and `0` means all on, so to take one more out of the default
-set `6000` plus its bit (`6100` is the default without PinRegisters).
+Unset is `0`: all on.
 
 ## Build requirements
 
