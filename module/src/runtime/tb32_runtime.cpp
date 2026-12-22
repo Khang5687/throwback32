@@ -675,6 +675,8 @@ bool Initialize(const char* private_dir, const char* /*instruction_set*/) {
     g_cache_dir = private_dir;
     g_data_dir = Parent(g_cache_dir);
     g_package = FileName(g_data_dir);
+    // Developer switches, as the container's: root puts files in <data>/files/throwback32/switches (README).
+    armbat::LogSwitchesFrom(g_data_dir + "/files/throwback32");
     RT_LOG("runtime initialize: data=%s package=%s", g_data_dir.c_str(), g_package.c_str());
     return true;
 }
@@ -742,8 +744,15 @@ void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
             delete handle;
             return nullptr;
         }
-        handle->from_apk = true;
-        return handle;
+        const std::string failed = g_container->FailedLibraryPath(handle->name);
+        if (failed.empty()) {
+            handle->from_apk = true;
+            return handle;
+        }
+        // It would not open at launch: it needs a library the app only unpacks later (FailedLibraryPath). As the
+        // platform, it is opened now, with whatever is loaded by now, and the app is told when that fails.
+        RT_LOG("loadLibrary: %s failed at launch, opening %s now", handle->name.c_str(), failed.c_str());
+        path = failed;
     }
     // A file outside the app's lib folder: needs a running world (started by a library of the app itself).
     if (g_container == nullptr) {

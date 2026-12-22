@@ -50,6 +50,10 @@ std::string LogFilePath();
 // system properties; it is read after LogStart, when the directory is known.
 std::string LogSwitch(const char* name);
 
+// The folder LogSwitch reads `switches` in, for a process that writes no log file (the root module's, where
+// logcat has everything). LogStart sets it too.
+void LogSwitchesFrom(const std::string& directory);
+
 // One record. `format` follows printf; a record that does not fit is truncated.
 void LogWrite(LogLevel level, const char* tag, const char* format, ...)
     __attribute__((format(printf, 3, 4)));

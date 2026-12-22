@@ -559,6 +559,8 @@ void WriteHeader(int fd) {
 
 }  // namespace
 
+void LogSwitchesFrom(const std::string& directory) { S().directory = directory; }
+
 std::string LogSwitch(const char* name) {
     const std::string& directory = S().directory;
     if (!directory.empty()) {

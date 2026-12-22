@@ -217,8 +217,9 @@ One process uses a file at a time (`flock`); a second
 process of the same app runs without one. A file that can't be opened or
 written means no saved translations, nothing else. The switch
 `debug.armbat.savedcode` (in the container a file in the switch folder, see
-`tools/phone/launchbench.sh`; under the root module only the system property
-of that name):
+`tools/phone/launchbench.sh`; under the root module the system property of
+that name, or a file in the game's own
+`files/throwback32/switches`):
 `0` turns it off, `verify` loads nothing and compares each fresh translation
 with its saved copy (`saved_verify_mismatch` in the `bench:` line must stay 0;
 the first 12 mismatches are logged as `saved verify mismatch:` lines). The
