@@ -461,14 +461,17 @@ private:
     static uint32_t Vn(uint32_t n, bool dbl) { return dbl ? (n & 15) << 16 | (n >> 4) << 7 : (n >> 1) << 16 | (n & 1) << 7; }
     static uint32_t Vm(uint32_t n, bool dbl) { return dbl ? (n & 15) | (n >> 4) << 5 : (n >> 1) | (n & 1) << 5; }
     // Few registers, so that S, D and Q views of the same one meet often.
-    // And often d13 to d18: the arm64 JIT may keep q8 up in host registers and
-    // the ones below in memory.
+    // And often around d8 and d16: the arm64 JIT may keep s0 to s15 in host
+    // registers one by one, q4 to q7 in memory, and q8 up as they are.
     uint32_t F(bool dbl) {
         const uint32_t kind = Below(100);
         if (kind < 45) {
             return Below(dbl ? 6 : 12);
         }
-        return kind < 80 ? (dbl ? 13 + Below(6) : 26 + Below(6)) : Below(32);
+        if (kind < 57) {
+            return dbl ? 6 + Below(4) : 12 + Below(8);
+        }
+        return kind < 82 ? (dbl ? 13 + Below(6) : 26 + Below(6)) : Below(32);
     }
 
     // Core registers straight from vector ones into a long multiply, where every
@@ -821,9 +824,9 @@ struct Switch {
 constexpr Switch kSwitches[] = {
     {"0071 HostFlags", 0x40},    {"0072 BlockExits", 0x80}, {"0073 PinRegisters", 0x100},    {"0074 PinVectors", 0x200},
     {"0075 VectorMemory", 0x400}, {"0076 FpcrRuns", 0x800},  {"0077 ShiftedOperands", 0x1000},
-    {"0080 PinLowVectors", 0x2000},
+    {"0080 PinLowVectors", 0x2000}, {"0081 PinSingles", 0x4000},
 };
-constexpr uint32_t kAllSwitches = 0x3FC0;
+constexpr uint32_t kAllSwitches = 0x7FC0;
 
 struct Variant {
     std::string name;
@@ -1046,6 +1049,13 @@ std::vector<Known> KnownCases() {
     // d14 to d17 as eight words, there and in memory, and d13 and d18 beside them.
     const Known::Values kLoaded{{28, 11}, {29, 12}, {30, 13}, {31, 14}, {32, 15}, {33, 16}, {34, 17}, {35, 18}};
     const Known::Values kSides{{26, 1}, {27, 2}, {36, 3}, {37, 4}};
+    const auto count_up = [](uint32_t first, uint32_t count, uint32_t value) {
+        Known::Values values;
+        for (uint32_t i = 0; i < count; ++i) {
+            values.push_back({first + i, value + i});
+        }
+        return values;
+    };
     const auto words = [](uint32_t at) {
         Known::Values values;
         for (uint32_t i = 0; i < 8; ++i) {
@@ -1140,6 +1150,54 @@ std::vector<Known> KnownCases() {
         {"vstm r0, {d14-d17}, d16 past the edge", {0xEC80EB08}, false, {{0, G - 16}}, kLoaded, {}, {{0, G - 16}}, {}, words(G - 16), 0},
         {"vpop {d14-d17}, d16 past the edge", {0xECBDEB08}, false, {{13, G - 16}}, kSides, words(G - 16), {{13, G + 16}}, kLoaded, {}, 13},
         {"vpush {d14-d17}, d16 past the edge", {0xED2DEB08}, false, {{13, G + 16}}, kLoaded, {}, {{13, G - 16}}, {}, words(G - 16), 13},
+
+        // S, D and Q views of the same registers.
+        {"vmov s1, r0; vmov r1, r2, d0", {0xEE000A90, 0xEC521B10}, false, {{0, 77}}, count_up(0, 4, 1), {}, {{1, 1}, {2, 77}}, {{1, 77}}, {}},
+        {"vmov d0, r0, r1; vmov s0, r2; vmov r3, s1; vmov r4, r5, d0", {0xEC410B10, 0xEE002A10, 0xEE103A90, 0xEC554B10}, false,
+         {{0, 11}, {1, 12}, {2, 13}}, count_up(0, 4, 1), {}, {{3, 12}, {4, 13}, {5, 12}}, {{0, 13}, {1, 12}}, {}},
+        {"vmov d0, r0, r1; vmov d1, d0; vmov s0, r2", {0xEC410B10, 0xEEB01B40, 0xEE002A10}, false,
+         {{0, 11}, {1, 12}, {2, 13}}, count_up(0, 5, 1), {}, {}, {{0, 13}, {1, 12}, {2, 11}, {3, 12}}, {}},
+        {"vmov s1, r0; vadd.i32 q0, q0, q1", {0xEE000A90, 0xF2200842}, false, {{0, 100}}, count_up(0, 9, 1), {}, {},
+         {{0, 6}, {1, 106}, {2, 10}, {3, 12}}, {}},
+        {"vmov.i32 q0, #1; vmov d0[1], r0", {0xF2800051, 0xEE200B10}, false, {{0, 100}}, count_up(0, 5, 1), {}, {},
+         {{0, 1}, {1, 100}, {2, 1}, {3, 1}}, {}},
+        {"vcvt.f32.s32 s0, s0", {0xEEB80AC0}, false, {}, {{0, 3}, {1, 5}}, {}, {}, {{0, 0x40400000}}, {}},
+        {"vcvt.f64.s32 d0, s0; vcvt.f32.f64 s1, d0; vcvt.f64.f32 d1, s1", {0xEEB80BC0, 0xEEF70BC0, 0xEEB71AE0}, false, {}, {{0, 3}, {1, 5}}, {}, {},
+         {{0, 0}, {1, 0x40400000}, {2, 0}, {3, 0x40080000}}, {}},
+        {"vmov s2, s0; vmov s0, s1; vmov s1, s2", {0xEEB01A40, 0xEEB00A60, 0xEEF00A41}, false, {}, count_up(0, 4, 1), {}, {}, {{0, 2}, {1, 1}, {2, 1}}, {}},
+        {"vswp d0, d1", {0xF3B20001}, false, {}, count_up(0, 5, 1), {}, {}, {{0, 3}, {1, 4}, {2, 1}, {3, 2}}, {}},
+        {"vswp q0, q1", {0xF3B20042}, false, {}, count_up(0, 9, 1), {}, {},
+         {{0, 5}, {1, 6}, {2, 7}, {3, 8}, {4, 1}, {5, 2}, {6, 3}, {7, 4}}, {}},
+        {"vtbx.8 d4, {d0-d3}, d5", {0xF3B04B45}, false, {},
+         {{0, 0x03020100}, {1, 0x07060504}, {2, 0x0B0A0908}, {3, 0x0F0E0D0C}, {4, 0x13121110}, {5, 0x17161514}, {6, 0x1B1A1918}, {7, 0x1F1E1D1C},
+          {8, 0xAABBCCDD}, {9, 0x11223344}, {10, 0x1F000820}, {11, 0x21100701}}, {}, {},
+         {{8, 0x1F0008DD}, {9, 0x11100701}}, {}},
+        // Six quad registers read before uasx and vpadd are read after them as well.
+        {"uasx and vpadd among many vectors", {0xF2600842, 0xF2642846, 0xF268484A, 0xE6502F31, 0xF3406D03, 0xF2608846, 0xF262A844, 0xF268C84A}, false,
+         {{0, 0x00050007}, {1, 0x00020003}},
+         {{0, 0x3F800000}, {1, 0x40000000}, {2, 3}, {3, 4}, {4, 5}, {5, 6}, {6, 0x40400000}, {7, 0x40800000}, {8, 9}, {9, 10}, {10, 11}, {11, 12},
+          {12, 13}, {13, 14}, {14, 15}, {15, 16}, {16, 17}, {17, 18}, {18, 19}, {19, 20}, {20, 21}, {21, 22}, {22, 23}, {23, 24}}, {},
+         {{2, 0x00080005}},
+         {{32, 0x3F800005}, {33, 0x40000006}, {34, 0x40400003}, {35, 0x40800004}, {36, 22}, {37, 24}, {38, 26}, {39, 28},
+          {40, 38}, {41, 40}, {42, 42}, {43, 44}, {44, 0x40400000}, {45, 0x40E00000}, {48, 0x3F80000D}, {49, 0x4000000E}, {50, 18}, {51, 20},
+          {52, 14}, {53, 16}, {54, 0x4040000B}, {55, 0x4080000C}, {56, 38}, {57, 40}, {58, 42}, {59, 44}}, {}},
+
+        // Across s15 and s16: the ones above may be in memory.
+        {"vmov q4, q3", {0xF2268156}, false, {}, count_up(11, 10, 1), {}, {}, count_up(16, 4, 2), {}},
+        {"vmov q3, q4", {0xF2286158}, false, {}, count_up(11, 10, 1), {}, {}, count_up(12, 4, 6), {}},
+        {"vmov s16, s15", {0xEEB08A67}, false, {}, count_up(14, 4, 1), {}, {}, {{16, 2}}, {}},
+        {"vmov s15, s16", {0xEEF07A48}, false, {}, count_up(14, 4, 1), {}, {}, {{15, 3}}, {}},
+        {"vldr s1 past the edge", {0xEDD00A00}, false, {{0, G}}, {{0, 1}, {2, 3}}, {{G, 11}}, {{0, G}}, {{1, 11}}, {}, 0},
+        {"vldm r0!, {s14-s17}, s16 past the edge", {0xECB07A04}, false, {{0, G - 8}}, {{13, 1}, {18, 2}}, {{G - 8, 11}, {G - 4, 12}, {G, 13}, {G + 4, 14}}, {{0, G + 8}},
+         count_up(14, 4, 11), {}, 0},
+        {"vstm r0!, {s14-s17}, s16 past the edge", {0xECA07A04}, false, {{0, G - 8}}, count_up(14, 4, 11), {}, {{0, G + 8}}, {}, {{G - 8, 11}, {G - 4, 12}, {G, 13}, {G + 4, 14}}, 0},
+        {"vldm r0!, {d6-d9}, d8 past the edge", {0xECB06B08}, false, {{0, G - 16}}, {{11, 1}, {20, 2}}, words(G - 16), {{0, G + 16}},
+         count_up(12, 8, 11), {}, 0},
+        {"vldm r0!, {d6-d9}, d7 past the edge", {0xECB06B08}, false, {{0, G - 8}}, {{11, 1}, {20, 2}}, words(G - 8), {{0, G + 24}},
+         count_up(12, 8, 11), {}, 0},
+        {"vldm r0!, {d6-d9}, d7 over the edge", {0xECB06B08}, false, {{0, G - 12}}, {{11, 1}, {20, 2}}, words(G - 12), {{0, G + 20}},
+         count_up(12, 8, 11), {}, 0},
+        {"vstm r0!, {d6-d9}, d7 over the edge", {0xECA06B08}, false, {{0, G - 12}}, count_up(12, 8, 11), {}, {{0, G + 20}}, {}, words(G - 12), 0},
 
         // One access over the edge: the address of the abort is the edge.
         {"vstr d0 over the edge", {0xED800B00}, false, {{0, G - 4}}, {{0, 11}, {1, 12}}, {}, {{0, G - 4}}, {}, {{G - 4, 11}, {G, 12}}, 0},
@@ -1326,7 +1384,9 @@ int main(int argc, char** argv) {
         variants.push_back({std::string("all on but ") + s.name, s.bit});
     }
     variants.push_back({"all on, memory through callbacks", 0, false});
-    variants.push_back({"all on but 0080 PinLowVectors, memory through callbacks", 0x2000, false});
+    variants.push_back({"all on but 0081 PinSingles, memory through callbacks", 0x4000, false});
+    variants.push_back({"all on but 0080 and 0081", 0x6000});
+    variants.push_back({"all on but 0080 and 0081, memory through callbacks", 0x6000, false});
     variants.push_back({"all on, cycle counting", 0, true, true});
     variants.push_back({"all on, one instruction at a time", 0, true, false, true});
 
