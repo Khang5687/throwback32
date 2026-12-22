@@ -17,9 +17,14 @@
 #include <android/native_window.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -28,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "armbat/guest_container.h"
@@ -39,6 +45,8 @@
 #include "armbat/log.h"
 
 #include "../nb/native_bridge_abi.h"
+#include "held_keys.h"
+#include "host_java.h"
 #include "java_fixes.h"
 
 // The compiled ../fixes/java (fixes_dex.S).
@@ -362,18 +370,79 @@ std::size_t FixesDexSize() {
     return static_cast<std::size_t>(tb32_fixes_dex_end - tb32_fixes_dex);
 }
 
-bool EnsureContainer(JNIEnv* env, const std::string& apk) {
-    if (g_container != nullptr) {
-        return true;
-    }
+// A developer switch (LogSwitch) set to 0: that part stays off for this app.
+bool SwitchedOff(const char* name) { return armbat::LogSwitch(name) == "0"; }
+
+std::unique_ptr<armbat::GuestContainer> NewContainer() {
     armbat::SetStdioSink(armbat::LineLogSink());
     // The app runs as itself here, with no crash watcher: a guest crash must reach the platform as a crash
     // (tombstone, ActivityManager's crash handling), or Android relaunches the top app after the SIGKILL.
     armbat::SetGuestFatalAbort(true);
-    auto* container = new armbat::GuestContainer();
+    auto container = std::make_unique<armbat::GuestContainer>();
     // The app's real data dir is the guest's /data/data/<package>; the real shared storage is the guest's
     // /sdcard (empty shared root: no remapping). Must come before Start, which builds the path mapper.
     container->SetGuestStorage(g_data_dir, std::string(), g_package, std::string());
+    return container;
+}
+
+// ---- the early world ----------------------------------------------------------------------------------------
+// The guest's Android libraries take a moment to boot, and the app's first library load would wait for it. A
+// process that needed them last time boots them on a thread of its own while Android is still making the app
+// (class loader, content providers), which takes longer. It needs no Java and nothing of the app.
+
+struct EarlyWorld {
+    std::thread thread;
+    std::unique_ptr<armbat::GuestContainer> container;  // null when the boot failed; read after the join
+};
+EarlyWorld* g_early = nullptr;  // never deleted: exit() must not meet a running thread's destructor
+// The file that says this process (an app may have several) loaded an app library in its last run.
+std::string& g_early_marker = *new std::string;
+
+// Runs in initialize: the zygote has just named the process, and its main thread carries that name.
+void StartEarlyWorld() {
+    char name[17] = {};
+    prctl(PR_GET_NAME, name);
+    std::replace(name, name + sizeof(name), '/', '_');
+    g_early_marker = g_cache_dir + "/tb32-early-" + name;
+    // The mark goes first and comes back with the library load: a boot that crashes here is not tried again.
+    if (SwitchedOff("debug.armbat.early_start") || unlink(g_early_marker.c_str()) != 0) {
+        return;
+    }
+    g_early = new EarlyWorld;
+    g_early->thread = std::thread([early = g_early] {
+        // A child of the zygote still runs at its start-up priority here, and every guest thread would inherit it.
+        setpriority(PRIO_PROCESS, 0, 0);
+        std::string error;
+        try {
+            auto container = NewContainer();
+            if (container->Boot(g_cache_dir, &error)) {
+                early->container = std::move(container);
+            }
+        } catch (const std::exception& failure) {
+            error = failure.what();
+        }
+        if (early->container == nullptr) {
+            RT_WARN("early start failed: %s", error.c_str());
+        }
+    });
+}
+
+std::unique_ptr<armbat::GuestContainer> TakeEarlyWorld() {
+    if (g_early == nullptr || !g_early->thread.joinable()) {
+        return nullptr;
+    }
+    g_early->thread.join();
+    return std::move(g_early->container);
+}
+
+bool EnsureContainer(JNIEnv* env, const std::string& apk) {
+    if (g_container != nullptr) {
+        return true;
+    }
+    std::unique_ptr<armbat::GuestContainer> container = TakeEarlyWorld();
+    if (container == nullptr) {
+        container = NewContainer();
+    }
     // The installer's lib/arm next to base.apk: the guest's full-path dlopen of an app library must reach
     // the copy the container loads, not a second instance (see SetNativeLibraryDir).
     container->SetNativeLibraryDir(Parent(apk) + "/lib/arm");
@@ -381,7 +450,6 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
     try {
         if (!container->Start(&error)) {
             SetError("guest start failed: " + error);
-            delete container;
             return false;
         }
         const std::uint32_t target_sdk = TargetSdk(env);
@@ -395,19 +463,22 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
         }
     } catch (const std::exception& failure) {
         SetError(std::string("guest start threw: ") + failure.what());
-        delete container;
         return false;
     }
     container->Jni().DropGuestException("after LoadApk");
-    g_container = container;
+    g_container = container.release();
     g_loaded_apk = apk;
     JavaVM* vm = nullptr;
-    if (container->DrawsItself() && env->GetJavaVM(&vm) == JNI_OK) {
+    if (g_container->DrawsItself() && env->GetJavaVM(&vm) == JNI_OK) {
         tb32::InstallGameWindows(
             // The rate the user chose for this game in the Throwback32 app (RootModule.setFrameRate), or 0.
             vm, strtof(armbat::LogSwitch("debug.armbat.framerate").c_str(), nullptr),
             [](JNIEnv*, jclass) { return static_cast<jint>(armbat::GuestWindowSurfaceCount()); }, tb32_fixes_dex,
             FixesDexSize());
+    }
+    const int marker = open(g_early_marker.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    if (marker >= 0) {
+        close(marker);
     }
     return true;
 }
@@ -485,12 +556,58 @@ void Notify(int index, std::uint32_t argument, bool has_argument) {
     }
 }
 
+// The keys the guest has not answered yet. AInputQueue_finishEvent may be called from any thread.
+tb32::HeldKeys& g_keys = *new tb32::HeldKeys([](void* queue, void* event, bool handled) {
+    AInputQueue_finishEvent(static_cast<AInputQueue*>(queue), static_cast<AInputEvent*>(event), handled ? 1 : 0);
+});
+constexpr std::int64_t kKeyWaitMs = 4000;  // Android calls an app stuck after 5 s
+int g_key_timer = -1;
+
+std::int64_t NowMs() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<std::int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+}
+
+void ArmKeyTimer(std::int64_t wait_ms) {
+    itimerspec spec{};
+    spec.it_value.tv_sec = static_cast<time_t>(wait_ms / 1000);
+    spec.it_value.tv_nsec = static_cast<long>(wait_ms % 1000) * 1000000;
+    timerfd_settime(g_key_timer, 0, &spec, nullptr);
+}
+
+int HostKeyTimer(int fd, int /*events*/, void* /*data*/) {
+    std::uint64_t ticks = 0;
+    (void)!read(fd, &ticks, sizeof(ticks));
+    const std::int64_t now = NowMs();
+    const std::int64_t oldest = g_keys.Expire(now - kKeyWaitMs);
+    if (oldest >= 0) {
+        ArmKeyTimer(std::max<std::int64_t>(oldest + kKeyWaitMs - now, 1));
+    }
+    return 1;  // keep the callback
+}
+
+// Gives a key to the platform's queue holder until the guest answers it. 0 without the timer that bounds the wait.
+std::uint64_t HoldKey(AInputQueue* queue, AInputEvent* event) {
+    if (g_key_timer < 0) {
+        return 0;
+    }
+    const std::uint64_t ticket = g_keys.Hold(queue, event, NowMs());
+    itimerspec armed{};
+    timerfd_gettime(g_key_timer, &armed);
+    if (armed.it_value.tv_sec == 0 && armed.it_value.tv_nsec == 0) {
+        ArmKeyTimer(kKeyWaitMs);
+    }
+    return ticket;
+}
+
 // One platform input event, copied into the guest queue's form. The NDK gives times in nanoseconds, the queue
 // keeps milliseconds (MotionEvent's unit). False when the guest has not taken its queue or the event is of a
 // kind it cannot read: the platform then handles the event itself (Back finishes the activity).
-bool PushHostEvent(const AInputEvent* event) {
+bool PushHostEvent(const AInputEvent* event, std::uint64_t ticket) {
     constexpr std::int64_t kNanosPerMilli = 1000000;
     armbat::InputEvent input;
+    input.ticket = ticket;
     input.type = AInputEvent_getType(event);
     input.source = AInputEvent_getSource(event);
     input.device_id = AInputEvent_getDeviceId(event);
@@ -535,7 +652,8 @@ bool PushHostEvent(const AInputEvent* event) {
     return armbat::GuestInputQueue::Instance().Push(std::move(input));
 }
 
-// The platform's input queue has events: hand each to the guest and tell the platform whether it was taken.
+// The platform's input queue has events: hand each to the guest and tell the platform whether it was taken. A touch
+// the guest reads counts as taken; a key waits for the guest's own answer (HeldKeys).
 int HostInputReady(int /*fd*/, int /*events*/, void* data) {
     auto* queue = static_cast<AInputQueue*>(data);
     AInputEvent* event = nullptr;
@@ -543,7 +661,14 @@ int HostInputReady(int /*fd*/, int /*events*/, void* data) {
         if (AInputQueue_preDispatchEvent(queue, event) != 0) {
             continue;  // an input method took it
         }
-        AInputQueue_finishEvent(queue, event, PushHostEvent(event) ? 1 : 0);
+        const std::uint64_t ticket =
+            AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY ? HoldKey(queue, event) : 0;
+        const bool pushed = PushHostEvent(event, ticket);
+        if (ticket == 0) {
+            AInputQueue_finishEvent(queue, event, pushed ? 1 : 0);
+        } else if (!pushed) {
+            g_keys.Answer(ticket, false);
+        }
     }
     return 1;  // keep the callback
 }
@@ -551,11 +676,17 @@ int HostInputReady(int /*fd*/, int /*events*/, void* data) {
 void HostOnStart(ANativeActivity*) { Notify(0, 0, false); }
 void HostOnResume(ANativeActivity*) { Notify(1, 0, false); }
 
-// The guest's saved state lives in guest memory and NotifyNative has no answer to give back: the activity saves
-// nothing, as an archive without this callback would.
+// The platform frees the answer with free().
 void* HostOnSaveInstanceState(ANativeActivity*, size_t* size) {
     *size = 0;
-    return nullptr;
+    const std::vector<std::uint8_t> state =
+        g_container != nullptr ? g_container->SaveNativeState() : std::vector<std::uint8_t>();
+    void* copy = state.empty() ? nullptr : malloc(state.size());
+    if (copy != nullptr) {
+        memcpy(copy, state.data(), state.size());
+        *size = state.size();
+    }
+    return copy;
 }
 
 void HostOnPause(ANativeActivity*) { Notify(3, 0, false); }
@@ -596,6 +727,15 @@ void HostOnNativeWindowDestroyed(ANativeActivity*, ANativeWindow*) {
 }
 
 void HostOnInputQueueCreated(ANativeActivity*, AInputQueue* queue) {
+    if (g_key_timer < 0) {
+        g_key_timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (g_key_timer >= 0) {
+            ALooper_addFd(ALooper_forThread(), g_key_timer, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &HostKeyTimer,
+                          nullptr);
+            armbat::GuestInputQueue::Instance().SetAnswerHandler(
+                [](std::uint64_t ticket, bool handled) { g_keys.Answer(ticket, handled); });
+        }
+    }
     AInputQueue_attachLooper(queue, ALooper_forThread(), ALOOPER_POLL_CALLBACK, &HostInputReady, queue);
     // The guest's own queue is announced with the window (SetNativeWindow): the glue waits for its thread to take
     // it, and that thread only gets there once it has a window. A window that came first gets it now.
@@ -604,7 +744,10 @@ void HostOnInputQueueCreated(ANativeActivity*, AInputQueue* queue) {
     }
 }
 
-void HostOnInputQueueDestroyed(ANativeActivity*, AInputQueue* queue) { AInputQueue_detachLooper(queue); }
+void HostOnInputQueueDestroyed(ANativeActivity*, AInputQueue* queue) {
+    AInputQueue_detachLooper(queue);
+    g_keys.Forget(queue);
+}
 
 void HostOnConfigurationChanged(ANativeActivity*) { Notify(14, 0, false); }
 void HostOnLowMemory(ANativeActivity*) { Notify(15, 0, false); }
@@ -627,7 +770,7 @@ jobject ClassLoaderOf(JNIEnv* env, jobject object) {
 }
 
 // NativeActivity calls this as the archive's entry point, on the UI thread, during onCreate.
-void HostNativeActivityOnCreate(ANativeActivity* activity, void* /*saved_state*/, size_t /*saved_size*/) {
+void HostNativeActivityOnCreate(ANativeActivity* activity, void* saved_state, size_t saved_size) {
     if (g_container == nullptr) {
         RT_WARN("native activity: no guest world");
         ANativeActivity_finish(activity);
@@ -651,7 +794,10 @@ void HostNativeActivityOnCreate(ANativeActivity* activity, void* /*saved_state*/
         }
     }
     armbat::SetHostNativeActivity(activity);
-    const std::string report = container.StartNativeActivity(std::string(), g_activity_entry);
+    const auto* state = static_cast<const std::uint8_t*>(saved_state);
+    const std::string report = container.StartNativeActivity(
+        std::string(), g_activity_entry,
+        state != nullptr ? std::vector<std::uint8_t>(state, state + saved_size) : std::vector<std::uint8_t>());
     LogReport(report);
     container.Jni().DropGuestException("after the native activity's entry");
     // StartNativeActivity's report starts with this line only when the entry ran; otherwise it names why not
@@ -696,6 +842,13 @@ bool Initialize(const char* private_dir, const char* /*instruction_set*/) {
     // Developer switches, as the container's: root puts files in <data>/files/throwback32/switches (README).
     armbat::LogSwitchesFrom(g_data_dir + "/files/throwback32");
     RT_LOG("runtime initialize: data=%s package=%s", g_data_dir.c_str(), g_package.c_str());
+    if (JNIEnv* env = CurrentEnv(); env != nullptr) {
+        tb32::LearnPlatform(env);
+        if (!SwitchedOff("debug.armbat.is64bit")) {
+            tb32::AnswerIs64Bit(env);
+        }
+    }
+    StartEarlyWorld();
     return true;
 }
 
@@ -761,6 +914,9 @@ void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
         return handle;
     }
     if (!apk.empty()) {
+        if (!SwitchedOff("debug.armbat.hardware_windows")) {
+            tb32::AccelerateStartingActivities(env);
+        }
         if (!EnsureContainer(env, apk)) {
             delete handle;
             return nullptr;
