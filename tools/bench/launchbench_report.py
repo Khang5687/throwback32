@@ -294,7 +294,9 @@ def metrics(run):
         # time base: SurfaceFlinger's clock mapped to the phone clock with the polls' `date`, so the graph
         # lines up with the launch whatever layer the first frames came from
         off = frametimes.clock_offset_ns(raw)
-        t0_ms = t0.timestamp() * 1000
+        # the phone's zone, not this computer's: they differ on a rented phone
+        zone = meta.get("utc_offset")
+        t0_ms = (dt.datetime.strptime(meta["t0"] + zone, STAMP + "%z") if zone else t0).timestamp() * 1000
         if off is not None:
             live = [s for s in stamps if (s + off) / 1e6 >= t0_ms]
         else:

@@ -423,8 +423,9 @@ poll_frames &
 POLLPID=$!
 # One shell call: the phone's clock, then the launch, so t0 is the phone's own time of the start.
 # shellcheck disable=SC2086
-OUTSTART=$(A shell "date '+%Y-%m-%d %H:%M:%S.%3N'; $LAUNCH ${LAUNCH_EXTRAS:-}" | tr -d '\r')
+OUTSTART=$(A shell "date '+%Y-%m-%d %H:%M:%S.%3N %z'; $LAUNCH ${LAUNCH_EXTRAS:-}" | tr -d '\r')
 T0=$(head -1 <<< "$OUTSTART")
+UTC_OFFSET=${T0##* }; T0=${T0% *}
 echo "$OUTSTART" | sed -n '2,$p' | grep -E 'Status|TotalTime|WaitTime|Error' | head -5
 TOTAL=$(awk '/^TotalTime:/ { print $2 }' <<< "$OUTSTART")
 START=$(date +%s)
@@ -474,10 +475,10 @@ if [ "$MODE" = container ]; then
 fi
 A shell am force-stop "$PKG"
 for s in ${SWITCHES:-}; do A shell "rm -f $LOGS/switches/${s%%=*}"; done
-python3 - "$RD" "$MODE" "$GPKG" "$SECONDS_TOTAL" "$T0" "${TOTAL:-}" "$FRONT" "$FRONT_BEFORE" "$NOTES" "$SERIAL" "$(A shell getprop ro.build.display.id | tr -d '\r')" <<'EOF'
+python3 - "$RD" "$MODE" "$GPKG" "$SECONDS_TOTAL" "$T0" "${TOTAL:-}" "$FRONT" "$FRONT_BEFORE" "$NOTES" "$SERIAL" "$(A shell getprop ro.build.display.id | tr -d '\r')" "$UTC_OFFSET" <<'EOF'
 import json, sys
-rd, mode, pkg, secs, t0, total, front, before, notes, serial, build = sys.argv[1:]
-json.dump({"mode": mode, "package": pkg, "seconds": int(secs), "t0": t0,
+rd, mode, pkg, secs, t0, total, front, before, notes, serial, build, utc_offset = sys.argv[1:]
+json.dump({"mode": mode, "package": pkg, "seconds": int(secs), "t0": t0, "utc_offset": utc_offset,
            "am_start_total_ms": int(total) if total.isdigit() else None,
            "front_at_end": front, "front_before": before, "notes": notes, "serial": serial,
            "build": build, "taps_ok": None}, open(rd + "/run.json", "w"), indent=1)
