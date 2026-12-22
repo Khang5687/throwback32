@@ -1,0 +1,892 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 8bef002a..f620211c 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -62,7 +62,7 @@ static void EmitRestoreNzcv(oaknut::CodeGenerator& code) {
+ }
+ 
+ template<auto mfp, typename T>
+-static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_, bool pin_gprs) {
++static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_, Pins pins) {
+     using namespace oaknut::util;
+ 
+     const auto info = Devirtualize<mfp>(this_);
+@@ -72,9 +72,7 @@ static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_
+     constexpr u64 save_regs = ABI_CALLER_SAVE & ~ToRegList(Xscratch0);
+ 
+     void* target = code.xptr<void*>();
+-    if (pin_gprs) {
+-        EmitStorePinnedGprs(code);
+-    }
++    EmitStorePins(code, pins);
+     ABI_PushRegisters(code, save_regs, nzcv_frame_size);
+     EmitSaveNzcv(code);
+     code.LDR(X0, l_this);
+@@ -122,7 +120,7 @@ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const
+ }
+ 
+ template<auto mfp, typename T>
+-static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this_, bool pin_gprs) {
++static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this_, Pins pins) {
+     using namespace oaknut::util;
+ 
+     const auto info = Devirtualize<mfp>(this_);
+@@ -132,9 +130,7 @@ static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this
+     constexpr u64 save_regs = ABI_CALLER_SAVE;
+ 
+     void* target = code.xptr<void*>();
+-    if (pin_gprs) {
+-        EmitStorePinnedGprs(code);
+-    }
++    EmitStorePins(code, pins);
+     ABI_PushRegisters(code, save_regs, nzcv_frame_size);
+     EmitSaveNzcv(code);
+     code.LDR(X0, l_this);
+@@ -285,16 +281,16 @@ void A32AddressSpace::EmitPrelude() {
+ 
+     UnprotectCodeMemory();
+ 
+-    const bool pin_gprs = PinsGprs();
++    const Pins pins = GetPins();
+ 
+     prelude_info.read_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+     prelude_info.read_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+     prelude_info.read_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
+     prelude_info.read_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks);
+-    prelude_info.wrapped_read_memory_8 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks, pin_gprs);
+-    prelude_info.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks, pin_gprs);
+-    prelude_info.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks, pin_gprs);
+-    prelude_info.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks, pin_gprs);
++    prelude_info.wrapped_read_memory_8 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks, pins);
++    prelude_info.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks, pins);
++    prelude_info.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks, pins);
++    prelude_info.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks, pins);
+     prelude_info.exclusive_read_memory_8 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead8, u8>(code, conf);
+     prelude_info.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead16, u16>(code, conf);
+     prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead32, u32>(code, conf);
+@@ -303,10 +299,10 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.write_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+     prelude_info.write_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+     prelude_info.write_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
+-    prelude_info.wrapped_write_memory_8 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks, pin_gprs);
+-    prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks, pin_gprs);
+-    prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks, pin_gprs);
+-    prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks, pin_gprs);
++    prelude_info.wrapped_write_memory_8 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks, pins);
++    prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks, pins);
++    prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks, pins);
++    prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks, pins);
+     prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
+     prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
+     prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
+@@ -353,9 +349,7 @@ void A32AddressSpace::EmitPrelude() {
+         code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+ 
+         code.MOV(Xscratch1, X19);
+-        if (pin_gprs) {
+-            EmitLoadPinnedGprs(code);
+-        }
++        EmitLoadPins(code, pins);
+ 
+         code.LDAR(Wscratch0, Xhalt);
+         code.CBNZ(Wscratch0, return_from_run_code);
+@@ -396,9 +390,7 @@ void A32AddressSpace::EmitPrelude() {
+         code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+ 
+         code.MOV(Xscratch2, X19);
+-        if (pin_gprs) {
+-            EmitLoadPinnedGprs(code);
+-        }
++        EmitLoadPins(code, pins);
+ 
+         oaknut::Label step_hr_loop;
+         code.l(step_hr_loop);
+@@ -415,9 +407,7 @@ void A32AddressSpace::EmitPrelude() {
+     {
+         oaknut::Label l_this, l_addr;
+ 
+-        if (pin_gprs) {
+-            EmitStorePinnedGprs(code);
+-        }
++        EmitStorePins(code, pins);
+ 
+         code.LDAR(Wscratch0, Xhalt);
+         code.CBNZ(Wscratch0, return_from_run_code_synced);
+@@ -432,9 +422,7 @@ void A32AddressSpace::EmitPrelude() {
+         code.ADD(X2, SP, 0);
+         code.LDR(Xscratch0, l_addr);
+         code.BLR(Xscratch0);
+-        if (pin_gprs) {
+-            EmitLoadPinnedGprs(code);
+-        }
++        EmitLoadPins(code, pins);
+         code.BR(X0);
+ 
+         const auto fn = [](A32AddressSpace& self, A32JitState& context, StackLayout& stack) -> CodePtr {
+@@ -465,9 +453,7 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.return_from_run_code = code.xptr<void*>();
+     {
+         code.l(return_from_run_code);
+-        if (pin_gprs) {
+-            EmitStorePinnedGprs(code);
+-        }
++        EmitStorePins(code, pins);
+ 
+         prelude_info.return_from_run_code_synced = code.xptr<void*>();
+         code.l(return_from_run_code_synced);
+@@ -580,7 +566,7 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+         .state_exclusive_state_offset = offsetof(A32JitState, exclusive_state),
+ 
+         .coprocessors = conf.coprocessors,
+-        .pin_gprs = PinsGprs(),
++        .pins = GetPins(),
+ 
+         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
+     };
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+index 37b9aa85..d1057984 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -7,6 +7,7 @@
+ 
+ #include <boost/icl/interval_set.hpp>
+ 
++#include "dynarmic/backend/arm64/a32_pins.h"
+ #include "dynarmic/backend/arm64/address_space.h"
+ #include "dynarmic/interface/A32/config.h"
+ 
+@@ -26,9 +27,12 @@ protected:
+     friend class A32Core;
+ 
+     void EmitPrelude();
+-    // Throwback32: whether blocks keep guest registers in host ones (a32_pins.h).
+-    bool PinsGprs() const {
+-        return conf.HasOptimization(OptimizationFlag::PinRegisters) && !conf.page_table && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output;
++    // Throwback32: which guest registers blocks keep in host ones (a32_pins.h).
++    Pins GetPins() const {
++        return {
++            .gprs = conf.HasOptimization(OptimizationFlag::PinRegisters) && !conf.page_table && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output,
++            .fprs = conf.HasOptimization(OptimizationFlag::PinVectors) && !conf.very_verbose_debugging_output,
++        };
+     }
+     EmitConfig GetEmitConfig() override;
+     std::optional<u64> GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
+diff --git a/src/dynarmic/backend/arm64/a32_pins.h b/src/dynarmic/backend/arm64/a32_pins.h
+index 70382f87..a8a22cfe 100644
+--- a/src/dynarmic/backend/arm64/a32_pins.h
++++ b/src/dynarmic/backend/arm64/a32_pins.h
+@@ -1,16 +1,16 @@
+ // Throwback32 file, GPL-3.0-or-later; see LICENSE.
+ //
+ // Guest registers that live in fixed host registers while guest code runs
+-// (OptimizationFlag::PinRegisters, EmitConfig::pin_gprs).
++// (OptimizationFlag::PinRegisters and PinVectors, EmitConfig::pins).
+ //
+ // Between blocks, and at every exit to the prelude, a pin holds the guest
+-// register and A32JitState::regs is stale. The state is written back
++// register and its place in A32JitState is stale. The state is written back
+ //  - by the prelude, on the way to the dispatcher and out of the run,
+ //  - by the wrapped memory trampolines, before the callback, and
+ //  - by RegAlloc::PrepareForCall; after such a call the pins are reloaded, as
+ //    the callback may have changed the guest's registers.
+-// The host registers are the ones GPR_ORDER would give out, plus Xpagetable and
+-// Xticks, so there are no pins with a page table or with cycle counting.
++// The general registers are the ones GPR_ORDER would give out, plus Xpagetable
++// and Xticks, so they are not pinned with a page table or with cycle counting.
+ 
+ #pragma once
+ 
+@@ -30,24 +30,45 @@ constexpr std::array<int, 15> PINNED_GPRS{8, 9, 10, 11, 12, 13, 14, 15, 19, 20,
+ // What is left for values.
+ constexpr std::initializer_list<int> PINNED_GPR_ORDER{0, 1, 2, 3, 4, 5, 6, 7};
+ 
++// q0 to q15 are V16 to V31. The emitters use V0 to V3 by name.
++constexpr int PINNED_FPR_BASE = 16;
++constexpr int PINNED_FPR_COUNT = 16;
++constexpr std::initializer_list<int> PINNED_FPR_ORDER{8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7};
++
++struct Pins {
++    bool gprs = false;
++    bool fprs = false;
++};
++
+ template<typename EmitPair, typename EmitSingle>
+-void ForEachPinnedGpr(EmitPair pair, EmitSingle single) {
+-    const auto offset = [](size_t i) { return offsetof(A32JitState, regs) + i * sizeof(u32); };
+-    size_t i = 0;
+-    for (; i + 1 < PINNED_GPRS.size(); i += 2) {
+-        pair(oaknut::WReg{PINNED_GPRS[i]}, oaknut::WReg{PINNED_GPRS[i + 1]}, offset(i));
++void ForEachPin(Pins pins, EmitPair pair, EmitSingle single) {
++    if (pins.gprs) {
++        const auto offset = [](size_t i) { return offsetof(A32JitState, regs) + i * sizeof(u32); };
++        size_t i = 0;
++        for (; i + 1 < PINNED_GPRS.size(); i += 2) {
++            pair(oaknut::WReg{PINNED_GPRS[i]}, oaknut::WReg{PINNED_GPRS[i + 1]}, offset(i));
++        }
++        single(oaknut::WReg{PINNED_GPRS[i]}, offset(i));
++    }
++    if (pins.fprs) {
++        for (int i = 0; i < PINNED_FPR_COUNT; i += 2) {
++            pair(oaknut::QReg{PINNED_FPR_BASE + i}, oaknut::QReg{PINNED_FPR_BASE + i + 1}, offsetof(A32JitState, ext_regs) + static_cast<size_t>(i) * 16);
++        }
+     }
+-    single(oaknut::WReg{PINNED_GPRS[i]}, offset(i));
+ }
+ 
+-inline void EmitStorePinnedGprs(oaknut::CodeGenerator& code) {
+-    ForEachPinnedGpr([&](auto a, auto b, size_t offset) { code.STP(a, b, Xstate, offset); },
+-                     [&](auto a, size_t offset) { code.STR(a, Xstate, offset); });
++inline void EmitStorePins(oaknut::CodeGenerator& code, Pins pins) {
++    ForEachPin(
++        pins,
++        [&](auto a, auto b, size_t offset) { code.STP(a, b, Xstate, offset); },
++        [&](auto a, size_t offset) { code.STR(a, Xstate, offset); });
+ }
+ 
+-inline void EmitLoadPinnedGprs(oaknut::CodeGenerator& code) {
+-    ForEachPinnedGpr([&](auto a, auto b, size_t offset) { code.LDP(a, b, Xstate, offset); },
+-                     [&](auto a, size_t offset) { code.LDR(a, Xstate, offset); });
++inline void EmitLoadPins(oaknut::CodeGenerator& code, Pins pins) {
++    ForEachPin(
++        pins,
++        [&](auto a, auto b, size_t offset) { code.LDP(a, b, Xstate, offset); },
++        [&](auto a, size_t offset) { code.LDR(a, Xstate, offset); });
+ }
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index dfe76432..fad36c41 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -200,7 +200,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     EmittedBlockInfo ebi;
+ 
+     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
+-    RegAlloc reg_alloc{code, fpsr_manager, conf.pin_gprs ? PINNED_GPR_ORDER : GPR_ORDER, FPR_ORDER, conf.pin_gprs};
++    RegAlloc reg_alloc{code, fpsr_manager, conf.pins.gprs ? PINNED_GPR_ORDER : GPR_ORDER, conf.pins.fprs ? PINNED_FPR_ORDER : FPR_ORDER, conf.pins};
+     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
+ 
+     ebi.entry_point = code.xptr<CodePtr>();
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index 9d2b9591..a0a49618 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -13,6 +13,7 @@
+ #include <mcl/stdint.hpp>
+ #include <tsl/robin_map.h>
+ 
++#include "dynarmic/backend/arm64/a32_pins.h"
+ #include "dynarmic/backend/arm64/fastmem.h"
+ #include "dynarmic/interface/A32/coprocessor.h"
+ #include "dynarmic/interface/optimization_flags.h"
+@@ -166,7 +167,7 @@ struct EmitConfig {
+ 
+     // A32 specific
+     std::array<std::shared_ptr<A32::Coprocessor>, 16> coprocessors{};
+-    bool pin_gprs = false;  // Throwback32: see a32_pins.h
++    Pins pins{};  // Throwback32: see a32_pins.h
+ 
+     // Debugging
+     bool very_verbose_debugging_output;
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 299e172f..98c4b62f 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -327,6 +327,11 @@ void EmitIR<IR::Opcode::A32GetExtendedRegister32>(oaknut::CodeGenerator& code, E
+     ASSERT(A32::IsSingleExtReg(reg));
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
+ 
++    if (ctx.reg_alloc.PinsFprs()) {
++        ctx.reg_alloc.DefineAsPinnedFpr<32>(inst, index / 4, index % 4, false);
++        return;
++    }
++
+     auto Sresult = ctx.reg_alloc.WriteS(inst);
+     RegAlloc::Realize(Sresult);
+ 
+@@ -342,11 +347,20 @@ void EmitIR<IR::Opcode::A32GetVector>(oaknut::CodeGenerator& code, EmitContext&
+ 
+     if (A32::IsDoubleExtReg(reg)) {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
++        if (ctx.reg_alloc.PinsFprs()) {
++            // The vector operations work on all 128 bits.
++            ctx.reg_alloc.DefineAsPinnedFpr<64>(inst, index / 2, index % 2, true);
++            return;
++        }
+         auto Dresult = ctx.reg_alloc.WriteD(inst);
+         RegAlloc::Realize(Dresult);
+         code.LDR(Dresult, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u64) * index);
+     } else {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
++        if (ctx.reg_alloc.PinsFprs()) {
++            ctx.reg_alloc.DefineAsPinnedFpr<128>(inst, index, 0, false);
++            return;
++        }
+         auto Qresult = ctx.reg_alloc.WriteQ(inst);
+         RegAlloc::Realize(Qresult);
+         code.LDR(Qresult, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u64) * index);
+@@ -359,6 +373,11 @@ void EmitIR<IR::Opcode::A32GetExtendedRegister64>(oaknut::CodeGenerator& code, E
+     ASSERT(A32::IsDoubleExtReg(reg));
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+ 
++    if (ctx.reg_alloc.PinsFprs()) {
++        ctx.reg_alloc.DefineAsPinnedFpr<64>(inst, index / 2, index % 2, false);
++        return;
++    }
++
+     auto Dresult = ctx.reg_alloc.WriteD(inst);
+     RegAlloc::Realize(Dresult);
+ 
+@@ -393,6 +412,10 @@ void EmitIR<IR::Opcode::A32SetExtendedRegister32>(oaknut::CodeGenerator& code, E
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (ctx.reg_alloc.PinsFprs()) {
++        ctx.reg_alloc.SetPinnedFpr<32>(inst, index / 4, index % 4, args[1]);
++        return;
++    }
+     auto Svalue = ctx.reg_alloc.ReadS(args[1]);
+     RegAlloc::Realize(Svalue);
+ 
+@@ -408,6 +431,10 @@ void EmitIR<IR::Opcode::A32SetExtendedRegister64>(oaknut::CodeGenerator& code, E
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (ctx.reg_alloc.PinsFprs()) {
++        ctx.reg_alloc.SetPinnedFpr<64>(inst, index / 2, index % 2, args[1]);
++        return;
++    }
+     auto Dvalue = ctx.reg_alloc.ReadD(args[1]);
+     RegAlloc::Realize(Dvalue);
+ 
+@@ -424,11 +451,19 @@ void EmitIR<IR::Opcode::A32SetVector>(oaknut::CodeGenerator& code, EmitContext&
+ 
+     if (A32::IsDoubleExtReg(reg)) {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
++        if (ctx.reg_alloc.PinsFprs()) {
++            ctx.reg_alloc.SetPinnedFpr<64>(inst, index / 2, index % 2, args[1]);
++            return;
++        }
+         auto Dvalue = ctx.reg_alloc.ReadD(args[1]);
+         RegAlloc::Realize(Dvalue);
+         code.STR(Dvalue, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u64) * index);
+     } else {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
++        if (ctx.reg_alloc.PinsFprs()) {
++            ctx.reg_alloc.SetPinnedFpr<128>(inst, index, 0, args[1]);
++            return;
++        }
+         auto Qvalue = ctx.reg_alloc.ReadQ(args[1]);
+         RegAlloc::Realize(Qvalue);
+         code.STR(Qvalue, Xstate, offsetof(A32JitState, ext_regs) + 2 * sizeof(u64) * index);
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index 612a66a3..2195f90b 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -15,12 +15,12 @@
+ #include <mcl/mp/metavalue/lift_value.hpp>
+ #include <mcl/stdint.hpp>
+ 
+-#include "dynarmic/backend/arm64/a32_pins.h"
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/emit_context.h"
+ #include "dynarmic/backend/arm64/fpsr_manager.h"
+ #include "dynarmic/backend/arm64/verbose_debugging_output.h"
+ #include "dynarmic/common/always_false.h"
++#include "dynarmic/frontend/A32/a32_types.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/opcodes.h"
+ 
+@@ -151,10 +151,12 @@ void RegAlloc::PrepareForCall(std::optional<Argument::copyable_reference> arg0,
+     fpsr_manager.SaveForCall();
+     SpillFlags();
+ 
+-    if (pin_gprs) {
+-        EmitStorePinnedGprs(code);
+-        for (const int i : PINNED_GPRS) {
+-            SpillGpr(i);
++    if (pins.gprs || pins.fprs) {
++        EmitStorePins(code, pins);
++        if (pins.gprs) {
++            for (const int i : PINNED_GPRS) {
++                SpillGpr(i);
++            }
+         }
+         pins_in_state = true;
+     }
+@@ -249,6 +251,7 @@ static bool WritesResultLast(IR::Inst& inst) {
+     case IR::Opcode::A32ReadMemory8:
+     case IR::Opcode::A32ReadMemory16:
+     case IR::Opcode::A32ReadMemory32:
++    case IR::Opcode::A32ReadMemory64:
+         return true;
+     case IR::Opcode::LogicalShiftLeft32:
+     case IR::Opcode::LogicalShiftRight32:
+@@ -257,28 +260,116 @@ static bool WritesResultLast(IR::Inst& inst) {
+     case IR::Opcode::MostSignificantWord:
+     case IR::Opcode::RotateRight32:
+         return !inst.GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
++    // EmitTwoOp, EmitThreeOp or EmitImmShift around one instruction.
++    case IR::Opcode::VectorAdd8:
++    case IR::Opcode::VectorAdd16:
++    case IR::Opcode::VectorAdd32:
++    case IR::Opcode::VectorAdd64:
++    case IR::Opcode::VectorSub8:
++    case IR::Opcode::VectorSub16:
++    case IR::Opcode::VectorSub32:
++    case IR::Opcode::VectorSub64:
++    case IR::Opcode::VectorMultiply8:
++    case IR::Opcode::VectorMultiply16:
++    case IR::Opcode::VectorMultiply32:
++    case IR::Opcode::VectorAnd:
++    case IR::Opcode::VectorAndNot:
++    case IR::Opcode::VectorOr:
++    case IR::Opcode::VectorEor:
++    case IR::Opcode::VectorNot:
++    case IR::Opcode::VectorLogicalShiftLeft8:
++    case IR::Opcode::VectorLogicalShiftLeft16:
++    case IR::Opcode::VectorLogicalShiftLeft32:
++    case IR::Opcode::VectorLogicalShiftLeft64:
++    case IR::Opcode::VectorLogicalShiftRight8:
++    case IR::Opcode::VectorLogicalShiftRight16:
++    case IR::Opcode::VectorLogicalShiftRight32:
++    case IR::Opcode::VectorLogicalShiftRight64:
++    case IR::Opcode::VectorArithmeticShiftRight8:
++    case IR::Opcode::VectorArithmeticShiftRight16:
++    case IR::Opcode::VectorArithmeticShiftRight32:
++    case IR::Opcode::VectorEqual8:
++    case IR::Opcode::VectorEqual16:
++    case IR::Opcode::VectorEqual32:
++    case IR::Opcode::FPVectorAbs32:
++    case IR::Opcode::FPVectorNeg32:
++    case IR::Opcode::FPVectorAdd32:
++    case IR::Opcode::FPVectorSub32:
++    case IR::Opcode::FPVectorMul32:
++    case IR::Opcode::FPVectorMax32:
++    case IR::Opcode::FPVectorMin32:
++    case IR::Opcode::FPVectorFromSignedFixed32:
++    case IR::Opcode::FPVectorFromUnsignedFixed32:
++    case IR::Opcode::FPVectorEqual32:
++    case IR::Opcode::FPVectorGreater32:
++    case IR::Opcode::FPVectorGreaterEqual32:
++        return true;
+     default:
+         return false;
+     }
+ }
+ 
++static size_t QuadOf(A32::ExtReg reg) {
++    if (A32::IsSingleExtReg(reg)) {
++        return (static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0)) / 4;
++    }
++    if (A32::IsDoubleExtReg(reg)) {
++        return (static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0)) / 2;
++    }
++    return static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
++}
++
+ void RegAlloc::PlanPinnedWrites(IR::Block& block) {
+-    if (!pin_gprs) {
++    if (!pins.gprs && !pins.fprs) {
+         return;
+     }
+ 
+-    // Walking backward: the value the next A32SetRegister of each register
+-    // takes, null once something in between could see the register.
+-    std::array<const IR::Inst*, PINNED_GPRS.size()> next_set{};
++    // Walking backward: the value the next whole write of each register takes
++    // (r0 to r14, then q0 to q15), null once something in between could see the
++    // register.
++    constexpr size_t first_quad = PINNED_GPRS.size();
++    std::array<const IR::Inst*, first_quad + PINNED_FPR_COUNT> next_set{};
++
++    // Quad registers whose high half is written next. The memory read that
++    // loads it can abort in between; then the instruction that loads both
++    // halves (VLD1, VLDM) leaves them unknown and runs again.
++    struct HighWrite {
++        bool valid = false;
++        bool after_read = false;
++        u64 read_location = 0;
++    };
++    std::array<HighWrite, PINNED_FPR_COUNT> high_writes{};
++    const auto read_location = [](const IR::Value& value) -> std::optional<u64> {
++        if (value.IsImmediate() || value.GetInst()->GetOpcode() != IR::Opcode::A32ReadMemory64) {
++            return std::nullopt;
++        }
++        return value.GetInst()->GetArg(0).GetU64();
++    };
++    const auto plan_high_write = [&](IR::Inst& inst, IR::Opcode opcode) {
++        const A32::ExtReg reg = inst.GetArg(0).GetA32ExtRegRef();
++        HighWrite& high = high_writes[QuadOf(reg)];
++        if ((opcode == IR::Opcode::A32SetExtendedRegister64 || opcode == IR::Opcode::A32SetVector) && A32::IsDoubleExtReg(reg)) {
++            const auto location = read_location(inst.GetArg(1));
++            if ((static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0)) % 2 != 0) {
++                high = {true, false, location.value_or(0)};
++                return;
++            }
++            if (high.valid && (!high.after_read || location == high.read_location)) {
++                whole_writes.insert(&inst);
++            }
++        }
++        high = {};
++    };
+     for (auto iter = block.rbegin(); iter != block.rend(); ++iter) {
+         IR::Inst& inst = *iter;
+         const IR::Opcode opcode = inst.GetOpcode();
+ 
+         const auto result = std::find(next_set.begin(), next_set.end(), &inst);
+         if (result != next_set.end()) {
+-            const int index = PINNED_GPRS[static_cast<size_t>(result - next_set.begin())];
++            const size_t guest = static_cast<size_t>(result - next_set.begin());
++            const HostLoc pin = guest < first_quad ? HostLoc{HostLoc::Kind::Gpr, PINNED_GPRS[guest]} : HostLoc{HostLoc::Kind::Fpr, PINNED_FPR_BASE + static_cast<int>(guest - first_quad)};
+             if (WritesResultLast(inst)) {
+-                pinned_writes.emplace(&inst, index);
++                pinned_writes.emplace(&inst, pin);
+             } else if ((opcode == IR::Opcode::ZeroExtendByteToWord || opcode == IR::Opcode::ZeroExtendHalfToWord) && !inst.GetArg(0).IsImmediate()) {
+                 // The same host register as its operand.
+                 *result = inst.GetArg(0).GetInst();
+@@ -291,11 +382,28 @@ void RegAlloc::PlanPinnedWrites(IR::Block& block) {
+             // The PC has no pin.
+         } else if (opcode == IR::Opcode::A32SetRegister) {
+             const IR::Value value = inst.GetArg(1);
+-            next_set[static_cast<size_t>(inst.GetArg(0).GetA32RegRef())] = value.IsImmediate() ? nullptr : value.GetInst();
++            next_set[static_cast<size_t>(inst.GetArg(0).GetA32RegRef())] = value.IsImmediate() || !pins.gprs ? nullptr : value.GetInst();
+         } else if (opcode == IR::Opcode::A32GetRegister) {
+             next_set[static_cast<size_t>(inst.GetArg(0).GetA32RegRef())] = nullptr;
++        } else if (opcode == IR::Opcode::A32SetVector && A32::IsQuadExtReg(inst.GetArg(0).GetA32ExtRegRef())) {
++            const IR::Value value = inst.GetArg(1);
++            next_set[first_quad + QuadOf(inst.GetArg(0).GetA32ExtRegRef())] = value.IsImmediate() || !pins.fprs ? nullptr : value.GetInst();
++        } else if (inst.NumArgs() != 0 && inst.GetArg(0).GetType() == IR::Type::A32ExtReg) {
++            next_set[first_quad + QuadOf(inst.GetArg(0).GetA32ExtRegRef())] = nullptr;
+         } else if (inst.IsMemoryReadOrWrite() || inst.IsBarrier() || inst.CausesCPUException() || inst.IsCoprocessorInstruction() || opcode == IR::Opcode::CallHostFunction) {
+             next_set.fill(nullptr);
++            for (HighWrite& high : high_writes) {
++                high.valid = high.valid && opcode == IR::Opcode::A32ReadMemory64 && inst.GetArg(0).GetU64() == high.read_location;
++                high.after_read = true;
++            }
++        }
++
++        if (pins.fprs && inst.NumArgs() != 0 && inst.GetArg(0).GetType() == IR::Type::A32ExtReg) {
++            plan_high_write(inst, opcode);
++        }
++        if (pins.fprs && opcode == IR::Opcode::A32SetExtendedRegister64 && whole_writes.contains(&inst) && !inst.GetArg(1).IsImmediate()) {
++            // Now a write of the whole register, like that of a vector.
++            next_set[first_quad + QuadOf(inst.GetArg(0).GetA32ExtRegRef())] = inst.GetArg(1).GetInst();
+         }
+     }
+ }
+@@ -348,8 +456,131 @@ void RegAlloc::SetPinnedGpr(size_t guest, Argument& arg) {
+     }
+ }
+ 
++void RegAlloc::EvictPinnedFpr(int index) {
++    if (fprs[index].values.empty()) {
++        return;
++    }
++    const int new_location_index = AllocateRegister(fprs, fpr_order);
++    SpillFpr(new_location_index);
++    code.MOV(oaknut::QReg{new_location_index}.B16(), oaknut::QReg{index}.B16());
++    fprs[new_location_index] = std::exchange(fprs[index], {});
++    fprs[new_location_index].realized = false;
++}
++
++template<size_t bitsize>
++void RegAlloc::DefineAsPinnedFpr(IR::Inst* inst, size_t quad, size_t lane, bool zero_upper) {
++    const int index = PINNED_FPR_BASE + static_cast<int>(quad);
++    const oaknut::QReg Qpin{index};
++    auto& pin = fprs[index];
++
++    // Values of one location move together, so they all have to be as wide.
++    if (lane == 0 && !zero_upper && (pin.values.empty() || pin.values.front()->GetType() == inst->GetType())) {
++        defined_insts.insert(inst);
++        ASSERT(!ValueLocation(inst));
++        pin.values.push_back(inst);
++        pin.expected_uses += inst->UseCount();
++        return;
++    }
++
++    const int result = RealizeWriteImpl<HostLoc::Kind::Fpr>(inst);
++    fprs[result].realized = false;
++    if constexpr (bitsize == 128) {
++        code.MOV(oaknut::QReg{result}.B16(), Qpin.B16());
++    } else if constexpr (bitsize == 64) {
++        if (lane == 0) {
++            code.FMOV(oaknut::DReg{result}, Qpin.toD());
++        } else {
++            code.DUP(oaknut::DReg{result}, Qpin.Delem()[lane]);
++        }
++    } else {
++        static_assert(bitsize == 32);
++        if (lane == 0) {
++            code.FMOV(oaknut::SReg{result}, Qpin.toS());
++        } else {
++            code.DUP(oaknut::SReg{result}, Qpin.Selem()[lane]);
++        }
++    }
++}
++
++template void RegAlloc::DefineAsPinnedFpr<32>(IR::Inst*, size_t, size_t, bool);
++template void RegAlloc::DefineAsPinnedFpr<64>(IR::Inst*, size_t, size_t, bool);
++template void RegAlloc::DefineAsPinnedFpr<128>(IR::Inst*, size_t, size_t, bool);
++
++static size_t WidthInFpr(IR::Type type) {
++    return type == IR::Type::U128 ? 128 : type == IR::Type::U64 ? 64 : 32;
++}
++
++template<size_t bitsize>
++void RegAlloc::SetPinnedFpr(IR::Inst* inst, size_t quad, size_t lane, Argument& arg) {
++    const int index = PINNED_FPR_BASE + static_cast<int>(quad);
++    const oaknut::QReg Qpin{index};
++
++    if constexpr (bitsize == 128) {
++        const IR::Inst* value = arg.value.GetInst();
++        if (fprs[index].Contains(value)) {
++            return;
++        }
++        EvictPinnedFpr(index);
++        const HostLoc location = *ValueLocation(value);
++        LoadCopyInto(arg.value, Qpin);
++        if (location.kind == HostLoc::Kind::Fpr && location.index < PINNED_FPR_BASE) {
++            fprs[index] = std::exchange(fprs[location.index], {});
++        }
++    } else {
++        // Only the values that overlap the lane lose their place.
++        auto& pin = fprs[index];
++        if (!arg.value.IsImmediate() && lane == 0 && pin.Contains(arg.value.GetInst())) {
++            return;
++        }
++        const bool whole = whole_writes.contains(inst);
++        if (!pin.values.empty() && (whole || lane * bitsize < WidthInFpr(pin.values.front()->GetType()))) {
++            EvictPinnedFpr(index);
++        }
++
++        const auto insert = [&](auto from_fpr, auto from_gpr) {
++            if (arg.value.IsImmediate()) {
++                code.MOV(Xscratch0, arg.value.GetImmediateAsU64());
++                from_gpr(Xscratch0);
++                return;
++            }
++            const HostLoc location = *ValueLocation(arg.value.GetInst());
++            switch (location.kind) {
++            case HostLoc::Kind::Gpr:
++                from_gpr(oaknut::XReg{location.index});
++                break;
++            case HostLoc::Kind::Fpr:
++                from_fpr(oaknut::QReg{location.index});
++                break;
++            case HostLoc::Kind::Spill:
++                code.LDR(oaknut::QReg{0}, SP, spill_offset + location.index * spill_slot_size);
++                from_fpr(oaknut::QReg{0});
++                break;
++            case HostLoc::Kind::Flags:
++                code.MRS(Xscratch0, oaknut::SystemReg::NZCV);
++                from_gpr(Xscratch0);
++                break;
++            }
++        };
++        if (whole) {
++            insert([&](oaknut::QReg q) { code.FMOV(Qpin.toD(), q.toD()); },
++                   [&](oaknut::XReg x) { code.FMOV(Qpin.toD(), x); });
++        } else if constexpr (bitsize == 64) {
++            insert([&](oaknut::QReg q) { code.INS(Qpin.Delem()[lane], q.Delem()[0]); },
++                   [&](oaknut::XReg x) { code.INS(Qpin.Delem()[lane], x); });
++        } else {
++            static_assert(bitsize == 32);
++            insert([&](oaknut::QReg q) { code.INS(Qpin.Selem()[lane], q.Selem()[0]); },
++                   [&](oaknut::XReg x) { code.INS(Qpin.Selem()[lane], x.toW()); });
++        }
++    }
++}
++
++template void RegAlloc::SetPinnedFpr<32>(IR::Inst*, size_t, size_t, Argument&);
++template void RegAlloc::SetPinnedFpr<64>(IR::Inst*, size_t, size_t, Argument&);
++template void RegAlloc::SetPinnedFpr<128>(IR::Inst*, size_t, size_t, Argument&);
++
+ void RegAlloc::ReloadPins() {
+-    EmitLoadPinnedGprs(code);
++    EmitLoadPins(code, pins);
+     pins_in_state = false;
+ }
+ 
+@@ -452,8 +683,8 @@ int RegAlloc::RealizeReadImpl(const IR::Value& value) {
+ 
+     if (overwritten.Contains(value.GetInst())) {
+         // Realized after the result that takes its place.
+-        ASSERT(required_kind == HostLoc::Kind::Gpr);
+-        return overwritten_index;
++        ASSERT(required_kind == overwritten_location.kind);
++        return overwritten_location.index;
+     }
+ 
+     const auto current_location = ValueLocation(value.GetInst());
+@@ -476,7 +707,12 @@ int RegAlloc::RealizeReadImpl(const IR::Value& value) {
+             ASSERT_FALSE("Logic error");
+             break;
+         case HostLoc::Kind::Fpr:
+-            code.FMOV(oaknut::XReg{new_location_index}, oaknut::DReg{current_location->index});
++            // Throwback32: above a U32 there may be the rest of a pinned register.
++            if (value.GetType() == IR::Type::U32) {
++                code.FMOV(oaknut::WReg{new_location_index}, oaknut::SReg{current_location->index});
++            } else {
++                code.FMOV(oaknut::XReg{new_location_index}, oaknut::DReg{current_location->index});
++            }
+             // ASSERT size fits
+             break;
+         case HostLoc::Kind::Spill:
+@@ -519,6 +755,24 @@ int RegAlloc::RealizeReadImpl(const IR::Value& value) {
+     }
+ }
+ 
++// The result goes straight into the pin, and what is there now moves away if it
++// has a use after this instruction.
++template<HostLoc::Kind kind>
++int RegAlloc::RealizePinnedWrite(const IR::Inst* value, int index) {
++    HostLocInfo& info = kind == HostLoc::Kind::Gpr ? gprs[index] : fprs[index];
++    if (info.accumulated_uses + info.uses_this_inst == info.expected_uses) {
++        overwritten = std::exchange(info, {});
++        overwritten.realized = false;
++        overwritten_location = {kind, index};
++    } else if constexpr (kind == HostLoc::Kind::Gpr) {
++        EvictPinnedGpr(index);
++    } else {
++        EvictPinnedFpr(index);
++    }
++    info.SetupLocation(value);
++    return index;
++}
++
+ template<HostLoc::Kind kind>
+ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
+     defined_insts.insert(value);
+@@ -526,18 +780,8 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
+     ASSERT(!ValueLocation(value));
+ 
+     if constexpr (kind == HostLoc::Kind::Gpr) {
+-        if (const auto pinned = pinned_writes.find(value); pinned != pinned_writes.end()) {
+-            const int index = pinned->second;
+-            HostLocInfo& info = gprs[index];
+-            if (info.accumulated_uses + info.uses_this_inst == info.expected_uses) {
+-                overwritten = std::exchange(info, {});
+-                overwritten.realized = false;
+-                overwritten_index = index;
+-            } else {
+-                EvictPinnedGpr(index);
+-            }
+-            info.SetupLocation(value);
+-            return index;
++        if (const auto pinned = pinned_writes.find(value); pinned != pinned_writes.end() && pinned->second.kind == kind) {
++            return RealizePinnedWrite<kind>(value, pinned->second.index);
+         }
+ 
+         const int new_location_index = AllocateRegister(gprs, gpr_order);
+@@ -545,6 +789,10 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
+         gprs[new_location_index].SetupLocation(value);
+         return new_location_index;
+     } else if constexpr (kind == HostLoc::Kind::Fpr) {
++        if (const auto pinned = pinned_writes.find(value); pinned != pinned_writes.end() && pinned->second.kind == kind) {
++            return RealizePinnedWrite<kind>(value, pinned->second.index);
++        }
++
+         const int new_location_index = AllocateRegister(fprs, fpr_order);
+         SpillFpr(new_location_index);
+         fprs[new_location_index].SetupLocation(value);
+@@ -748,7 +996,7 @@ std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
+     const auto contains_value = [value](const HostLocInfo& info) { return info.Contains(value); };
+ 
+     if (overwritten.Contains(value)) {
+-        return HostLoc{HostLoc::Kind::Gpr, overwritten_index};
++        return overwritten_location;
+     }
+     if (const auto iter = std::find_if(gprs.begin(), gprs.end(), contains_value); iter != gprs.end()) {
+         return HostLoc{HostLoc::Kind::Gpr, static_cast<int>(iter - gprs.begin())};
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index 292edcac..eee45228 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -18,6 +18,7 @@
+ #include <tsl/robin_map.h>
+ #include <tsl/robin_set.h>
+ 
++#include "dynarmic/backend/arm64/a32_pins.h"
+ #include "dynarmic/backend/arm64/stack_layout.h"
+ #include "dynarmic/ir/cond.h"
+ #include "dynarmic/ir/microinstruction.h"
+@@ -166,8 +167,8 @@ public:
+     // gives the same code. Verify mode of the shared blocks compares two
+     // translations byte for byte (common/shared_code.h), and a seed from
+     // std::random_device made large blocks differ in which register spilled.
+-    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order, bool pin_gprs = false)
+-            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, pin_gprs{pin_gprs} {}
++    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order, Pins pins = {})
++            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, pins{pins} {}
+ 
+     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
+     bool WasValueDefined(IR::Inst* inst) const;
+@@ -291,13 +292,20 @@ public:
+     void DefineAsRegister(IR::Inst* inst, oaknut::Reg reg);
+ 
+     // Throwback32: guest registers in fixed host registers, see a32_pins.h.
+-    bool PinsGprs() const { return pin_gprs; }
++    bool PinsGprs() const { return pins.gprs; }
++    bool PinsFprs() const { return pins.fprs; }
+     // Finds the instructions that can write their result straight into the pin
+     // it is later stored to.
+     void PlanPinnedWrites(IR::Block& block);
+     // `inst` reads the guest register: it is the pin, until the pin changes.
+     void DefineAsPinnedGpr(IR::Inst* inst, size_t guest);
+     void SetPinnedGpr(size_t guest, Argument& arg);
++    // The same for lane `lane` of `bitsize` bits of a guest quad register. The
++    // upper bits of a value read this way are garbage, unless `zero_upper`.
++    template<size_t bitsize>
++    void DefineAsPinnedFpr(IR::Inst* inst, size_t quad, size_t lane, bool zero_upper);
++    template<size_t bitsize>
++    void SetPinnedFpr(IR::Inst* inst, size_t quad, size_t lane, Argument& arg);
+     // A call has stored the pins to the state and may have changed them there.
+     bool PinsAreInState() const { return pins_in_state; }
+     void ReloadPins();
+@@ -350,6 +358,9 @@ private:
+     HostLocInfo& ValueInfo(const IR::Inst* value);
+ 
+     void EvictPinnedGpr(int index);
++    void EvictPinnedFpr(int index);
++    template<HostLoc::Kind kind>
++    int RealizePinnedWrite(const IR::Inst* value, int index);
+ 
+     oaknut::CodeGenerator& code;
+     FpsrManager& fpsr_manager;
+@@ -362,13 +373,17 @@ private:
+     const IR::Inst* host_nzcv = nullptr;
+     std::array<HostLocInfo, SpillCount> spills;
+ 
+-    const bool pin_gprs;
++    const Pins pins;
+     bool pins_in_state = false;
+-    // Instruction -> host register of the pin its result goes to.
+-    tsl::robin_map<const IR::Inst*, int> pinned_writes;
++    // Instruction -> the pin its result goes to.
++    tsl::robin_map<const IR::Inst*, HostLoc> pinned_writes;
++    // Writes of the low half of a quad register that may zero the high half, as
++    // the block writes that next. Keeping it would make the result wait for
++    // whatever the register held before.
++    tsl::robin_set<const IR::Inst*> whole_writes;
+     // The value such an instruction reads from that same pin for the last time.
+     HostLocInfo overwritten;
+-    int overwritten_index = -1;
++    HostLoc overwritten_location;
+ 
+     mutable std::mt19937 rand_gen;
+ 
+diff --git a/src/dynarmic/interface/optimization_flags.h b/src/dynarmic/interface/optimization_flags.h
+index b53e7056..1c6365d0 100644
+--- a/src/dynarmic/interface/optimization_flags.h
++++ b/src/dynarmic/interface/optimization_flags.h
+@@ -47,6 +47,9 @@ enum class OptimizationFlag : std::uint32_t {
+     /// registers.
+     /// This is a safe optimization.
+     PinRegisters = 0x00000100,
++    /// Throwback32, arm64 A32: the same for q0 to q15.
++    /// This is a safe optimization.
++    PinVectors = 0x00000200,
+ 
+     /// This is an UNSAFE optimization that reduces accuracy of fused multiply-add operations.
+     /// This unfuses fused instructions to improve performance on host CPUs without FMA support.

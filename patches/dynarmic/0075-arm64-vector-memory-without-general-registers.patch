@@ -1,0 +1,440 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index f620211c..0ec51f3f 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -197,7 +197,7 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         }
+     }
+     const bool host_flags = conf.HasOptimization(OptimizationFlag::HostFlags);
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors, host_flags});
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors, host_flags, conf.HasOptimization(OptimizationFlag::VectorMemory)});
+ 
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index fad36c41..f5dad1ef 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -205,6 +205,9 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+ 
+     ebi.entry_point = code.xptr<CodePtr>();
+     reg_alloc.PlanPinnedWrites(block);
++    if (conf.HasOptimization(OptimizationFlag::VectorMemory)) {
++        reg_alloc.PlanVectorLoads(block);
++    }
+ 
+     if (ctx.block.GetCondition() == IR::Cond::AL) {
+         ASSERT(!ctx.block.HasConditionFailedLocation());
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+index 04395148..ba225d23 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -1356,6 +1356,14 @@ void EmitIR<IR::Opcode::ZeroExtendWordToLong>(oaknut::CodeGenerator&, EmitContex
+ template<>
+ void EmitIR<IR::Opcode::ZeroExtendLongToQuad>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (ctx.conf.HasOptimization(OptimizationFlag::VectorMemory) && args[0].IsInFpr()) {
++        auto Dvalue = ctx.reg_alloc.ReadD(args[0]);
++        auto Qresult = ctx.reg_alloc.WriteQ(inst);
++        RegAlloc::Realize(Dvalue, Qresult);
++
++        code.FMOV(Qresult->toD(), Dvalue);
++        return;
++    }
+     auto Xvalue = ctx.reg_alloc.ReadX(args[0]);
+     auto Qresult = ctx.reg_alloc.WriteQ(inst);
+     RegAlloc::Realize(Xvalue, Qresult);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 56fe05ea..c4e3351e 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -568,12 +568,16 @@ inline void FastmemSpillFlags(EmitContext& ctx) {
+     }
+ }
+ 
+-template<size_t bitsize>
++// `vector`: the value goes from or to a vector register although it is not 128
++// bits wide (OptimizationFlag::VectorMemory).
++template<size_t bitsize, bool vector = false>
+ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
+     auto Rvalue = [&] {
+-        if constexpr (bitsize == 128) {
++        if constexpr (vector) {
++            return ctx.reg_alloc.WriteVec<bitsize>(inst);
++        } else if constexpr (bitsize == 128) {
+             return ctx.reg_alloc.WriteQ(inst);
+         } else {
+             return ctx.reg_alloc.WriteReg<std::max<std::size_t>(bitsize, 32)>(inst);
+@@ -587,7 +591,15 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
+     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+ 
+     const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+-    const auto fastmem_location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
++    const auto fastmem_location = [&] {
++        if constexpr (vector) {
++            const CodePtr location = code.xptr<CodePtr>();
++            code.LDR(Rvalue, Xbase, ShouldExt32(ctx) ? oaknut::RReg{Xoffset.toW()} : oaknut::RReg{Xoffset}, ShouldExt32(ctx) ? oaknut::IndexExt::UXTW : oaknut::IndexExt::LSL);
++            return location;
++        } else {
++            return EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
++        }
++    }();
+ 
+     ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
+         ctx.ebi.fastmem_patch_info.emplace(
+@@ -611,7 +623,11 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
+         oaknut::Label served;
+         ctx.conf.emit_check_memory_abort(code, ctx, inst, served);
+         code.l(served);
+-        if constexpr (bitsize == 128) {
++        if constexpr (vector && bitsize == 32) {
++            code.FMOV(Rvalue, Wscratch0);
++        } else if constexpr (vector) {
++            code.FMOV(Rvalue, Xscratch0);
++        } else if constexpr (bitsize == 128) {
+             code.MOV(Rvalue.B16(), Q0.B16());
+         } else {
+             EmitZeroExtendCallbackResult<bitsize>(code, Rvalue.toW(), Wscratch0);
+@@ -622,12 +638,14 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
+     code.l(*end);
+ }
+ 
+-template<size_t bitsize>
++template<size_t bitsize, bool vector = false>
+ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
+     auto Rvalue = [&] {
+-        if constexpr (bitsize == 128) {
++        if constexpr (vector) {
++            return ctx.reg_alloc.ReadVec<bitsize>(args[2]);
++        } else if constexpr (bitsize == 128) {
+             return ctx.reg_alloc.ReadQ(args[2]);
+         } else {
+             return ctx.reg_alloc.ReadReg<std::max<std::size_t>(bitsize, 32)>(args[2]);
+@@ -641,7 +659,15 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
+     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+ 
+     const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+-    const auto fastmem_location = EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
++    const auto fastmem_location = [&] {
++        if constexpr (vector) {
++            const CodePtr location = code.xptr<CodePtr>();
++            code.STR(Rvalue, Xbase, ShouldExt32(ctx) ? oaknut::RReg{Xoffset.toW()} : oaknut::RReg{Xoffset}, ShouldExt32(ctx) ? oaknut::IndexExt::UXTW : oaknut::IndexExt::LSL);
++            return location;
++        } else {
++            return EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
++        }
++    }();
+ 
+     ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
+         ctx.ebi.fastmem_patch_info.emplace(
+@@ -655,7 +681,14 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
+             });
+ 
+         code.l(*fallback);
+-        if constexpr (bitsize == 128) {
++        if constexpr (vector) {
++            code.MOV(Xscratch0, Xaddr);
++            if constexpr (bitsize == 32) {
++                code.FMOV(Wscratch1, Rvalue);
++            } else {
++                code.FMOV(Xscratch1, Rvalue);
++            }
++        } else if constexpr (bitsize == 128) {
+             code.MOV(Xscratch0, Xaddr);
+             code.MOV(Q0.B16(), Rvalue.B16());
+         } else {
+@@ -681,6 +714,12 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
+ template<size_t bitsize>
+ void EmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     if (const auto marker = ShouldFastmem(ctx, inst)) {
++        if constexpr (bitsize == 32 || bitsize == 64) {
++            if (ctx.reg_alloc.LoadsToVector(inst) && !IsOrdered(inst->GetArg(2).GetAccType())) {
++                FastmemEmitReadMemory<bitsize, true>(code, ctx, inst, *marker);
++                return;
++            }
++        }
+         FastmemEmitReadMemory<bitsize>(code, ctx, inst, *marker);
+     } else if (ctx.conf.page_table_pointer != 0) {
+         InlinePageTableEmitReadMemory<bitsize>(code, ctx, inst);
+@@ -697,6 +736,12 @@ void EmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::
+ template<size_t bitsize>
+ void EmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     if (const auto marker = ShouldFastmem(ctx, inst)) {
++        if constexpr (bitsize == 32 || bitsize == 64) {
++            if (ctx.conf.HasOptimization(OptimizationFlag::VectorMemory) && ctx.reg_alloc.IsInFpr(inst->GetArg(2)) && !IsOrdered(inst->GetArg(3).GetAccType())) {
++                FastmemEmitWriteMemory<bitsize, true>(code, ctx, inst, *marker);
++                return;
++            }
++        }
+         FastmemEmitWriteMemory<bitsize>(code, ctx, inst, *marker);
+     } else if (ctx.conf.page_table_pointer != 0) {
+         InlinePageTableEmitWriteMemory<bitsize>(code, ctx, inst);
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index 2195f90b..57050956 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -408,6 +408,62 @@ void RegAlloc::PlanPinnedWrites(IR::Block& block) {
+     }
+ }
+ 
++void RegAlloc::PlanVectorLoads(IR::Block& block) {
++    for (const IR::Inst& inst : block) {
++        size_t first = 0;
++        size_t last = 0;
++        switch (inst.GetOpcode()) {
++        case IR::Opcode::A32SetExtendedRegister32:
++        case IR::Opcode::A32SetExtendedRegister64:
++            first = last = 1;
++            break;
++        case IR::Opcode::ZeroExtendLongToQuad:
++        case IR::Opcode::VectorBroadcast32:
++        case IR::Opcode::FPAbs32:
++        case IR::Opcode::FPAbs64:
++        case IR::Opcode::FPNeg32:
++        case IR::Opcode::FPNeg64:
++        case IR::Opcode::FPSqrt32:
++        case IR::Opcode::FPSqrt64:
++        case IR::Opcode::FPSingleToDouble:
++        case IR::Opcode::FPDoubleToSingle:
++            break;
++        case IR::Opcode::FPAdd32:
++        case IR::Opcode::FPAdd64:
++        case IR::Opcode::FPSub32:
++        case IR::Opcode::FPSub64:
++        case IR::Opcode::FPMul32:
++        case IR::Opcode::FPMul64:
++        case IR::Opcode::FPDiv32:
++        case IR::Opcode::FPDiv64:
++        case IR::Opcode::FPCompare32:
++        case IR::Opcode::FPCompare64:
++            last = 1;
++            break;
++        default:
++            continue;
++        }
++        for (size_t i = first; i <= last; i++) {
++            const IR::Value value = inst.GetArg(i);
++            if (value.IsImmediate()) {
++                continue;
++            }
++            const IR::Opcode source = value.GetInst()->GetOpcode();
++            if (source == IR::Opcode::A32ReadMemory32 || source == IR::Opcode::A32ReadMemory64) {
++                vector_loads.insert(value.GetInst());
++            }
++        }
++    }
++}
++
++bool RegAlloc::IsInFpr(const IR::Value& value) const {
++    if (value.IsImmediate()) {
++        return false;
++    }
++    const auto location = ValueLocation(value.GetInst());
++    return location && location->kind == HostLoc::Kind::Fpr;
++}
++
+ void RegAlloc::DefineAsPinnedGpr(IR::Inst* inst, size_t guest) {
+     defined_insts.insert(inst);
+ 
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index eee45228..3c0f2b3f 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -297,6 +297,10 @@ public:
+     // Finds the instructions that can write their result straight into the pin
+     // it is later stored to.
+     void PlanPinnedWrites(IR::Block& block);
++    // Finds the memory reads whose value is wanted in a vector register.
++    void PlanVectorLoads(IR::Block& block);
++    bool LoadsToVector(const IR::Inst* inst) const { return vector_loads.contains(inst); }
++    bool IsInFpr(const IR::Value& value) const;
+     // `inst` reads the guest register: it is the pin, until the pin changes.
+     void DefineAsPinnedGpr(IR::Inst* inst, size_t guest);
+     void SetPinnedGpr(size_t guest, Argument& arg);
+@@ -381,6 +385,7 @@ private:
+     // the block writes that next. Keeping it would make the result wait for
+     // whatever the register held before.
+     tsl::robin_set<const IR::Inst*> whole_writes;
++    tsl::robin_set<const IR::Inst*> vector_loads;
+     // The value such an instruction reads from that same pin for the last time.
+     HostLocInfo overwritten;
+     HostLoc overwritten_location;
+diff --git a/src/dynarmic/frontend/A32/translate/a32_translate.h b/src/dynarmic/frontend/A32/translate/a32_translate.h
+index a450e0ef..9bb2596d 100644
+--- a/src/dynarmic/frontend/A32/translate/a32_translate.h
++++ b/src/dynarmic/frontend/A32/translate/a32_translate.h
+@@ -37,6 +37,10 @@ struct TranslationOptions {
+     /// An ARM B<cond> after other instructions ends their block with an If
+     /// terminal, as Thumb's does, instead of starting a block of its own.
+     bool fuse_conditional_branch = true;
++
++    /// VLDR, VSTR, VLDM and VSTM of doubleword registers are 64-bit memory
++    /// accesses and not two of 32 bits each.
++    bool vfp_doubleword_accesses = false;
+ };
+ 
+ /**
+diff --git a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+index 0a6ba8fe..a036aa05 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/vfp.cpp
+@@ -9,6 +9,35 @@
+ 
+ namespace Dynarmic::A32 {
+ 
++// Throwback32: TranslationOptions::vfp_doubleword_accesses.
++static void LoadDoubleword(TranslatorVisitor& v, ExtReg d, const IR::U32& address) {
++    if (v.options.vfp_doubleword_accesses && !v.ir.current_location.EFlag()) {
++        v.ir.SetExtendedRegister(d, v.ir.ReadMemory64(address, IR::AccType::ATOMIC));
++        return;
++    }
++    auto lo = v.ir.ReadMemory32(address, IR::AccType::ATOMIC);
++    auto hi = v.ir.ReadMemory32(v.ir.Add(address, v.ir.Imm32(4)), IR::AccType::ATOMIC);
++    if (v.ir.current_location.EFlag()) {
++        std::swap(lo, hi);
++    }
++    v.ir.SetExtendedRegister(d, v.ir.Pack2x32To1x64(lo, hi));
++}
++
++static void StoreDoubleword(TranslatorVisitor& v, ExtReg d, const IR::U32& address) {
++    const auto value = v.ir.GetExtendedRegister(d);
++    if (v.options.vfp_doubleword_accesses && !v.ir.current_location.EFlag()) {
++        v.ir.WriteMemory64(address, value, IR::AccType::ATOMIC);
++        return;
++    }
++    auto lo = v.ir.LeastSignificantWord(value);
++    auto hi = v.ir.MostSignificantWord(value).result;
++    if (v.ir.current_location.EFlag()) {
++        std::swap(lo, hi);
++    }
++    v.ir.WriteMemory32(address, lo, IR::AccType::ATOMIC);
++    v.ir.WriteMemory32(v.ir.Add(address, v.ir.Imm32(4)), hi, IR::AccType::ATOMIC);
++}
++
+ template<typename FnT>
+ bool TranslatorVisitor::EmitVfpVectorOperation(bool sz, ExtReg d, ExtReg n, ExtReg m, const FnT& fn) {
+     if (!ir.current_location.FPSCR().Stride()) {
+@@ -1189,14 +1218,8 @@ bool TranslatorVisitor::vfp_VPOP(Cond cond, bool D, size_t Vd, bool sz, Imm<8> i
+ 
+     for (size_t i = 0; i < regs; ++i) {
+         if (sz) {
+-            auto lo = ir.ReadMemory32(address, IR::AccType::ATOMIC);
+-            address = ir.Add(address, ir.Imm32(4));
+-            auto hi = ir.ReadMemory32(address, IR::AccType::ATOMIC);
+-            address = ir.Add(address, ir.Imm32(4));
+-            if (ir.current_location.EFlag()) {
+-                std::swap(lo, hi);
+-            }
+-            ir.SetExtendedRegister(d + i, ir.Pack2x32To1x64(lo, hi));
++            LoadDoubleword(*this, d + i, address);
++            address = ir.Add(address, ir.Imm32(8));
+         } else {
+             const auto res = ir.ReadMemory32(address, IR::AccType::ATOMIC);
+             ir.SetExtendedRegister(d + i, res);
+@@ -1230,15 +1253,8 @@ bool TranslatorVisitor::vfp_VPUSH(Cond cond, bool D, size_t Vd, bool sz, Imm<8>
+ 
+     for (size_t i = 0; i < regs; ++i) {
+         if (sz) {
+-            const auto reg_d = ir.GetExtendedRegister(d + i);
+-            auto lo = ir.LeastSignificantWord(reg_d);
+-            auto hi = ir.MostSignificantWord(reg_d).result;
+-            if (ir.current_location.EFlag())
+-                std::swap(lo, hi);
+-            ir.WriteMemory32(address, lo, IR::AccType::ATOMIC);
+-            address = ir.Add(address, ir.Imm32(4));
+-            ir.WriteMemory32(address, hi, IR::AccType::ATOMIC);
+-            address = ir.Add(address, ir.Imm32(4));
++            StoreDoubleword(*this, d + i, address);
++            address = ir.Add(address, ir.Imm32(8));
+         } else {
+             ir.WriteMemory32(address, ir.GetExtendedRegister(d + i), IR::AccType::ATOMIC);
+             address = ir.Add(address, ir.Imm32(4));
+@@ -1261,12 +1277,7 @@ bool TranslatorVisitor::vfp_VLDR(Cond cond, bool U, bool D, Reg n, size_t Vd, bo
+     const auto address = U ? ir.Add(base, ir.Imm32(imm32)) : ir.Sub(base, ir.Imm32(imm32));
+ 
+     if (sz) {
+-        auto lo = ir.ReadMemory32(address, IR::AccType::ATOMIC);
+-        auto hi = ir.ReadMemory32(ir.Add(address, ir.Imm32(4)), IR::AccType::ATOMIC);
+-        if (ir.current_location.EFlag()) {
+-            std::swap(lo, hi);
+-        }
+-        ir.SetExtendedRegister(d, ir.Pack2x32To1x64(lo, hi));
++        LoadDoubleword(*this, d, address);
+     } else {
+         ir.SetExtendedRegister(d, ir.ReadMemory32(address, IR::AccType::ATOMIC));
+     }
+@@ -1286,14 +1297,7 @@ bool TranslatorVisitor::vfp_VSTR(Cond cond, bool U, bool D, Reg n, size_t Vd, bo
+     const auto base = n == Reg::PC ? ir.Imm32(ir.AlignPC(4)) : ir.GetRegister(n);
+     const auto address = U ? ir.Add(base, ir.Imm32(imm32)) : ir.Sub(base, ir.Imm32(imm32));
+     if (sz) {
+-        const auto reg_d = ir.GetExtendedRegister(d);
+-        auto lo = ir.LeastSignificantWord(reg_d);
+-        auto hi = ir.MostSignificantWord(reg_d).result;
+-        if (ir.current_location.EFlag()) {
+-            std::swap(lo, hi);
+-        }
+-        ir.WriteMemory32(address, lo, IR::AccType::ATOMIC);
+-        ir.WriteMemory32(ir.Add(address, ir.Imm32(4)), hi, IR::AccType::ATOMIC);
++        StoreDoubleword(*this, d, address);
+     } else {
+         ir.WriteMemory32(address, ir.GetExtendedRegister(d), IR::AccType::ATOMIC);
+     }
+@@ -1336,18 +1340,8 @@ bool TranslatorVisitor::vfp_VSTM_a1(Cond cond, bool p, bool u, bool D, bool w, R
+         ir.SetRegister(n, u ? IR::U32(ir.Add(address, ir.Imm32(imm32))) : address);
+     }
+     for (size_t i = 0; i < regs; i++) {
+-        const auto value = ir.GetExtendedRegister(d + i);
+-        auto word1 = ir.LeastSignificantWord(value);
+-        auto word2 = ir.MostSignificantWord(value).result;
+-
+-        if (ir.current_location.EFlag()) {
+-            std::swap(word1, word2);
+-        }
+-
+-        ir.WriteMemory32(address, word1, IR::AccType::ATOMIC);
+-        address = ir.Add(address, ir.Imm32(4));
+-        ir.WriteMemory32(address, word2, IR::AccType::ATOMIC);
+-        address = ir.Add(address, ir.Imm32(4));
++        StoreDoubleword(*this, d + i, address);
++        address = ir.Add(address, ir.Imm32(8));
+     }
+ 
+     return true;
+@@ -1431,16 +1425,8 @@ bool TranslatorVisitor::vfp_VLDM_a1(Cond cond, bool p, bool u, bool D, bool w, R
+         ir.SetRegister(n, u ? IR::U32(ir.Add(address, ir.Imm32(imm32))) : address);
+     }
+     for (size_t i = 0; i < regs; i++) {
+-        auto word1 = ir.ReadMemory32(address, IR::AccType::ATOMIC);
+-        address = ir.Add(address, ir.Imm32(4));
+-        auto word2 = ir.ReadMemory32(address, IR::AccType::ATOMIC);
+-        address = ir.Add(address, ir.Imm32(4));
+-
+-        if (ir.current_location.EFlag()) {
+-            std::swap(word1, word2);
+-        }
+-
+-        ir.SetExtendedRegister(d + i, ir.Pack2x32To1x64(word1, word2));
++        LoadDoubleword(*this, d + i, address);
++        address = ir.Add(address, ir.Imm32(8));
+     }
+ 
+     return true;
+diff --git a/src/dynarmic/interface/optimization_flags.h b/src/dynarmic/interface/optimization_flags.h
+index 1c6365d0..cbe43b4b 100644
+--- a/src/dynarmic/interface/optimization_flags.h
++++ b/src/dynarmic/interface/optimization_flags.h
+@@ -50,6 +50,10 @@ enum class OptimizationFlag : std::uint32_t {
+     /// Throwback32, arm64 A32: the same for q0 to q15.
+     /// This is a safe optimization.
+     PinVectors = 0x00000200,
++    /// Throwback32, arm64 A32: 32- and 64-bit loads and stores of floating-point
++    /// registers do not go through a general register.
++    /// This is a safe optimization.
++    VectorMemory = 0x00000400,
+ 
+     /// This is an UNSAFE optimization that reduces accuracy of fused multiply-add operations.
+     /// This unfuses fused instructions to improve performance on host CPUs without FMA support.

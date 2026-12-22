@@ -1,0 +1,301 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 052a25b7..a4936ba3 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -219,6 +219,9 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     if (conf.HasOptimization(OptimizationFlag::VectorMemory)) {
+         reg_alloc.PlanVectorLoads(block);
+     }
++    if (conf.HasOptimization(OptimizationFlag::ShiftedOperands)) {
++        reg_alloc.PlanShiftedOperands(block);
++    }
+ 
+     if (ctx.block.GetCondition() == IR::Cond::AL) {
+         ASSERT(!ctx.block.HasConditionFailedLocation());
+@@ -236,6 +239,10 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+ 
++        if (reg_alloc.IsFusedShift(inst)) {
++            continue;
++        }
++
+         if (!WorksUnderAnyFpcr(inst->GetOpcode())) {
+             ctx.RestoreGuestFpcr(code);
+         }
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+index ba225d23..0d2bc3f5 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_data_processing.cpp
+@@ -21,6 +21,78 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ using namespace oaknut::util;
+ 
++// Throwback32: `inst` with one argument that RegAlloc::PlanShiftedOperands found
++// to be a shift. False when there is none.
++static bool EmitShiftedOperand(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    const auto shift_index = ctx.reg_alloc.FusedShiftArg(inst);
++    if (!shift_index) {
++        return false;
++    }
++    using oaknut::AddSubShift;
++    using oaknut::LogShift;
++
++    IR::Inst* shift_inst = inst->GetArg(*shift_index).GetInst();
++    const u8 amount = shift_inst->GetArg(1).GetU8();
++    const LogShift shift = [&] {
++        switch (shift_inst->GetOpcode()) {
++        case IR::Opcode::LogicalShiftLeft32:
++            return LogShift::LSL;
++        case IR::Opcode::LogicalShiftRight32:
++            return LogShift::LSR;
++        case IR::Opcode::ArithmeticShiftRight32:
++            return LogShift::ASR;
++        case IR::Opcode::RotateRight32:
++            return LogShift::ROR;
++        default:
++            UNREACHABLE();
++        }
++    }();
++    // The first three are the same in both, and ROR is only found for a logical one.
++    const auto add_sub_shift = static_cast<AddSubShift>(shift);
++
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto shift_args = ctx.reg_alloc.GetArgumentInfo(shift_inst);
++    auto Wresult = ctx.reg_alloc.WriteW(inst);
++    auto Wa = ctx.reg_alloc.ReadW(args[1 - *shift_index]);
++    auto Wb = ctx.reg_alloc.ReadW(shift_args[0]);
++
++    if (const auto nzcv_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp)) {
++        auto flags = ctx.reg_alloc.WriteFlags(nzcv_inst);
++        RegAlloc::Realize(Wresult, Wa, Wb, flags);
++        if (inst->GetOpcode() == IR::Opcode::Add32) {
++            code.ADDS(Wresult, *Wa, Wb, add_sub_shift, amount);
++        } else {
++            code.SUBS(Wresult, *Wa, Wb, add_sub_shift, amount);
++        }
++        return true;
++    }
++
++    RegAlloc::Realize(Wresult, Wa, Wb);
++    switch (inst->GetOpcode()) {
++    case IR::Opcode::Add32:
++        code.ADD(Wresult, *Wa, Wb, add_sub_shift, amount);
++        break;
++    case IR::Opcode::Sub32:
++        code.SUB(Wresult, *Wa, Wb, add_sub_shift, amount);
++        break;
++    case IR::Opcode::And32:
++        code.AND(Wresult, Wa, Wb, shift, amount);
++        break;
++    case IR::Opcode::AndNot32:
++        code.BIC(Wresult, Wa, Wb, shift, amount);
++        break;
++    case IR::Opcode::Eor32:
++        code.EOR(Wresult, Wa, Wb, shift, amount);
++        break;
++    case IR::Opcode::Or32:
++        code.ORR(Wresult, Wa, Wb, shift, amount);
++        break;
++    default:
++        UNREACHABLE();
++    }
++    return true;
++}
++
+ template<size_t bitsize, typename EmitFn>
+ static void EmitTwoOp(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+@@ -1018,6 +1090,9 @@ static void EmitAddSub(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst*
+ 
+ template<>
+ void EmitIR<IR::Opcode::Add32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (EmitShiftedOperand(code, ctx, inst)) {
++        return;
++    }
+     EmitAddSub<32, false>(code, ctx, inst);
+ }
+ 
+@@ -1028,6 +1103,9 @@ void EmitIR<IR::Opcode::Add64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR
+ 
+ template<>
+ void EmitIR<IR::Opcode::Sub32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (EmitShiftedOperand(code, ctx, inst)) {
++        return;
++    }
+     EmitAddSub<32, true>(code, ctx, inst);
+ }
+ 
+@@ -1222,6 +1300,9 @@ static void EmitAndNot(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst*
+ 
+ template<>
+ void EmitIR<IR::Opcode::And32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (EmitShiftedOperand(code, ctx, inst)) {
++        return;
++    }
+     EmitBitOp<32>(
+         code, ctx, inst,
+         [&](auto& result, auto& a, auto& b) { code.AND(result, a, b); },
+@@ -1238,6 +1319,9 @@ void EmitIR<IR::Opcode::And64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR
+ 
+ template<>
+ void EmitIR<IR::Opcode::AndNot32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (EmitShiftedOperand(code, ctx, inst)) {
++        return;
++    }
+     EmitAndNot<32>(code, ctx, inst);
+ }
+ 
+@@ -1248,6 +1332,9 @@ void EmitIR<IR::Opcode::AndNot64>(oaknut::CodeGenerator& code, EmitContext& ctx,
+ 
+ template<>
+ void EmitIR<IR::Opcode::Eor32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (EmitShiftedOperand(code, ctx, inst)) {
++        return;
++    }
+     EmitBitOp<32>(
+         code, ctx, inst,
+         [&](auto& result, auto& a, auto& b) { code.EOR(result, a, b); });
+@@ -1262,6 +1349,9 @@ void EmitIR<IR::Opcode::Eor64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR
+ 
+ template<>
+ void EmitIR<IR::Opcode::Or32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (EmitShiftedOperand(code, ctx, inst)) {
++        return;
++    }
+     EmitBitOp<32>(
+         code, ctx, inst,
+         [&](auto& result, auto& a, auto& b) { code.ORR(result, a, b); });
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index 57050956..1045c032 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -135,7 +135,8 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
+     for (size_t i = 0; i < inst->NumArgs(); i++) {
+         const IR::Value arg = inst->GetArg(i);
+         ret[i].value = arg;
+-        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
++        // Throwback32: the operand of a fused shift is asked for on its own.
++        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType()) && !IsFusedShift(arg.GetInst())) {
+             ASSERT_MSG(ValueLocation(arg.GetInst()), "argument must already been defined");
+             ValueInfo(arg.GetInst()).uses_this_inst++;
+         }
+@@ -456,6 +457,78 @@ void RegAlloc::PlanVectorLoads(IR::Block& block) {
+     }
+ }
+ 
++void RegAlloc::PlanShiftedOperands(IR::Block& block) {
++    const auto is_shift = [](const IR::Value& value, bool rotate) {
++        if (value.IsImmediate()) {
++            return false;
++        }
++        IR::Inst* shift = value.GetInst();
++        switch (shift->GetOpcode()) {
++        case IR::Opcode::LogicalShiftLeft32:
++        case IR::Opcode::LogicalShiftRight32:
++        case IR::Opcode::ArithmeticShiftRight32:
++            break;
++        case IR::Opcode::RotateRight32:
++            if (!rotate) {
++                return false;
++            }
++            break;
++        default:
++            return false;
++        }
++        if (shift->UseCount() != 1 || shift->GetArg(0).IsImmediate() || !shift->GetArg(1).IsImmediate()) {
++            return false;
++        }
++        const u8 amount = shift->GetArg(1).GetU8();
++        return amount >= 1 && amount <= 31;
++    };
++
++    for (IR::Inst& inst : block) {
++        bool arithmetic = false;
++        bool commutes = true;
++        switch (inst.GetOpcode()) {
++        case IR::Opcode::Sub32:
++            commutes = false;
++            [[fallthrough]];
++        case IR::Opcode::Add32: {
++            arithmetic = true;
++            const IR::Value carry = inst.GetArg(2);
++            if (!carry.IsImmediate() || carry.GetU1() == commutes || inst.GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp)) {
++                continue;
++            }
++            break;
++        }
++        case IR::Opcode::AndNot32:
++            commutes = false;
++            [[fallthrough]];
++        case IR::Opcode::And32:
++        case IR::Opcode::Eor32:
++        case IR::Opcode::Or32:
++            if (inst.GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp) || inst.GetAssociatedPseudoOperation(IR::Opcode::GetNZFromOp)) {
++                continue;
++            }
++            break;
++        default:
++            continue;
++        }
++        if (is_shift(inst.GetArg(1), !arithmetic)) {
++            fused_shifts.insert(inst.GetArg(1).GetInst());
++        } else if (commutes && is_shift(inst.GetArg(0), !arithmetic)) {
++            fused_shifts.insert(inst.GetArg(0).GetInst());
++        }
++    }
++}
++
++std::optional<size_t> RegAlloc::FusedShiftArg(const IR::Inst* inst) const {
++    for (size_t i = 0; i < 2; i++) {
++        const IR::Value arg = inst->GetArg(i);
++        if (!arg.IsImmediate() && IsFusedShift(arg.GetInst())) {
++            return i;
++        }
++    }
++    return std::nullopt;
++}
++
+ bool RegAlloc::IsInFpr(const IR::Value& value) const {
+     if (value.IsImmediate()) {
+         return false;
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index 3c0f2b3f..334b795a 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -301,6 +301,12 @@ public:
+     void PlanVectorLoads(IR::Block& block);
+     bool LoadsToVector(const IR::Inst* inst) const { return vector_loads.contains(inst); }
+     bool IsInFpr(const IR::Value& value) const;
++    // Finds the shifts an arm64 shifted-register operand can do.
++    void PlanShiftedOperands(IR::Block& block);
++    // Whether the instruction that uses the shift does it; it has no value then.
++    bool IsFusedShift(const IR::Inst* inst) const { return fused_shifts.contains(inst); }
++    // The argument of `inst` that is such a shift, if there is one.
++    std::optional<size_t> FusedShiftArg(const IR::Inst* inst) const;
+     // `inst` reads the guest register: it is the pin, until the pin changes.
+     void DefineAsPinnedGpr(IR::Inst* inst, size_t guest);
+     void SetPinnedGpr(size_t guest, Argument& arg);
+@@ -386,6 +392,7 @@ private:
+     // whatever the register held before.
+     tsl::robin_set<const IR::Inst*> whole_writes;
+     tsl::robin_set<const IR::Inst*> vector_loads;
++    tsl::robin_set<const IR::Inst*> fused_shifts;
+     // The value such an instruction reads from that same pin for the last time.
+     HostLocInfo overwritten;
+     HostLoc overwritten_location;
+diff --git a/src/dynarmic/interface/optimization_flags.h b/src/dynarmic/interface/optimization_flags.h
+index 737759e2..f7e8a08e 100644
+--- a/src/dynarmic/interface/optimization_flags.h
++++ b/src/dynarmic/interface/optimization_flags.h
+@@ -59,6 +59,10 @@ enum class OptimizationFlag : std::uint32_t {
+     /// Without effect under Unsafe_IgnoreStandardFPCRValue, which never switches.
+     /// This is a safe optimization.
+     FpcrRuns = 0x00000800,
++    /// Throwback32, arm64 A32: a shift by a constant whose result has one use is
++    /// part of the add, subtract or logical instruction that uses it.
++    /// This is a safe optimization.
++    ShiftedOperands = 0x00001000,
+ 
+     /// This is an UNSAFE optimization that reduces accuracy of fused multiply-add operations.
+     /// This unfuses fused instructions to improve performance on host CPUs without FMA support.
