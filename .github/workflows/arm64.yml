@@ -13,6 +13,10 @@
 #             CPU's own 32-bit mode where it has one. GitHub hands out more
 #             than one CPU model, so three machines run it and each report
 #             names its CPU
+#   calls     aarch64: libc calls, locks, atomics and system calls against the
+#             CPU's own 32-bit mode, for this commit and for the one the speed
+#             work started from (tools/bench/old_tree.sh). Only on a branch
+#             x100/calls* and by hand
 name: arm64
 
 on:
@@ -61,6 +65,28 @@ jobs:
         with:
           name: guest
           path: build/host-x64-plain/tb32-guest.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Guest files of the old commit
+        # The old build runs with its own guest side: that is part of its speed.
+        if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'x100/calls') }}
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.13113456"
+          export ARMBAT_NINJA="$ANDROID_HOME/cmake/3.31.6/bin/ninja"
+          cmake="$ANDROID_HOME/cmake/3.31.6/bin/cmake"
+          tools/bench/old_tree.sh "$RUNNER_TEMP/old"
+          cd "$RUNNER_TEMP/old"
+          "$cmake" --preset host-x64-plain
+          "$cmake" --build --preset host-x64-plain --target tb32_guest_bundle
+          mv build/host-x64-plain/tb32-guest.tar.gz "$GITHUB_WORKSPACE/tb32-guest-old.tar.gz"
+
+      - name: Upload the guest files of the old commit
+        if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'x100/calls') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-old
+          path: tb32-guest-old.tar.gz
           if-no-files-found: error
           compression-level: 0
 
@@ -273,3 +299,74 @@ jobs:
             switches
             !results/cache
             !switches/*/cache
+
+  calls:
+    needs: guest
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'x100/calls') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the guest files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: guest*
+          merge-multiple: true
+
+      - name: Machine
+        run: |
+          tools/host/ci-arm64-setup.sh tb32-guest.tar.gz guest
+          mkdir guest-old
+          tar xzf tb32-guest-old.tar.gz -C guest-old
+
+      - name: Build this commit
+        run: |
+          export ARMBAT_GUEST_PREBUILT="$GITHUB_WORKSPACE/guest"
+          export ARMBAT_NINJA="$(command -v ninja)"
+          cmake --preset host-arm64-plain
+          cmake --build --preset host-arm64-plain --target throwback32-run tb32_bench_guests tb32_bench_static
+
+      - name: Build the old commit
+        # Without it the report still has this commit, and the job fails there.
+        continue-on-error: true
+        run: |
+          export ARMBAT_GUEST_PREBUILT="$GITHUB_WORKSPACE/guest-old"
+          export ARMBAT_NINJA="$(command -v ninja)"
+          tools/bench/old_tree.sh "$RUNNER_TEMP/old"
+          cd "$RUNNER_TEMP/old"
+          cmake --preset host-arm64-plain
+          cmake --build --preset host-arm64-plain --target throwback32-run
+
+      - name: Speed tests
+        # The same guest programs, built once, under both.
+        run: |
+          mkdir calls cache-old cache-new
+          bench="$GITHUB_WORKSPACE/build/host-arm64-plain/bench"
+          status=0
+          tools/bench/calls_bench.py --rounds 5 --json calls/calls.json \
+            --mode "native32=$bench/tb32-static-arm32-{program}" \
+            --mode "native64=$bench/tb32-static-arm64-{program}" \
+            --mode "old=$RUNNER_TEMP/old/build/host-arm64-plain/tests/throwback32-run $bench/tb32-{program}.apk cache-old" \
+            --mode "new=build/host-arm64-plain/tests/throwback32-run $bench/tb32-{program}.apk cache-new" \
+            > calls/calls.md || status=$?
+          cat calls/calls.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: calls-${{ matrix.machine }}
+          path: |
+            machine.txt
+            calls

@@ -5,22 +5,22 @@
 // libraries, so their imports of these names bind here instead of to bionic.
 // Each call takes one of three paths by length:
 //
-//   - short (below TB32_INLINE_BYTES; memcpy below its trap length):
-//     done right here with word loads and stores, or 32 bytes at a time through
-//     NEON, whose D registers the JIT moves with one 64-bit load or store each.
-//     Handing it on to bionic would cost a second call through a pointer, which
-//     the phone measured at ~25% of a 16-64 byte call;
-//   - middle: bionic's own function, through the pointer the constructor found;
-//   - long (from the per-function TB32_*_TRAP length): a trap to
-//     runtime/src/hle/fast_calls.cpp, which works on the arena directly. A
-//     trap costs about as much as bionic's translated code moving a few hundred
-//     bytes, so each threshold sits where the phone measured the trap to win.
+//   - below the per-function TB32_*_TRAP length: done right here, up to 32
+//     bytes at a time through NEON, whose registers the JIT moves with one load
+//     or store each. bionic's own code walks words or bytes and would cost a
+//     second call through a pointer;
+//   - from that length: a trap to runtime/src/hle/fast_calls.cpp, which works
+//     on the arena directly;
+//   - bionic's own function, through the pointer the constructor found, where
+//     neither will do (next paragraph).
 //
 // Results are the ones bionic's ARMv7 functions give: memcmp returns the
 // difference of the first differing bytes, as theirs does. Where only bionic's
 // own code knows the answer -- memcpy with overlapping ranges, whose result is
 // its copy order -- or where the host answers "not handled" (unmapped memory),
-// bionic's function runs.
+// bionic's function runs. memcmp and strlen never read a page bionic's would
+// not have read: a program may pass a length past the end of its memory when it
+// knows that the bytes differ earlier.
 //
 // Built in ARM state with -fno-builtin: the trap needs a 24-bit SVC immediate,
 // and the loops must not be turned back into calls to these names.
@@ -30,15 +30,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Calls shorter than this many bytes are done here.
-#define TB32_INLINE_BYTES 64u
-// Calls this long or longer go to the host. Below them, bionic.
+// Calls this long or longer go to the host.
 #define TB32_MEMCPY_TRAP 1024u
-// bionic's ARMv7 memmove is ~4 ns a byte under the JIT (a byte loop), so this
-// one never hands a call to it below the trap: shorter calls are done here.
-#define TB32_MEMMOVE_TRAP 128u
+#define TB32_MEMMOVE_TRAP 1024u
 #define TB32_MEMSET_TRAP 2048u
 #define TB32_MEMCMP_TRAP 512u
+// memcmp from 16 bytes to this length stays here when both ranges are on one
+// page each; the trap is for the ones that are not.
+#define TB32_MEMCMP_BLOCKS 2048u
 // strlen looks at this many bytes in the guest before it asks the host.
 #define TB32_STRLEN_PREFIX 512u
 
@@ -56,8 +55,6 @@ static length_fn bionic_strlen;
 // A word at any address: ARMv7 user space allows unaligned LDR/STR, and the
 // JIT maps them to plain host loads. may_alias because the bytes are anything.
 typedef unsigned __attribute__((aligned(1), may_alias)) any_word;
-// Aligned words of a string.
-typedef unsigned __attribute__((may_alias)) string_word;
 
 // SVC 0xFFFE: "run the HLE function whose name r12 points at". r0..r3 carry
 // the arguments in and the answer out.
@@ -100,101 +97,15 @@ static int overlaps(const void* a, const void* b, size_t length) {
     return left - right < length || right - left < length;
 }
 
-// Front to back. Each group is read whole before it is written, so this is
-// also a correct memmove when the destination is below the source.
-static void copy_up(unsigned char* to, const unsigned char* from, size_t length) {
-    while (length >= 16) {
-        const unsigned a = *(const any_word*)from;
-        const unsigned b = *(const any_word*)(from + 4);
-        const unsigned c = *(const any_word*)(from + 8);
-        const unsigned d = *(const any_word*)(from + 12);
-        *(any_word*)to = a;
-        *(any_word*)(to + 4) = b;
-        *(any_word*)(to + 8) = c;
-        *(any_word*)(to + 12) = d;
-        to += 16;
-        from += 16;
-        length -= 16;
-    }
-    while (length >= 4) {
-        *(any_word*)to = *(const any_word*)from;
-        to += 4;
-        from += 4;
-        length -= 4;
-    }
-    while (length != 0) {
-        *to++ = *from++;
-        --length;
-    }
-}
-
-// Back to front: memmove when the destination is above the source.
-static void copy_down(unsigned char* to, const unsigned char* from, size_t length) {
-    to += length;
-    from += length;
-    while (length >= 16) {
-        to -= 16;
-        from -= 16;
-        const unsigned a = *(const any_word*)from;
-        const unsigned b = *(const any_word*)(from + 4);
-        const unsigned c = *(const any_word*)(from + 8);
-        const unsigned d = *(const any_word*)(from + 12);
-        *(any_word*)(to + 12) = d;
-        *(any_word*)(to + 8) = c;
-        *(any_word*)(to + 4) = b;
-        *(any_word*)to = a;
-        length -= 16;
-    }
-    while (length >= 4) {
-        to -= 4;
-        from -= 4;
-        *(any_word*)to = *(const any_word*)from;
-        length -= 4;
-    }
-    while (length != 0) {
-        *--to = *--from;
-        --length;
-    }
-}
-
-static void move_bytes(void* destination, const void* source, size_t length) {
-    unsigned char* to = (unsigned char*)destination;
-    const unsigned char* from = (const unsigned char*)source;
-    if ((uintptr_t)to - (uintptr_t)from < length) {
-        copy_down(to, from, length);
-    } else {
-        copy_up(to, from, length);
-    }
-}
-
-// memcpy below TB32_MEMCPY_TRAP. Few branches rather than few bytes: a
-// taken branch ends a translated block. Up to 64 bytes are loaded whole, from
-// both ends, before the first store. False when a longer copy overlaps.
-static int copy_short(unsigned char* to, const unsigned char* from, size_t length) {
+// Up to 64 bytes: all loaded, from both ends, before the first store, so the
+// ranges may overlap. Few branches rather than few bytes: a taken branch ends a
+// translated block.
+static void copy_small(unsigned char* to, const unsigned char* from, size_t length) {
     if (length >= 32) {
-        uint8x16_t a = vld1q_u8(from);
-        uint8x16_t b = vld1q_u8(from + 16);
+        const uint8x16_t a = vld1q_u8(from);
+        const uint8x16_t b = vld1q_u8(from + 16);
         const uint8x16_t c = vld1q_u8(from + length - 32);
         const uint8x16_t d = vld1q_u8(from + length - 16);
-        if (length > 64) {
-            if (overlaps(to, from, length)) {
-                return 0;
-            }
-            unsigned char* const last = to + length - 32;
-            do {
-                vst1q_u8(to, a);
-                vst1q_u8(to + 16, b);
-                to += 32;
-                from += 32;
-                a = vld1q_u8(from);
-                b = vld1q_u8(from + 16);
-            } while (to + 32 < last);
-            vst1q_u8(to, a);
-            vst1q_u8(to + 16, b);
-            vst1q_u8(last, c);
-            vst1q_u8(last + 16, d);
-            return 1;
-        }
         vst1q_u8(to, a);
         vst1q_u8(to + 16, b);
         vst1q_u8(to + length - 32, c);
@@ -222,16 +133,69 @@ static int copy_short(unsigned char* to, const unsigned char* from, size_t lengt
         to[length / 2] = b;
         to[length - 1] = c;
     }
-    return 1;
+}
+
+// More than 64 bytes, front to back. The last 32 bytes are loaded first and
+// stored last, and each group is loaded before the one ahead of it is stored,
+// so this is also a correct memmove when the destination is below the source.
+static void copy_up(unsigned char* to, const unsigned char* from, size_t length) {
+    const uint8x16_t c = vld1q_u8(from + length - 32);
+    const uint8x16_t d = vld1q_u8(from + length - 16);
+    unsigned char* const last = to + length - 32;
+    do {
+        const uint8x16_t a = vld1q_u8(from);
+        const uint8x16_t b = vld1q_u8(from + 16);
+        vst1q_u8(to, a);
+        vst1q_u8(to + 16, b);
+        to += 32;
+        from += 32;
+    } while (to < last);
+    vst1q_u8(last, c);
+    vst1q_u8(last + 16, d);
+}
+
+// The same from the back: memmove when the destination is above the source.
+static void copy_down(unsigned char* to, const unsigned char* from, size_t length) {
+    const uint8x16_t a = vld1q_u8(from);
+    const uint8x16_t b = vld1q_u8(from + 16);
+    unsigned char* const first = to;
+    to += length;
+    from += length;
+    do {
+        to -= 32;
+        from -= 32;
+        const uint8x16_t c = vld1q_u8(from);
+        const uint8x16_t d = vld1q_u8(from + 16);
+        vst1q_u8(to, c);
+        vst1q_u8(to + 16, d);
+    } while (to > first + 32);
+    vst1q_u8(first, a);
+    vst1q_u8(first + 16, b);
+}
+
+static void move_bytes(void* destination, const void* source, size_t length) {
+    unsigned char* to = (unsigned char*)destination;
+    const unsigned char* from = (const unsigned char*)source;
+    if (length <= 64) {
+        copy_small(to, from, length);
+    } else if ((uintptr_t)to - (uintptr_t)from < length) {
+        copy_down(to, from, length);
+    } else {
+        copy_up(to, from, length);
+    }
 }
 
 void* memcpy(void* destination, const void* source, size_t length) {
-    if (length < TB32_MEMCPY_TRAP &&
-        copy_short((unsigned char*)destination, (const unsigned char*)source, length)) {
+    if (length <= 64) {
+        copy_small((unsigned char*)destination, (const unsigned char*)source, length);
         return destination;
     }
-    if (length >= TB32_MEMCPY_TRAP &&
-        (unsigned)tb32_trap("tb32_memcpy", (unsigned)destination, (unsigned)source, length) != 0) {
+    if (length < TB32_MEMCPY_TRAP) {
+        if (!overlaps(destination, source, length)) {
+            copy_up((unsigned char*)destination, (const unsigned char*)source, length);
+            return destination;
+        }
+    } else if ((unsigned)tb32_trap("tb32_memcpy", (unsigned)destination, (unsigned)source, length) != 0) {
         return destination;
     }
     if (bionic_memcpy != NULL) {
@@ -246,8 +210,7 @@ void* memmove(void* destination, const void* source, size_t length) {
         move_bytes(destination, source, length);
         return destination;
     }
-    if (length >= TB32_MEMMOVE_TRAP &&
-        (unsigned)tb32_trap("tb32_memmove", (unsigned)destination, (unsigned)source, length) != 0) {
+    if ((unsigned)tb32_trap("tb32_memmove", (unsigned)destination, (unsigned)source, length) != 0) {
         return destination;
     }
     if (bionic_memmove != NULL) {
@@ -258,33 +221,39 @@ void* memmove(void* destination, const void* source, size_t length) {
 }
 
 static void fill(unsigned char* to, unsigned char value, size_t length) {
-    const unsigned word = value * 0x01010101u;
-    while (length >= 16) {
+    if (length >= 16) {
+        const uint8x16_t bytes = vdupq_n_u8(value);
+        unsigned char* const last = to + length - 16;
+        while (to + 16 < last) {
+            vst1q_u8(to, bytes);
+            vst1q_u8(to + 16, bytes);
+            to += 32;
+        }
+        if (to < last) {
+            vst1q_u8(to, bytes);
+        }
+        vst1q_u8(last, bytes);
+    } else if (length >= 4) {
+        // Two pairs of words that meet or overlap in the middle.
+        const unsigned word = value * 0x01010101u;
+        const size_t middle = (length >> 3) << 2;  // 4 from 8 bytes up
         *(any_word*)to = word;
-        *(any_word*)(to + 4) = word;
-        *(any_word*)(to + 8) = word;
-        *(any_word*)(to + 12) = word;
-        to += 16;
-        length -= 16;
-    }
-    while (length >= 4) {
-        *(any_word*)to = word;
-        to += 4;
-        length -= 4;
-    }
-    while (length != 0) {
-        *to++ = value;
-        --length;
+        *(any_word*)(to + middle) = word;
+        *(any_word*)(to + length - 4 - middle) = word;
+        *(any_word*)(to + length - 4) = word;
+    } else if (length != 0) {
+        to[0] = value;
+        to[length / 2] = value;
+        to[length - 1] = value;
     }
 }
 
 void* memset(void* destination, int value, size_t length) {
-    if (length < TB32_INLINE_BYTES) {
+    if (length < TB32_MEMSET_TRAP) {
         fill((unsigned char*)destination, (unsigned char)value, length);
         return destination;
     }
-    if (length >= TB32_MEMSET_TRAP &&
-        (unsigned)tb32_trap("tb32_memset", (unsigned)destination, (unsigned)value, length) != 0) {
+    if ((unsigned)tb32_trap("tb32_memset", (unsigned)destination, (unsigned)value, length) != 0) {
         return destination;
     }
     if (bionic_memset != NULL) {
@@ -309,8 +278,78 @@ static int compare_bytes(const unsigned char* a, const unsigned char* b, size_t 
     return 0;
 }
 
+// Whether `length` bytes from `at` end on another page.
+static int leaves_page(const void* at, size_t length) {
+    return ((uintptr_t)at & 4095u) + length > 4096u;
+}
+
+// Four bits for each of the 16 bytes, all set where `equal` is set.
+static uint64x1_t nibbles(uint8x16_t equal) {
+    return vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(equal), 4));
+}
+
+// Whether any bit is set, in one word: a test of two halves costs the
+// translated code a merge of the flags.
+static int any_bit(uint64x1_t bits) {
+    const uint32x2_t words = vreinterpret_u32_u64(bits);
+    return vget_lane_u32(vpmax_u32(words, words), 0) != 0;
+}
+
+// The first of the 16 bytes whose four bits are set; at least one is.
+static size_t first_byte(uint64x1_t bits) {
+    const uint32x2_t words = vreinterpret_u32_u64(bits);
+    const unsigned low = vget_lane_u32(words, 0);
+    return low != 0 ? (size_t)__builtin_ctz(low) / 4u
+                    : 8u + (size_t)__builtin_ctz(vget_lane_u32(words, 1)) / 4u;
+}
+
+// The answer for 16 bytes: 0, or the difference of the first pair that differs.
+static int compare_16(const unsigned char* a, const unsigned char* b) {
+    const uint64x1_t differ =
+        vreinterpret_u64_u32(vmvn_u32(vreinterpret_u32_u64(nibbles(vceqq_u8(vld1q_u8(a), vld1q_u8(b))))));
+    if (!any_bit(differ)) {
+        return 0;
+    }
+    const size_t at = first_byte(differ);
+    return (int)a[at] - (int)b[at];
+}
+
+static int differ_32(const unsigned char* a, const unsigned char* b) {
+    const uint8x16_t bits = vorrq_u8(veorq_u8(vld1q_u8(a), vld1q_u8(b)),
+                                     veorq_u8(vld1q_u8(a + 16), vld1q_u8(b + 16)));
+    return any_bit(vreinterpret_u64_u8(vorr_u8(vget_low_u8(bits), vget_high_u8(bits))));
+}
+
+// 16 bytes or more, both ranges on one page each.
+static int compare_blocks(const unsigned char* a, const unsigned char* b, size_t length) {
+    size_t half = length - 16;  // where the second 16 bytes start
+    if (length >= 32) {
+        // Every whole 32 bytes, then the last 32, some of them a second time.
+        const unsigned char* const last = a + length - 32;
+        const unsigned char* const last_b = b + length - 32;
+        half = 16;
+        while (!differ_32(a, b)) {
+            if (a == last) {
+                return 0;
+            }
+            a += 32;
+            b += 32;
+            if (a > last) {
+                a = last;
+                b = last_b;
+            }
+        }
+    }
+    const int first = compare_16(a, b);
+    return first != 0 ? first : compare_16(a + half, b + half);
+}
+
 int memcmp(const void* left, const void* right, size_t length) {
-    if (length < TB32_INLINE_BYTES) {
+    if (length - 16 < TB32_MEMCMP_BLOCKS - 16 && !leaves_page(left, length) &&
+        !leaves_page(right, length)) {
+        return compare_blocks((const unsigned char*)left, (const unsigned char*)right, length);
+    }
+    if (length < 64) {
         return compare_bytes((const unsigned char*)left, (const unsigned char*)right, length);
     }
     if (length >= TB32_MEMCMP_TRAP) {
@@ -326,27 +365,45 @@ int memcmp(const void* left, const void* right, size_t length) {
     return compare_bytes((const unsigned char*)left, (const unsigned char*)right, length);
 }
 
+static uint64x1_t zero_bytes(const unsigned char* block) {
+    return nibbles(vceqq_u8(vld1q_u8(block), vdupq_n_u8(0)));
+}
+
 size_t strlen(const char* text) {
-    // Most strings are short: find the terminator here when it is close. Bytes
-    // up to the first word boundary, then whole aligned words (an aligned word
-    // never crosses a page, so reading past the terminator inside it is safe).
-    const unsigned char* cursor = (const unsigned char*)text;
-    while (((unsigned)cursor & 3u) != 0) {
-        if (*cursor == '\0') return (size_t)(cursor - (const unsigned char*)text);
-        ++cursor;
+    // Most strings are short: find the terminator here when it is close. Whole
+    // aligned blocks: one never crosses a page, so the bytes in front of the
+    // text and behind its terminator are safe to read.
+    const size_t skip = (uintptr_t)text & 15u;
+    const unsigned char* block = (const unsigned char*)text - skip;
+    const unsigned char* const prefix_end = block + TB32_STRLEN_PREFIX;
+    // A shift by a negative count is a shift to the right: past the front bytes.
+    const uint64x1_t head =
+        vshl_u64(zero_bytes(block), vreinterpret_s64_s32(vdup_n_s32(-(int)(skip * 4u))));
+    if (any_bit(head)) {
+        return first_byte(head);
     }
-    const string_word* word = (const string_word*)cursor;
-    const string_word* const prefix_end = word + TB32_STRLEN_PREFIX / 4u;
-    for (; word < prefix_end; ++word) {
-        const unsigned value = *word;
-        if (((value - 0x01010101u) & ~value & 0x80808080u) != 0) {
-            const unsigned char* byte = (const unsigned char*)word;
-            while (*byte != '\0') ++byte;
-            return (size_t)(byte - (const unsigned char*)text);
+    block += 16;
+    int found = 0;
+    if (((uintptr_t)block & 16u) != 0) {
+        found = any_bit(zero_bytes(block));
+        block += found ? 0 : 16;
+    }
+    // 32 bytes at a time, on a boundary of 32: still one page.
+    while (!found && block < prefix_end) {
+        const uint8x16_t least = vminq_u8(vld1q_u8(block), vld1q_u8(block + 16));
+        found = any_bit(nibbles(vceqq_u8(least, vdupq_n_u8(0))));
+        block += found ? 0 : 32;
+    }
+    if (found) {
+        uint64x1_t zeros = zero_bytes(block);
+        if (!any_bit(zeros)) {
+            block += 16;
+            zeros = zero_bytes(block);
         }
+        return (size_t)(block - (const unsigned char*)text) + first_byte(zeros);
     }
-    const size_t scanned = (size_t)((const char*)word - text);
-    const unsigned long long answer = tb32_trap("tb32_strlen", (unsigned)word, 0, 0);
+    const size_t scanned = (size_t)(block - (const unsigned char*)text);
+    const unsigned long long answer = tb32_trap("tb32_strlen", (unsigned)block, 0, 0);
     if ((unsigned)(answer >> 32) != 0) {
         return scanned + (unsigned)answer;
     }

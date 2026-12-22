@@ -1081,8 +1081,9 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
     )
     list(APPEND _tb32_bench_outputs "${_tb32_apk}" "${_tb32_exe}")
 endforeach()
-# The guest half of tb32-crossing-bench (tests/speed): a library only, since the
-# calls it times exist only inside the container.
+# The guest half of tb32-crossing-bench (tests/speed), and a program of its own
+# for the calls that need no Java runtime and no GLES. Its native builds are
+# static (below).
 set(_tb32_crossing_so "${_guest_lib_dir}/libtb32_crossing.so")
 set(_tb32_crossing_apk "${_tb32_bench_dir}/tb32-crossing.apk")
 tb32_guest_command(
@@ -1090,7 +1091,7 @@ tb32_guest_command(
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
     COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_ARCH_FLAGS} "-O2" "-fPIC" "-shared"
             "-Wl,--build-id=none" "-Wl,-soname,libtb32_crossing.so"
-            "${TB32_SPEED_DIR}/crossing.c" -o "${_tb32_crossing_so}" "-lGLESv2"
+            "${TB32_SPEED_DIR}/crossing.c" -o "${_tb32_crossing_so}" "-lGLESv2" "-lm"
     DEPENDS "${TB32_SPEED_DIR}/crossing.c"
     COMMENT "Building libtb32_crossing.so"
     VERBATIM
@@ -1108,20 +1109,23 @@ add_custom_command(
 list(APPEND _tb32_bench_outputs "${_tb32_crossing_apk}")
 add_custom_target(tb32_bench_guests ALL DEPENDS ${_tb32_bench_outputs})
 
-# The same three programs as static executables, for 64-bit and for 32-bit ARM:
+# The same programs as static executables, for 64-bit and for 32-bit ARM:
 # a plain Linux kernel runs them with no Android around, so an aarch64 host
 # build has its native baseline, and a CPU that still runs 32-bit user code
 # gives the speed of the guest's own instructions (tools/bench/arm64_bench.py).
-# Same compiler and flags as the guest library. `fastcalls` looks up libc.so
-# by name and cannot be static.
+# Same compiler and flags as the guest library. TB32_STATIC leaves out what a
+# static program cannot have: `fastcalls` looks up libc.so by name, `crossing`
+# has loops for JNI and GLES.
 if(ARMBAT_HOST_BUILD)
-    set(_tb32_static_flags "-O2" "-static" "-fno-vectorize" "-fno-slp-vectorize" "-ffp-contract=off"
+    set(_tb32_static_flags "-O2" "-static" "-DTB32_STATIC" "-fno-vectorize" "-fno-slp-vectorize" "-ffp-contract=off"
         "-Wl,--build-id=none" "-Wl,--strip-debug")
     set(_tb32_static_outputs)
     foreach(_tb32_entry
             "cpubench=${TB32_BENCH_DIR}/cpubench.c"
             "fpops=${TB32_BENCH_DIR}/fpops.c"
-            "neonf=${TB32_SPEED_DIR}/neonf.c")
+            "neonf=${TB32_SPEED_DIR}/neonf.c"
+            "fastcalls=${TB32_SPEED_DIR}/fastcalls.c"
+            "crossing=${TB32_SPEED_DIR}/crossing.c")
         string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
         list(GET _tb32_parts 0 _tb32_name)
         list(GET _tb32_parts 1 _tb32_source)

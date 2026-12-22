@@ -1,0 +1,222 @@
+Give each processor's exclusive reservation a cache line of its own
+
+The address, the value and the generation of a processor's last LDREX lay in
+three packed arrays, so two to eight processors shared a line of each. Every
+LDREX and STREX writes them: threads that never touched the same guest memory
+took the lines from each other on every atomic and every lock. tb32-crossing,
+four threads that each add to a word of their own: 4.1 times faster on an
+x86-64 machine; four that each take a mutex of their own: twice as fast.
+
+One Reservation per processor now, aligned to 64 bytes. What an LDREX records
+and when a STREX fails do not change.
+
+diff --git a/src/dynarmic/backend/arm64/exclusive_monitor.cpp b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
+index 97cb5a5..944ab25 100644
+--- a/src/dynarmic/backend/arm64/exclusive_monitor.cpp
++++ b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
+@@ -5,7 +5,6 @@
+ 
+ #include "dynarmic/interface/exclusive_monitor.h"
+ 
+-#include <algorithm>
+ #include <thread>
+ 
+ #include <mcl/assert.hpp>
+@@ -13,13 +12,11 @@
+ namespace Dynarmic {
+ 
+ ExclusiveMonitor::ExclusiveMonitor(size_t processor_count)
+-        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS)
+-        , exclusive_values(processor_count)
+-        , exclusive_generations(processor_count, 0)
++        : reservations(processor_count)
+         , stripes(std::make_unique<Stripe[]>(kStripeCount)) {}
+ 
+ size_t ExclusiveMonitor::GetProcessorCount() const {
+-    return exclusive_addresses.size();
++    return reservations.size();
+ }
+ 
+ void ExclusiveMonitor::Lock() {
+@@ -44,25 +41,27 @@ bool ExclusiveMonitor::CheckAndClear(size_t processor_id, VAddr address) {
+     // STREX fail on that (DoExclusiveOperation). What is left for this check:
+     // a store with no matching load of the same address has to fail.
+     const VAddr reserved =
+-        __atomic_load_n(&exclusive_addresses[processor_id], __ATOMIC_RELAXED);
++        __atomic_load_n(&reservations[processor_id].address, __ATOMIC_RELAXED);
+     if (reserved != masked_address) {
+         return false;
+     }
+ 
+-    __atomic_store_n(&exclusive_addresses[processor_id], INVALID_EXCLUSIVE_ADDRESS,
++    __atomic_store_n(&reservations[processor_id].address, INVALID_EXCLUSIVE_ADDRESS,
+                      __ATOMIC_RELAXED);
+     return true;
+ }
+ 
+ void ExclusiveMonitor::Clear() {
+     Lock();
+-    std::fill(exclusive_addresses.begin(), exclusive_addresses.end(), INVALID_EXCLUSIVE_ADDRESS);
++    for (Reservation& reservation : reservations) {
++        reservation.address = INVALID_EXCLUSIVE_ADDRESS;
++    }
+     Unlock();
+ }
+ 
+ void ExclusiveMonitor::ClearProcessor(size_t processor_id) {
+     Lock();
+-    exclusive_addresses[processor_id] = INVALID_EXCLUSIVE_ADDRESS;
++    reservations[processor_id].address = INVALID_EXCLUSIVE_ADDRESS;
+     Unlock();
+ }
+ 
+diff --git a/src/dynarmic/backend/x64/exclusive_monitor.cpp b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+index f57f604..a782a6a 100644
+--- a/src/dynarmic/backend/x64/exclusive_monitor.cpp
++++ b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+@@ -12,7 +12,6 @@
+ 
+ #include "dynarmic/interface/exclusive_monitor.h"
+ 
+-#include <algorithm>
+ #include <thread>
+ 
+ #include <mcl/assert.hpp>
+@@ -20,13 +19,11 @@
+ namespace Dynarmic {
+ 
+ ExclusiveMonitor::ExclusiveMonitor(size_t processor_count)
+-        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS)
+-        , exclusive_values(processor_count)
+-        , exclusive_generations(processor_count, 0)
++        : reservations(processor_count)
+         , stripes(std::make_unique<Stripe[]>(kStripeCount)) {}
+ 
+ size_t ExclusiveMonitor::GetProcessorCount() const {
+-    return exclusive_addresses.size();
++    return reservations.size();
+ }
+ 
+ void ExclusiveMonitor::Lock() {
+@@ -46,25 +43,27 @@ bool ExclusiveMonitor::CheckAndClear(size_t processor_id, VAddr address) {
+ 
+     // This processor's own slot only; see the arm64 file.
+     const VAddr reserved =
+-        __atomic_load_n(&exclusive_addresses[processor_id], __ATOMIC_RELAXED);
++        __atomic_load_n(&reservations[processor_id].address, __ATOMIC_RELAXED);
+     if (reserved != masked_address) {
+         return false;
+     }
+ 
+-    __atomic_store_n(&exclusive_addresses[processor_id], INVALID_EXCLUSIVE_ADDRESS,
++    __atomic_store_n(&reservations[processor_id].address, INVALID_EXCLUSIVE_ADDRESS,
+                      __ATOMIC_RELAXED);
+     return true;
+ }
+ 
+ void ExclusiveMonitor::Clear() {
+     Lock();
+-    std::fill(exclusive_addresses.begin(), exclusive_addresses.end(), INVALID_EXCLUSIVE_ADDRESS);
++    for (Reservation& reservation : reservations) {
++        reservation.address = INVALID_EXCLUSIVE_ADDRESS;
++    }
+     Unlock();
+ }
+ 
+ void ExclusiveMonitor::ClearProcessor(size_t processor_id) {
+     Lock();
+-    exclusive_addresses[processor_id] = INVALID_EXCLUSIVE_ADDRESS;
++    reservations[processor_id].address = INVALID_EXCLUSIVE_ADDRESS;
+     Unlock();
+ }
+ 
+diff --git a/src/dynarmic/backend/x64/exclusive_monitor_friend.h b/src/dynarmic/backend/x64/exclusive_monitor_friend.h
+index 7f7fa24..de04082 100644
+--- a/src/dynarmic/backend/x64/exclusive_monitor_friend.h
++++ b/src/dynarmic/backend/x64/exclusive_monitor_friend.h
+@@ -14,15 +14,15 @@ inline volatile int* GetExclusiveMonitorLockPointer(ExclusiveMonitor* monitor) {
+ }
+ 
+ inline size_t GetExclusiveMonitorProcessorCount(ExclusiveMonitor* monitor) {
+-    return monitor->exclusive_addresses.size();
++    return monitor->reservations.size();
+ }
+ 
+ inline VAddr* GetExclusiveMonitorAddressPointer(ExclusiveMonitor* monitor, size_t index) {
+-    return monitor->exclusive_addresses.data() + index;
++    return &monitor->reservations[index].address;
+ }
+ 
+ inline Vector* GetExclusiveMonitorValuePointer(ExclusiveMonitor* monitor, size_t index) {
+-    return monitor->exclusive_values.data() + index;
++    return &monitor->reservations[index].value;
+ }
+ 
+ }  // namespace Dynarmic
+diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
+index 655dbe3..91daadf 100644
+--- a/src/dynarmic/interface/exclusive_monitor.h
++++ b/src/dynarmic/interface/exclusive_monitor.h
+@@ -36,18 +36,19 @@ public:
+         static_assert(std::is_trivially_copyable_v<T>);
+         const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
+ 
+-        // The guest's LDREX, and no lock. Each processor owns its slot in these
+-        // arrays, so nothing here is shared. Besides the value it read, the
++        // The guest's LDREX, and no lock. Each processor owns its reservation,
++        // so nothing here is shared. Besides the value it read, the
+         // reservation records the generation of the address's stripe, which
+         // every successful exclusive store to that stripe bumps (see
+         // DoExclusiveOperation). The generation is read before the value: a
+         // store that lands in between then fails this processor's STREX, which
+         // the guest retries, and never lets a stale value through.
+-        __atomic_store_n(&exclusive_addresses[processor_id], masked_address, __ATOMIC_RELAXED);
+-        exclusive_generations[processor_id] =
++        Reservation& own = reservations[processor_id];
++        __atomic_store_n(&own.address, masked_address, __ATOMIC_RELAXED);
++        own.generation =
+             StripeFor(masked_address).generation.load(std::memory_order_acquire);
+         const T value = op();
+-        std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
++        std::memcpy(own.value.data(), &value, sizeof(T));
+         return value;
+     }
+ 
+@@ -77,12 +78,13 @@ public:
+             return false;
+         }
+ 
++        const Reservation& own = reservations[processor_id];
+         T saved_value;
+-        std::memcpy(&saved_value, exclusive_values[processor_id].data(), sizeof(T));
++        std::memcpy(&saved_value, own.value.data(), sizeof(T));
+         Stripe& stripe = StripeFor(address & RESERVATION_GRANULE_MASK);
+         stripe.Lock();
+         const std::uint64_t generation = stripe.generation.load(std::memory_order_relaxed);
+-        const bool stored = generation == exclusive_generations[processor_id] && op(saved_value);
++        const bool stored = generation == own.generation && op(saved_value);
+         if (stored) {
+             stripe.generation.store(generation + 1, std::memory_order_release);
+         }
+@@ -134,10 +136,18 @@ private:
+ 
+     static constexpr VAddr RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFFFull;
+     static constexpr VAddr INVALID_EXCLUSIVE_ADDRESS = 0xDEAD'DEAD'DEAD'DEADull;
++
++    // What one processor's last LDREX saw. Written by every LDREX and STREX, so
++    // no two of them may share a cache line: threads that never touch the same
++    // guest memory would wait for each other.
++    struct alignas(64) Reservation {
++        VAddr address = INVALID_EXCLUSIVE_ADDRESS;
++        std::uint64_t generation = 0;
++        Vector value{};
++    };
++
+     SpinLock lock;
+-    std::vector<VAddr> exclusive_addresses;
+-    std::vector<Vector> exclusive_values;
+-    std::vector<std::uint64_t> exclusive_generations;
++    std::vector<Reservation> reservations;
+     std::unique_ptr<Stripe[]> stripes;
+ };
+ 

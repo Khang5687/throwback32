@@ -118,6 +118,12 @@ mode still takes 32-bit code (many newer cores do not; the report says which).
 `.github/workflows/arm64.yml` runs it on GitHub's ARM machines. The numbers are
 for that CPU: compare the ratios with a phone's, not the milliseconds.
 
+`calls_bench.py` does the same for small calls (libc, locks, atomics, system
+calls, one thread and four): any number of builds take turns with the native
+programs, and each is divided by the CPU's own 32-bit speed. The workflow's
+`calls` job compares a branch `x100/calls*` with the commit the speed work
+started from (`old_tree.sh`).
+
 ## Limits
 
 - The ad guard is lighter than `soak.sh`'s: it reads only the newest guest
