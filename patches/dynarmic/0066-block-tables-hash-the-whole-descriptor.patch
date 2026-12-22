@@ -1,0 +1,109 @@
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 6dc85089..6d3fade4 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -39,7 +39,7 @@ namespace {
+ // for the unique/other_cache split in translation_stats.h. A lock per emitted
+ // block; a block costs tens of microseconds, so it is not measurable.
+ std::mutex g_seen_mutex;
+-tsl::robin_set<u64> g_seen_descriptors;
++tsl::robin_set<IR::LocationDescriptor> g_seen_descriptors;
+ tsl::robin_set<u32> g_seen_pcs;
+ 
+ using Clock = std::chrono::steady_clock;
+@@ -327,11 +327,11 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     Stats::emit_ns.fetch_add(Ns(t2 - t1), std::memory_order_relaxed);
+     Stats::code_bytes.fetch_add(block_info.size, std::memory_order_relaxed);
+     const u64 value = descriptor.Value();
+-    if (dropped_here.contains(value)) {
++    if (dropped_here.contains(descriptor)) {
+         Stats::again_same_cache.fetch_add(1, std::memory_order_relaxed);
+     } else {
+         const std::lock_guard lock{g_seen_mutex};
+-        if (g_seen_descriptors.insert(value).second) {
++        if (g_seen_descriptors.insert(descriptor).second) {
+             Stats::unique_blocks.fetch_add(1, std::memory_order_relaxed);
+             if (g_seen_pcs.insert(static_cast<u32>(value)).second) {
+                 Stats::unique_pcs.fetch_add(1, std::memory_order_relaxed);
+@@ -600,7 +600,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+         Relink(slot->second, nullptr, sync);
+ 
+         slot->first = 0;
+-        dropped_here.insert(descriptor.Value());
++        dropped_here.insert(descriptor);
+         TranslationStatsCounters::invalidated_blocks.fetch_add(1, std::memory_order_relaxed);
+     }
+ 
+@@ -611,7 +611,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+ void AddressSpace::ClearCache() {
+     TranslationStatsCounters::cache_clears.fetch_add(1, std::memory_order_relaxed);
+     for (const Placed& block : placed) {
+-        dropped_here.insert(block.descriptor);
++        dropped_here.insert(IR::LocationDescriptor{block.descriptor});
+     }
+     entries.Clear();
+     placed.clear();
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 03f14b6b..e00f4d49 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -166,7 +166,7 @@ protected:
+     std::array<PreludeBranch, 64> prelude_branches{};
+     // Every descriptor this cache had and dropped, flushes included
+     // (translation_stats.h again_same_cache).
+-    tsl::robin_set<u64> dropped_here;
++    tsl::robin_set<IR::LocationDescriptor> dropped_here;
+ 
+     ExceptionHandler exception_handler;
+     FastmemManager fastmem_manager;
+diff --git a/src/dynarmic/backend/arm64/fastmem.h b/src/dynarmic/backend/arm64/fastmem.h
+index 10350a99..3d6fdb16 100644
+--- a/src/dynarmic/backend/arm64/fastmem.h
++++ b/src/dynarmic/backend/arm64/fastmem.h
+@@ -46,19 +46,19 @@ public:
+ 
+     void MarkDoNotFastmem(DoNotFastmemMarker marker) {
+         do_not_fastmem.insert(marker);
+-        marked_blocks.insert(std::get<0>(marker).Value());
++        marked_blocks.insert(std::get<0>(marker));
+     }
+ 
+     // Throwback32: a block with an access this cache stopped fastmem for is
+     // translated here, never copied from another cache (A32::SharedCode).
+     bool HasMarkerIn(IR::LocationDescriptor block) const {
+-        return marked_blocks.count(block.Value()) != 0;
++        return marked_blocks.count(block) != 0;
+     }
+ 
+ private:
+     ExceptionHandler& exception_handler;
+     tsl::robin_set<DoNotFastmemMarker, DoNotFastmemMarkerHash> do_not_fastmem;
+-    tsl::robin_set<u64> marked_blocks;
++    tsl::robin_set<IR::LocationDescriptor> marked_blocks;
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/ir/location_descriptor.h b/src/dynarmic/ir/location_descriptor.h
+index 48e5e32b..0317f294 100644
+--- a/src/dynarmic/ir/location_descriptor.h
++++ b/src/dynarmic/ir/location_descriptor.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ 
+ #include <fmt/format.h>
++#include <mcl/hash/xmrx.hpp>
+ #include <mcl/stdint.hpp>
+ 
+ namespace Dynarmic::IR {
+@@ -50,7 +51,10 @@ struct less<Dynarmic::IR::LocationDescriptor> {
+ template<>
+ struct hash<Dynarmic::IR::LocationDescriptor> {
+     size_t operator()(const Dynarmic::IR::LocationDescriptor& x) const noexcept {
+-        return std::hash<u64>()(x.Value());
++        // Throwback32: tables use the low bits only, and descriptors of one pc
++        // differ in the high half. With the value itself as the hash, a set of
++        // 66,000 blocks from 64 KiB of code doubled its table on every insert.
++        return mcl::hash::xmrx(x.Value());
+     }
+ };
+ }  // namespace std
