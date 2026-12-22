@@ -6,6 +6,10 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 
 ## Unreleased
 
+- Phones without OnePlus's 32-bit app slot (Pixel, Samsung, Xiaomi, other Android 14+ phones) can install the
+  module. **Untested on all of them**: the installer says so and asks first (volume keys). The module then starts
+  its own second zygote, and only turns 32-bit apps on after a trial on that phone passed, so the first install
+  takes two reboots. OnePlus phones work as before.
 - Saved translations of all games together stay under 1 GB: the crash watcher deletes the least recently
   played games' files first, never the file of a game that runs.
 - Saved translations take less space: a new file format (Stack Ball's file: 138 MB to 46 MB). Files of the

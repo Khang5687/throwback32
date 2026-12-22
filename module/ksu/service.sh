@@ -14,14 +14,33 @@ if [ -f "$TB32_STATE/test_reboot" ]; then
   fi
   tb32_log "guard test: boot already completed, no cut"
 fi
+# Without OnePlus' service we start the second zygote ourselves (own.sh). Once post-fs-data has set the props it
+# has to run or the props have to go, whatever became of the files; else only when they are there.
+own=
+if [ ! -f "$TB32_RC" ] && [ -f "$MODDIR/own_slot" ]; then
+  . "$MODDIR/own.sh"
+  if [ -f "$TB32_OWN_SAVED" ]; then
+    own=live
+    tb32_own_run < /dev/null > /dev/null 2>&1 &
+  elif [ -x /system/bin/tb32_slot ]; then
+    own=trial
+    tb32_own_trial < /dev/null > /dev/null 2>&1 &
+  fi
+fi
 (
   while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 3; done
   rm -f "$TB32_STATE/boot_pending"
   echo 0 > "$TB32_STATE/fail_count"
+  if [ "$own" = live ]; then
+    # tb32_slot notes the pid once the zygote answers, about when the boot completes.
+    n=0
+    while [ ! -s "$TB32_OWN_PID" ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
+  fi
   z64=$(pidof zygote64)
-  ztango=$(getprop init.svc_debug_pid.zygote_tango)
+  ztango=$(tb32_zygote_pid)
   {
     echo "boot: $(date '+%F %T')"
+    [ -n "$own" ] && echo "own second zygote ($own boot) on $(cat "$MODDIR/own_slot"); below, zygote_tango is ours"
     echo "zygote_tango: $(getprop init.svc.zygote_tango) pid=$ztango"
     [ -n "$ztango" ] && echo "zygote_tango cmdline: $(tr '\0' ' ' < /proc/$ztango/cmdline)"
     [ -n "$ztango" ] && echo "zygote_tango exe: $(readlink /proc/$ztango/exe)"
@@ -32,6 +51,7 @@ fi
     echo "root tool: ${TB32_TOOL:-none} (mount source ${TB32_SRC:-none})"
   } > "$TB32_STATE/status.txt" 2>&1
   tb32_log "service: boot completed, guard cleared"
+  [ "$own" = trial ] && exit 0
   # Only our zygote: with tango32 on (gate in post-fs-data) the same service runs tango32's files.
   if [ -n "$ztango" ] && grep -q libtb32nb.so "/proc/$ztango/maps"; then
     sh "$MODDIR/crashwatch.sh" </dev/null >/dev/null 2>&1 &

@@ -38,6 +38,7 @@ reboot_wait() {
 state() {
     local z
     z=$(A shell su -c 'getprop init.svc_debug_pid.zygote_tango' | tr -d '\r')  # shell cannot read this prop
+    [ -n "$z" ] || z=$(A shell su -c 'cat /data/adb/throwback32/slot.pid 2>/dev/null' | tr -d '\r')  # not a OnePlus
     echo "zygote_tango: $(A shell getprop init.svc.zygote_tango | tr -d '\r') pid=${z:-none}"
     [ -n "$z" ] && echo "zygote_tango exe: $(A shell su -c "readlink /proc/$z/exe" | tr -d '\r')"
     echo "abilist32=$(A shell getprop ro.product.cpu.abilist32 | tr -d '\r')" \

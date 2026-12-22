@@ -4,11 +4,16 @@
 # The installer sets APATCH, KSU or MAGISK_VER_CODE; common.sh (in the zip) says which one this is.
 . "$MODPATH/common.sh"
 tb32_root_tool || abort "! Needs KernelSU, Magisk or APatch"
-[ -f /system_ext/etc/init/init.otranslator.zygote.rc ] || abort "! No OnePlus zygote_tango service on this build"
+if [ ! -f "$TB32_RC" ]; then
+  # No OnePlus zygote_tango service: our own way, after a warning and the owner's yes.
+  . "$MODPATH/own.sh"
+  tb32_own_install
+fi
 # Files stay under bin/: post-fs-data copies them to a tmpfs and overlays them itself.
 touch "$MODPATH/skip_mount"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/bin/tb32_launcher" 0 0 0755
+[ -f "$TB32_RC" ] || set_perm "$MODPATH/bin/tb32_slot" 0 0 0755
 if [ -d /data/adb/modules/tango32 ] && [ ! -e /data/adb/modules/tango32/disable ]; then
   ui_print "! tango32 is on: Throwback32 stays idle until tango32 is turned off"
 fi

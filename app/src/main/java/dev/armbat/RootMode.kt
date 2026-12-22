@@ -93,7 +93,8 @@ object RootModule {
             cat $MODULE_DIR/module.prop
             [ -e $MODULE_DIR/disable ] && echo "tb32.disable=1"
             z=${'$'}(getprop init.svc_debug_pid.zygote_tango)
-            if [ "${'$'}(getprop init.svc.zygote_tango)" = running ] && [ -n "${'$'}z" ] && grep -q libtb32nb.so /proc/${'$'}z/maps; then
+            [ "${'$'}(getprop init.svc.zygote_tango)" = running ] || z=${'$'}(cat $STATE_DIR/slot.pid 2>/dev/null)
+            if [ -n "${'$'}z" ] && grep -q libtb32nb.so /proc/${'$'}z/maps; then
               echo "tb32.running=1"
             fi
             if [ -d /data/adb/modules/tango32 ] && [ ! -e /data/adb/modules/tango32/disable ] && [ ! -e /data/adb/modules/tango32/remove ]; then

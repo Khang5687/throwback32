@@ -20,7 +20,8 @@ fi
 if [ "$fails" -ge 2 ]; then
   tb32_log "guard: 2 boots in a row did not complete: module turned off (touch disable), nothing done"
   touch "$MODDIR/disable"
-  rm -f "$TB32_STATE/boot_pending"
+  # slot_ok: without OnePlus' service (own.sh) the phone has to pass a new trial when the module is turned on.
+  rm -f "$TB32_STATE/boot_pending" "$TB32_STATE/slot_ok"
   echo 0 > "$TB32_STATE/fail_count"
   exit 0
 fi
@@ -51,11 +52,15 @@ if ! tb32_root_tool; then
   tb32_log "gate: no KernelSU, Magisk or APatch found; nothing done"
   exit 0
 fi
+# program: the module's file that starts the zygote; slot: its name in /system/bin. On OnePlus that is the name
+# init's service has; elsewhere our own (own.sh), so that nothing takes the phone for one with a 32-bit system.
+program=tb32_launcher slot=app_process32 own=
 if [ ! -f "$TB32_RC" ]; then
-  tb32_log "gate: $TB32_RC missing; not an OnePlus Tango build, nothing done"
-  exit 0
+  . "$MODDIR/own.sh"
+  tb32_own_gate || exit 0
+  program=tb32_slot slot=tb32_slot own=1
 fi
-for f in tb32_launcher libtb32nb.so; do
+for f in $program libtb32nb.so; do
   if [ ! -f "$MODDIR/bin/$f" ]; then
     tb32_log "gate: $MODDIR/bin/$f missing, nothing done"
     exit 0
@@ -76,9 +81,9 @@ chcon u:object_r:system_file:s0 "$TB32_STAGE/bin" || ok=0
 chcon u:object_r:system_lib_file:s0 "$TB32_STAGE/lib64" || ok=0
 # The zygote program: the stock app_process64 of this boot, under a path NeoZygisk does not watch.
 cp /system/bin/app_process64 "$TB32_STAGE/bin/tb32_app_process64" || ok=0
-cp "$MODDIR/bin/tb32_launcher" "$TB32_STAGE/bin/app_process32" || ok=0
-chmod 0755 "$TB32_STAGE/bin/tb32_app_process64" "$TB32_STAGE/bin/app_process32" || ok=0
-chcon u:object_r:zygote_exec:s0 "$TB32_STAGE/bin/tb32_app_process64" "$TB32_STAGE/bin/app_process32" || ok=0
+cp "$MODDIR/bin/$program" "$TB32_STAGE/bin/$slot" || ok=0
+chmod 0755 "$TB32_STAGE/bin/tb32_app_process64" "$TB32_STAGE/bin/$slot" || ok=0
+chcon u:object_r:zygote_exec:s0 "$TB32_STAGE/bin/tb32_app_process64" "$TB32_STAGE/bin/$slot" || ok=0
 cp "$MODDIR/bin/libtb32nb.so" "$TB32_STAGE/lib64/libtb32nb.so" || ok=0
 if [ -f "$MODDIR/bin/libtb32_runtime.so" ] && [ ! -e "$MODDIR/stub_only" ]; then
   cp "$MODDIR/bin/libtb32_runtime.so" "$TB32_STAGE/lib64/libtb32_runtime.so" || ok=0
@@ -110,7 +115,7 @@ for row in /system/bin:bin /system/lib64:lib64; do
   fi
 done
 
-if [ ! -x /system/bin/app_process32 ] || [ ! -f /system/lib64/libtb32nb.so ]; then
+if [ ! -x "/system/bin/$slot" ] || [ ! -f /system/lib64/libtb32nb.so ]; then
   tb32_log "overlay: files not visible; undoing, no props set"
   umount -l /system/lib64 2>/dev/null
   umount -l /system/bin 2>/dev/null
@@ -122,8 +127,15 @@ fi
 [ "$TB32_TOOL" != ksu ] && tb32_sepolicy_live
 
 # --- props last: only when the files are in place does init start zygote_tango.
-echo "$TB32_PROPS" | while IFS='=' read -r k v; do
-  resetprop -n "$k" "$v" || tb32_log "props: resetprop $k failed"
-done
-tb32_log "post-fs-data: done ($(ls -Z /system/bin/app_process32 2>&1))"
+if [ -z "$own" ]; then
+  echo "$TB32_PROPS" | while IFS='=' read -r k v; do
+    resetprop -n "$k" "$v" || tb32_log "props: resetprop $k failed"
+  done
+elif tb32_own_live; then
+  tb32_own_set_props
+  tb32_log "own: live boot, 32-bit apps announced"
+else
+  tb32_log "own: trial boot, no props set; the second zygote is tried once the boot completed"
+fi
+tb32_log "post-fs-data: done ($(ls -Z "/system/bin/$slot" 2>&1))"
 exit 0

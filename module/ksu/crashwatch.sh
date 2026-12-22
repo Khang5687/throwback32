@@ -2,7 +2,7 @@
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Crash watcher. service.sh starts it once the boot completed; it runs as root for the whole boot.
 #
-# It notes every app process our zygote (zygote_tango) forks (am_proc_start, parent pid = the zygote) and,
+# It notes every app process our zygote (tb32_zygote_pid) forks (am_proc_start, parent pid = the zygote) and,
 # when one of them dies (am_proc_died), keeps a record if its log or the platform's exit record says it
 # crashed: crashes/<time ms>-<pid>/ with meta (key=value), exit.txt (its `dumpsys activity exit-info`
 # block), log.txt (its logcat) and, for a native crash, tombstone.txt (the head of the platform's tombstone:
@@ -135,7 +135,7 @@ watch_events() {
         # [user, pid, uid, process, type, component]
         set -- $(fields "$line")
         pid=$2
-        z=$(getprop init.svc_debug_pid.zygote_tango)
+        z=$(tb32_zygote_pid)
         [ -n "$z" ] || continue
         ppid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
         [ "$ppid" = "$z" ] || continue

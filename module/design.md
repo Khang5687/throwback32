@@ -12,8 +12,8 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
    `ro.vendor.oplus.tango_binfmt_misc_support=1`, `ro.vendor.oplus.app32_boost_support=1` and
    `persist.sys.tango_zygote32.start=1` (already 1 on the phone, persisted). OxygenOS has no
    `/system/bin/app_process32`; tango32 adds one. **Our module adds its own `/system/bin/app_process32`**: a
-   64-bit launcher (label `zygote_exec`, so init's transition gives domain `zygote`). No init rc change needed;
-   KernelSU cannot add rc files anyway.
+   64-bit launcher (label `zygote_exec`, so init's transition gives domain `zygote`). No init rc change needed.
+   Phones without this service: "Other phones" at the end.
 2. **What the launcher does.** It execs `/system/bin/tb32_app_process64` (a boot-time copy of the stock
    `app_process64`, label `zygote_exec`) with:
    `-XX:NativeBridge=libtb32nb.so -Xzygote /system/bin --zygote --nice-name=zygote --socket-name=zygote_secondary --abi-list=armeabi-v7a,armeabi`.
@@ -125,7 +125,48 @@ namespace for 64-bit apps, so banking apps never see them. A mount under any oth
 - A `Java_*` method that `RegisterExports` could not bind (class missing at load time) has no lazy trampoline yet.
 - APKs with `extractNativeLibs=false` (`base.apk!/lib/...`): `LoadApk` reads the APK itself, so they should
   work, but Phase 1 tests only the extracted case.
-- OnePlus only (init rc of OOS). Other phones need another way to start a service (no rc in KernelSU).
+- OnePlus only (init rc of OOS). Since then: "Other phones" at the end.
+
+## Other phones: our own second zygote
+
+Status: December 2026, host tests only; **never run on a phone**. Used when the OnePlus rc file is missing and the
+owner said yes in the installer (`own_slot` in the module folder). Sources read: AOSP `android14-release` to
+`android17-release`; KernelSU, Magisk, APatch as of December 2026.
+
+**The danger that shapes it.** With a 32-bit ABI announced, system_server needs the second zygote:
+`ZygoteProcess.bootCompleted` asks the zygote of `SUPPORTED_32_BIT_ABIS[0]` and throws when it does not answer, and
+`ActivityManagerService.finishBooting` calls it before it sets `sys.boot_completed`. No second zygote then means a
+phone that never finishes booting. So nothing is announced before the same system version has shown that the zygote
+runs:
+
+1. *Trial boot* (after an install, a module update, a system update, or a boot that did not complete): files are
+   staged, no prop is set. After `sys.boot_completed` `tb32_slot trial` starts the zygote, asks its ABI list, looks
+   for our bridge in its maps and stops it. Pass: `slot_ok` = `ro.build.fingerprint|versionCode`. Fail: module off.
+   A trial that never returns (kernel panic) leaves `trial_pending`, and the next boot turns the module off.
+2. *Live boot* (`slot_ok` fits): props in post-fs-data (zygote64 fixes `Build.SUPPORTED_ABIS` when it starts), then
+   `tb32_slot run` from service.sh. No answer within 30 s, or 5 quick deaths: the props go back to what they were.
+   Before the boot completed the module also turns itself off and restarts zygote64 (`ctl.restart`), so this boot
+   ends as a stock one.
+3. The guard of two failed boots counts as on OnePlus.
+
+**What `tb32_slot` does in init's place** (`src/launcher/tb32_slot.c`): the two sockets (`init/util.cpp`
+`CreateSocket`: 0660 root:system, `zygote_socket`), zygote64's environment (`BOOTCLASSPATH` and friends, nothing of
+the root tool), limits, groups, priority and oom score of `init.zygote64.rc`, domain `zygote` by `attr/exec`. It
+starts the zygote again when it dies and when zygote64 restarts. Its second stage runs in the zygote domain and
+opens `/dev/null` anew, because apps inherit the zygote's files; it refuses to go on in any other domain.
+
+**Ways compared:**
+
+| Way | Works on | Why not |
+|---|---|---|
+| **Own supervisor from service.sh** | KernelSU, Magisk, APatch alike | picked: one way for all three, nothing outlives the boot, testable without a phone |
+| rc file from the root tool | new KernelSU only (module folder `initrc/`) | Magisk takes rc files only from `overlay.d` in the boot image, APatch has a fixed text; KernelSU keeps its copy in `/metadata` |
+| rc file through a fake apex (`ctl.apex_load`, Android 14+) | in theory all | leaves an apex and linker config changes that every app can see |
+| Zygisk module | phones with a Zygisk | runs inside zygote64: a fault there takes the whole phone down |
+| Child zygote of system_server | none without a hook | needs code in system_server |
+
+**Not solved by it:** root that loads into a running system, and Samsung's early zygote: zygote64 has read the props
+before us. The module logs it and stays idle.
 
 ## Phase 2 additions
 

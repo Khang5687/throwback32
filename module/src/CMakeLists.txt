@@ -18,6 +18,13 @@ add_executable(tb32_launcher launcher/tb32_launcher.c)
 target_link_libraries(tb32_launcher PRIVATE log)
 target_compile_options(tb32_launcher PRIVATE -Wall -Wextra)
 
+# The second zygote's keeper on phones without OnePlus' zygote_tango service. Built with tb32_launcher, so that
+# every place that names the module's targets gets it.
+add_executable(tb32_slot launcher/tb32_slot.c)
+target_link_libraries(tb32_slot PRIVATE log)
+target_compile_options(tb32_slot PRIVATE -Wall -Wextra)
+add_dependencies(tb32_launcher tb32_slot)
+
 # The translator, dlopened by libtb32nb.so in app children only. libandroid: the NativeActivity shim (input queue,
 # window, activity calls).
 add_library(tb32_runtime SHARED runtime/tb32_runtime.cpp)

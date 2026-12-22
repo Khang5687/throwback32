@@ -16,7 +16,7 @@ version=$(sed -n 's/^version=//p' "$here/ksu/module.prop")
 [ -n "$version" ] || { echo "no version in ksu/module.prop" >&2; exit 1; }
 zip=$out/throwback32-$version.zip
 
-for f in tb32_launcher libtb32nb.so libtb32_runtime.so; do
+for f in tb32_launcher tb32_slot libtb32nb.so libtb32_runtime.so; do
   [ -f "$mod/$f" ] || { echo "missing $mod/$f (build it first)" >&2; exit 1; }
 done
 # The runtime must export only its table (src/runtime/tb32_runtime.map).
@@ -27,6 +27,7 @@ rm -rf "$out/zip-stage"
 mkdir -p "$out/zip-stage/bin"
 cp "$here/ksu/"* "$out/zip-stage/"
 "$bin/llvm-strip" --strip-unneeded -o "$out/zip-stage/bin/tb32_launcher" "$mod/tb32_launcher"
+"$bin/llvm-strip" --strip-unneeded -o "$out/zip-stage/bin/tb32_slot" "$mod/tb32_slot"
 # --strip-debug keeps .symtab: the runtime's crash handler names host frames with it.
 "$bin/llvm-strip" --strip-debug -o "$out/zip-stage/bin/libtb32_runtime.so" "$mod/libtb32_runtime.so"
 "$bin/llvm-strip" --strip-unneeded -o "$out/zip-stage/bin/libtb32nb.so" "$mod/libtb32nb.so"

@@ -22,6 +22,15 @@ debug.wm.disable_deprecated_abi_dialog=true'
 # runtime's ISA, so every 64-bit process would pick the 32-bit libs of a 64/32 package (WebView, Play
 # services) and fail to load them.
 
+# Pid of the second zygote: init's service on OnePlus, else the one tb32_slot keeps running (own.sh).
+tb32_zygote_pid() {
+  if [ -f "$TB32_RC" ]; then
+    getprop init.svc_debug_pid.zygote_tango
+  else
+    cat "$TB32_STATE/slot.pid" 2>/dev/null
+  fi
+}
+
 tb32_log() {
   mkdir -p "$TB32_STATE" 2>/dev/null
   echo "$(date '+%F %T') $*" >> "$TB32_LOG" 2>/dev/null

@@ -5,7 +5,7 @@ A KernelSU, Magisk or APatch module that runs 32-bit (armeabi-v7a) Android apps 
 Throwback32 runtime. 64-bit apps and the main zygote are not touched.
 
 Tested: OnePlus 13, OxygenOS 16, KernelSU-Next. Magisk and APatch are supported but beta, not tested on a real
-phone (see Install). OnePlus only for now (it reuses OxygenOS's `zygote_tango` init service). The tango32
+phone (see Install). Other Android 14+ phones can install it too, untested: see Other phones. The tango32
 module must be off while this one is on (same service, same file).
 
 ## Build
@@ -49,7 +49,6 @@ What differs per tool, all in `ksu/common.sh` (`tb32_root_tool`) and `ksu/custom
 - Magisk only: its built-in Zygisk sets `ro.dalvik.vm.native.bridge` to `libzygisk.so`, which may take the
   bridge slot our second zygote needs. Not settled (it needs a test on a Magisk device or emulator). The
   installer prints a warning when that Zygisk is on; NeoZygisk is the known-good alternative.
-- Still OnePlus-only on all three tools: the module reuses OxygenOS's `zygote_tango` service.
 
 ## On and off
 
@@ -123,8 +122,18 @@ home gesture), and saved instance state is not passed on (the app starts fresh a
 
 ## Other phones
 
-The installer checks for OnePlus's 32-bit app slot (`/system_ext/etc/init/init.otranslator.zygote.rc`). If it is
-missing, it stops with "No OnePlus zygote_tango service on this build" and changes nothing, so trying is safe.
+On a OnePlus with OxygenOS's 32-bit app slot the module uses that slot. On any other Android 14+ phone it starts
+its own second zygote. **That has not been tried on a real phone yet.** The installer says so and only goes on
+when you press Volume UP. It takes two reboots: the first one is a trial that changes nothing, the second one
+turns 32-bit apps on if the trial passed. The module's text in your root manager says where you are. If the trial
+fails, the module turns itself off; the reason is in `/data/adb/throwback32/tb32.log`. After a system update the
+trial runs again.
+
+The installer stops, and changes nothing, on Android 13 and older, on a phone that already runs 32-bit apps, and
+when the kernel or root tool lacks a needed part.
+
+To try only the zygote, without installing: `su -c 'sh own-trial.sh <folder with tb32_slot and libtb32nb.so>'`.
+
 Tried it? File a [phone report](https://github.com/Khang5687/throwback32/issues/new?template=phone_report.yml),
 whether it worked or not.
 
@@ -136,9 +145,8 @@ whether it worked or not.
 
 Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
 
-- **OnePlus 13 tested; other phones unknown.** The module borrows the 32-bit app slot that OnePlus ships in
-  OxygenOS. Other OnePlus, OPPO and realme phones may have it; Pixel, Samsung and Xiaomi phones are not
-  expected to. See [Other phones](#other-phones).
+- **OnePlus 13 tested; other phones unknown.** On a OnePlus the module borrows the 32-bit app slot of OxygenOS;
+  other phones use the module's own zygote, untested. See [Other phones](#other-phones).
 - **Video in ads can stay black.** The ad still plays and closes; only its picture is missing.
 - **Apps that ask "am I 64-bit?" hear yes.** No app seen so far cares.
 - **Each 32-bit app takes about 1 extra second to start** (the translator sets up the 32-bit system libraries

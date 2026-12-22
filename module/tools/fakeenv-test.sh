@@ -6,10 +6,15 @@
 # the three root tools), and chcon, resetprop, getprop, magiskpolicy, ksud, magisk, apd are logging stubs
 # (fakeenv/stub.sh). Checks the mount source name, props, files, live sepolicy, timing log, status file, and
 # the phone/ helper scripts.
+# Phones without OnePlus' zygote_tango service (Pixel, Samsung, Xiaomi) run the real tb32_slot, built for this
+# machine, with fakeenv/fake_zygote.c as the zygote: install, refusals, trial, use, failures, uninstall.
 # Usage: sh module/tools/fakeenv-test.sh [--ref <git ref>]
-#   --ref: also run the KernelSU path of the scripts at that ref and of this tree, and compare every effect
-#          byte for byte (customize output, mounts, files, props, log without timings, trace of commands).
-# Needs: bwrap (bubblewrap) with user namespaces, and busybox (a static one, like busybox-static).
+#   --ref: also run the OnePlus path of the scripts at that ref and of this tree, once per root tool, and compare
+#          every effect byte for byte (customize output, mounts, files, props, log without timings, trace of
+#          commands).
+# Needs: bwrap (bubblewrap) with user namespaces, busybox (a static one, like busybox-static), and cc with a
+# static libc.
+# TB32_FAKE_ONLY='own-*' runs only the scenarios whose name and arguments match (a shell pattern).
 # Exit 0 when every check passes.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +25,11 @@ bb=$(command -v busybox) || { echo "need busybox (apt: busybox-static)" >&2; exi
 command -v bwrap > /dev/null || { echo "need bwrap (apt: bubblewrap)" >&2; exit 2; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/applets"
+mkdir "$work/applets" "$work/slot"
+# Static: the sandbox has no libraries.
+${CC:-cc} -static -O1 -DTB32_HOST_TEST "$repo/module/src/launcher/tb32_slot.c" -o "$work/slot/tb32_slot" &&
+  ${CC:-cc} -static -O1 "$here/fakeenv/fake_zygote.c" -o "$work/slot/fake_zygote" ||
+  { echo "need cc with a static libc (apt: gcc libc6-dev)" >&2; exit 2; }
 for a in $("$bb" --list); do ln -s /busybox "$work/applets/$a"; done
 
 extra=
@@ -30,9 +39,9 @@ sandbox() {
   while [ "$1" != -- ]; do envs="$envs --setenv ${1%%=*} ${1#*=}"; shift; done
   shift
   # shellcheck disable=SC2086
-  bwrap --unshare-user --uid 0 --gid 0 --cap-add ALL --die-with-parent \
+  timeout 120 bwrap --unshare-user --unshare-pid --uid 0 --gid 0 --cap-add ALL --die-with-parent \
     --ro-bind "$bb" /busybox --ro-bind "$work/applets" /applets --ro-bind "$here/fakeenv" /stubs \
-    --ro-bind "$repo/module" /repo/module ${refbind:-} \
+    --ro-bind "$repo/module" /repo/module --ro-bind "$work/slot" /slot ${refbind:-} \
     --tmpfs /data --tmpfs /system --tmpfs /system_ext --tmpfs /mnt --tmpfs /fake --tmpfs /tmp \
     --proc /proc --dev /dev $extra $envs \
     /busybox ash /stubs/inner.sh "$@"
@@ -55,7 +64,11 @@ fi
 
 out=$work/results
 : > "$out"
-run() { sandbox -- "$@" | tee -a "$out"; }
+run() {
+  # shellcheck disable=SC2254
+  case "$*" in ${TB32_FAKE_ONLY:-*}) ;; *) return ;; esac
+  sandbox -- "$@" | tee -a "$out"
+}
 
 for tool in ksu magisk apatch; do
   run boot "$tool" env
@@ -67,7 +80,6 @@ for tool in ksu magisk apatch; do
 done
 run customize magisk zygisk
 run customize ksu arm
-run customize ksu norc
 run customize none none
 run boot-precedence
 run boot-magisk-over-leftover
@@ -90,15 +102,49 @@ for row in "12.08 55.31:1208" "100.07 1.00:10007" "0.09 0.00:9" "86400.00 5.00:8
 done
 extra=
 
+# Phones without OnePlus' service.
+for phone in pixel samsung xiaomi; do
+  run own-install "$phone" up
+  run own-install "$phone" down
+  run own-install "$phone" none
+done
+run own-install pixel scripted
+run own-cycle pixel ksu
+run own-cycle samsung magisk
+run own-cycle xiaomi apatch
+for why in tango old-android zygote64-32 no-arm64 other-slot no-resetprop no-binary no-zygote64; do
+  run own-refuse "$why"
+done
+printf 'nodev\ttmpfs\n\text4\n' > "$work/filesystems"
+extra="--ro-bind $work/filesystems /proc/filesystems"
+run own-refuse no-overlay
+extra=
+for mode in exit hang nobridge dies wrong-domain; do
+  [ "$mode" = dies ] || run own-trial-fails "$mode"
+  run own-live-fails "$mode"
+done
+run own-fails-later
+run own-files-gone
+run own-trial-panic
+run own-trial-script
+run own-early-zygote
+run own-failed-boots
+run own-one-failed-boot
+run own-system-update
+run own-update
+run own-no-marker
+
 if [ -n "$ref" ]; then
-  sandbox MODSRC=/ref/module -- dump-ksu > "$work/dump.ref" 2>&1
-  sandbox MODSRC=/repo/module -- dump-ksu > "$work/dump.new" 2>&1
-  if cmp -s "$work/dump.ref" "$work/dump.new" && [ -s "$work/dump.new" ]; then
-    echo "PASS byte-same: KernelSU path of this tree equals $ref ($(wc -l < "$work/dump.new") lines of effects)" | tee -a "$out"
-  else
-    echo "FAIL byte-same: KernelSU path differs from $ref:" | tee -a "$out"
-    diff "$work/dump.ref" "$work/dump.new" | head -40
-  fi
+  for tool in ksu magisk apatch; do
+    sandbox MODSRC=/ref/module -- dump "$tool" > "$work/dump.ref" 2>&1
+    sandbox MODSRC=/repo/module -- dump "$tool" > "$work/dump.new" 2>&1
+    if cmp -s "$work/dump.ref" "$work/dump.new" && [ -s "$work/dump.new" ]; then
+      echo "PASS byte-same: OnePlus path with $tool equals $ref ($(wc -l < "$work/dump.new") lines of effects)" | tee -a "$out"
+    else
+      echo "FAIL byte-same: OnePlus path with $tool differs from $ref:" | tee -a "$out"
+      diff "$work/dump.ref" "$work/dump.new" | head -40
+    fi
+  done
 else
   echo "SKIP byte-same: no --ref given"
 fi

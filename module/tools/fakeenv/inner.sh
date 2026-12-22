@@ -157,7 +157,7 @@ scn_boot_no_magiskpolicy() {
   check "log says no magiskpolicy" has /data/adb/throwback32/tb32.log "no magiskpolicy"
 }
 
-# --- customize.sh, sourced by the installer. $1 = tool, $2 = extra: arch=arm | norc | zygisk
+# --- customize.sh, sourced by the installer. $1 = tool, $2 = extra: arch=arm | zygisk
 run_customize() {
   ( ARCH=${ARCH:-arm64}
     MODPATH=$M
@@ -174,13 +174,11 @@ scn_customize() {
   tool_commands "$tool"
   tool_env "$tool"
   [ "$extra" = zygisk ] && echo 1 > /data/zygisk
-  [ "$extra" = norc ] && rm /system_ext/etc/init/init.otranslator.zygote.rc
   [ "$extra" = arm ] && ARCH=arm
   [ "$extra" = none ] && unset KSU APATCH MAGISK_VER_CODE
   run_customize
   case "$extra" in
     arm) check "abort on a 32-bit device" has /data/cust.out "ABORT ! Needs an arm64 device" ;;
-    norc) check "abort without zygote_tango" has /data/cust.out "ABORT ! No OnePlus zygote_tango" ;;
     none) check "abort without a root tool" has /data/cust.out "ABORT ! Needs KernelSU, Magisk or APatch" ;;
     *)
       check "installs (exit 0)" [ "$(cat /data/cust.rc)" = 0 ]
@@ -273,7 +271,8 @@ scn_service() {
   echo 1 > /data/props/sys.boot_completed
   ( ash "$M/service.sh" ) > /data/svc.out 2>&1
   i=0
-  while [ ! -s /data/adb/throwback32/status.txt ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  # Its last line: the file is there before it is complete.
+  until has /data/adb/throwback32/status.txt "^root tool: " 2> /dev/null || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
   check "status.txt names the tool and source" has /data/adb/throwback32/status.txt "^root tool: $tool (mount source $(src_of "$tool"))\$"
 }
 
@@ -374,6 +373,476 @@ scn_crashwatch_trim() {
   check "the start trim kept the newer file" kept 0/com.b
 }
 
+# --- phones without OnePlus' zygote_tango service (own.sh, tb32_slot).
+ST=/data/adb/throwback32
+STOCK=/fake/props.stock
+export TB32_TRIAL_DELAY=0 TB32_AGREE_S=1
+
+# within <seconds> <command...>: true as soon as the command is.
+within() {
+  tries=$(($1 * 20))
+  shift
+  while ! "$@"; do
+    tries=$((tries - 1))
+    [ $tries -gt 0 ] || return 1
+    sleep 0.05
+  done
+}
+not() { ! "$@"; }
+
+# own_phone <pixel|samsung|xiaomi> <tool>: a running stock phone, module not installed.
+own_phone() {
+  fake_phone
+  rm -rf /system_ext/etc "$M"
+  cp /slot/fake_zygote /system/bin/app_process64
+  chmod 755 /system/bin/app_process64
+  for c in setprop getevent; do cp /stubs/stub.sh /fake/bin/$c; done
+  mkdir -p /dev/socket "$STOCK"
+  case $1 in
+    pixel) set -- "$@" Google "Pixel 8" google/shiba/shiba:16 36 ;;
+    samsung) set -- "$@" samsung SM-S931B samsung/pa1qxxx/pa1q:15 35 ;;
+    xiaomi) set -- "$@" Xiaomi 24129PN74G Xiaomi/dada_global/dada:14 34 ;;
+  esac
+  echo "$3" > $STOCK/ro.product.manufacturer
+  echo "$4" > $STOCK/ro.product.model
+  echo "$5" > $STOCK/ro.build.fingerprint
+  echo "$6" > $STOCK/ro.build.version.sdk
+  echo $(($6 - 20)) > $STOCK/ro.build.version.release
+  echo zygote64 > $STOCK/ro.zygote
+  for p in ro.product ro.system.product ro.vendor.product; do
+    echo arm64-v8a > $STOCK/$p.cpu.abilist
+    echo arm64-v8a > $STOCK/$p.cpu.abilist64
+  done
+  : > $STOCK/ro.product.cpu.abilist32 # there and empty, as on a Pixel
+  TOOL=$2
+  tool_commands "$TOOL"
+  tool_env "$TOOL"
+  power_off
+  start_zygote64
+  echo 1 > /data/props/sys.boot_completed
+}
+# init: zygote64 with its environment and props.
+start_zygote64() {
+  env -i BOOTCLASSPATH=/apex/a.jar ANDROID_ROOT=/system ANDROID_SOCKET_zygote=9 /system/bin/app_process64 primary &
+  Z64=$!
+  # In a subshell: the end of an old zygote, a child of this shell, would interrupt its writes.
+  (
+    echo $Z64 > /data/props/init.svc_debug_pid.zygote
+    echo running > /data/props/init.svc.zygote
+  )
+}
+# The pids of a boot: ours and the fake zygotes.
+boot_pids() {
+  for p in /proc/[0-9]*; do
+    case "$(readlink "$p/exe")" in
+      */tb32_slot | */fake_zygote | */app_process64 | */tb32_app_process64) echo "${p#/proc/}"; continue ;;
+    esac
+    case "$(cat "$p/cmdline" 2> /dev/null | tr '\0' ' ')" in
+      *service.sh* | *crashwatch.sh*) echo "${p#/proc/}" ;;
+    esac
+  done
+}
+# The end of a boot: processes, mounts, props and sockets go. All stopped before the first is killed, or one would
+# see the other die, which no reboot shows it.
+power_off() {
+  while :; do
+    pids=$(boot_pids)
+    [ -n "$pids" ] || break
+    kill -STOP $pids 2> /dev/null
+    [ "$(boot_pids)" = "$pids" ] || continue
+    kill -9 $pids 2> /dev/null
+    wait
+  done
+  for d in /system/lib64 /system/bin /mnt/tb32; do
+    grep -q " $d " /proc/mounts && [ "$(grep -c " $d overlay \| /mnt/tb32 tmpfs " /proc/mounts)" -gt 0 ] && umount -l $d 2> /dev/null
+  done
+  rm -rf /data/props /dev/socket/* /data/zygote.report
+  cp -r $STOCK /data/props
+}
+# install <key>: the root tool unpacks the zip and runs customize.sh; the module is in place after the reboot.
+own_install() {
+  : > /data/keys
+  case $1 in
+    up) echo '/dev/input/event1: EV_ABS ABS_MT_POSITION_X 00000123' > /data/keys
+        echo '/dev/input/event0: EV_KEY KEY_VOLUMEUP DOWN' >> /data/keys ;;
+    down) echo '/dev/input/event0: EV_KEY KEY_VOLUMEDOWN DOWN' > /data/keys ;;
+    scripted) export TB32_UNTESTED_OK=1 ;;
+  esac
+  U=/data/adb/modules_update/throwback32
+  rm -rf $U
+  mkdir -p $U/bin
+  cp "$MODSRC"/ksu/* $U/
+  for f in tb32_launcher libtb32_runtime.so libtb32nb.so; do head -c 5000 /busybox > $U/bin/$f; done
+  cat /slot/tb32_slot > $U/bin/tb32_slot
+  [ "$OWN_BREAK" = no-binary ] && rm $U/bin/tb32_slot
+  ( ARCH=arm64
+    MODPATH=$U
+    abort() { echo "ABORT $*"; exit 1; }
+    ui_print() { echo "UI $*"; }
+    set_perm() { chmod "$4" "$1"; }
+    set_perm_recursive() { chmod -R u=rwX,go=rX "$1"; }
+    . $U/customize.sh ) > /data/cust.out 2>&1
+  echo $? > /data/cust.rc
+  unset TB32_UNTESTED_OK
+  [ "$(cat /data/cust.rc)" = 0 ] || rm -rf $U
+}
+# boot [cut]: a whole boot, or one that ends before sys.boot_completed.
+own_boot() {
+  power_off
+  if [ -d /data/adb/modules_update/throwback32 ]; then
+    rm -rf "$M"
+    mv /data/adb/modules_update/throwback32 "$M"
+  fi
+  run=
+  if [ -d "$M" ] && [ ! -e "$M/disable" ]; then
+    run=1
+    run_boot
+  fi
+  start_zygote64
+  [ -z "$run" ] || ash "$M/service.sh" > /data/svc.out 2>&1
+  [ "$1" = cut ] || (echo 1 > /data/props/sys.boot_completed)
+}
+own_live() { # installed, trial passed, second boot running
+  own_phone "$1" "${2:-ksu}"
+  own_install up
+  own_boot
+  within 20 [ -f $ST/slot_ok ]
+  within 20 [ ! -e $ST/trial_pending ]
+}
+# The phone's own props, whatever the module did: the ABI ones and the dialog switch.
+stock_props() {
+  for p in ro.product.cpu.abilist ro.product.cpu.abilist32 ro.system.product.cpu.abilist \
+    ro.system.product.cpu.abilist32 ro.vendor.product.cpu.abilist ro.vendor.product.cpu.abilist32 \
+    debug.wm.disable_deprecated_abi_dialog ro.vendor.oplus.app32_boost_support; do
+    [ "$(cat $STOCK/$p 2> /dev/null)" = "$(cat /data/props/$p 2> /dev/null)" ] || return 1
+  done
+}
+second_zygotes() { # how many processes of the second zygote (itself and its one fake app)
+  k=0
+  for p in /proc/[0-9]*; do
+    case "$(readlink "$p/exe")" in */tb32_app_process64) k=$((k + 1)) ;; esac
+  done
+  echo $k
+}
+no_second() { [ "$(second_zygotes)" = 0 ]; }
+running() { [ -s $ST/slot.pid ] && kill -0 "$(cat $ST/slot.pid)" 2> /dev/null; }
+says() { has "$M/module.prop" "^description=.*$1"; }
+show_on_fail() {
+  [ "$FAILED" = 0 ] && return
+  echo "--- $LABEL"
+  cat /data/cust.out
+  cat $ST/tb32.log /data/svc.out /data/boot.out /data/zygote.report 2> /dev/null
+  echo "---"
+}
+
+scn_own_install() { # <phone> <up|down|none|scripted>
+  own_phone "$1" ksu
+  own_install "$2"
+  U=/data/adb/modules_update/throwback32
+  check "warns that this phone is untested" has /data/cust.out "UNTESTED ON THIS PHONE: $(cat $STOCK/ro.product.manufacturer) "
+  case $2 in
+    up | scripted)
+      check "installs" [ "$(cat /data/cust.rc)" = 0 ]
+      check "the yes is kept for the boot scripts" [ -s $U/own_slot ]
+      check "the module manager says what comes next" has $U/module.prop "^description=.*Reboot once for the trial"
+      check "module.prop is still whole" [ "$(wc -l < $U/module.prop)" = "$(wc -l < "$MODSRC/ksu/module.prop")" ]
+      check "tb32_slot can run" [ -x $U/bin/tb32_slot ] ;;
+    *)
+      check "stops" has /data/cust.out "ABORT ! Not installed, nothing changed"
+      check "leaves nothing" [ ! -e $U ] ;;
+  esac
+  check "no state folder from the installer" [ ! -e $ST ]
+  check "props untouched" stock_props
+  show_on_fail
+}
+
+scn_own_refuse() {
+  own_phone pixel ksu
+  why=
+  case $1 in
+    tango) echo armeabi-v7a,armeabi > /data/props/ro.product.cpu.abilist32; why="already runs 32-bit apps" ;;
+    old-android) echo 33 > /data/props/ro.build.version.sdk; why="Needs Android 14" ;;
+    zygote64-32) echo zygote64_32 > /data/props/ro.zygote; why="not zygote64" ;;
+    no-arm64) echo x86_64 > /data/props/ro.product.cpu.abilist64; why="No arm64-v8a" ;;
+    other-slot) : > /dev/socket/zygote_secondary; why="already provides a second zygote" ;;
+    no-resetprop) rm /fake/bin/resetprop; why="no resetprop" ;;
+    no-binary) OWN_BREAK=no-binary; why="bin/tb32_slot is missing" ;;
+    no-zygote64) rm /data/props/init.svc_debug_pid.zygote; why="names no running zygote64" ;;
+    no-overlay) why="no overlay file system" ;;
+  esac
+  own_install up
+  check "refuses and says why" has /data/cust.out "^ABORT ! .*$why"
+  check "refuses before it asks" hasnt /data/cust.out "Volume UP"
+  check "leaves nothing" [ ! -e /data/adb/modules_update/throwback32 ]
+  check "no state folder" [ ! -e $ST ]
+  show_on_fail
+}
+
+# Install, trial boot, live boot, restarts, uninstall.
+scn_own_cycle() {
+  own_phone "$1" "$2"
+  src=$(src_of "$2")
+  own_install up
+  own_boot
+  check "trial boot: no 32-bit ABI while it is not proven" stock_props
+  check "trial boot: files staged with source $src" count_is /proc/mounts "^$src /system/bin overlay " 1
+  check "trial boot: no app_process32" [ ! -e /system/bin/app_process32 ]
+  check "trial passes" within 20 [ -f $ST/slot_ok ]
+  check "trial mark cleared" within 5 [ ! -e $ST/trial_pending ]
+  check "trial: the second zygote is stopped again" within 5 no_second
+  check "trial: its sockets are gone" [ ! -e /dev/socket/zygote_secondary ]
+  check "trial: props still the phone's own" stock_props
+  check "trial: the manager asks for one more reboot" says "REBOOT ONCE MORE"
+  check "trial: guard cleared" within 10 [ ! -e $ST/boot_pending ]
+  check "trial: zygote64 untouched" kill -0 $Z64
+
+  own_boot
+  check "live boot: abilist32 announced" [ "$(cat /data/props/ro.product.cpu.abilist32)" = armeabi-v7a,armeabi ]
+  check "live boot: arm64 stays first" [ "$(cat /data/props/ro.product.cpu.abilist)" = arm64-v8a,armeabi-v7a,armeabi ]
+  check "live boot: no OnePlus prop set" [ ! -e /data/props/ro.vendor.oplus.app32_boost_support ]
+  check "live boot: the second zygote answers" within 20 running
+  z=$(cat $ST/slot.pid)
+  r=/data/zygote.report
+  check "zygote: program and arguments" has $r "^args: tb32_app_process64 -XX:NativeBridge=libtb32nb.so -Xzygote /system/bin --zygote --nice-name=zygote --socket-name=zygote_secondary --abi-list=armeabi-v7a,armeabi\$"
+  check "zygote: only /dev/null and its two sockets open" has $r "^fds: 0=/dev/null 1=/dev/null 2=/dev/null 3=socket: 4=socket:\$"
+  check "zygote: the boot class path of zygote64" has $r "^env: BOOTCLASSPATH=/apex/a.jar\$"
+  check "zygote: its sockets in the environment" [ "$(grep -c '^env: ANDROID_SOCKET_\(zygote_secondary=3\|usap_pool_secondary=4\)$' $r)" = 2 ]
+  check "zygote: not zygote64's socket" hasnt $r "ANDROID_SOCKET_zygote="
+  check "zygote: nothing of the root tool" hasnt $r "^env: \(KSU\|APATCH\|MAGISK\|TB32\|PATH\)"
+  check "zygote: own process group, no session, umask 077" has $r "^group leader: 1 session leader: 0 umask: 077\$"
+  check "sockets are 0660" [ "$(stat -c %a /dev/socket/zygote_secondary /dev/socket/usap_pool_secondary | tr '\n' ' ')" = "660 660 " ]
+  check "status names our zygote" within 10 has $ST/status.txt "^zygote_tango: .*pid=$z\$"
+  check "status says which way" has $ST/status.txt "^own second zygote (live boot)"
+  check "crash watcher started" within 10 has $ST/tb32.log "crashwatch: started"
+  check "the manager says on" says "zygote: on"
+  sh "$MODSRC/phone/status.sh" > /data/status.out 2>&1
+  check "phone/status.sh names our zygote" has /data/status.out "^== zygote_tango $z exe=.*tb32_app_process64"
+
+  kill -9 "$z"
+  new_one() { n=$(cat $ST/slot.pid 2> /dev/null) && [ "${n:-$z}" != "$z" ] && kill -0 "$n" 2> /dev/null; }
+  one_pair() { [ "$(second_zygotes)" = 2 ]; } # the zygote and its one app
+  check "it is started again when it dies" within 20 new_one
+  check "its old apps went with it" within 5 one_pair
+  z=$(cat $ST/slot.pid)
+  kill -9 $Z64
+  start_zygote64
+  check "it follows a new zygote64" within 20 new_one
+  check "one second zygote, not two" within 5 one_pair
+  check "props still announced" [ "$(cat /data/props/ro.product.cpu.abilist32)" = armeabi-v7a,armeabi ]
+  show_on_fail
+
+  # The root tool runs uninstall.sh at the next boot, then deletes the module.
+  power_off
+  ash "$M/uninstall.sh"
+  rm -rf "$M"
+  own_boot
+  check "uninstall: props the phone's own" stock_props
+  check "uninstall: no state, no mount, no socket, no zygote" [ ! -e $ST -a ! -e /dev/socket/zygote_secondary -a "$(second_zygotes)" = 0 -a "$(grep -c "^$src " /proc/mounts)" = 0 ]
+  check "uninstall: nothing under /data/adb" [ -z "$(find /data/adb -name '*throwback32*')" ]
+}
+
+break_zygote() { if [ "$1" = wrong-domain ]; then : > /data/wrong_domain; else echo "$1" > /data/zygote_mode; fi; }
+
+scn_own_trial_fails() {
+  own_phone pixel ksu
+  own_install up
+  break_zygote "$1"
+  own_boot
+  check "the module turns itself off" within 30 [ -e "$M/disable" ]
+  check "no pass is noted" [ ! -e $ST/slot_ok ]
+  check "props never set" stock_props
+  check "the manager says why it is off" within 5 says "OFF: the second zygote does not start"
+  check "trial mark cleared" within 5 [ ! -e $ST/trial_pending ]
+  check "no zygote or socket left" [ "$(second_zygotes)" = 0 -a ! -e /dev/socket/zygote_secondary ]
+  check "zygote64 untouched" kill -0 $Z64
+  check "the log has the reason" has $ST/tb32.log "slot: .*\(ended after\|does not answer\|without libtb32nb.so\)"
+  [ "$1" = wrong-domain ] && check "the log names the domain" has $ST/tb32.log "did not give the zygote domain"
+  own_boot
+  check "next boot is stock" [ "$(grep -c '^KSU ' /proc/mounts)" = 0 ]
+  show_on_fail
+}
+
+# The trial passed, but in the next boot the zygote does not come up before sys.boot_completed.
+scn_own_live_fails() {
+  own_live samsung
+  break_zygote "$1"
+  own_boot cut
+  check "32-bit was announced" [ "$(cat /data/props/ro.product.cpu.abilist32)" = armeabi-v7a,armeabi ]
+  check "zygote64 is started again" within 30 has /data/trace.log "^setprop ctl.restart zygote\$"
+  check "with the phone's own props" stock_props
+  check "the module is off" [ -e "$M/disable" ]
+  check "the pass is taken back" [ ! -e $ST/slot_ok ]
+  check "no zygote or socket left" [ "$(second_zygotes)" = 0 -a ! -e /dev/socket/zygote_secondary ]
+  check "the manager says why" says "OFF: the second zygote did not come up"
+  show_on_fail
+}
+
+scn_own_fails_later() {
+  own_live pixel
+  own_boot
+  within 20 running
+  within 10 has $ST/tb32.log "guard cleared"
+  break_zygote exit
+  kill -9 "$(cat $ST/slot.pid)"
+  check "it gives up" within 30 has $ST/tb32.log "own: the second zygote is gone"
+  check "props are back" stock_props
+  check "zygote64 is not restarted under the user" hasnt /data/trace.log "^setprop"
+  check "a new trial is needed" [ ! -e $ST/slot_ok ]
+  check "the module stays on" [ ! -e "$M/disable" ]
+  rm /data/zygote_mode
+  own_boot
+  check "the next boot is a trial" stock_props
+  check "and it passes again" within 20 [ -f $ST/slot_ok ]
+  show_on_fail
+}
+
+# Props set, but our files are gone again before service.sh.
+scn_own_files_gone() {
+  own_live pixel
+  power_off
+  run_boot
+  umount -l /system/bin
+  start_zygote64
+  ash "$M/service.sh" > /data/svc.out 2>&1
+  check "zygote64 is started again" within 30 has /data/trace.log "^setprop ctl.restart zygote\$"
+  check "with the phone's own props" stock_props
+  check "the module is off" [ -e "$M/disable" ]
+  show_on_fail
+}
+
+scn_own_trial_panic() { # the kernel went down in the trial
+  own_phone samsung ksu
+  own_install up
+  own_boot cut
+  within 5 [ -f $ST/boot_pending ]
+  power_off
+  rm -f $ST/boot_pending
+  : > $ST/trial_pending
+  own_boot
+  check "the module is off" [ -e "$M/disable" ]
+  check "nothing mounted" [ "$(grep -c '^KSU ' /proc/mounts)" = 0 ]
+  check "props the phone's own" stock_props
+  check "the manager says why" says "went down during the trial"
+  check "no second trial" [ ! -e $ST/trial_pending ]
+  # Rebooted right after a pass, before the trial's mark was gone: that is no crash.
+  rm "$M/disable"
+  own_boot
+  within 20 [ -f $ST/slot_ok ]
+  within 5 [ ! -e $ST/trial_pending ]
+  within 10 [ ! -e $ST/boot_pending ]
+  power_off
+  : > $ST/trial_pending
+  own_boot
+  check "a mark left beside a pass does not turn the module off" within 20 running
+  show_on_fail
+}
+
+scn_own_trial_script() { # phone/own-trial.sh: the same trial by hand, on a OnePlus with the module off
+  own_phone pixel ksu
+  mkdir -p /system_ext/etc/init /data/t
+  : > /system_ext/etc/init/init.otranslator.zygote.rc
+  cp /slot/tb32_slot /data/t/
+  head -c 5000 /busybox > /data/t/libtb32nb.so
+  ash "$MODSRC/phone/own-trial.sh" /data/t > /data/cust.out 2>&1
+  check "passes" [ $? = 0 ]
+  check "says so" has /data/cust.out "^trial: exit 0\$"
+  check "no mount, socket or zygote left" [ "$(grep -c 'tb32trial' /proc/mounts)" = 0 -a ! -e /dev/socket/zygote_secondary -a "$(second_zygotes)" = 0 ]
+  check "no prop set" stock_props
+  check "nothing under /data/adb" [ -z "$(find /data/adb -name '*throwback32*')" ]
+  break_zygote exit
+  ash "$MODSRC/phone/own-trial.sh" /data/t > /data/cust.out 2>&1
+  check "a zygote that ends: exit 5" [ $? = 5 ]
+  check "and nothing left either" [ "$(grep -c 'tb32trial' /proc/mounts)" = 0 -a ! -e /dev/socket/zygote_secondary ]
+  show_on_fail
+}
+
+scn_own_early_zygote() { # Samsung's early zygote, or root loaded into a running system
+  own_live samsung
+  power_off
+  start_zygote64
+  run_boot
+  check "nothing mounted" [ "$(grep -c '^KSU ' /proc/mounts)" = 0 ]
+  check "props the phone's own" stock_props
+  check "the log says why" has $ST/tb32.log "gate: zygote is running before post-fs-data ended"
+  ash "$M/service.sh" > /data/svc.out 2>&1
+  echo 1 > /data/props/sys.boot_completed
+  within 10 [ ! -e $ST/boot_pending ]
+  check "no zygote of ours" no_second
+  show_on_fail
+}
+
+scn_own_failed_boots() {
+  own_live xiaomi
+  own_boot cut
+  own_boot cut
+  own_boot
+  check "two boots that did not complete: module off" [ -e "$M/disable" ]
+  check "nothing mounted in the third" [ "$(grep -c '^KSU ' /proc/mounts)" = 0 ]
+  check "props the phone's own" stock_props
+  check "a new trial is needed" [ ! -e $ST/slot_ok ]
+  rm "$M/disable"
+  own_boot
+  check "turned on again: trial first" stock_props
+  check "and it passes" within 20 [ -f $ST/slot_ok ]
+  own_install up
+  check "an update of a module that is on does not ask again" hasnt /data/cust.out "Volume UP"
+  rm -rf /data/adb/modules_update/throwback32
+  : > "$M/disable"
+  own_install none
+  check "a module that is off asks again" has /data/cust.out "Volume UP"
+  show_on_fail
+}
+
+scn_own_one_failed_boot() {
+  own_live pixel
+  own_boot cut
+  own_boot
+  check "after one bad boot nothing is announced" stock_props
+  check "the module is still on" [ ! -e "$M/disable" ]
+  check "it tries again" within 20 [ -f $ST/slot_ok ]
+  within 10 [ ! -e $ST/boot_pending ]
+  own_boot
+  check "and is back in the boot after that" within 20 running
+  show_on_fail
+}
+
+scn_own_system_update() {
+  own_live pixel
+  echo google/shiba/shiba:16.1 > $STOCK/ro.build.fingerprint
+  own_boot
+  check "a new system version starts with a trial" stock_props
+  new_pass() { has $ST/slot_ok '16\.1|'; }
+  check "and passes it" within 20 new_pass
+  show_on_fail
+}
+
+scn_own_update() {
+  own_live pixel
+  own_boot
+  within 20 running
+  own_install none # no key: must not ask
+  check "installs over a running one" [ "$(cat /data/cust.rc)" = 0 ]
+  check "the running zygote goes on" running
+  own_boot
+  check "new files start with a trial" stock_props
+  check "and pass it" within 20 [ -f $ST/slot_ok ]
+  show_on_fail
+}
+
+# The scripts on a phone without the service and without the installer's yes: as before this way existed.
+scn_own_no_marker() {
+  own_phone pixel ksu
+  own_install up
+  rm /data/adb/modules_update/throwback32/own_slot
+  own_boot
+  check "nothing mounted" [ "$(grep -c '^KSU ' /proc/mounts)" = 0 ]
+  check "props the phone's own" stock_props
+  check "the log says why" has $ST/tb32.log "not an OnePlus Tango build, nothing done"
+  within 10 [ -s $ST/status.txt ]
+  check "no zygote of ours" no_second
+  show_on_fail
+}
+
 # The driver's probe: can this sandbox mount a tmpfs and an overlay, as uid 0? Prints why not.
 scn_canmount() {
   [ "$(id -u)" = 0 ] || { echo "not uid 0 (uid $(id -u))"; exit 1; }
@@ -403,24 +872,26 @@ scn_slow() {
   check "a quick run is not SLOW" count_is /data/adb/throwback32/tb32.log SLOW 1
 }
 
-# --- every effect of the KernelSU path, for the old-against-new comparison in fakeenv-test.sh.
-scn_dump_ksu() {
+# --- every effect of the OnePlus path, for the old-against-new comparison in fakeenv-test.sh.
+scn_dump() {
+  tool=$1
   fake_phone
-  tool_commands ksu
+  tool_commands "$tool"
   cp /stubs/stub.sh /fake/bin/magiskpolicy
   : > /data/x.zip
   mkdir -p /data/adb/modules/tango32
   echo "== customize"
-  tool_env ksu
+  tool_env "$tool"
   run_customize
   cat /data/cust.out /data/cust.rc
   echo "== post-fs-data"
   run_boot
   cat /data/boot.out /data/boot.rc
   echo "== mounts"
-  grep -E '^KSU ' /proc/mounts
+  grep -E "^$(src_of "$tool") " /proc/mounts
   echo "== files"
   (cd / && find mnt/tb32 system/bin system/lib64 -type f | sort | xargs cksum)
+  # own.sh, new since the ref and not read on a OnePlus, is left out of folder listings below.
   echo "== props"
   (cd /data/props && for p in *; do echo "$p=$(cat "$p")"; done)
   echo "== state"
@@ -432,11 +903,17 @@ scn_dump_ksu() {
   sleep 1
   cat /data/svc.out
   grep -v '^root tool: \|^boot: ' /data/adb/throwback32/status.txt
-  echo "== install and toggle (su, KernelSU files)"
-  unset KSU
-  tool_files ksu
-  cp /stubs/stub.sh /fake/bin/ksud
-  ( ash "$MODSRC/phone/install.sh" /data/x.zip ) 2>&1
+  echo "== boots that do not complete, until the guard acts"
+  for i in 1 2 3; do run_boot; done
+  cat /data/boot.out /data/boot.rc
+  ls "$M" /data/adb/throwback32 | grep -v '^own\.sh$'
+  state_log | grep -v 'took [0-9]* ms'
+  rm -f "$M/disable"
+  echo "== install and toggle (su, the tool's files)"
+  unset KSU APATCH MAGISK_VER_CODE
+  tool_files "$tool"
+  [ "$tool" = ksu ] && cp /stubs/stub.sh /fake/bin/ksud
+  ( ash "$MODSRC/phone/install.sh" /data/x.zip ) 2>&1 | sed 's/ own\.sh / /'
   ( ash "$MODSRC/phone/toggle.sh" off ) 2>&1
   ( ash "$MODSRC/phone/toggle.sh" on ) 2>&1
   rm -rf /data/adb/modules/tango32
