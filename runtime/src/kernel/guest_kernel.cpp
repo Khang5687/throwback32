@@ -65,6 +65,7 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <utility>
 
 #include "armbat/a32_machine.h"
 #include "armbat/guest_abi.h"
@@ -1291,6 +1292,14 @@ thread_local A32Machine* t_calling_machine = nullptr;
 // code and unmaps a thread struct another thread is joining -- the world-load
 // hang. bionic's _exit has no code after it that is meant to run.
 thread_local bool t_halt_requested = false;
+
+// The word Linux clears and wakes when this host thread's guest thread exits
+// (CLONE_CHILD_CLEARTID); bionic's pthread_join waits for exactly that. The
+// guest can move it or take it back with set_tid_address.
+thread_local std::uint32_t t_thread_clear_tid = 0;
+
+// The word clone() named: a join may wait on it whatever happened since.
+thread_local std::uint32_t t_thread_join_tid = 0;
 
 // SetGuestLibraryZone, for the calling host thread: the next free address of
 // the slot and its end (both 0 when off), and the range each ELF file read in
@@ -3275,6 +3284,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             pid_fix_tid_ = tid;
             pid_fix_pending_.store(true, std::memory_order_release);
         }
+        t_thread_clear_tid = args[0];
         return tid;
     }
 
@@ -5139,6 +5149,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         start.regs[0] = 0;  // the child of clone() sees a return value of zero
         start.regs[13] = child_stack;
         start.clear_tid = (flags & kCloneChildCleartid) != 0 ? child_tid : 0;
+        start.set_tids = {(flags & kCloneParentSettid) != 0 ? parent_tid : 0,
+                          (flags & kCloneChildSettid) != 0 ? child_tid : 0};
         start.thumb = CallingMachine(machine_).Thumb();
         start.blocked_signals = CallingMachine(machine_).BlockedSignals();
         if (fake_process) {
@@ -5159,14 +5171,6 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         if (start.process != nullptr) {
             guest_ptrace::Started(start.process, static_cast<std::int32_t>(tid));
-        }
-        if ((flags & kCloneParentSettid) != 0 && parent_tid != 0 &&
-            arena_.IsMapped(parent_tid, sizeof(tid))) {
-            std::memcpy(arena_.Ptr(parent_tid), &tid, sizeof(tid));
-        }
-        if ((flags & kCloneChildSettid) != 0 && child_tid != 0 &&
-            arena_.IsMapped(child_tid, sizeof(tid))) {
-            std::memcpy(arena_.Ptr(child_tid), &tid, sizeof(tid));
         }
         return static_cast<std::int32_t>(tid);
     }
@@ -5727,17 +5731,29 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     }
 }
 
-namespace {
-
-// The CLONE_CHILD_CLEARTID word of the thread running on this host thread. The
-// Linux kernel clears it when a thread exits and wakes its futex; bionic's
-// pthread_join is waiting for exactly that.
-thread_local std::uint32_t t_thread_clear_tid = 0;
-
-}  // namespace
+// A tid word is read by guest threads and by futex, so it is stored in one
+// piece. One that is not mapped is left out, as on Linux.
+void GuestKernel::StoreTidWord(std::uint32_t address, std::uint32_t value) {
+    if (address == 0 || !arena_.IsMapped(address, sizeof(value))) {
+        return;
+    }
+    if (address % sizeof(value) != 0) {
+        std::memcpy(arena_.Ptr(address), &value, sizeof(value));
+    } else {
+        __atomic_store_n(reinterpret_cast<std::uint32_t*>(arena_.Ptr(address)), value,
+                         __ATOMIC_RELEASE);
+    }
+}
 
 void GuestKernel::PrepareThread(const CloneStart& start) {
     t_thread_clear_tid = start.clear_tid;
+    t_thread_join_tid = start.clear_tid;
+    // Before any guest code of this thread and before clone() returns, as Linux
+    // does: written by the parent afterwards, the tid could land on top of the
+    // zero of a thread that was already gone, and its join never returned.
+    for (const std::uint32_t address : start.set_tids) {
+        StoreTidWord(address, static_cast<std::uint32_t>(::gettid()));
+    }
     if (start.process != nullptr) {
         guest_ptrace::Adopt(start.process);
     }
@@ -5745,24 +5761,27 @@ void GuestKernel::PrepareThread(const CloneStart& start) {
 
 void GuestKernel::FinishThread() {
     guest_ptrace::LeaveThread([this](int fd) { CloseGuestFd(fd); });
-    const std::uint32_t address = t_thread_clear_tid;
-    t_thread_clear_tid = 0;
-    if (address == 0) {
-        return;
+    const std::uint32_t address = std::exchange(t_thread_clear_tid, 0);
+    const std::uint32_t join = std::exchange(t_thread_join_tid, 0);
+    const auto wake = [this](std::uint32_t word) {
+        ::syscall(SYS_futex, arena_.Ptr(word), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+    };
+    if (address != 0) {
+        StoreTidWord(address, 0);
+        wake(address);
     }
-    const bool mapped = arena_.IsMapped(address, sizeof(std::uint32_t));
     // bionic's detached exit unmaps the thread stack, TCB included, before it
-    // calls exit, so the word can already be gone here. Linux still wakes the
-    // futex at this point (exit_clear_child_tid ignores a failing put_user), and
-    // that wake is the only thing that can release a pthread_join that raced
-    // with the detach. Skipping it parks the joiner for good: a frozen render
-    // thread in WorkerPool::~WorkerPool -> BackgroundWorker::stop was exactly
-    // that, a join parked on a worker whose stack had been torn down.
-    if (mapped) {
-        const std::uint32_t zero = 0;
-        std::memcpy(arena_.Ptr(address), &zero, sizeof(zero));
+    // calls exit, and takes its tid word back first (set_tid_address(NULL)):
+    // the address may be another thread's TCB by now, and a zero there made a
+    // running thread look gone. The wake alone is harmless, every futex waiter
+    // looks at its word again, and it is the only thing that can release a
+    // pthread_join that raced with the detach. Skipping it parks the joiner for
+    // good: a frozen render thread in WorkerPool::~WorkerPool ->
+    // BackgroundWorker::stop was exactly that, a join parked on a worker whose
+    // stack had been torn down.
+    if (join != 0 && join != address) {
+        wake(join);
     }
-    ::syscall(SYS_futex, arena_.Ptr(address), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
 
 void GuestKernel::DumpParkedFutexes() {

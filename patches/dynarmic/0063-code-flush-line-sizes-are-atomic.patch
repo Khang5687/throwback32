@@ -1,0 +1,40 @@
+diff --git a/externals/oaknut/include/oaknut/code_block.hpp b/externals/oaknut/include/oaknut/code_block.hpp
+index 5c873631..cbcb6c04 100644
+--- a/externals/oaknut/include/oaknut/code_block.hpp
++++ b/externals/oaknut/include/oaknut/code_block.hpp
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <new>
+@@ -100,14 +101,24 @@ public:
+ #elif defined(_WIN32)
+         FlushInstructionCache(GetCurrentProcess(), mem, size);
+ #else
+-        static std::size_t icache_line_size = 0x10000, dcache_line_size = 0x10000;
++        // The smallest line any core reported. Every thread that writes code
++        // comes here, so these are atomic, and written only when they change.
++        static std::atomic<std::size_t> icache_line_size{0x10000}, dcache_line_size{0x10000};
++        const auto smallest = [](std::atomic<std::size_t>& known, std::size_t line) {
++            const std::size_t before = known.load(std::memory_order_relaxed);
++            if (before <= line) {
++                return before;
++            }
++            known.store(line, std::memory_order_relaxed);
++            return line;
++        };
+ 
+         std::uint64_t ctr;
+         __asm__ volatile("mrs %0, ctr_el0"
+                          : "=r"(ctr));
+ 
+-        const std::size_t isize = icache_line_size = std::min<std::size_t>(icache_line_size, 4 << ((ctr >> 0) & 0xf));
+-        const std::size_t dsize = dcache_line_size = std::min<std::size_t>(dcache_line_size, 4 << ((ctr >> 16) & 0xf));
++        const std::size_t isize = smallest(icache_line_size, std::size_t{4} << ((ctr >> 0) & 0xf));
++        const std::size_t dsize = smallest(dcache_line_size, std::size_t{4} << ((ctr >> 16) & 0xf));
+ 
+         const std::uintptr_t end = (std::uintptr_t)mem + size;
+ 

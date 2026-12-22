@@ -95,7 +95,8 @@ public:
 
     // What the kernel has to hand a new guest thread when the guest calls
     // clone(): the parent's register file exactly as the syscall left it, the
-    // child's entry point, stack and TLS. `clear_tid` is CLONE_CHILD_CLEARTID.
+    // child's entry point, stack and TLS. `clear_tid` is CLONE_CHILD_CLEARTID,
+    // `set_tids` are the words of CLONE_PARENT_SETTID and CLONE_CHILD_SETTID.
     // `process` is set for a clone() without CLONE_VM (see guest_ptrace.h).
     struct CloneStart {
         std::array<std::uint32_t, 16> regs{};
@@ -103,6 +104,7 @@ public:
         std::uint32_t sp = 0;
         std::uint32_t tls = 0;
         std::uint32_t clear_tid = 0;
+        std::array<std::uint32_t, 2> set_tids{};
         bool thumb = false;
         std::uint64_t blocked_signals = 0;  // the child inherits the mask
         std::shared_ptr<guest_ptrace::Process> process;
@@ -114,7 +116,8 @@ public:
     void SetThreadSpawner(ThreadSpawner spawner) { thread_spawner_ = std::move(spawner); }
 
     // Called on a cloned thread's own host thread, before and after the guest
-    // code runs. FinishThread performs CLONE_CHILD_CLEARTID: it clears the word
+    // code runs. PrepareThread stores the tid in `set_tids`, so it runs before
+    // clone() returns. FinishThread performs CLONE_CHILD_CLEARTID: it clears the word
     // and wakes its futex, which is exactly what pthread_join waits on; for a
     // fake process it also ends the process if the guest did not.
     void PrepareThread(const CloneStart& start);
@@ -175,6 +178,7 @@ private:
     // there. Called before those pages are unmapped or replaced: once they are
     // free, another thread may map and run a library at the same address.
     void DropCode(std::uint32_t address, std::uint32_t length);
+    void StoreTidWord(std::uint32_t address, std::uint32_t value);
     bool ReadString(std::uint32_t address, std::string& out) const;
     std::string MapPath(const std::string& guest_path) const;
     // Turns a name relative to the guest's working directory into the absolute

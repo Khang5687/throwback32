@@ -655,8 +655,8 @@ struct GuestContainer::Impl {
                 // sends at once (a collector's first stop) must find the thread.
                 child->SetBlockedSignals(start.blocked_signals);
                 armbat::RegisterLiveGuestThread(*child);
-                tid_ready->set_value(self);
                 kernel->PrepareThread(start);
+                tid_ready->set_value(self);
                 // A game that starts its threads one after another waits for
                 // each. Two of these lines tell what the wait was: the machine,
                 // the blocks copied in between, or neither.
