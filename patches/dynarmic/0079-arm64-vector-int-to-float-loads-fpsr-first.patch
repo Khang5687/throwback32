@@ -1,0 +1,11 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+@@ -158,6 +158,7 @@
+     const bool fpcr_controlled = args[3].GetImmediateU1();
+     ASSERT(rounding_mode == ctx.FPCR(fpcr_controlled).RMode());
+     RegAlloc::Realize(Qto, Qfrom);
++    ctx.fpsr.Load();
+ 
+     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+         if constexpr (size == 32) {
