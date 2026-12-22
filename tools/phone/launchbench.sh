@@ -10,6 +10,10 @@
 #
 #   launchbench.sh <package> <seconds> [tap file]            container (the app)
 #   launchbench.sh --module <package> <seconds> [tap file]   root module (module/tools/mlaunchbench.sh)
+#   launchbench.sh --resume [--module] <package> <seconds> [tap file]
+#                  the same run, and at its end the way back to the live game:
+#                  Home, a wait, the game again, RESUMES times; timed from the
+#                  start command to the first new game frame
 #
 # 190 s covers the 180 s window. The tap file is soak.sh's (tools/phone/soak/*.taps).
 #
@@ -27,10 +31,14 @@
 #   COOL_C         wait before each run until the battery is at most this many
 #                  degrees C and the thermal status is 0 (default 38); COOL_MAX
 #                  seconds at most (default 600)
+#   RESUMES        --resume: times to come back per run (default 5)
+#   RESUME_AWAY    --resume: seconds away before each (default 10)
 #   LAUNCH_EXTRAS  more `am start` arguments
 #   SWITCHES       debug switches for the run, "name[=value] ...", as in soak.sh
 #
-# Result folder: run-N/ (run.json, frames.raw = SurfaceFlinger frame times,
+# Result folder: run-N/ (run.json, state.txt = battery, thermal status and CPU
+# clocks at the start, 10 s later and at the end, resume-K.raw for --resume,
+# frames.raw = SurfaceFlinger frame times,
 # frames.csv, frametimes.png, app-logs/ or logcat.txt, taps.log, metrics.json,
 # shots/), plus summary.md and results.csv for the whole set (see
 # tools/bench/launchbench_report.py for what each number is).
@@ -51,7 +59,14 @@
 
 set -u
 MODE=container
-if [ "${1:-}" = --module ]; then MODE=module; shift; fi
+RESUME=0
+while :; do
+    case "${1:-}" in
+        --module) MODE=module; shift ;;
+        --resume) RESUME=1; shift ;;
+        *) break ;;
+    esac
+done
 D=$(cd "$(dirname "$0")" && pwd)
 SELF="$D/$(basename "$0")"
 BENCH=$(cd "$D/../bench" && pwd)
@@ -131,7 +146,7 @@ wait_cool() {
 }
 
 if [ "${1:-}" != "--run" ]; then
-    [ $# -ge 2 ] && [ $# -le 3 ] || die "usage: $0 [--module] <package> <seconds> [tap file]"
+    [ $# -ge 2 ] && [ $# -le 3 ] || die "usage: $0 [--resume] [--module] <package> <seconds> [tap file]"
     [[ $1 =~ ^[A-Za-z0-9._]+$ ]] || die "$1: not a package name"
     is_int "$2" && [ "$2" -ge 30 ] || die "$2: seconds must be a whole number >= 30"
     [ $# -lt 3 ] || [ -f "$3" ] || die "no tap file $3"
@@ -143,6 +158,7 @@ if [ "${1:-}" != "--run" ]; then
     [ -z "${APK:-}" ] || [ "$MODE" = container ] || die "APK is for container mode; a module game is installed already"
     RUNS=${RUNS:-3}
     is_int "$RUNS" && [ "$RUNS" -ge 1 ] || die "RUNS must be a whole number >= 1"
+    is_int "${RESUMES:-5}" && is_int "${RESUME_AWAY:-10}" || die "RESUMES and RESUME_AWAY must be whole numbers"
     OUT=${OUT:-./launchbench-$1-$MODE-$(date +%Y%m%d-%H%M%S)}
     mkdir -p "$OUT" || die "cannot make $OUT"
     OUT=$(cd "$OUT" && pwd)
@@ -156,7 +172,7 @@ if [ "${1:-}" != "--run" ]; then
         mkdir -p "$OUT/run-$r"
         echo "== run $r: $(wait_cool)" | tee "$OUT/run-$r/cooldown.txt"
         echo "waiting for $PHONE_LOCK"
-        flock -o "$PHONE_LOCK" bash "$SELF" $([ "$MODE" = module ] && echo --module) --run "$r" "$1" "$2" || echo "run $r failed ($?)"
+        flock -o "$PHONE_LOCK" bash "$SELF" $([ "$MODE" = module ] && echo --module) $([ "$RESUME" = 1 ] && echo --resume) --run "$r" "$1" "$2" || echo "run $r failed ($?)"
     done
     python3 "$BENCH/launchbench_report.py" "$OUT"
     exit 0
@@ -202,6 +218,59 @@ wake() {
         A shell input swipe 540 2000 540 600 250; sleep 1
     fi
     return 0
+}
+
+# --- the phone's speed state -> state.txt -----------------------------------
+
+# One block per call: battery and thermal status, and per CPU group its clock
+# cap now, its highest clock, and the time it has spent at each clock so far.
+# The report reads the clocks of the launch from the difference of two blocks.
+# A file the phone does not let the shell read leaves its line out. The app's
+# last update says which build ran; a module build has no such mark.
+phone_state() {
+    # shellcheck disable=SC2016
+    A shell 'echo "# state '"$1"' $(date +%s%3N)"
+        [ '"$MODE"' = container ] && echo "build $(dumpsys package '"$PKG"' | grep -m1 lastUpdateTime= | tr -d " ")"
+        dumpsys battery | grep "^ *temperature:"
+        dumpsys thermalservice | grep "^Thermal Status:"
+        for p in /sys/devices/system/cpu/cpufreq/policy*; do
+            [ -r $p/scaling_max_freq ] && echo "cap ${p##*/} $(cat $p/scaling_max_freq) $(cat $p/cpuinfo_max_freq)"
+            [ -r $p/stats/time_in_state ] && while read -r f t; do echo "tis ${p##*/} $f $t"; done < $p/stats/time_in_state
+        done' 2>/dev/null | tr -d '\r' >> "$RD/state.txt"
+}
+
+# --- coming back to the live game -> resume-K.raw ---------------------------
+
+# Home, RESUME_AWAY seconds, then the game again. The container's -e launch
+# brings a live game back and starts a dead one, so the process ids go in too,
+# and the report reads the app log. The loop runs on the phone: the game gets a
+# new layer when it returns, so every pass lists them again. The pass before the
+# start says which frames are old.
+resume_once() {
+    local n=$1 before after
+    A shell input keyevent KEYCODE_HOME
+    sleep "${RESUME_AWAY:-10}"
+    before=$(A shell pidof "$PKG" | tr -d '\r')
+    if in_front; then note "resume $n: Home did not leave the game"; fi
+    # shellcheck disable=SC2016
+    A shell 'pass() {
+            dumpsys SurfaceFlinger --list | grep -F "'"$PKG"'" | grep SurfaceView | grep -v "Background for" |
+                sed -E "s/^RequestedLayerState\{//; s/( (parentId|relativeParentId|z)=[^ ]*)*\}$//" |
+                while IFS= read -r l; do
+                    echo "# layer $l"
+                    dumpsys SurfaceFlinger --latency "$l"
+                    echo "# seen $(date +%s%3N)"
+                done
+        }
+        pass
+        date "+# start %s%3N %F %T.%3N"
+        { o=$('"$LAUNCH"' 2>&1); echo "$o" | sed "s/^/# am /"; } &
+        end=$(($(date +%s) + 8))
+        while [ $(date +%s) -lt $end ]; do pass; done
+        wait' 2>/dev/null | tr -d '\r' > "$RD/resume-$n.raw"
+    after=$(A shell pidof "$PKG" | tr -d '\r')
+    echo "# pid ${before:-none} ${after:-none}" >> "$RD/resume-$n.raw"
+    in_front || note "resume $n: the game is not in front"
 }
 
 # --- SurfaceFlinger frame times -> frames.raw -------------------------------
@@ -348,6 +417,8 @@ if [ "$MODE" = module ]; then
 else
     LAUNCH="am start -W -n $PKG/dev.armbat.MainActivity -e launch $GPKG"
 fi
+rm -f "$RD/state.txt" "$RD"/resume-*.raw
+phone_state start
 poll_frames &
 POLLPID=$!
 # One shell call: the phone's clock, then the launch, so t0 is the phone's own time of the start.
@@ -357,6 +428,7 @@ T0=$(head -1 <<< "$OUTSTART")
 echo "$OUTSTART" | sed -n '2,$p' | grep -E 'Status|TotalTime|WaitTime|Error' | head -5
 TOTAL=$(awk '/^TotalTime:/ { print $2 }' <<< "$OUTSTART")
 START=$(date +%s)
+STATED=0
 T_DUE=()
 for i in "${!T_KIND[@]}"; do
     if [ "${T_KIND[i]}" = at ]; then T_DUE[i]=$((START + T_OFF[i])); else T_DUE[i]=$((START + TAPWAIT + T_OFF[i])); fi
@@ -366,6 +438,7 @@ echo "== run $RUN: $GPKG ($MODE) from $T0 for $SECONDS_TOTAL s"
 while :; do
     now=$(date +%s)
     [ "$now" -ge "$END" ] && break
+    [ "$STATED" = 0 ] && [ "$now" -ge $((START + 10)) ] && { phone_state launched; STATED=1; }
     for i in "${!T_DUE[@]}"; do
         [ "${T_DUE[i]}" -gt 0 ] && [ "$now" -ge "${T_DUE[i]}" ] || continue
         run_tap "$i"
@@ -384,8 +457,14 @@ done
 
 # --------------------------------------------------------------------- end --
 
+phone_state end
 FRONT=no; in_front && FRONT=yes
 A exec-out screencap -p > "$RD/shots/end.png" 2>/dev/null
+if [ "$RESUME" = 1 ]; then
+    [ -n "$POLLPID" ] && kill "$POLLPID" 2>/dev/null
+    POLLPID=""
+    for i in $(seq 1 "${RESUMES:-5}"); do resume_once "$i"; done
+fi
 cleanup
 if [ "$MODE" = container ]; then
     mkdir -p "$RD/app-logs"

@@ -19,6 +19,23 @@ phone is cool (`COOL_C`, default battery 38 C and thermal status 0, at most
 `COOL_MAX` 600 s, no lock held), then takes the lock for the run. Switches are
 files, never `setprop`.
 
+**Compare two results only with the tool**, never by hand:
+
+```bash
+tools/bench/launchbench_report.py --compare <old folder> <new folder>
+```
+
+It prints the factors only when the phone was in the same state: battery heat
+within 1 C, CPU clocks within 10 %. Otherwise it says `DO NOT COMPARE` and why,
+and exits with 3. A set whose own runs differ that much gets no median start time.
+The reason: on one build, a warm phone started Stack Ball in 15 s and a cool one in
+11 s, and that was once taken for a faster build.
+
+**Coming back to a live game:** `launchbench.sh --resume <package> <seconds>` plays
+as usual, then presses Home, waits `RESUME_AWAY` seconds and opens the game again,
+`RESUMES` times. `resume_ms` runs from that command to the first new game frame on
+the screen. A game that had to start again is named and left out.
+
 Baseline set (one run per game, the five website games, the table the website
 reads): run the tool once per game with `RUNS=1`, then
 `tools/bench/baseline_summary.py <mode folder>` writes `summary.md` from
@@ -36,6 +53,8 @@ again), as in `soak.sh`.
 | `run-N/frames.csv`, `frametimes.png` | the same run's frame times and graph: ms per frame over time, 16.7 and 33.3 ms lines, fps and 1% low in the title |
 | `run-N/app-logs/` or `logcat.txt` | the app log (container) or the runtime's logcat lines (module) the numbers come from |
 | `run-N/run.json`, `metrics.json`, `taps.log`, `shots/end.png` | the run's facts, numbers, taps and last screen |
+| `run-N/state.txt` | battery, thermal status and CPU clocks at the start, 10 s later and at the end |
+| `run-N/resume-K.raw` | `--resume`: the frames after coming back, the process ids before and after |
 
 ## Where the numbers come from
 
