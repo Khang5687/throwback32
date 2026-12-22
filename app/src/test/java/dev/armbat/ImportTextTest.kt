@@ -20,9 +20,11 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
 /** What the user reads after an import, in both full languages, and how a picked document is opened. */
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [31])
 class ImportTextTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val app = ApkInfo("/x.apk", "Game", "com.example.game", "1", 0, emptyList(), emptyList(), null)

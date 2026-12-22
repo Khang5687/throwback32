@@ -21,9 +21,11 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /** Every shape a game comes in, each as a small archive built here. */
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [31])
 class GameImportTest {
     @get:Rule
     val folder = TemporaryFolder()
