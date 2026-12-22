@@ -285,9 +285,10 @@ jobs:
           done
 
   module-release:
-    # A tag module-v<version> builds the module zip from that commit and publishes it with its sha256.
+    # Builds the module zip on every run, so module code that does not link shows before its release. Only a tag
+    # module-v<version> publishes it, with its sha256; other runs keep it as an artifact for a test phone.
     # The tag is pushed before update.json reaches main, so the button never points at a missing zip.
-    if: startsWith(github.ref, 'refs/tags/module-v')
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     needs: module-check
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -325,12 +326,23 @@ jobs:
           sh module/build-zip.sh build/arm64 module/out
 
       - name: Check the zip
+        env:
+          MODULE_TAG: ${{ startsWith(github.ref, 'refs/tags/module-v') && github.ref_name || '' }}
         run: |
-          python3 module/tools/check-update-json.py \
-            --tag "$GITHUB_REF_NAME" \
-            --zip "module/out/throwback32-${GITHUB_REF_NAME#module-v}.zip"
+          version=$(sed -n 's/^version=//p' module/ksu/module.prop)
+          python3 module/tools/check-update-json.py ${MODULE_TAG:+--tag "$MODULE_TAG"} \
+            --zip "module/out/throwback32-$version.zip"
+
+      - name: Keep the zip of a test build
+        if: ${{ !startsWith(github.ref, 'refs/tags/module-v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: throwback32-module
+          path: module/out/throwback32-*.zip
+          if-no-files-found: error
 
       - name: Publish
+        if: startsWith(github.ref, 'refs/tags/module-v')
         # --latest=false: the app's updater reads releases/latest (Updates.kt), and a module release is not
         # an app release.
         env:
@@ -353,6 +365,7 @@ jobs:
           fi
 
       - name: Check the published zip
+        if: startsWith(github.ref, 'refs/tags/module-v')
         # What people get must be what was built: download the asset and compare it with its sha256 file.
         # The anonymous link check only works once the repo is public.
         env:
