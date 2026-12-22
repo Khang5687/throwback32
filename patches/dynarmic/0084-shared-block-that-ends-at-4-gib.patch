@@ -1,0 +1,19 @@
+diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
+--- a/src/dynarmic/common/shared_code.cpp
++++ b/src/dynarmic/common/shared_code.cpp
+@@ -140,12 +140,12 @@
+ }
+ 
+ bool SharedCode::Impl::StillCurrent(u32 pc, u32 end, u64 started_epoch) {
+-    end = GuestEnd(pc, end);
++    // Right for a block that ends at 4 GiB too, where `end` is 0.
++    const u32 length = GuestEnd(pc, end) - pc;
+     // `longest` before the epoch: an invalidation that this check does not see
+     // reads `longest` after this, so it looks back far enough.
+     u32 seen = longest.load(std::memory_order_seq_cst);
+-    while (end > pc && end - pc > seen
+-           && !longest.compare_exchange_weak(seen, end - pc, std::memory_order_seq_cst)) {
++    while (length > seen && !longest.compare_exchange_weak(seen, length, std::memory_order_seq_cst)) {
+     }
+     return epoch.load(std::memory_order_seq_cst) == started_epoch;
+ }
