@@ -49,7 +49,20 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> MappedRanges() const;
 
     // Commits the guest pages of [addr, addr+len) as readable and writable.
+    // They hold whatever they held before: UsedPages() asked first says which
+    // of them may not read as zero.
     bool Map(std::uint32_t addr, std::uint64_t len);
+
+    // The part of [start, end) that may hold old bytes, as the smallest range
+    // around every page mapped since the kernel last gave it; empty (0, 0) when
+    // all of it reads as zero once mapped.
+    std::pair<std::uint64_t, std::uint64_t> UsedPages(std::uint64_t start, std::uint64_t end) const;
+
+    // Returns the memory of [start, end), whole host pages without a mapped
+    // guest page, to the kernel, so they read as zero again. `replaced` says
+    // the caller already put a fresh anonymous mapping there. False when the
+    // kernel refused; the pages then count as used, as before.
+    bool GiveBack(std::uint64_t start, std::uint64_t end, bool replaced);
 
     // Forgets the guest pages of [addr, addr+len), so a later Map() at the same
     // address is a fresh allocation. Every host page left without a mapped
@@ -69,7 +82,7 @@ public:
         const std::uint64_t first = start / kGuestPageSize;
         const std::uint64_t last = (end - 1) / kGuestPageSize;
         for (std::uint64_t index = first; index <= last; ++index) {
-            if (pages_[index].load(std::memory_order_acquire) == 0) {
+            if ((pages_[index].load(std::memory_order_acquire) & kMapped) == 0) {
                 return false;
             }
         }
@@ -85,6 +98,11 @@ public:
     const std::byte* Ptr(std::uint32_t addr) const { return base_ + addr; }
 
 private:
+    // pages_: whether the guest page is mapped, and whether it could have been
+    // written since the kernel last gave it zeroed.
+    static constexpr std::uint8_t kMapped = 1;
+    static constexpr std::uint8_t kUsed = 2;
+
     void Normalize();
     bool AnyPageMapped(std::uint64_t start, std::uint64_t end) const;
 

@@ -137,8 +137,10 @@ private:
     void Carve(std::uint64_t start, std::uint64_t end, std::vector<Range>* removed);
     std::uint64_t HostDown(std::uint64_t value) const { return value & ~(host_page_ - 1); }
     std::uint64_t HostUp(std::uint64_t value) const { return HostDown(value + host_page_ - 1); }
-    // Hands removed ranges back to the arena; a shared piece first gets the
-    // arena's own anonymous reservation back in place of the file.
+    // Hands removed ranges back to the arena and their memory to the kernel; a
+    // shared piece first gets the arena's own anonymous reservation back in
+    // place of the file. There is no smallest size: the next map of pages given
+    // back needs no purge, so freeing now costs the same one madvise.
     void Release(const std::vector<Range>& removed);
     bool MapSharedFile(std::uint64_t start, std::uint64_t size, int fd, std::uint64_t offset);
     // Whether a shared mapping of live_ reaches into [start, end).
@@ -150,6 +152,9 @@ private:
     // page and reaching into no host page of another range.
     std::uint64_t FindGap(std::uint64_t length) const;
     void PurgeToZero(std::uint64_t start, std::uint64_t length);
+    // Counts bytes mapped or freed; now and then says in the log how much
+    // memory the process holds and how much was given back.
+    void Report(std::uint64_t bytes);
     // PurgeToZero for guest pages that are only part of a host page.
     void ClearPages(std::uint64_t start, std::uint64_t end);
     // Splits the live_ node that straddles `at`, if any.
@@ -173,6 +178,15 @@ private:
     std::uint32_t brk_limit_;
     std::uint32_t brk_current_;
     std::uint32_t brk_mapped_end_;
+    // Address ranges whose memory went back to the kernel, in bytes; pages the
+    // guest never touched count too.
+    std::uint64_t given_back_ = 0;
+    // Report: bytes since the last look, the time of the next one (steady
+    // clock, seconds), and what the last line said.
+    std::uint64_t moved_ = 0;
+    std::int64_t next_look_ = 0;
+    std::uint64_t told_resident_ = 0;
+    std::uint64_t told_given_back_ = 0;
 };
 
 }  // namespace armbat

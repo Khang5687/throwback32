@@ -12,8 +12,10 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/sysmacros.h>
@@ -193,7 +195,64 @@ void GuestMemory::Release(const std::vector<Range>& removed) {
             }
         }
         arena_.Unmap(static_cast<std::uint32_t>(piece.start), piece.end - piece.start);
+        if (!piece.shared) {
+            if (!kArenaIsAnonymous) {
+                continue;
+            }
+            // A host page at either end goes too when nothing else lives in it.
+            // A PROT_NONE page of the guest's does, though it is not open.
+            if (host_start < piece.start &&
+                (Overlaps(host_start, piece.start) || AnyMapped(host_start, piece.start))) {
+                host_start += host_page_;
+            }
+            if (piece.end < host_end && (Overlaps(piece.end, host_end) || AnyMapped(piece.end, host_end))) {
+                host_end -= host_page_;
+            }
+        }
+        if (host_start < host_end && arena_.GiveBack(host_start, host_end, piece.shared) && !piece.shared) {
+            given_back_ += host_end - host_start;
+        }
     }
+    std::uint64_t freed = 0;
+    for (const Range& piece : removed) {
+        freed += piece.end - piece.start;
+    }
+    Report(freed);
+}
+
+void GuestMemory::Report(std::uint64_t bytes) {
+    constexpr std::uint64_t kStep = 32ull << 20;
+    constexpr std::int64_t kSeconds = 60;
+    moved_ += bytes;
+    if (moved_ < kStep) {
+        return;
+    }
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+    if (now < next_look_) {
+        return;
+    }
+    moved_ = 0;
+    next_look_ = now + kSeconds;
+    unsigned long long pages = 0;
+    std::FILE* const statm = std::fopen("/proc/self/statm", "re");
+    if (statm == nullptr) {
+        return;
+    }
+    const bool read = std::fscanf(statm, "%*u %llu", &pages) == 1;
+    std::fclose(statm);
+    const std::uint64_t resident = pages * static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    const std::uint64_t change =
+        resident > told_resident_ ? resident - told_resident_ : told_resident_ - resident;
+    if (!read || (change < kStep && given_back_ - told_given_back_ < kStep)) {
+        return;
+    }
+    told_resident_ = resident;
+    told_given_back_ = given_back_;
+    ARMBAT_LOG_INFO("Armbat", "memory: process resident %llu MB, freed guest ranges given back %llu MB in total",
+                    static_cast<unsigned long long>(resident >> 20),
+                    static_cast<unsigned long long>(given_back_ >> 20));
 }
 
 void GuestMemory::UnshareEdges(std::uint64_t start, std::uint64_t end) {
@@ -450,11 +509,13 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
         }
     }
 
+    // Fresh pages must read as zero even when the arena recycled them; pages
+    // untouched since the kernel gave them already do.
+    const auto used = arena_.UsedPages(start, start + size);
     if (!arena_.Map(static_cast<std::uint32_t>(start), size)) {
         return fail(ENOMEM);
     }
-    // Fresh pages must read as zero even when the arena recycled them.
-    PurgeToZero(start, size);
+    PurgeToZero(used.first, used.second - used.first);
 
     bool shared = false;
     if (!anonymous) {
@@ -487,6 +548,7 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
     if (prot == 0) {
         SyncAccess(start, start + size);
     }
+    Report(size);
     return static_cast<std::uint32_t>(start);
 }
 
@@ -614,8 +676,10 @@ std::int32_t GuestMemory::Protect(std::uint32_t address, std::uint32_t length, i
     container_pages([&](std::uint64_t page) {
         if (prot == 0) {
             foreign_none_.insert(page);
-        } else {
-            foreign_none_.erase(page);
+        } else if (foreign_none_.erase(page) != 0) {
+            // Opened here: with its entry gone, SyncAccess no longer knows that
+            // the closed page belongs to someone.
+            arena_.Map(static_cast<std::uint32_t>(page), kPageSize);
         }
         return true;
     });
@@ -996,11 +1060,13 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
     // Growing in place, when the pages after the range are free.
     const std::uint64_t old_end = old_start + old_size;
     const std::uint64_t grown_end = old_start + new_size;
+    std::pair<std::uint64_t, std::uint64_t> used;
     if (!fixed && model.anonymous && grown_end <= kTaskSize && grown_end <= arena_.Size() &&
         !Overlaps(old_end, grown_end) && !HasForeignMapping(old_end, grown_end) &&
         !SharedLive(old_end, HostUp(grown_end)) &&
-        arena_.Map(static_cast<std::uint32_t>(old_end), grown_end - old_end)) {
-        PurgeToZero(old_end, grown_end - old_end);
+        (used = arena_.UsedPages(old_end, grown_end),
+         arena_.Map(static_cast<std::uint32_t>(old_end), grown_end - old_end))) {
+        PurgeToZero(used.first, used.second - used.first);
         live_.emplace(old_end, Segment{grown_end, true, false, model.prot, 0, nullptr});
         if (model.prot == 0) {
             SyncAccess(old_end, grown_end);
@@ -1037,6 +1103,7 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
             return fail(ENOMEM);
         }
     }
+    used = arena_.UsedPages(target, target + new_size);
     if (!arena_.Map(static_cast<std::uint32_t>(target), new_size)) {
         return fail(ENOMEM);
     }
@@ -1051,7 +1118,7 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
             return fail(ENOMEM);
         }
     } else {
-        PurgeToZero(target, new_size);
+        PurgeToZero(used.first, used.second - used.first);
         if (model.prot == 0) {
             // PROT_NONE pages are closed in the arena; they are released below.
             arena_.Map(static_cast<std::uint32_t>(old_start), old_size);
@@ -1081,16 +1148,24 @@ std::uint32_t GuestMemory::Break(std::uint32_t requested) {
     }
     const std::uint32_t wanted = static_cast<std::uint32_t>(PageUp(requested));
     if (wanted > brk_mapped_end_) {
+        const auto used = arena_.UsedPages(brk_mapped_end_, wanted);
         if (!arena_.Map(brk_mapped_end_, wanted - brk_mapped_end_)) {
             return brk_current_;
         }
-        PurgeToZero(brk_mapped_end_, wanted - brk_mapped_end_);
+        PurgeToZero(used.first, used.second - used.first);
+        Report(wanted - brk_mapped_end_);
         brk_mapped_end_ = wanted;
     } else if (requested < brk_current_) {
         // Memory given back has to read as zero when the break grows again.
-        const std::uint32_t from = static_cast<std::uint32_t>(PageUp(requested));
-        if (from < brk_mapped_end_) {
-            PurgeToZero(from, brk_mapped_end_ - from);
+        // The purge returns it to the kernel, whatever its size.
+        const std::uint64_t from = PageUp(requested);
+        const std::uint64_t old_end = PageUp(brk_current_);
+        if (from < old_end) {
+            PurgeToZero(from, old_end - from);
+            if (HostUp(from) < HostDown(old_end)) {
+                given_back_ += HostDown(old_end) - HostUp(from);
+            }
+            Report(old_end - from);
         }
     }
     brk_current_ = requested;

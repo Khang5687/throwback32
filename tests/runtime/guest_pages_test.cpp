@@ -27,6 +27,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "armbat/guest_arena.h"
@@ -143,6 +144,31 @@ bool Faults(const void* address) {
         char byte;
         (void)!::read(pipes[0], &byte, 1);
         return false;
+    }
+    return true;
+}
+
+// Kernel pages of [address, address + length) that hold memory; both on host
+// pages.
+std::size_t Resident(void* address, std::size_t length) {
+    const auto real = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    std::vector<unsigned char> pages(length / real);
+    if (::mincore(address, length, pages.data()) != 0) {
+        std::perror("mincore");
+        std::exit(2);
+    }
+    std::size_t count = 0;
+    for (const unsigned char page : pages) {
+        count += page & 1;
+    }
+    return count;
+}
+
+bool AllAre(const unsigned char* bytes, std::size_t length, unsigned char value) {
+    for (std::size_t i = 0; i < length; ++i) {
+        if (bytes[i] != value) {
+            return false;
+        }
     }
     return true;
 }
@@ -384,11 +410,170 @@ void SharedFiles(std::uint64_t host) {
     ::close(file);
 }
 
-// Random calls against a page table kept beside them. Shared views are only
-// read, so the file must never change.
+// Freed memory goes back to the kernel, and whatever is mapped there next reads
+// as zero, in every order.
+void GivenBack(std::uint64_t host) {
+    World w(host);
+    constexpr std::uint32_t kBig = 256 * kPage;
+    constexpr int kAt = kPrivate | kAnonymous | kFixed;
+
+    // Never mapped, mapped, freed: only the middle one may hold old bytes.
+    const std::uint32_t big = kWindow + 0x100000;
+    CHECK(w.arena.UsedPages(big, big + kBig).second == 0);
+    CHECK(w.Map(big, kBig, kAt) == big);
+    CHECK(Resident(w.At(big), kBig) == 0);
+    CHECK(w.arena.UsedPages(big, big + kBig) == std::make_pair(std::uint64_t{big}, std::uint64_t{big + kBig}));
+    std::memset(w.At(big), 0x61, kBig);
+    CHECK(Resident(w.At(big), kBig) != 0);
+    CHECK(w.memory.Unmap(big, kBig));
+    CHECK(Resident(w.At(big), kBig) == 0);
+    CHECK(w.arena.UsedPages(big, big + kBig).second == 0);
+    CHECK(w.Map(big, kBig, kAt) == big);
+    CHECK(AllAre(w.At(big), kBig, 0));
+
+    // Part of it goes, off the host's borders: what stays keeps its bytes.
+    std::memset(w.At(big), 0x62, kBig);
+    CHECK(w.memory.Unmap(big + kPage, kBig - 3 * kPage));
+    CHECK(Resident(w.At(big + 4 * kPage), kBig - 8 * kPage) == 0);
+    CHECK(AllAre(w.At(big), kPage, 0x62) && AllAre(w.At(big + kBig - 2 * kPage), 2 * kPage, 0x62));
+    // A small piece beside it, then one map over used and given-back pages.
+    CHECK(w.memory.Unmap(big + kBig - 2 * kPage, kPage));
+    CHECK(w.Map(big + kPage, kBig - 2 * kPage, kAt) == big + kPage);
+    CHECK(AllAre(w.At(big), kPage, 0x62) && AllAre(w.At(big + kPage), kBig - 2 * kPage, 0) &&
+          AllAre(w.At(big + kBig - kPage), kPage, 0x62));
+    // Mapped over without a munmap.
+    std::memset(w.At(big), 0x63, kBig);
+    CHECK(w.Map(big + 3 * kPage, kBig - 5 * kPage, kAt) == big + 3 * kPage);
+    CHECK(AllAre(w.At(big), 3 * kPage, 0x63) && AllAre(w.At(big + 3 * kPage), kBig - 5 * kPage, 0) &&
+          AllAre(w.At(big + kBig - 2 * kPage), 2 * kPage, 0x63));
+
+    // Small pieces one after the other, in both directions, then all at once.
+    for (const bool up : {true, false}) {
+        std::memset(w.At(big), 0x64, kBig);
+        for (std::uint32_t i = 0; i < kBig / kPage; ++i) {
+            CHECK(w.memory.Unmap(big + (up ? i : kBig / kPage - 1 - i) * kPage, kPage));
+        }
+        CHECK(Resident(w.At(big), kBig) == 0);
+        CHECK(w.Map(big, kBig, kAt) == big);
+        CHECK(AllAre(w.At(big), kBig, 0));
+    }
+
+    // A closed page of the guest's own, and one of the container's, in the host
+    // page where the freed range starts: both keep their bytes.
+    std::memset(w.At(big), 0x65, kBig);
+    CHECK(w.memory.Protect(big, kPage, 0) == 0);
+    CHECK(w.memory.Unmap(big + kPage, kBig - kPage));
+    CHECK(w.memory.Protect(big, kPage, 3) == 0);
+    CHECK(AllAre(w.At(big), kPage, 0x65));
+    CHECK(w.memory.Unmap(big, kPage));
+    CHECK(w.arena.Map(big, kPage));
+    std::memset(w.At(big), 0x66, kPage);
+    CHECK(w.memory.Protect(big, kPage, 0) == 0);
+    CHECK(w.Map(big + kPage, kBig - kPage, kAt) == big + kPage);
+    CHECK(AllAre(w.At(big + kPage), kBig - kPage, 0));
+    std::memset(w.At(big + kPage), 0x67, kBig - kPage);
+    CHECK(w.memory.Unmap(big + kPage, kBig - kPage));
+    CHECK(w.memory.Protect(big, kPage, 3) == 0);
+    CHECK(AllAre(w.At(big), kPage, 0x66));
+    CHECK(w.arena.Unmap(big, kPage));
+
+    // A stray write on either side of a mapped page, where the host page lets
+    // it through; nothing was ever mapped here.
+    const std::uint32_t fresh = kWindow + 0x40000;
+    CHECK(w.Map(fresh + kPage, kPage, kAt) == fresh + kPage);
+    for (const std::uint32_t stray : {fresh, fresh + 2 * kPage}) {
+        if (!Faults(w.At(stray))) {
+            w.At(stray)[9] = 0x68;
+        }
+        CHECK(w.Map(stray, kPage, kAt) == stray);
+        CHECK(AllAre(w.At(stray), kPage, 0));
+    }
+    CHECK(w.memory.Unmap(fresh, 3 * kPage));
+
+    // Shared views whose ends are not on host borders: the file keeps its
+    // bytes, and none of them show in what comes next.
+    const std::uint32_t view_size = 61 * kPage;
+    const int file = TemporaryFile(64 * kPage, 0x21);
+    for (const std::uint32_t skip : {0u, 5u}) {
+        CHECK(w.Map(big, view_size, kShared | kFixed, file) == big);
+        CHECK(w.At(big)[view_size - 1] == 0x21);
+        CHECK(w.memory.Unmap(big + skip * kPage, view_size - skip * kPage));
+        CHECK(w.Map(big + skip * kPage, kBig, kAt) == big + skip * kPage);
+        CHECK(AllAre(w.At(big), skip * kPage, 0x21) && AllAre(w.At(big + skip * kPage), kBig, 0));
+        std::memset(w.At(big + skip * kPage), 0x69, kBig);
+        CHECK(FileByte(file, skip * kPage) == 0x21 && FileByte(file, view_size - 1) == 0x21 &&
+              FileByte(file, 64 * kPage - 1) == 0x21);
+        CHECK(w.memory.Unmap(big, kBig + skip * kPage));
+        CHECK(Resident(w.At(big), kBig) == 0);
+    }
+    // A view over private memory, and private memory again.
+    CHECK(w.Map(big, kBig, kAt) == big);
+    std::memset(w.At(big), 0x6a, kBig);
+    CHECK(w.Map(big + 8 * kPage, view_size, kShared | kFixed, file) == big + 8 * kPage);
+    CHECK(w.memory.Unmap(big, kBig));
+    CHECK(w.Map(big, kBig, kAt) == big);
+    CHECK(AllAre(w.At(big), kBig, 0));
+    ::close(file);
+
+    // mremap: the tail that goes, the range that is left behind, the growth.
+    std::memset(w.At(big), 0x6b, kBig);
+    CHECK(w.memory.Remap(big, kBig, 3 * kPage, 1, 0).address == big);
+    CHECK(Resident(w.At(big + 4 * kPage), kBig - 4 * kPage) == 0);
+    CHECK(w.memory.Remap(big, 3 * kPage, kBig, 1, 0).address == big);
+    CHECK(AllAre(w.At(big), 3 * kPage, 0x6b) && AllAre(w.At(big + 3 * kPage), kBig - 3 * kPage, 0));
+    std::memset(w.At(big), 0x6c, kBig);
+    const std::uint32_t target = big + 2 * kBig;
+    CHECK(w.memory.Remap(big, kBig, kBig, 3, target).address == target);
+    CHECK(AllAre(w.At(target), kBig, 0x6c) && Resident(w.At(big), kBig) == 0);
+    CHECK(w.Map(big, kBig, kAt) == big);
+    CHECK(AllAre(w.At(big), kBig, 0));
+
+    // brk down and up again.
+    const std::uint32_t half = kBrk + 100 * kPage + 7;
+    CHECK(w.memory.Break(kBrkEnd) == kBrkEnd);
+    std::memset(w.At(kBrk), 0x6d, kBrkEnd - kBrk);
+    CHECK(w.memory.Break(half) == half);
+    CHECK(Resident(w.At(kBrk + 103 * kPage), kBrkEnd - kBrk - 103 * kPage) == 0);
+    CHECK(w.memory.Break(kBrkEnd) == kBrkEnd);
+    CHECK(AllAre(w.At(kBrk), 101 * kPage, 0x6d) &&
+          AllAre(w.At(kBrk + 101 * kPage), kBrkEnd - kBrk - 101 * kPage, 0));
+}
+
+// Threads that map, check for zero, fill, check and free in one window.
+void Together(std::uint64_t host, int rounds) {
+    World w(host);
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (unsigned id = 1; id <= 4; ++id) {
+        threads.emplace_back([&, id] {
+            std::mt19937 random(id);
+            for (int i = 0; i < rounds; ++i) {
+                const std::uint32_t size = static_cast<std::uint32_t>(1 + random() % 40) * kPage;
+                std::int32_t error = 0;
+                const std::uint32_t at = w.memory.Map(0, size, kPrivate | kAnonymous, -1, 0, &error);
+                if (at == 0 || !AllAre(w.At(at), size, 0)) {
+                    bad.fetch_add(1);
+                    return;
+                }
+                std::memset(w.At(at), static_cast<int>(id), size);
+                if (!AllAre(w.At(at), size, static_cast<unsigned char>(id)) || !w.memory.Unmap(at, size)) {
+                    bad.fetch_add(1);
+                    return;
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    CHECK(bad.load() == 0);
+}
+
+// Random calls against a page table kept beside them. A shared view is written
+// only to see that it is the file, and put back: the file must never change.
 void Model(std::uint64_t host, int rounds, unsigned seed) {
     World w(host);
-    constexpr std::uint32_t kFilePages = 16;
+    constexpr std::uint32_t kFilePages = 48;
     const int file = TemporaryFile(kFilePages * kPage, 0x99);
     constexpr std::uint32_t kPages = (kWindowEnd - kWindow) / kPage;
     struct Page {
@@ -402,12 +587,17 @@ void Model(std::uint64_t host, int rounds, unsigned seed) {
     const auto pick = [&](std::uint32_t below) { return static_cast<std::uint32_t>(random() % below); };
     unsigned char next = 1;
     for (int round = 0; round < rounds && g_failures < 20; ++round) {
-        const std::uint32_t count = 1 + pick(12);
-        const std::uint32_t first = pick(1000);
+        // Mostly small, now and then many host pages at once.
+        const std::uint32_t count = pick(4) != 0 ? 1 + pick(12) : 16 + pick(32);
+        const std::uint32_t first = pick(kPages - count + 1);
         const std::uint32_t at = kWindow + first * kPage;
         const auto fill = [&](std::uint32_t address) {
             next = static_cast<unsigned char>(next == 0x98 ? 1 : next + 1);
-            const bool fresh = w.At(address)[0] == 0 && w.At(address + count * kPage - 1)[0] == 0;
+            bool fresh = true;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const unsigned char* const page = w.At(address + i * kPage);
+                fresh = fresh && page[0] == 0 && page[kPage - 1] == 0;
+            }
             CHECK(fresh);
             std::memset(w.At(address), next, count * kPage);
             for (std::uint32_t i = 0; i < count; ++i) {
@@ -445,12 +635,18 @@ void Model(std::uint64_t host, int rounds, unsigned seed) {
             break;
         }
         case 3: {
-            const std::uint32_t offset = pick(kFilePages - 12);
+            const std::uint32_t offset = pick(kFilePages - count + 1);
             const int flags = kShared | (pick(2) != 0 ? kFixed : 0);
             const std::uint32_t got = w.Map((flags & kFixed) != 0 ? at : 0, count * kPage, flags, file, offset * kPage);
             if (got == 0) {
                 full();
                 break;
+            }
+            if (host == kPage || (flags & kFixed) == 0) {
+                // Never a copy here, whatever its neighbours are.
+                w.At(got)[0] = 0x98;
+                CHECK(FileByte(file, offset * kPage) == 0x98 || offset % (host / kPage) != 0);
+                w.At(got)[0] = 0x99;
             }
             for (std::uint32_t i = 0; i < count; ++i) {
                 model[(got - kWindow) / kPage + i] = Page{true, true, true, 0x99};
@@ -558,6 +754,8 @@ int main(int argc, char** argv) {
         const std::uint64_t checks = g_checks;
         SmallPages(host);
         SharedFiles(host);
+        GivenBack(host);
+        Together(host, rounds / 8);
         for (unsigned seed = 1; seed <= 4; ++seed) {
             Model(host, rounds, seed);
         }

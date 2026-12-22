@@ -134,7 +134,7 @@ GuestArena::~GuestArena() {
 
 bool GuestArena::AnyPageMapped(std::uint64_t start, std::uint64_t end) const {
     for (std::uint64_t index = start / kGuestPageSize; index < end / kGuestPageSize; ++index) {
-        if (pages_[index].load(std::memory_order_relaxed) != 0) {
+        if ((pages_[index].load(std::memory_order_relaxed) & kMapped) != 0) {
             return true;
         }
     }
@@ -165,7 +165,14 @@ bool GuestArena::Map(std::uint32_t addr, std::uint64_t len) {
     // Announced after the protection changed: a reader that sees a page as
     // mapped must be able to touch it.
     for (std::uint64_t index = start / kGuestPageSize; index < end / kGuestPageSize; ++index) {
-        pages_[index].store(1, std::memory_order_release);
+        pages_[index].store(kMapped | kUsed, std::memory_order_release);
+    }
+    // The rest of the opened host pages can be written by guest code too.
+    for (std::uint64_t index = open_start / kGuestPageSize; index < start / kGuestPageSize; ++index) {
+        pages_[index].fetch_or(kUsed, std::memory_order_relaxed);
+    }
+    for (std::uint64_t index = end / kGuestPageSize; index < open_end / kGuestPageSize; ++index) {
+        pages_[index].fetch_or(kUsed, std::memory_order_relaxed);
     }
     {
         const std::unique_lock lock(ranges_mutex_);
@@ -207,7 +214,9 @@ bool GuestArena::Unmap(std::uint32_t addr, std::uint64_t len) {
     // Withdrawn before the protection changes, so no reader is told a page is
     // usable while it is already PROT_NONE.
     for (std::uint64_t index = start / kGuestPageSize; index < end / kGuestPageSize; ++index) {
-        pages_[index].store(0, std::memory_order_release);
+        if (pages_[index].load(std::memory_order_relaxed) != 0) {
+            pages_[index].store(kUsed, std::memory_order_release);
+        }
     }
     // The host pages at either end stay open while a guest page outside the
     // range still lives in them.
@@ -242,6 +251,39 @@ bool GuestArena::Unmap(std::uint32_t addr, std::uint64_t len) {
             }
         }
         mapped_.swap(kept);
+    }
+    return true;
+}
+
+std::pair<std::uint64_t, std::uint64_t> GuestArena::UsedPages(std::uint64_t start, std::uint64_t end) const {
+    std::uint64_t first = start / kGuestPageSize;
+    std::uint64_t last = end / kGuestPageSize;
+    while (first < last && (pages_[first].load(std::memory_order_relaxed) & kUsed) == 0) {
+        ++first;
+    }
+    if (first == last) {
+        return {0, 0};
+    }
+    while ((pages_[last - 1].load(std::memory_order_relaxed) & kUsed) == 0) {
+        --last;
+    }
+    return {first * kGuestPageSize, last * kGuestPageSize};
+}
+
+bool GuestArena::GiveBack(std::uint64_t start, std::uint64_t end, bool replaced) {
+    std::unique_lock host_lock(host_page_mutex_, std::defer_lock);
+    if (page_size_ > kGuestPageSize) {
+        host_lock.lock();
+    }
+    // The pages are PROT_NONE by now, so no late write of the guest can land
+    // between the kernel's zeroes and the marks. Only a host page of several
+    // guest pages can have been opened again by another thread.
+    if ((page_size_ > kGuestPageSize && AnyPageMapped(start, end)) ||
+        (!replaced && ::madvise(base_ + start, static_cast<std::size_t>(end - start), MADV_DONTNEED) != 0)) {
+        return false;
+    }
+    for (std::uint64_t index = start / kGuestPageSize; index < end / kGuestPageSize; ++index) {
+        pages_[index].store(0, std::memory_order_relaxed);
     }
     return true;
 }
