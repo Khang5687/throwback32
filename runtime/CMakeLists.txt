@@ -24,7 +24,8 @@
 # (tests/hard/icu.c) uses it. The x86_64 host build (ARMBAT_HOST_BUILD, see
 # the top-level file) leaves out the forwarders to Android's own libraries and
 # the JNI libraries, answers the Android-only calls in runtime/host, and builds
-# the guest side with the NDK's clang (ARMBAT_GUEST_CC/CXX).
+# the guest side with the NDK's clang (ARMBAT_GUEST_CC/CXX); on aarch64, where
+# the NDK does not run, it copies the guest side from ARMBAT_GUEST_PREBUILT.
 # Also: the tb32-unixsock guest test (tests/hard/unixsock.c), the guest's own
 # AF_UNIX socket names.
 # Also: the tb32-fifo guest test (tests/hard/fifo.c), the guest's own FIFOs.
@@ -111,7 +112,8 @@ if(ARMBAT_HOST_BUILD)
     # liblog, fdsan, system properties and jni.h, as runtime/host provides them.
     target_include_directories(armbat_core PUBLIC "${PROJECT_SOURCE_DIR}/runtime/host/include")
     target_compile_definitions(armbat_core PUBLIC ARMBAT_HOST_BUILD=1
-        "ARMBAT_NDK_JNI_H=\"${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h\"")
+        "ARMBAT_NDK_JNI_H=\"${CMAKE_BINARY_DIR}/guest/jni.h\"")
+    add_dependencies(armbat_core tb32_jni_h)
     find_package(Threads REQUIRED)
     target_link_libraries(armbat_core PRIVATE z ${CMAKE_DL_LIBS} Threads::Threads armbat_warnings)
 else()
@@ -137,6 +139,29 @@ endif()
 # compiles the container with the host's compiler and still takes the guest's
 # from the NDK.
 find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
+
+# Throwback32: every command that runs an NDK tool is a tb32_guest_command: an
+# add_custom_command whose outputs also go into tb32_guest_bundle (below). With
+# ARMBAT_GUEST_PREBUILT set the command is not run, and each output is copied
+# from the same place in the unpacked bundle.
+function(tb32_guest_command)
+    cmake_parse_arguments(PARSE_ARGV 0 _guest "VERBATIM" "COMMENT" "OUTPUT;COMMAND;DEPENDS")
+    set_property(GLOBAL APPEND PROPERTY TB32_GUEST_OUTPUTS ${_guest_OUTPUT})
+    if(NOT ARMBAT_GUEST_PREBUILT)
+        add_custom_command(${ARGN})
+        return()
+    endif()
+    foreach(_output IN LISTS _guest_OUTPUT)
+        file(RELATIVE_PATH _name "${CMAKE_BINARY_DIR}" "${_output}")
+        add_custom_command(
+            OUTPUT "${_output}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${ARMBAT_GUEST_PREBUILT}/${_name}" "${_output}"
+            DEPENDS "${ARMBAT_GUEST_PREBUILT}/${_name}"
+            COMMENT "Copying prebuilt ${_name}"
+            VERBATIM
+        )
+    endforeach()
+endfunction()
 
 if(ARMBAT_HOST_BUILD)
     set(ARMBAT_GUEST_CC "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang")
@@ -194,6 +219,19 @@ set(ARMBAT_GUEST_LINKED_STD_FLAGS ${ARMBAT_GUEST_LINKED_FLAGS} "-fexceptions")
 
 set(_guest_lib_dir "${CMAKE_BINARY_DIR}/guest")
 
+if(ARMBAT_HOST_BUILD)
+    # The host build's <jni.h>, copied so that it travels in the bundle.
+    set(_ndk_jni_h "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h")
+    tb32_guest_command(
+        OUTPUT "${_guest_lib_dir}/jni.h"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ndk_jni_h}" "${_guest_lib_dir}/jni.h"
+        DEPENDS "${_ndk_jni_h}"
+        COMMENT "Copying the NDK's jni.h"
+        VERBATIM
+    )
+    add_custom_target(tb32_jni_h DEPENDS "${_guest_lib_dir}/jni.h")
+endif()
+
 # Embedding turns a guest image into a C array inside the container, so neither
 # the APK nor the CLI has to ship guest files next to the binary.
 function(armbat_embed_binary input output namespace name)
@@ -211,7 +249,7 @@ endfunction()
 # Compile one ARMv7 module with the guest flags and strip its debug info. The
 # extra arguments are additional inputs: objects or libraries to link against.
 function(armbat_guest_module output soname source compiler flags)
-    add_custom_command(
+    tb32_guest_command(
         OUTPUT "${output}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
         COMMAND "${compiler}" ${flags} "-Wl,-soname,${soname}" "${source}" ${ARGN}
@@ -226,7 +264,7 @@ endfunction()
 # --- Guest ARMv7 blob --------------------------------------------------------
 set(_guest_blob "${CMAKE_BINARY_DIR}/generated/guest_blob.h")
 
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_guest_blob}"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_guest_blob.py"
             --clang "${ARMBAT_GUEST_CC}"
@@ -303,17 +341,18 @@ endif()
 # The clang directory is versioned (clang/NN), so it is discovered, not assumed.
 file(GLOB _ndk_unwind_candidates
     "${_tool_dir}/../lib/clang/*/lib/linux/arm/libunwind.a")
-if(NOT _ndk_unwind_candidates)
+if(_ndk_unwind_candidates)
+    list(SORT _ndk_unwind_candidates)
+    list(GET _ndk_unwind_candidates -1 _ndk_unwind)
+elseif(NOT ARMBAT_GUEST_PREBUILT)
     message(FATAL_ERROR
         "libunwind.a not found under ${_tool_dir}/../lib/clang: the NDK layout changed")
 endif()
-list(SORT _ndk_unwind_candidates)
-list(GET _ndk_unwind_candidates -1 _ndk_unwind)
 
 set(_guest_unwind_so "${_guest_lib_dir}/libarmbat_unwind.so")
 set(_guest_unwind_header "${CMAKE_BINARY_DIR}/generated/guest_unwind.h")
 
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_guest_unwind_so}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/build_unwind.py"
@@ -411,7 +450,7 @@ set(_sysroot_dir "${PROJECT_SOURCE_DIR}/runtime/sysroot/armeabi-v7a")
 set(_sysroot_boot "${CMAKE_BINARY_DIR}/guest/armbat_boot")
 set(_crt_dir "${_tool_dir}/../sysroot/usr/lib/arm-linux-androideabi/21")
 
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_sysroot_boot}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
     COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_ARCH_FLAGS}
@@ -470,6 +509,15 @@ include(ExternalProject)
 set(TB32_ICU_SOURCE
     "https://github.com/unicode-org/icu/releases/download/release-76-1/icu4c-76_1-src.tgz"
     CACHE STRING "icu4c-76_1-src.tgz: URL or local path")
+set(_icu_source_dir "${CMAKE_CURRENT_BINARY_DIR}/icu4c_source-prefix/src/icu4c_source/source")
+set(_icu_build_dir "${CMAKE_BINARY_DIR}/icu-armeabi-v7a")
+# Also what a Linux host serves at the phone's ICU data path (tools/host/run-tests.sh).
+set(_icu_files "${_icu_build_dir}/libicuuc.so" "${_icu_build_dir}/libicui18n.so"
+    "${_icu_source_dir}/data/in/icudt76l.dat")
+if(ARMBAT_GUEST_PREBUILT)
+    tb32_guest_command(OUTPUT ${_icu_files})
+    add_custom_target(icu_guest DEPENDS ${_icu_files})
+else()
 ExternalProject_Add(icu4c_source
     URL "${TB32_ICU_SOURCE}"
     URL_HASH SHA512=b702ab62fb37a1574d5f4a768326d0f8fa30d9db5b015605b5f8215b5d8547f83d84880c586d3dcc7b6c76f8d47ef34e04b0f51baa55908f737024dd79a42a6c
@@ -478,9 +526,6 @@ ExternalProject_Add(icu4c_source
     BUILD_COMMAND ""
     INSTALL_COMMAND ""
 )
-ExternalProject_Get_Property(icu4c_source SOURCE_DIR)
-set(_icu_source_dir "${SOURCE_DIR}/source")
-set(_icu_build_dir "${CMAKE_BINARY_DIR}/icu-armeabi-v7a")
 ExternalProject_Add(icu_guest
     SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/icu"
     BINARY_DIR "${_icu_build_dir}"
@@ -500,6 +545,7 @@ ExternalProject_Add(icu_guest
     BUILD_ALWAYS TRUE
     BUILD_BYPRODUCTS "${_icu_build_dir}/libicuuc.so" "${_icu_build_dir}/libicui18n.so"
 )
+endif()
 foreach(_icu_entry IN ITEMS "libicuuc:kLibicuuc" "libicui18n:kLibicui18n")
     string(REPLACE ":" ";" _parts "${_icu_entry}")
     list(GET _parts 0 _icu_lib)
@@ -536,7 +582,7 @@ foreach(_library IN LISTS _shim_libraries)
         "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/24/${_library}.so")
     list(APPEND _shim_stub_deps ${_stubs})
 endforeach()
-add_custom_command(
+tb32_guest_command(
     OUTPUT ${_shim_outputs}
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
     # -B: the generator imports gen_gles_thunks.py; no __pycache__ in the source tree.
@@ -555,7 +601,7 @@ add_custom_command(
 set(_aaudio_shim "${_shim_work}/lib/libaaudio.so")
 file(GLOB _aaudio_stub
     "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/28/libaaudio.so")
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_aaudio_shim}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
@@ -573,7 +619,7 @@ list(APPEND _shim_outputs "${_aaudio_shim}")
 set(_nativewindow_shim "${_shim_work}/lib/libnativewindow.so")
 file(GLOB _nativewindow_stub
     "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/33/libnativewindow.so")
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_nativewindow_shim}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
@@ -588,7 +634,7 @@ list(APPEND _shim_outputs "${_nativewindow_shim}")
 set(_vulkan_shim "${_shim_work}/lib/libvulkan.so")
 file(GLOB _vulkan_stub
     "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/35/libvulkan.so")
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_vulkan_shim}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
@@ -647,7 +693,7 @@ add_custom_command(
     COMMENT "Generating the Vulkan bridge thunks"
     VERBATIM
 )
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_vk_layout_obj}"
     COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_ARCH_FLAGS} -c "${_vk_layout}"
             -o "${_vk_layout_obj}"
@@ -798,7 +844,7 @@ armbat_embed_binary("${_guest_lib_cppstdlib_so}" "${_guest_lib_cppstdlib_header}
 
 # The real arm32 libc++ from the NDK. Debug info is stripped so the embedded copy
 # stays around 1.2 MiB; the app will ship the same file as an asset.
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_guest_libcxx_so}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy "${_ndk_libcxx}" "${_guest_libcxx_so}"
@@ -918,7 +964,7 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
         COMMENT "Packaging tb32-${_tb32_name}.apk"
         VERBATIM
     )
-    add_custom_command(
+    tb32_guest_command(
         OUTPUT "${_tb32_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
         COMMAND "${ARMBAT_GUEST_CC}" ${_tb32_bench_exe_flags} "${_tb32_source}" -o "${_tb32_exe}"
@@ -931,6 +977,44 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
 endforeach()
 add_custom_target(tb32_bench_guests ALL DEPENDS ${_tb32_bench_outputs})
 
+# The same three programs as static executables, for 64-bit and for 32-bit ARM:
+# a plain Linux kernel runs them with no Android around, so an aarch64 host
+# build has its native baseline, and a CPU that still runs 32-bit user code
+# gives the speed of the guest's own instructions (tools/bench/arm64_bench.py).
+# Same compiler and flags as the guest library. `fastcalls` looks up libc.so
+# by name and cannot be static.
+if(ARMBAT_HOST_BUILD)
+    set(_tb32_static_flags "-O2" "-static" "-fno-vectorize" "-fno-slp-vectorize" "-ffp-contract=off"
+        "-Wl,--build-id=none" "-Wl,--strip-debug")
+    set(_tb32_static_outputs)
+    foreach(_tb32_entry
+            "cpubench=${TB32_BENCH_DIR}/cpubench.c"
+            "fpops=${TB32_BENCH_DIR}/fpops.c"
+            "neonf=${TB32_SPEED_DIR}/neonf.c")
+        string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
+        list(GET _tb32_parts 0 _tb32_name)
+        list(GET _tb32_parts 1 _tb32_source)
+        foreach(_tb32_arch arm32 arm64)
+            set(_tb32_arch_flags "--target=aarch64-linux-android21")
+            if(_tb32_arch STREQUAL "arm32")
+                set(_tb32_arch_flags ${ARMBAT_GUEST_ARCH_FLAGS})
+            endif()
+            set(_tb32_exe "${_tb32_bench_dir}/tb32-static-${_tb32_arch}-${_tb32_name}")
+            tb32_guest_command(
+                OUTPUT "${_tb32_exe}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+                COMMAND "${ARMBAT_GUEST_CC}" ${_tb32_arch_flags} ${_tb32_static_flags}
+                        "${_tb32_source}" -o "${_tb32_exe}" -lm
+                DEPENDS "${_tb32_source}"
+                COMMENT "Building tb32-static-${_tb32_arch}-${_tb32_name}"
+                VERBATIM
+            )
+            list(APPEND _tb32_static_outputs "${_tb32_exe}")
+        endforeach()
+    endforeach()
+    add_custom_target(tb32_bench_static DEPENDS ${_tb32_static_outputs})
+endif()
+
 # The libraries tb32-guest-file loads by path from a folder outside any
 # archive (tests/hard/sysload.c): libtb32_sysload.so needs
 # libtb32_sysload_dep.so, and so does libtb32_sysload_orphan.so, which the test
@@ -938,7 +1022,7 @@ add_custom_target(tb32_bench_guests ALL DEPENDS ${_tb32_bench_outputs})
 set(_tb32_sysload_dir "${_tb32_bench_dir}/sysload")
 set(_tb32_sysload_dep "${_tb32_sysload_dir}/libtb32_sysload_dep.so")
 set(_tb32_sysload_outputs "${_tb32_sysload_dep}")
-add_custom_command(
+tb32_guest_command(
     OUTPUT "${_tb32_sysload_dep}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_sysload_dir}"
     COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-soname,libtb32_sysload_dep.so"
@@ -949,7 +1033,7 @@ add_custom_command(
 )
 foreach(_tb32_sysload_name IN ITEMS sysload sysload_orphan)
     set(_tb32_sysload_so "${_tb32_sysload_dir}/libtb32_${_tb32_sysload_name}.so")
-    add_custom_command(
+    tb32_guest_command(
         OUTPUT "${_tb32_sysload_so}"
         COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS}
                 "-Wl,-soname,libtb32_${_tb32_sysload_name}.so"
@@ -1033,3 +1117,30 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(tb32_gl_guests ALL DEPENDS "${_tb32_gl_apk}")
+
+# --- Guest bundle (Throwback32) -------------------------------------------------
+# tb32-guest.tar.gz: every file the NDK's tools made for this build, for a host
+# build on a machine that cannot run them (ARMBAT_GUEST_PREBUILT). Building it
+# compiles no host code. Keep this block last: it packs what the commands above
+# registered.
+if(ARMBAT_HOST_BUILD AND NOT ARMBAT_GUEST_PREBUILT)
+    get_property(_guest_files GLOBAL PROPERTY TB32_GUEST_OUTPUTS)
+    set(_guest_names "tb32-guest-files.txt")
+    foreach(_file IN LISTS _guest_files _icu_files)
+        file(RELATIVE_PATH _name "${CMAKE_BINARY_DIR}" "${_file}")
+        list(APPEND _guest_names "${_name}")
+    endforeach()
+    list(JOIN _guest_names "\n" _guest_names)
+    file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/tb32-guest-files.txt" CONTENT "${_guest_names}\n" @ONLY)
+    set(_guest_bundle "${CMAKE_BINARY_DIR}/tb32-guest.tar.gz")
+    add_custom_command(
+        OUTPUT "${_guest_bundle}"
+        COMMAND "${CMAKE_COMMAND}" -E tar czf "${_guest_bundle}"
+                "--files-from=${CMAKE_BINARY_DIR}/tb32-guest-files.txt"
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        DEPENDS ${_guest_files} icu_guest "${CMAKE_BINARY_DIR}/tb32-guest-files.txt"
+        COMMENT "Packing the guest files"
+        VERBATIM
+    )
+    add_custom_target(tb32_guest_bundle DEPENDS "${_guest_bundle}")
+endif()

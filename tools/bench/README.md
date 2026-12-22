@@ -42,10 +42,14 @@ again), as in `soak.sh`.
 - Frame times: `dumpsys SurfaceFlinger --latency <layer>` (the second column, when
   the frame reached the screen). A frame interval is kept only when one poll saw
   both frames, so a missed poll is a counted gap, never one huge frame.
-- First frame and frame 600 (container): the runtime's `gfx: first eglSwapBuffers`
-  and `gfx: eglSwapBuffers 600` log lines against the phone clock taken in the same
-  shell call as `am start`. Module: `am start -W` TotalTime, and SurfaceFlinger's
-  time between the first and 600th frame.
+- First frame and frame 600, both modes: the runtime's `gfx: first eglSwapBuffers`
+  and `gfx: eglSwapBuffers 600` log lines (app log, or the module's logcat) against
+  the phone clock taken in the same shell call as `am start`. A module run without
+  those lines leaves the columns empty. `am start -W`'s TotalTime has its own
+  column, `activity_window_ms`: it is when the activity's window first drew, long
+  before the game's first frame (Stack Ball in the module: 1.8 s against 7.9 s).
+  Module summaries written before this column existed hold TotalTime as
+  `first_frame_ms`; run the report again on the run folder.
 - Translate time and block count: the dynarmic patch
   `patches/dynarmic/0026-arm64-translation-time-counters.patch` times guest-to-IR
   plus host emit in `AddressSpace::GetOrEmit` (AArch64 backend only; summed over
@@ -86,6 +90,15 @@ again), as in `soak.sh`.
 `frametimes.py <run folder>` redraws one run's graph; it needs matplotlib
 (`pip install matplotlib`), the numbers and the CSV do not.
 
+## CPU speed without a phone
+
+`arm64_bench.py --build build/host-arm64-plain --out <folder>` runs the CPU speed
+tests on an aarch64 Linux machine: native 64-bit code, the same source as ARMv7
+code through our JIT, and that ARMv7 code run by the CPU itself where its user
+mode still takes 32-bit code (many newer cores do not; the report says which).
+`.github/workflows/arm64.yml` runs it on GitHub's ARM machines. The numbers are
+for that CPU: compare the ratios with a phone's, not the milliseconds.
+
 ## Limits
 
 - The ad guard is lighter than `soak.sh`'s: it reads only the newest guest
@@ -99,6 +112,9 @@ again), as in `soak.sh`.
   seconds; a game that never reaches frame 600 is counted from its first
   frame). Translate and shader totals run from the launch to the window's end.
   The CSV and graph hold only the window.
+- `panel_hz` is the screen's refresh rate during the window. Never read or compare
+  fps without it: Helix Jump in the app gave 57 to 60 fps in every run with the
+  screen at 60 Hz and 45 to 55 fps in every run with it at 90 Hz, on the same phone.
 - `fps` is frames per second of the whole window, so loading and ad pauses
   count against it; `fps_playing` leaves out pauses over 250 ms (the speed while
   the game draws). The graph breaks its line at a pause.

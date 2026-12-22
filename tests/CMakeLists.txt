@@ -1,4 +1,4 @@
-# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test, the load-by-path test, the late archive library test, the exclusive-monitor ABA test and the log ring test; the x86_64 host build links them dynamically (the sanitizers need it) and has no native speed tests.
+# Modified for Throwback32: adds throwback32-run, the native speed tests, the A32 difftest harness, the shadow-pages test, the thread-churn test, the load-by-path test, the late archive library test, the exclusive-monitor ABA test and the log ring test; the host build links them dynamically (the sanitizers need it) and has no native speed tests here.
 # The binaries below are cross-compiled for the device and run over adb (see
 # README), so they are deliberately not registered with ctest: a host-side
 # `ctest` could only ever report "exec format error".
@@ -112,8 +112,9 @@ target_compile_features(tb32-guest-pages PRIVATE cxx_std_20)
 # Native arm64 builds of tests/bench (`cpubench`, `fpops`) and of
 # tests/speed (`neonf`, `fastcalls`), the baseline for the translated runs built
 # in runtime/CMakeLists.txt. Same -O2, no auto-vectorization and no FP
-# contraction, so the only difference is the ISA. An x86_64 baseline compares
-# nothing, so the host build has none.
+# contraction, so the only difference is the ISA. The host build's compiler is
+# not the guest's, so its baselines are the NDK's tb32-static-* programs
+# (runtime/CMakeLists.txt).
 if(NOT ARMBAT_HOST_BUILD)
 set(TB32_BENCH_DIR "${PROJECT_SOURCE_DIR}/tests/bench")
 set(TB32_SPEED_DIR "${PROJECT_SOURCE_DIR}/tests/speed")

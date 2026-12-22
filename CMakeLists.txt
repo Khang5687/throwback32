@@ -1,4 +1,4 @@
-# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such. Also configures as an x86_64 Linux host build (tools/host/README.md), and adds the root module's native parts (module/src) to Android builds. Also builds the vendored LZ4 (third_party/lz4) for Dynarmic's saved translations.
+# Modified for Throwback32: applies patches/dynarmic/*.patch before adding Dynarmic; a tree that already holds the whole series, or its first part, is recognised as such. Also configures as an x86_64 or aarch64 Linux host build (tools/host/README.md; aarch64 takes its guest files prebuilt), and adds the root module's native parts (module/src) to Android builds. Also builds the vendored LZ4 (third_party/lz4) for Dynarmic's saved translations.
 cmake_minimum_required(VERSION 3.22)
 project(armbat LANGUAGES C CXX ASM)
 
@@ -15,17 +15,33 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS_DEBUG "-O2 -g")
 endif()
 
-# Throwback32: besides Android arm64, an x86_64 Linux host build runs the
-# headless tests on the build machine at full speed, on Dynarmic's x64 backend
-# and under ASan+UBSan or TSan (presets host-x64-asan and host-x64-tsan,
-# tools/host/run-tests.sh, tools/host/README.md). The guest side (the ARMv7
-# libraries, the sysroot, the test APKs) still comes from the NDK, which
-# ANDROID_NDK names; the Android-only calls go to runtime/host.
+# Throwback32: besides Android arm64, a Linux host build runs the headless
+# tests at full speed, plain or under ASan+UBSan or TSan: on x86_64 on
+# Dynarmic's x64 backend, on aarch64 on the arm64 backend the phones use
+# (presets host-x64-* and host-arm64-*, tools/host/run-tests.sh,
+# tools/host/README.md). The guest side (the ARMv7 libraries, the sysroot, the
+# test APKs) still comes from the NDK, which ANDROID_NDK names; the
+# Android-only calls go to runtime/host. The NDK's Linux tools are x86_64
+# programs, so an aarch64 machine takes the guest side from an x86_64 one:
+# there the target tb32_guest_bundle packs every file those tools made, and
+# here ARMBAT_GUEST_PREBUILT names the folder it was unpacked in.
+set(ARMBAT_GUEST_PREBUILT "" CACHE PATH "Host build: folder with the unpacked tb32-guest.tar.gz")
 if(ANDROID)
     set(ARMBAT_HOST_BUILD OFF)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    if(ARMBAT_GUEST_PREBUILT)
+        message(FATAL_ERROR "ARMBAT_GUEST_PREBUILT is for the host build: Android builds have the NDK.")
+    endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|arm64)$")
     set(ARMBAT_HOST_BUILD ON)
-    if(NOT ANDROID_NDK OR NOT EXISTS "${ANDROID_NDK}/build/cmake/android.toolchain.cmake")
+    if(ARMBAT_GUEST_PREBUILT)
+        if(NOT EXISTS "${ARMBAT_GUEST_PREBUILT}/tb32-guest-files.txt")
+            message(FATAL_ERROR "${ARMBAT_GUEST_PREBUILT} holds no unpacked tb32-guest.tar.gz "
+                "(target tb32_guest_bundle of an x86_64 host build).")
+        endif()
+    elseif(NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        message(FATAL_ERROR "The NDK's Linux tools run on x86_64 only: build tb32_guest_bundle there "
+            "and set ARMBAT_GUEST_PREBUILT to the folder it is unpacked in (tools/host/README.md).")
+    elseif(NOT ANDROID_NDK OR NOT EXISTS "${ANDROID_NDK}/build/cmake/android.toolchain.cmake")
         message(FATAL_ERROR "The host build builds its guest side with the NDK: set ANDROID_NDK.")
     endif()
     set(ARMBAT_HOST_SANITIZE "address" CACHE STRING
@@ -43,7 +59,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(
     endif()
 else()
     message(FATAL_ERROR "armbat targets Android arm64 (configure with the NDK toolchain file) "
-        "or, for the host test build, x86_64 Linux.")
+        "or, for the host test build, x86_64 or aarch64 Linux.")
 endif()
 
 # --- Shared warning set ------------------------------------------------------

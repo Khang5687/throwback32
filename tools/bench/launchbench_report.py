@@ -12,19 +12,27 @@
 #
 # What a number means (WINDOW is 150 s of play from frame 600 on; env BENCH_WINDOW; a game that
 # never reaches frame 600 is counted from its first frame):
-#   first_frame_ms     launch to the game's first presented frame. Container: the
-#                      app log's "gfx: first eglSwapBuffers" (or vkQueuePresentKHR) time minus the phone
-#                      clock just before `am start`. Module: `am start -W`'s
-#                      TotalTime (the activity's first frame).
-#   frame600_ms        launch to the 600th presented frame. Container: the app
-#                      log's "gfx: eglSwapBuffers 600" (or vkQueuePresentKHR). Module: first_frame_ms plus
-#                      the time SurfaceFlinger saw between the game's first and
-#                      600th frame.
+#   first_frame_ms     launch to the game's first presented frame, in both modes
+#                      on one clock: the time of the runtime's "gfx: first
+#                      eglSwapBuffers" (or vkQueuePresentKHR) line, in the app
+#                      log or the module's logcat, minus the phone clock just
+#                      before `am start`. Empty for a module run without the
+#                      line; a container run without it takes SurfaceFlinger's
+#                      first frame on the same clock (first_frame_from says so).
+#   frame600_ms        launch to the 600th presented frame, the same way ("gfx:
+#                      eglSwapBuffers 600").
+#   activity_window_ms `am start -W`'s TotalTime: when the launched activity's
+#                      window first drew. A window drawn is not a game frame:
+#                      never compare it with first_frame_ms.
 #   fps, low1_fps      frames per second over the WINDOW from SurfaceFlinger's
 #                      present times (frames / seconds, so loading and ad pauses
 #                      count against it); 1% low is 1000 / the 99th percentile
 #                      frame time. fps_playing is 1000 / the mean frame time with
 #                      pauses over 250 ms left out: the speed while it draws.
+#   panel_hz           the screen's refresh rate over the WINDOW, read from the
+#                      frame times (frametimes.py panel_hz). Read fps with it: a
+#                      60 fps game that misses every second refresh of a 90 Hz
+#                      screen shows 45. Empty when the rate changed on the way.
 #   over_33ms, over_100ms
 #                      frames slower than 33.4 / 100 ms in the WINDOW (same source).
 #   translate_ms       dynarmic: guest-to-IR plus host emit time, summed over all
@@ -121,6 +129,7 @@ def metrics(run):
     RUN_YEAR = t0.year
     rows = []
     first = f600 = None
+    missing = False
     at_window = at_end = None
     benches = []
     for ts, text in log_lines(run):
@@ -130,6 +139,8 @@ def metrics(run):
             first = (ts - t0).total_seconds() * 1000
         if f600 is None and re.search(r"gfx: (eglSwapBuffers|vkQueuePresentKHR) 600$", text.strip()):
             f600 = (ts - t0).total_seconds() * 1000
+        if "dev launch:" in text and "is not in the library" in text:
+            missing = True
         if "bench: up_ms=" in text:
             # a sample can take two lines with the same up_ms (the log cuts a line at about 1 KB)
             sample = kv(text)
@@ -139,9 +150,10 @@ def metrics(run):
                 benches.append((ts, sample))
             at_end = benches[-1][1]
     m = {"mode": meta["mode"], "package": meta["package"], "seconds": meta["seconds"], "first_frame_ms": first,
-         "frame600_ms": f600, "front_at_end": meta.get("front_at_end")}
-    if meta["mode"] == "module":
-        m["first_frame_ms"] = meta.get("am_start_total_ms")
+         "frame600_ms": f600, "activity_window_ms": meta.get("am_start_total_ms"),
+         "front_at_end": meta.get("front_at_end")}
+    if missing:
+        m["not_launched"] = True
     raw = os.path.join(run, "frames.raw")
     if os.path.exists(raw):
         stamps, windows = frametimes.parse(raw)
@@ -154,15 +166,13 @@ def metrics(run):
             live = [s for s in stamps if (s + off) / 1e6 >= t0_ms]
         else:
             live = stamps
-        if meta["mode"] == "container" and m["first_frame_ms"] is None and live and off is not None:
+        if meta["mode"] == "container" and not missing and first is None and live and off is not None:
             # the game never logs an eglSwapBuffers (a GLSurfaceView game swaps in the Java framework):
             # first and 600th frame from SurfaceFlinger (about 0.1 s accurate)
             m["first_frame_ms"] = (live[0] + off) / 1e6 - t0_ms
             if len(live) >= 600:
                 m["frame600_ms"] = (live[599] + off) / 1e6 - t0_ms
             m["first_frame_from"] = "surfaceflinger"
-        if meta["mode"] == "module" and len(live) >= 600 and m["first_frame_ms"] is not None:
-            m["frame600_ms"] = m["first_frame_ms"] + (live[599] - live[0]) / 1e6
         if len(ivs) >= 2:
             if off is not None:
                 rows = [(((t + off) / 1e6 - t0_ms) / 1000, ms) for t, ms in ivs]
@@ -170,14 +180,17 @@ def metrics(run):
                 offset = m["first_frame_ms"] or 0.0
                 rows = [(offset / 1000 + (t - stamps[0]) / 1e9, ms) for t, ms in ivs]
             # the playing window: WINDOW seconds from frame 600 (the game past its loading), or from
-            # the first frame when it never got to 600
+            # the first frame when it never got to 600; SurfaceFlinger's frame 600 when the log has neither
             start = (m["frame600_ms"] or m["first_frame_ms"] or 0.0) / 1000
+            if not start and off is not None and live:
+                start = ((live[599] if len(live) >= 600 else live[0]) + off) / 1e9 - t0_ms / 1000
             rows = [r for r in rows if start <= r[0] <= start + WINDOW]
             m.update(window_start_s=round(start, 2), window_end_s=round(start + WINDOW, 2), coverage_gaps=gaps)
         if len(ivs) >= 2 and len(rows) >= 2:
             st = frametimes.stats(rows, 1e9)
             w = st["all"]
             m.update(fps=w.get("fps"), fps_playing=w.get("fps_playing"), low1_fps=w.get("low1_fps"),
+                     panel_hz=frametimes.panel_hz([ms for _, ms in rows]),
                      over_33ms=w.get("over_33ms"), over_100ms=w.get("over_100ms"), frames=w.get("frames"))
             with open(os.path.join(run, "frames.csv"), "w") as f:
                 f.write("time_s,frame_ms\n")
@@ -215,9 +228,10 @@ def metrics(run):
     return m
 
 
-COLUMNS = ["first_frame_ms", "frame600_ms", "fps", "fps_playing", "low1_fps", "over_33ms", "over_100ms", "translate_ms",
-           "translate_blocks", "translate_code_kb", "translate_total_ms", "translate_unique", "translate_other_cache",
-           "translate_again", "shared_copied", "shared_copy_ms", "shared_waits", "shared_wait_ms", "verify_checked",
+COLUMNS = ["first_frame_ms", "frame600_ms", "activity_window_ms", "fps", "fps_playing", "low1_fps", "panel_hz",
+           "over_33ms", "over_100ms", "translate_ms", "translate_blocks", "translate_code_kb",
+           "translate_total_ms", "translate_unique", "translate_other_cache", "translate_again",
+           "shared_copied", "shared_copy_ms", "shared_waits", "shared_wait_ms", "verify_checked",
            "verify_mismatch", "verify_guest_changed", "verify_ir_differs", "verify_host_differs", "saved_indexed",
            "saved_open_ms", "saved_loaded", "saved_load_ms", "saved_stale", "saved_written", "saved_verify_checked",
            "saved_verify_mismatch", "shader_ms",
@@ -256,6 +270,8 @@ def main():
     lines.append("| **median** | " + " | ".join(fmt(med[c]) for c in COLUMNS) + " |")
     lines += ["", "Column meanings: tools/bench/launchbench_report.py (top comment).", ""]
     for name, m in results:
+        if m.get("not_launched"):
+            lines.append(f"- {name}: the game is NOT in the app's library and never ran; the frames are the app's own.")
         if m.get("front_at_end") not in (None, "yes"):
             lines.append(f"- {name}: the game was NOT in front at the end ({m.get('front_at_end')}); check the run's notes.")
     text = "\n".join(lines) + "\n"

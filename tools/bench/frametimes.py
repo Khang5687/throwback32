@@ -112,6 +112,20 @@ def intervals(stamps, windows):
     return out, gaps
 
 
+def panel_hz(frame_ms):
+    """The screen's refresh rate, read from the frame times: a frame stays up for whole refreshes, so the
+    times are multiples of one period. The slowest rate that fits 9 of 10 frames, or None when none does
+    (the rate changed on the way). A 120 Hz screen on which every frame stays up two refreshes reads as 60:
+    the same picture."""
+    times = [ms for ms in frame_ms if ms < 60]
+    for hz in (60, 90, 120, 144):
+        period = 1000 / hz
+        fit = sum(abs(ms - max(1, round(ms / period)) * period) < 0.6 for ms in times)
+        if times and fit >= 0.9 * len(times):
+            return hz
+    return None
+
+
 def percentile(sorted_vals, p):
     if not sorted_vals:
         return None

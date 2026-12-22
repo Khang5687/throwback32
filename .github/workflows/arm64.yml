@@ -1,0 +1,213 @@
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
+#
+# The headless tests, the A32 difftest and the CPU speed tests on a real 64-bit
+# ARM CPU, with no phone and no emulator: Dynarmic's arm64 backend, the one the
+# phones use, runs here as it does there. tools/host/README.md has the commands
+# for a machine at hand.
+#
+#   guest     x86-64: the NDK (whose Linux tools are x86-64 programs) builds
+#             the 32-bit guest side into tb32-guest.tar.gz
+#   plain     aarch64: build, tests and difftest without sanitizers
+#   sanitize  aarch64: the tests under ASan+UBSan and under TSan
+#   bench     aarch64: translated against native 64-bit code, and against the
+#             CPU's own 32-bit mode where it has one. GitHub hands out more
+#             than one CPU model, so three machines run it and each report
+#             names its CPU
+name: arm64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["x100/**", "test/**"]
+
+concurrency:
+  group: arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Android cmdline tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: NDK and CMake
+        # The versions build.yml builds the app with.
+        run: sdkmanager --install "ndk;29.0.13113456" "cmake;3.31.6"
+
+      - name: Guest files
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.13113456"
+          export ARMBAT_NINJA="$ANDROID_HOME/cmake/3.31.6/bin/ninja"
+          cmake="$ANDROID_HOME/cmake/3.31.6/bin/cmake"
+          "$cmake" --preset host-x64-plain
+          "$cmake" --build --preset host-x64-plain --target tb32_guest_bundle
+
+      - name: Upload the guest files
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest
+          path: build/host-x64-plain/tb32-guest.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  plain:
+    needs: guest
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      ARMBAT_GUEST_PREBUILT: ${{ github.workspace }}/guest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the guest files
+        uses: actions/download-artifact@v4
+        with:
+          name: guest
+
+      - name: Machine
+        run: tools/host/ci-arm64-setup.sh tb32-guest.tar.gz guest
+
+      - name: Host tests
+        run: tools/host/run-tests.sh plain
+
+      - name: Difftest
+        # The regress command fails when an instruction the patches fixed goes
+        # wrong again. The random runs are a report: their mismatches need
+        # reading (encodings no ARMv7 CPU has, forms the manual leaves open).
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet unicorn==2.1.4
+          difftest() {
+            "$RUNNER_TEMP/venv/bin/python" tests/difftest/difftest.py \
+              --harness build/host-arm64-plain/tests/tb32-a32-difftest "$@"
+          }
+          mkdir -p difftest
+          difftest regress | tee difftest/regress.txt
+          difftest regress --config ship | tee difftest/regress-ship.txt
+          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --out difftest/strict | tee difftest/strict.txt
+          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --config ship --out difftest/ship | tee difftest/ship.txt
+        shell: bash
+
+      - name: Pack the programs for the speed tests
+        run: tar czf programs.tar.gz -C build/host-arm64-plain tests/throwback32-run bench
+
+      - name: Upload the programs
+        uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: programs.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests-plain
+          path: |
+            machine.txt
+            build/*.configure.log
+            build/host-arm64-plain/host-build.log
+            build/host-arm64-plain/host-tests/*.log
+            difftest
+
+  sanitize:
+    needs: guest
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [asan, tsan]
+    env:
+      ARMBAT_GUEST_PREBUILT: ${{ github.workspace }}/guest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the guest files
+        uses: actions/download-artifact@v4
+        with:
+          name: guest
+
+      - name: Machine
+        run: tools/host/ci-arm64-setup.sh tb32-guest.tar.gz guest
+
+      - name: Host tests
+        run: tools/host/run-tests.sh "$FLAVOUR"
+        env:
+          FLAVOUR: ${{ matrix.flavour }}
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests-${{ matrix.flavour }}
+          path: |
+            machine.txt
+            build/*.configure.log
+            build/host-arm64-*/host-build.log
+            build/host-arm64-*/host-tests/*.log
+
+  bench:
+    needs: plain
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the programs
+        uses: actions/download-artifact@v4
+        with:
+          name: programs
+
+      - name: Machine
+        run: tools/host/ci-arm64-setup.sh programs.tar.gz programs
+
+      - name: Speed tests
+        run: |
+          status=0
+          tools/bench/arm64_bench.py --build programs --out results --runs 5 || status=$?
+          cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.machine }}
+          path: |
+            machine.txt
+            results
+            !results/cache

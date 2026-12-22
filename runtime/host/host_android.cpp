@@ -40,7 +40,11 @@ constexpr prop_info kProperties[] = {
     {"ro.product.device", "host"},
     {"ro.product.name", "host"},
     {"ro.hardware", "host"},
+#if defined(__aarch64__)
+    {"ro.product.cpu.abi", "arm64-v8a"},
+#else
     {"ro.product.cpu.abi", "x86_64"},
+#endif
 };
 
 int MinimumLevel() {

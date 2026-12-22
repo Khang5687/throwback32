@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
 #
-# Builds the x86_64 host flavours of the runtime and runs the headless tests
-# in them, one line of PASS/FAIL per test and flavour (tools/host/README.md).
+# Builds the host flavours of the runtime (x86_64, or aarch64 on an aarch64
+# machine) and runs the headless tests in them, one line of PASS/FAIL per test
+# and flavour (tools/host/README.md).
 #
-#   tools/host/run-tests.sh [asan|tsan|all] [test ...]
+#   tools/host/run-tests.sh [plain|asan|tsan|all] [test ...]
+#
+# all: asan and tsan. plain: no sanitizer, full speed.
 #
 # Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile syscalls names
 # log-ring texture-decode shader-repair guest-pages library-stamps (default: all). A test fails when it exits non-zero or when its sanitizer reports
-# anything; the full output of each run is in build/host-x64-<flavour>/
+# anything; the full output of each run is in build/host-<x64|arm64>-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
 #
 # Needs: gcc/g++ with libasan/libubsan/libtsan, the NDK (ANDROID_NDK_ROOT,
 # default ~/Android/Sdk/ndk/29.0.13113456), CMake 3.22+ and Ninja
 # (ARMBAT_CMAKE / ARMBAT_NINJA, default: the SDK's newest cmake, else PATH).
+# With ARMBAT_GUEST_PREBUILT (the folder tb32-guest.tar.gz was unpacked in, the
+# only way on aarch64) no NDK is needed.
 # ARMBAT_HOST_BUILD_PREFIX (for example "heavy") is put before the build
 # commands; ARMBAT_HOST_THREADS sets the thread-churn thread count (default
 # 2000, the device test's 10000 is slow under TSan).
@@ -31,13 +36,18 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 flavour=${1:-all}
 [[ $# -gt 0 ]] && shift
 case "$flavour" in
+plain) flavours=(plain) ;;
 asan) flavours=(asan) ;;
 tsan) flavours=(tsan) ;;
 all) flavours=(asan tsan) ;;
 *)
-    echo "usage: $0 [asan|tsan|all] [test ...]" >&2
+    echo "usage: $0 [plain|asan|tsan|all] [test ...]" >&2
     exit 2
     ;;
+esac
+case "$(uname -m)" in
+aarch64 | arm64) arch=arm64 ;;
+*) arch=x64 ;;
 esac
 all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile syscalls names
     log-ring texture-decode shader-repair guest-pages library-stamps)
@@ -53,8 +63,9 @@ for test in "${tests[@]}"; do
     fi
 done
 
+export ARMBAT_GUEST_PREBUILT=${ARMBAT_GUEST_PREBUILT:-}
 export ANDROID_NDK_ROOT=${ANDROID_NDK_ROOT:-$HOME/Android/Sdk/ndk/29.0.13113456}
-if [[ ! -f $ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake ]]; then
+if [[ -z $ARMBAT_GUEST_PREBUILT && ! -f $ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake ]]; then
     echo "no NDK at $ANDROID_NDK_ROOT (set ANDROID_NDK_ROOT)" >&2
     exit 2
 fi
@@ -129,8 +140,9 @@ findings() {
 
 failed=0
 for f in "${flavours[@]}"; do
-    preset=host-x64-$f
+    preset=host-$arch-$f
     build=$root/build/$preset
+    mkdir -p "$root/build"
     # gcc 13's TSan cannot place its shadow under the kernel's full mmap
     # randomisation ("unexpected memory mapping"); it runs with ASLR off.
     norandom=()

@@ -1,18 +1,20 @@
-# Host test build (x86_64 Linux)
+# Host test build (x86_64 and aarch64 Linux)
 
 The runtime also builds for the x86_64 Linux build machine, on Dynarmic's x64
 backend, so the headless native tests run there at full speed and under
-sanitizers, with no phone.
+sanitizers, with no phone. On an aarch64 Linux machine the same build uses
+Dynarmic's arm64 backend, the one the phone runs.
 
 ```bash
-tools/host/run-tests.sh            # both flavours, every test
+tools/host/run-tests.sh            # asan and tsan, every test
 tools/host/run-tests.sh tsan icu   # one flavour, one test
+tools/host/run-tests.sh plain      # no sanitizer, full speed
 ```
 
 It prints one `PASS` or `FAIL` line per test and flavour and exits non-zero
 when any failed. A run fails when the test exits non-zero or its sanitizer
 reports anything. Each run's full output is in
-`build/host-x64-<flavour>/host-tests/<test>.log`.
+`build/host-<x64|arm64>-<flavour>/host-tests/<test>.log`.
 
 ## Thread ids above 65535
 
@@ -35,6 +37,8 @@ forces the choice. A test run by hand outside the script needs the same.
 | --- | --- | --- |
 | `host-x64-asan` | AddressSanitizer + UndefinedBehaviorSanitizer | `build/host-x64-asan` |
 | `host-x64-tsan` | ThreadSanitizer | `build/host-x64-tsan` |
+| `host-x64-plain` | none | `build/host-x64-plain` |
+| `host-arm64-asan`, `-tsan`, `-plain` | the same three, for an aarch64 machine | `build/host-arm64-*` |
 
 Both instrument Dynarmic too. By hand:
 
@@ -44,6 +48,31 @@ export ARMBAT_NINJA=~/Android/Sdk/cmake/3.31.6/bin/ninja
 ~/Android/Sdk/cmake/3.31.6/bin/cmake --preset host-x64-asan
 ~/Android/Sdk/cmake/3.31.6/bin/cmake --build --preset host-x64-asan
 ```
+
+## On an aarch64 machine
+
+The NDK does not run on aarch64 Linux, so the guest side (the ARMv7 libraries,
+ICU, the test APKs) is built on an x86_64 machine and brought over:
+
+```bash
+# x86_64, with the NDK
+cmake --preset host-x64-plain
+cmake --build --preset host-x64-plain --target tb32_guest_bundle
+# aarch64: unpack build/host-x64-plain/tb32-guest.tar.gz into a folder, then
+export ARMBAT_GUEST_PREBUILT=/path/to/that/folder
+tools/host/run-tests.sh plain
+```
+
+Both sides must come from the same commit. `ARMBAT_GUEST_PREBUILT` works on
+x86_64 too: no NDK is needed there then.
+
+`.github/workflows/arm64.yml` does all of it on GitHub's free ARM machines (by
+hand, or on a push to a branch `x100/**` or `test/**`): the tests in three flavours, the A32
+difftest (`tests/difftest`) on the CPU itself instead of under qemu-user, and
+the CPU speed tests (`tools/bench/arm64_bench.py`).
+`tools/host/ci-arm64-setup.sh` prepares such a machine: ninja and zlib,
+`kernel.pid_max=65535` instead of Docker, the ICU data file at the phone's
+path. It changes the machine it runs on; do not use it on your own.
 
 ## Tests
 
@@ -91,7 +120,10 @@ purpose. Every other report counts.
   configures for x86_64 Linux without the NDK toolchain file.
 - Guest side: unchanged. The ARMv7 libraries, the sysroot
   (`runtime/sysroot`), ICU and the test APKs are built by the NDK's clang
-  (`ARMBAT_GUEST_CC`/`ARMBAT_GUEST_CXX`), so `ANDROID_NDK` must be set.
+  (`ARMBAT_GUEST_CC`/`ARMBAT_GUEST_CXX`), so `ANDROID_NDK` must be set, or
+  copied from `ARMBAT_GUEST_PREBUILT`. In `runtime/CMakeLists.txt` a command
+  that runs an NDK tool goes through `tb32_guest_command`: that is what puts its
+  output in the bundle.
 - Android-only calls go to `runtime/host`: liblog writes to stderr
   (`ARMBAT_HOST_LOGCAT=V|D|I|W|E` sets the level), fdsan owns no
   descriptor, the system properties are a small fixed table, and `jni.h` is
@@ -122,9 +154,11 @@ purpose. Every other report counts.
 
 ## What it cannot test
 
-- The arm64 JIT backend. The host runs Dynarmic's x64 backend: the same A32
-  frontend and IR, other code generation, fastmem and exclusive monitor
-  code. A bug in `backend/arm64` shows only on the device.
+- On x86_64: the arm64 JIT backend. The host runs Dynarmic's x64 backend: the
+  same A32 frontend and IR, other code generation, fastmem and exclusive monitor
+  code. A bug in `backend/arm64` shows only on aarch64 or on the device.
+- On an aarch64 server: a phone's CPU cores. The code the JIT makes is the
+  same, its speed is not; and Android's own kernel settings are missing.
 - The GPU, audio, camera, media and input paths: their forwarders are not
   built.
 - The Java side (the app, the guest's Java framework, JNI from Java).

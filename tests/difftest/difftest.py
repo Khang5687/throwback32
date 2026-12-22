@@ -5,7 +5,9 @@ Each case is a short instruction sequence plus a random CPU state. It runs on
 two CPUs:
   - the reference: Unicorn (QEMU's ARM model; `pip install unicorn`), and
   - ours: Dynarmic's arm64 backend, configured like A32Machine, inside the
-    static tb32-a32-difftest harness under qemu-aarch64.
+    static tb32-a32-difftest harness under qemu-aarch64, or on the CPU itself
+    on an aarch64 machine (--harness build/host-arm64-plain/tests/...). With
+    --qemu "" an x86_64 host build's harness checks the x64 backend.
 Every field of the end state is compared, and mismatches are grouped by
 instruction and by what differed.
 
@@ -51,6 +53,7 @@ import itertools
 import json
 import multiprocessing
 import os
+import platform
 import random
 import re
 import struct
@@ -873,7 +876,7 @@ def parse_ours(data, dump):
 def run_ours(blob, harness, qemu, flags, dump=False):
     """Our end states. A case that makes the harness abort (a Dynarmic assert)
     gets a harness-abort record, and the rest of the batch runs on."""
-    cmd = [qemu, harness, "--trace"] + flags + (["--dump"] if dump else [])
+    cmd = ([qemu] if qemu else []) + [harness, "--trace"] + flags + (["--dump"] if dump else [])
     results = []
     while blob:
         proc = subprocess.run(cmd, input=blob, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1536,7 +1539,9 @@ def cmd_unpred(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--harness", default=DEFAULT_HARNESS)
-    ap.add_argument("--qemu", default=os.environ.get("TB32_QEMU_AARCH64", "qemu-aarch64"))
+    ap.add_argument("--qemu", default=os.environ.get(
+                        "TB32_QEMU_AARCH64", "" if platform.machine() in ("aarch64", "arm64") else "qemu-aarch64"),
+                    help="runs the harness; empty: the harness is a program of this machine (the default on aarch64)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     run = sub.add_parser("run")
     run.add_argument("--count", type=int, default=20000)
