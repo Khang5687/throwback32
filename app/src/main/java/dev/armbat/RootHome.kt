@@ -1,10 +1,12 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package dev.armbat
 
 import android.text.format.DateUtils
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -63,6 +65,8 @@ fun RootHomeScreen(
     message: String,
     onSwitch: (Boolean) -> Unit,
     onOpenApp: (RootApps.App) -> Unit,
+    /** Holding a row; null when the panel has one rate only. */
+    onFrameRate: ((RootApps.App) -> Unit)?,
     onWorks: (RootApps.App) -> Unit,
     onOpenReport: (CrashReport) -> Unit,
     onSettings: () -> Unit,
@@ -99,8 +103,25 @@ fun RootHomeScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
-                else -> items(apps, key = { "app:" + it.info.packageName }) { app ->
-                    RootAppRow(app, onOpen = { onOpenApp(app) }, onWorks = { onWorks(app) })
+                else -> {
+                    if (onFrameRate != null) {
+                        item(key = "apps-hint") {
+                            Text(
+                                stringResource(R.string.root_frame_rate_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    items(apps, key = { "app:" + it.info.packageName }) { app ->
+                        RootAppRow(
+                            app,
+                            onOpen = { onOpenApp(app) },
+                            onHold = onFrameRate?.let { { it(app) } },
+                            onWorks = { onWorks(app) },
+                        )
+                    }
                 }
             }
             if (waiting.isNotEmpty()) {
@@ -171,9 +192,13 @@ private fun StatusCard(state: RootModule.State, switching: Boolean, message: Str
 }
 
 @Composable
-private fun RootAppRow(app: RootApps.App, onOpen: () -> Unit, onWorks: () -> Unit) {
+private fun RootAppRow(app: RootApps.App, onOpen: () -> Unit, onHold: (() -> Unit)?, onWorks: () -> Unit) {
     ListItem(
-        modifier = Modifier.clickable(onClick = onOpen),
+        modifier = Modifier.combinedClickable(
+            onLongClickLabel = stringResource(R.string.frame_rate),
+            onLongClick = onHold,
+            onClick = onOpen,
+        ),
         leadingContent = { AppIcon(app.info, Modifier.size(48.dp)) },
         headlineContent = { Text(app.info.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {

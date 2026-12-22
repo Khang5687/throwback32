@@ -5,8 +5,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Process
 import androidx.core.graphics.drawable.toBitmap
 import java.io.File
 import java.io.RandomAccessFile
@@ -142,6 +144,40 @@ object RootModule {
         return RootShell.run("${tool.switchScript(ID, on)} >/dev/null 2>&1") != null
     }
 
+    /** The rate the module gives [packageName]'s windows from its next start; 0 when none was picked. Blocking. */
+    fun frameRate(packageName: String): Float =
+        RootShell.run("cat '${dataDir(packageName)}/$RATE_FILE' 2>/dev/null")?.trim()?.toFloatOrNull() ?: 0f
+
+    /** Keeps [rate] for [packageName]'s next start; the default needs no file. Blocking. */
+    fun setFrameRate(packageName: String, rate: Float): Boolean =
+        RootShell.run(frameRateScript(dataDir(packageName), rate)) != null
+
+    /**
+     * The choice is a file in the game's own folder, because the game itself
+     * reads it (tb32_runtime.cpp) and goes with it when it is removed. It
+     * needs the game's user id and its SELinux label, which root's own new
+     * files do not get there.
+     */
+    internal fun frameRateScript(data: String, rate: Float): String {
+        if (rate == FrameRates.RATE) {
+            return "rm -f '$data/$RATE_FILE'"
+        }
+        return """
+            cd '$data' || exit 1
+            mkdir -p '${RATE_FILE.substringBeforeLast('/')}' && echo ${rate.toInt()} > '$RATE_FILE' || exit 1
+            p='$RATE_FILE'
+            while [ "${'$'}p" != . ]; do
+              chown "${'$'}(stat -c %u:%g .)" "${'$'}p" && chcon "${'$'}(stat -c %C .)" "${'$'}p" || exit 1
+              p=${'$'}(dirname "${'$'}p")
+            done
+        """.trimIndent()
+    }
+
+    private fun dataDir(packageName: String) = "/data/user/${Process.myUid() / 100_000}/$packageName"
+
+    /** Read as a switch (LogSwitch, runtime/src/runtime/log.cpp). */
+    private const val RATE_FILE = "files/throwback32/switches/debug.armbat.framerate"
+
     /**
      * The root manager to open for [tool] (null: any tool's), where root is
      * allowed and modules are updated, or null when none is installed.
@@ -162,7 +198,7 @@ object RootModule {
 object RootShell {
     private const val TIMEOUT_SECONDS = 15L
 
-    fun run(script: String): String? = runCatching {
+    fun run(script: String, timeout: Long = TIMEOUT_SECONDS): String? = runCatching {
         val process = ProcessBuilder("su").redirectErrorStream(false).start()
         // stdout is read on its own thread while stderr is dropped, so a full
         // pipe on either side cannot stall the script.
@@ -170,7 +206,7 @@ object RootShell {
         val reader = Thread { output = process.inputStream.bufferedReader().readText() }.apply { start() }
         Thread { process.errorStream.copyTo(java.io.OutputStream.nullOutputStream()) }.apply { start() }
         process.outputStream.bufferedWriter().use { it.write(script); it.write("\nexit\n") }
-        if (!process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        if (!process.waitFor(timeout, TimeUnit.SECONDS)) {
             process.destroyForcibly()
             return null
         }
@@ -398,23 +434,23 @@ object RootApps {
         val crashes = reports.groupBy { it.game.packageName }.mapValues { (_, list) -> list.maxOf { it.time } }
         return pm.getInstalledPackages(0)
             .filter { info -> info.applicationInfo?.let(::is32Bit) == true }
-            .map { info ->
-                val app = info.applicationInfo!!
-                App(
-                    ApkInfo(
-                        path = app.sourceDir,
-                        label = app.loadLabel(pm).toString(),
-                        packageName = info.packageName,
-                        version = info.versionName.orEmpty(),
-                        sizeBytes = File(app.sourceDir).length(),
-                        arm32 = emptyList(),
-                        arm64 = emptyList(),
-                        iconPath = iconPath(context, info.packageName),
-                    ),
-                    crashes[info.packageName],
-                )
-            }
+            .map { info -> App(describe(context, info), crashes[info.packageName]) }
             .sortedBy { it.info.label.lowercase() }
+    }
+
+    /** An installed app as the rows show it. Blocking (icon). */
+    fun describe(context: Context, info: PackageInfo): ApkInfo {
+        val app = info.applicationInfo!!
+        return ApkInfo(
+            path = app.sourceDir,
+            label = app.loadLabel(context.packageManager).toString(),
+            packageName = info.packageName,
+            version = info.versionName.orEmpty(),
+            sizeBytes = File(app.sourceDir).length(),
+            arm32 = emptyList(),
+            arm64 = emptyList(),
+            iconPath = iconPath(context, info.packageName),
+        )
     }
 
     /**

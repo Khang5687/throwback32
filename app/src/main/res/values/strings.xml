@@ -197,6 +197,8 @@
     <string name="root_tango32_on">tango32 is on. Turn it off in %1$s, then reboot.</string>
     <string name="root_switch_failed">Could not change the switch. Is root still allowed for Throwback32?</string>
     <string name="root_apps">32-bit apps</string>
+    <string name="root_frame_rate_hint">Hold a game to pick its frame rate.</string>
+    <string name="root_frame_rate_failed">Could not keep the frame rate. Is root still allowed for Throwback32?</string>
     <string name="root_apps_empty">No 32-bit apps installed. Install one like any app; root mode runs it.</string>
     <string name="root_app_ok">OK</string>
     <string name="root_app_last_crash">Last crash %1$s</string>

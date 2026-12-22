@@ -707,6 +707,10 @@ class MainActivity : ComponentActivity() {
         var waitingReports by remember { mutableStateOf<List<CrashReport>>(emptyList()) }
         var rootSwitching by remember { mutableStateOf(false) }
         var rootMessage by remember { mutableStateOf("") }
+        // The app whose rate is being picked, and the rate it has.
+        var rateFor by remember { mutableStateOf<Pair<RootApps.App, Float>?>(null) }
+        // Read again on every return: the user may have changed the resolution.
+        val rates = remember(resumes) { runCatching { FrameRates.choices(context.display) }.getOrDefault(emptyList()) }
         var updateStatus by remember { mutableStateOf<Updates.Status>(Updates.Status.Idle) }
         var updateOffer by remember { mutableStateOf<Updates.Update?>(null) }
         // -1 when nothing is being fetched; the dialog reads it as a percentage.
@@ -1223,6 +1227,17 @@ class MainActivity : ComponentActivity() {
                                 message = rootMessage,
                                 onSwitch = { switchRoot(it) },
                                 onOpenApp = { RootApps.open(context, it.info.packageName) },
+                                onFrameRate = if (rates.size > 1) {
+                                    { app ->
+                                        scope.launch {
+                                            rateFor = app to withContext(Dispatchers.IO) {
+                                                RootModule.frameRate(app.info.packageName)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
                                 onWorks = { works = WorksTarget(it.info, WorksReport.Mode.MODULE) },
                                 onOpenReport = { startActivity(CrashReportActivity.intent(context, it.id)) },
                                 onSettings = { screen = Screen.Settings },
@@ -1370,6 +1385,25 @@ class MainActivity : ComponentActivity() {
                 }
 
                 works?.let { target -> WorksSheet(target, onDismiss = { works = null }) }
+
+                rateFor?.let { (app, chosen) ->
+                    FrameRateDialog(
+                        title = app.info.label,
+                        rate = FrameRates.usable(chosen, rates),
+                        choices = rates,
+                        onPick = { rate ->
+                            rateFor = null
+                            rootMessage = ""
+                            scope.launch {
+                                val done = withContext(Dispatchers.IO) { RootModule.setFrameRate(app.info.packageName, rate) }
+                                if (!done) {
+                                    rootMessage = context.getString(R.string.root_frame_rate_failed)
+                                }
+                            }
+                        },
+                        onDismiss = { rateFor = null },
+                    )
+                }
 
                 updateOffer?.let { offer ->
                     UpdateDialog(
