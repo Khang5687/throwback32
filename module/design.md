@@ -71,10 +71,27 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
     code), then fills the platform's callback table with host functions that forward each callback to the guest's
     table (`NotifyNative`): lifecycle, focus, window (`SetNativeWindow`, one extra window reference that it gives
     back on destroy), configuration, low memory. The platform's `AInputQueue` is read on the UI thread's looper and
-    each event is copied into the guest's queue (`GuestInputQueue`). `ANativeActivity_finish`, `_setWindowFlags`
-    and `_setWindowFormat` from the guest reach the platform's activity (`armbat::SetHostNativeActivity`). Not
-    forwarded: saved instance state (the guest's buffer lives in guest memory; nothing is saved) and
-    `onContentRectChanged`.
+    each event is copied into the guest's queue (`GuestInputQueue`). A touch is finished as handled at once; a key
+    is held until the guest finishes its copy, and gets the guest's answer (`held_keys.h`), so Back that the game
+    left alone reaches the activity. After 4 s without an answer it counts as handled, before Android calls the
+    app stuck. Saved state is copied out of the guest (`SaveNativeState`) and back in with its `onCreate`.
+    `ANativeActivity_finish`, `_setWindowFlags` and `_setWindowFormat` from the guest reach the platform's
+    activity (`armbat::SetHostNativeActivity`). Not forwarded: `onContentRectChanged`.
+11. **The early world.** The guest's bionic, linker and lent threads need nothing of the app. A process that loaded
+    an app library in its last run (`code_cache/tb32-early-<process>`) boots them from `initialize`, on a thread of
+    its own (`GuestContainer::Boot`), while Android binds the app; the first library load takes the world over as
+    its main thread. Only app children do this, after the fork: nothing of it is in the zygote. The mark is removed
+    before the boot and written again by the library load, so a boot that crashes is not tried again.
+12. **`is64Bit`.** `VMRuntime.is64Bit()`, which `Process.is64Bit()` asks, is registered again in the child
+    (`host_java.cpp`). It answers false when the app's own class loader called it, directly or through a platform
+    class, and true to everyone else: WebView and the framework load 64-bit libraries by it.
+13. **Hardware drawing.** A game with `hardwareAccelerated="false"` (Unity's default) gets
+    `FLAG_HARDWARE_ACCELERATED` on the window of the activity that is starting when it loads a library. Without it a
+    WebView or TextureView video in that window has no picture, and the pages are drawn by the processor. The
+    container's window is always hardware drawn.
+
+`debug.armbat.early_start`, `debug.armbat.is64bit` and `debug.armbat.hardware_windows` set to `0` turn 11, 12 and 13
+off for one app.
 
 ## Props (resetprop -n in post-fs-data; nothing else global)
 
@@ -119,8 +136,7 @@ namespace for 64-bit apps, so banking apps never see them. A mount under any oth
 
 ## Known gaps after Phase 1 (for Phase 2)
 
-- `Process.is64Bit()` is true in the 32-bit app's Java side (64-bit ART). Apps that branch on it may pick
-  `arm64` paths. `Build.SUPPORTED_ABIS` still lists arm64 first.
+- `Build.SUPPORTED_ABIS` still lists arm64 first in the 32-bit app's Java side (`Process.is64Bit()` is answered since).
 - Class loader for guest `FindClass` = context class loader; needs the namespace's own loader.
 - A `Java_*` method that `RegisterExports` could not bind (class missing at load time) has no lazy trampoline yet.
 - APKs with `extractNativeLibs=false` (`base.apk!/lib/...`): `LoadApk` reads the APK itself, so they should

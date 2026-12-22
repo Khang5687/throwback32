@@ -128,9 +128,8 @@ a few seconds a "stopped" notification, and the report under "Reports waiting to
 ## Apps built on NativeActivity
 
 Apps whose main screen is `android.app.NativeActivity` (OGRE, Minetest, RetroArch) start and draw: the
-translator runs the 32-bit `ANativeActivity_onCreate` and passes the window, touch, keys and lifecycle calls on.
-Two limits: the guest owns every key, so Back does only what the app does with it (some apps ignore it; use the
-home gesture), and saved instance state is not passed on (the app starts fresh after the system kills it).
+translator runs the 32-bit `ANativeActivity_onCreate` and passes the window, touch, keys, lifecycle calls and
+saved state on. A key the app has no use for goes back to Android, so Back closes such an app.
 
 ## Other phones
 
@@ -163,21 +162,21 @@ Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
 
 - **OnePlus 13 tested; other phones unknown.** On a OnePlus the module borrows the 32-bit app slot of OxygenOS;
   other phones use the module's own zygote, untested. See [Other phones](#other-phones).
-- **Video in ads can stay black.** The ad still plays and closes; only its picture is missing.
-- **Apps that ask "am I 64-bit?" hear yes.** No app seen so far cares.
-- **Each 32-bit app takes about 1 extra second to start** (the translator sets up the 32-bit system libraries
-  for it).
-- **Apps built on NativeActivity** (many emulators and older engines): the Back key goes to the app, and when
-  Android closes the app in the background it starts fresh next time instead of where you left off.
+- **The first start of a 32-bit app is slower.** The translator sets up the 32-bit system libraries for it. From
+  the second start on it does that while Android still prepares the app.
 - **Spider-Man Unlimited** (the copy we test) does not get into the game: a black screen, or a crash in the
   app's own network check.
 - **GreenAddress** (an old wallet app) shows raw page text: it needs a browser feature Chrome removed. Not a
   module problem.
-- **Minetest 0.4** shows its menu but cannot save worlds to `/sdcard/Minetest`. Likely Android's storage rules,
-  not the module; not proven yet.
-- **RetroArch's N64 core** quits at start with some ROMs; others run at full speed.
+- **Minetest 0.4** shows its menu but cannot save worlds to `/sdcard/Minetest`. Android 10 and newer keep an app
+  like it out of that folder. "All files access" should let it in (not tried yet), once, as root:
+  `appops set --uid net.minetest.minetest MANAGE_EXTERNAL_STORAGE allow`. In the Throwback32 app it saves.
+- **RetroArch's N64 core** quits at start with homebrew ROMs built since early 2024: the emulator does not know
+  their boot code ([its bug 1185](https://github.com/mupen64plus/mupen64plus-core/issues/1185)). Others run at
+  full speed.
 - **Long play can drop from 60 to about 55 fps** once the phone warms up (Stack Ball: from minute 12 of 60;
-  the same game held 60 in the Throwback32 app). Cause not known yet; OxygenOS Game Space's tuning is the lead.
+  the same game held 60 in the Throwback32 app). The likely cause, ads drawn by the processor, is fixed; a full
+  hour has not been played again yet.
 - **Magisk and APatch** are beta: the scripts pass our fake-phone checks, but no real phone with them has run
   the module yet.
 

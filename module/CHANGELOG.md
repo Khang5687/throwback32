@@ -19,6 +19,13 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when
   that fails. Before, the module reported success and the library was missing (Facebook).
 - GreenAddress's pages get the browser feature Chrome removed (`applicationCache`).
+- Video ads show their picture in games that turn hardware drawing off (Unity games do). It also takes work off
+  the processor. Not yet seen on a phone.
+- 32-bit apps start faster from the second start on: the 32-bit system libraries are set up while Android still
+  prepares the app. Not yet measured on a phone.
+- Apps built on NativeActivity (RetroArch, Minetest): Back works in apps that leave it to Android, and an app
+  that Android closed in the background gets the state it saved.
+- An app that asks Android whether it is 64-bit (`Process.is64Bit()`) now hears no.
 - Phones without OnePlus's 32-bit app slot (Pixel, Samsung, Xiaomi, other Android 14+ phones) can install the
   module. **Untested on all of them**: the installer says so and asks first (volume keys). The module then starts
   its own second zygote, and only turns 32-bit apps on after a trial on that phone passed, so the first install
