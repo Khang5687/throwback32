@@ -100,6 +100,7 @@ struct AudioDevice {
     SLObjectItf mix_object = nullptr;
     SLObjectItf player_object = nullptr;
     SLPlayItf play = nullptr;
+    SLVolumeItf volume = nullptr;  // null when the platform's player has none
     SLAndroidSimpleBufferQueueItf queue = nullptr;
 
     // The host queue holds the guest's own number of buffers; the copies have
@@ -113,7 +114,8 @@ struct AudioDevice {
     std::mutex mutex;
     std::condition_variable room;
     std::deque<std::vector<std::uint8_t>> buffers;
-    std::uint32_t in_flight = 0;
+    // Buffers taken since the queue was made or cleared, played or not.
+    std::uint32_t taken = 0;
 
     // Which guest callback to wake when the host consumes a buffer. The guest
     // registers it on its queue interface; the host callback runs on the
@@ -170,6 +172,7 @@ struct CallbackRequest {
     std::uint32_t callback = 0;
     std::uint32_t itf = 0;
     std::uint32_t context = 0;
+    const AudioDevice* device = nullptr;  // whose buffer it was; never followed
 };
 
 GuestCallRunner g_guest_call;
@@ -178,6 +181,8 @@ std::condition_variable g_callback_ready;
 std::deque<CallbackRequest> g_callback_queue;
 std::thread g_callback_thread;
 bool g_callback_stopping = false;
+const AudioDevice* g_callback_running = nullptr;  // the device of the callback that runs now
+std::condition_variable g_callback_done;
 
 void CallbackLoop() {
     for (;;) {
@@ -193,10 +198,28 @@ void CallbackLoop() {
             request = g_callback_queue.front();
             g_callback_queue.pop_front();
             runner = g_guest_call;
+            g_callback_running = request.device;
         }
         if (runner) {
             runner(request.callback, {request.itf, request.context});
         }
+        {
+            const std::lock_guard lock(g_callback_mutex);
+            g_callback_running = nullptr;
+        }
+        g_callback_done.notify_all();
+    }
+}
+
+// A destroyed player calls nobody: what still waits is dropped, and the one
+// that runs is waited for, as the platform's Destroy does. Its context is the
+// engine's to free right after. A callback that destroys its own player does
+// not wait for itself.
+void DropCallbacks(const AudioDevice* device) {
+    std::unique_lock lock(g_callback_mutex);
+    std::erase_if(g_callback_queue, [device](const CallbackRequest& request) { return request.device == device; });
+    if (g_callback_thread.get_id() != std::this_thread::get_id()) {
+        g_callback_done.wait(lock, [device] { return g_callback_running != device; });
     }
 }
 
@@ -439,6 +462,7 @@ void ReleaseObject(std::uint32_t self) {
     }
     if (device != nullptr) {
         CloseDevice(*device);
+        DropCallbacks(device.get());
     }
     for (const std::uint32_t block : blocks) {
         g_registry->ReleaseData(block);
@@ -589,6 +613,7 @@ void CloseDevice(AudioDevice& device) {
         (*device.player_object)->Destroy(device.player_object);
         device.player_object = nullptr;
         device.play = nullptr;
+        device.volume = nullptr;
         device.queue = nullptr;
     }
     if (device.mix_object != nullptr) {
@@ -602,7 +627,6 @@ void CloseDevice(AudioDevice& device) {
     }
     const std::lock_guard lock(device.mutex);
     device.buffers.clear();
-    device.in_flight = 0;
     device.callback = 0;
 }
 
@@ -614,15 +638,18 @@ void HostQueueCallback(SLAndroidSimpleBufferQueueItf queue, void* context) {
     CallbackRequest request;
     {
         const std::lock_guard lock(device->mutex);
-        if (!device->buffers.empty()) {
+        // The copies the platform is done with, by its own count: a buffer
+        // played just before a Clear reports itself after it, when the front
+        // copy is already the next buffer's.
+        SLAndroidSimpleBufferQueueState state = {};
+        (*queue)->GetState(queue, &state);
+        while (device->buffers.size() > state.count) {
             device->buffers.pop_front();
-        }
-        if (device->in_flight > 0) {
-            --device->in_flight;
         }
         request.callback = device->callback;
         request.itf = device->itf;
         request.context = device->context;
+        request.device = device;
         device->room.notify_one();
     }
     if (request.callback != 0) {
@@ -636,6 +663,16 @@ SLuint32 HostPlayState(std::uint32_t guest_state) {
     return guest_state == kPlayPlaying  ? SL_PLAYSTATE_PLAYING
            : guest_state == kPlayPaused ? SL_PLAYSTATE_PAUSED
                                         : SL_PLAYSTATE_STOPPED;
+}
+
+// The guest's level and mute on the platform's player; the samples go out as
+// the guest wrote them. Called with g_mutex held.
+void ApplyVolume(const AudioDevice* device, std::int32_t level, bool muted) {
+    if (device == nullptr || device->volume == nullptr) {
+        return;
+    }
+    (*device->volume)->SetVolumeLevel(device->volume, static_cast<SLmillibel>(level));
+    (*device->volume)->SetMute(device->volume, muted ? SL_BOOLEAN_TRUE : SL_BOOLEAN_FALSE);
 }
 
 // Interleaved signed 16-bit PCM, which is what every Android engine hands to
@@ -694,10 +731,10 @@ std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format, std::uint32_t p
     SLDataSource source = {&locator, &pcm};
     SLDataLocator_OutputMix output = {SL_DATALOCATOR_OUTPUTMIX, device->mix_object};
     SLDataSink sink = {&output, nullptr};
-    const SLInterfaceID ids[] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE};
-    const SLboolean required[] = {SL_BOOLEAN_TRUE};
+    const SLInterfaceID ids[] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE, SL_IID_VOLUME};
+    const SLboolean required[] = {SL_BOOLEAN_TRUE, SL_BOOLEAN_FALSE};
     if ((*device->engine)->CreateAudioPlayer(device->engine, &device->player_object, &source, &sink,
-                                             1, ids, required) != SL_RESULT_SUCCESS ||
+                                             2, ids, required) != SL_RESULT_SUCCESS ||
         device->player_object == nullptr) {
         LogOnce("opensles-device", "opensles: output player refused");
         CloseDevice(*device);
@@ -707,6 +744,10 @@ std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format, std::uint32_t p
     (*device->player_object)->GetInterface(device->player_object, SL_IID_PLAY, &device->play);
     (*device->player_object)
         ->GetInterface(device->player_object, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &device->queue);
+    if ((*device->player_object)
+            ->GetInterface(device->player_object, SL_IID_VOLUME, &device->volume) != SL_RESULT_SUCCESS) {
+        device->volume = nullptr;
+    }
     if (device->play == nullptr || device->queue == nullptr) {
         LogOnce("opensles-device", "opensles: output player incomplete");
         CloseDevice(*device);
@@ -721,29 +762,31 @@ std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format, std::uint32_t p
 
 // Runs without g_mutex: a full host queue makes this wait for the device, and
 // the object map has to stay available to the engine's control thread meanwhile.
-void EnqueueToDevice(AudioDevice* device, const void* data, std::size_t bytes) {
+std::uint32_t EnqueueToDevice(AudioDevice* device, const void* data, std::size_t bytes) {
     if (device == nullptr || device->queue == nullptr || data == nullptr || bytes == 0) {
-        return;
+        return kSlSuccess;
     }
     const auto* first = static_cast<const std::uint8_t*>(data);
     const auto* last = first + bytes;
     std::unique_lock lock(device->mutex);
     const bool room = device->room.wait_for(lock, std::chrono::milliseconds(100), [device] {
-        return device->in_flight < device->depth;
+        return device->buffers.size() < device->depth;
     });
     if (!room) {
-        // The device stopped draining: drop the buffer instead of freezing the
-        // guest's mixer thread, the way a full queue drops it on real hardware.
-        return;
+        // The device stopped draining: refuse the buffer instead of freezing the
+        // guest's mixer thread. The guest has to hear it: it gets no callback
+        // for this one.
+        return SL_RESULT_BUFFER_INSUFFICIENT;
     }
     device->buffers.emplace_back(first, last);
     const SLresult result =
         (*device->queue)->Enqueue(device->queue, device->buffers.back().data(), bytes);
     if (result != SL_RESULT_SUCCESS) {
         device->buffers.pop_back();
-        return;
+        return result;
     }
-    ++device->in_flight;
+    ++device->taken;
+    return kSlSuccess;
 }
 
 void EngineCreateAudioPlayer(HleCall& call) {
@@ -878,10 +921,13 @@ void QueueEnqueue(HleCall& call) {
             call.Return(kSlParameterInvalid);
             return;
         }
-        ++state->buffers_queued;
         if (state->device == nullptr && !state->device_failed) {
             state->device = OpenDevice(state->format, state->play_state);
             state->device_failed = state->device == nullptr;
+            ApplyVolume(state->device.get(), state->volume, state->muted != 0);
+        }
+        if (state->device == nullptr) {
+            ++state->buffers_queued;  // silent: taken and gone
         }
         device = state->device;
         callback = state->queue_callback;
@@ -897,7 +943,8 @@ void QueueEnqueue(HleCall& call) {
             device->context = context;
         }
         if (const void* data = call.Mapped(address, size)) {
-            EnqueueToDevice(device.get(), data, size);
+            call.Return(EnqueueToDevice(device.get(), data, size));
+            return;
         }
     }
     call.Return(kSlSuccess);
@@ -907,12 +954,20 @@ void QueueClear(HleCall& call) {
     const std::lock_guard lock(g_mutex);
     if (ObjectState* state = Owner(call.Arg(0))) {
         state->buffers_queued = 0;
+        if (AudioDevice* device = state->device.get(); device != nullptr && device->queue != nullptr) {
+            const std::lock_guard device_lock(device->mutex);
+            (*device->queue)->Clear(device->queue);
+            device->buffers.clear();
+            device->taken = 0;
+            device->room.notify_all();
+        }
     }
     call.Return(kSlSuccess);
 }
 
 // The engine uses the state to know how much of its audio is still queued, so
-// it reports the host queue's depth rather than an always-empty queue.
+// it reports the host queue's depth rather than an always-empty queue. The
+// index counts the buffers that are done.
 void QueueGetState(HleCall& call) {
     const std::uint32_t out = call.Arg(1);
     std::uint32_t count = 0;
@@ -924,7 +979,8 @@ void QueueGetState(HleCall& call) {
             index = state->buffers_queued;
             if (state->device != nullptr) {
                 const std::lock_guard device_lock(state->device->mutex);
-                count = state->device->in_flight;
+                count = static_cast<std::uint32_t>(state->device->buffers.size());
+                index = state->device->taken - count;
             }
         }
     }
@@ -959,7 +1015,9 @@ void QueueRegisterCallback(HleCall& call) {
 void VolumeSetLevel(HleCall& call) {
     const std::lock_guard lock(g_mutex);
     if (ObjectState* state = Owner(call.Arg(0))) {
-        state->volume = static_cast<std::int32_t>(call.Arg(1));
+        // SLmillibel: only the low half of the register is the level.
+        state->volume = static_cast<std::int16_t>(call.Arg(1));
+        ApplyVolume(state->device.get(), state->volume, state->muted != 0);
     }
     call.Return(kSlSuccess);
 }
@@ -984,6 +1042,7 @@ void VolumeSetMute(HleCall& call) {
     const std::lock_guard lock(g_mutex);
     if (ObjectState* state = Owner(call.Arg(0))) {
         state->muted = call.Arg(1);
+        ApplyVolume(state->device.get(), state->volume, state->muted != 0);
     }
     call.Return(kSlSuccess);
 }

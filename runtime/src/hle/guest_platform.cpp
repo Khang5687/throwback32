@@ -465,9 +465,10 @@ void RegisterChoreographer(HleRegistry& registry) {
                 return;
             }
             const FrameCallback posted{call.Arg(1), call.Arg(2)};
-            const std::uint32_t delay = delayed ? call.Arg(3) : 0;
+            const std::uint32_t delay = delayed ? call.Arg(3) : 0;  // the 32-bit-time call's is a signed long
+            const std::int64_t wait = wide ? std::int64_t{delay} : std::max(static_cast<std::int32_t>(delay), 0);
             if (pacing::PanelOutruns() &&
-                pacing::PostTick(host, delay, [posted, wide](std::int64_t frame_time) {
+                pacing::PostTick(host, wait, [posted, wide](std::int64_t frame_time) {
                     RunFrameCallback(posted, frame_time, wide);
                 })) {
                 return;
@@ -483,7 +484,7 @@ void RegisterChoreographer(HleRegistry& registry) {
                 AChoreographer_postFrameCallback64(host, HostFrame64, frame);
             } else if (delayed) {
                 AChoreographer_postFrameCallbackDelayed(host, HostFrame, frame,
-                                                        static_cast<long>(delay));
+                                                        static_cast<std::int32_t>(delay));
             } else {
                 AChoreographer_postFrameCallback(host, HostFrame, frame);
             }
@@ -626,14 +627,18 @@ std::unordered_map<ANativeWindow*, LockedWindow> g_locked;
 
 std::size_t BytesPerPixel(std::int32_t format) {
     switch (format) {
+        case AHARDWAREBUFFER_FORMAT_R8_UNORM:
+            return 1;
         case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM:
+        case AHARDWAREBUFFER_FORMAT_R16_UINT:
             return 2;
         case AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM:
             return 3;
         case AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT:
+        case AHARDWAREBUFFER_FORMAT_R10G10B10A10_UNORM:
             return 8;
         default:
-            return 4;  // RGBA_8888, RGBX_8888, RGBA_1010102
+            return 4;  // RGBA_8888, RGBX_8888, RGBA_1010102, R16G16
     }
 }
 

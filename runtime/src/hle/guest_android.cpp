@@ -220,6 +220,9 @@ struct LooperSource {
     std::uint32_t events = 0;
     std::uint32_t callback = 0;
     std::uint32_t data = 0;
+    // Which ALooper_addFd this is: a callback that answers 0 takes away its own
+    // source, not one added for the same descriptor since.
+    std::uint32_t serial = 0;
 };
 
 struct Looper {
@@ -235,6 +238,9 @@ struct Looper {
     // registered on it. Null for a looper the platform never needs to reach.
     ALooper* pump = nullptr;
     int pump_epoll = -1;
+    // The source the last wait answered by its ident; the next wait looks past
+    // it first, so a source nobody drains does not hide the others.
+    std::uint32_t answered = 0;
     // One thread waits on the sources and another may attach or detach while it
     // does, so the list is guarded; the wait itself copies it and unlocks.
     std::mutex mutex;
@@ -305,7 +311,9 @@ Looper* CreateThreadLooper() {
 
 // One descriptor is one source: re-attaching the same queue replaces the entry
 // instead of handing one descriptor to two wakes.
-void LooperAddSource(Looper& looper, const LooperSource& source) {
+void LooperAddSource(Looper& looper, LooperSource source) {
+    static std::atomic<std::uint32_t> serial{0};
+    source.serial = serial.fetch_add(1, std::memory_order_relaxed) + 1;
     const std::lock_guard lock(looper.mutex);
     for (LooperSource& existing : looper.sources) {
         if (existing.fd == source.fd) {
@@ -327,6 +335,18 @@ bool LooperRemoveSource(Looper& looper, std::uint32_t fd) {
     }
     looper.sources.erase(end, looper.sources.end());
     return true;
+}
+
+bool LooperHasSource(Looper& looper, std::uint32_t serial) {
+    const std::lock_guard lock(looper.mutex);
+    return std::any_of(looper.sources.begin(), looper.sources.end(),
+                       [serial](const LooperSource& source) { return source.serial == serial; });
+}
+
+void LooperDropSource(Looper& looper, std::uint32_t serial) {
+    const std::lock_guard lock(looper.mutex);
+    std::erase_if(looper.sources,
+                  [serial](const LooperSource& source) { return source.serial == serial; });
 }
 
 // ---- platform loopers (Throwback32) ------------------------------------------
@@ -437,16 +457,27 @@ int HostLooperAddFd(Looper& looper, const LooperSource& guest) {
 // The three out parameters a wait fills in. They describe the source that
 // fired, and a loop that dispatches through the cookie reads them instead of
 // switching on the ident.
-void WritePollResult(HleCall& call, std::int32_t fd, std::int32_t events,
+//
+// They are read once, when the call starts: a guest callback that runs during
+// the wait leaves its own r1 behind, and pollAll would write through it.
+struct PollOut {
+    std::uint32_t fd = 0;
+    std::uint32_t events = 0;
+    std::uint32_t data = 0;
+
+    explicit PollOut(HleCall& call) : fd(call.Arg(1)), events(call.Arg(2)), data(call.Arg(3)) {}
+};
+
+void WritePollResult(HleCall& call, const PollOut& out, std::int32_t fd, std::int32_t events,
                      std::uint32_t data) {
-    if (call.Arg(1) != 0) {
-        call.CopyOut(call.Arg(1), &fd, sizeof(fd));
+    if (out.fd != 0) {
+        call.CopyOut(out.fd, &fd, sizeof(fd));
     }
-    if (call.Arg(2) != 0) {
-        call.CopyOut(call.Arg(2), &events, sizeof(events));
+    if (out.events != 0) {
+        call.CopyOut(out.events, &events, sizeof(events));
     }
-    if (call.Arg(3) != 0) {
-        call.CopyOut(call.Arg(3), &data, sizeof(data));
+    if (out.data != 0) {
+        call.CopyOut(out.data, &data, sizeof(data));
     }
 }
 
@@ -494,9 +525,9 @@ static_assert(sizeof(GuestInputPointer) == 40, "the guest layout is 32-bit");
 constexpr std::uint32_t kInputPointers = 16;
 constexpr std::uint32_t kInputEventBytes =
     sizeof(GuestInputEvent) + kInputPointers * sizeof(GuestInputPointer);
-// A handful of events in flight is all a single consumer ever holds; a queue
-// that grows past them is not being drained at all.
-constexpr std::uint32_t kInputEventSlots = 8;
+// A consumer may take many events before it finishes the first; a guest that
+// holds more than this finishes none.
+constexpr std::uint32_t kInputEventSlots = 256;
 
 struct InputSlot {
     std::uint32_t address = 0;
@@ -544,7 +575,7 @@ std::uint32_t LooperBitsFor(short poll_events) {
 // One wait on the guest's own sources of a looper (its wake pipe and the
 // descriptors added to it). ALOOPER_POLL_CALLBACK means "a source ran, the
 // wait is not over": ALooper_pollAll drains those and only then answers.
-std::int32_t PollGuestSources(HleCall& call, Looper* looper,
+std::int32_t PollGuestSources(HleCall& call, const PollOut& out, Looper* looper,
                               const std::vector<LooperSource>& sources, std::int32_t timeout) {
     std::vector<struct pollfd> fds;
     fds.reserve(sources.size() + 1);
@@ -562,7 +593,7 @@ std::int32_t PollGuestSources(HleCall& call, Looper* looper,
             // answers ALOOPER_POLL_WAKE for an interrupted wait, and a loop
             // that treats an error as fatal would stop reading the queue for
             // the rest of the session.
-            WritePollResult(call, -1, 0, 0);
+            WritePollResult(call, out, -1, 0, 0);
             call.Return(static_cast<std::uint32_t>(kLooperWake));
             return kLooperWake;
         }
@@ -577,32 +608,47 @@ std::int32_t PollGuestSources(HleCall& call, Looper* looper,
         char buffer[64];
         while (::read(looper->wake_read, buffer, sizeof(buffer)) > 0) {
         }
-        WritePollResult(call, -1, 0, 0);
+        WritePollResult(call, out, -1, 0, 0);
         call.Return(static_cast<std::uint32_t>(kLooperWake));
         return kLooperWake;
     }
+    // Every ready callback runs, as on a device. One may add or remove sources,
+    // so the entries come from the copy this wait polled, a source that is gone
+    // by its turn is passed over, and the set is rebuilt by the next wait.
+    bool ran = false;
     for (std::size_t i = 1; i < fds.size(); ++i) {
-        if (fds[i].revents == 0) {
+        const LooperSource& source = sources[i - 1];
+        if (fds[i].revents == 0 || source.callback == 0 || !LooperHasSource(*looper, source.serial)) {
             continue;
         }
-        // The callback may add or remove sources, so the entry comes from the
-        // copy this wait polled and the set is rebuilt by the next wait.
-        const LooperSource source = sources[i - 1];
-        if (source.callback != 0) {
-            const std::uint32_t fd = source.fd;
-            const std::uint32_t revents = LooperBitsFor(fds[i].revents);
-            const std::uint32_t data = source.data;
-            call.Machine().CallNested(source.callback, {fd, revents, data});
-            call.Return(static_cast<std::uint32_t>(kLooperCallback));
-            return kLooperCallback;
+        ran = true;
+        const std::uint32_t keep = call.Machine().CallNested(
+            source.callback, {source.fd, LooperBitsFor(fds[i].revents), source.data});
+        if (keep == 0) {
+            LooperDropSource(*looper, source.serial);
         }
-        WritePollResult(call, static_cast<std::int32_t>(source.fd),
-                        static_cast<std::int32_t>(LooperBitsFor(fds[i].revents)), source.data);
+    }
+    std::size_t first = 0;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (sources[i].serial == looper->answered) {
+            first = i + 1;
+        }
+    }
+    for (std::size_t step = 0; step < sources.size(); ++step) {
+        const std::size_t i = (first + step) % sources.size();
+        const LooperSource& source = sources[i];
+        if (fds[i + 1].revents == 0 || source.callback != 0 || (ran && !LooperHasSource(*looper, source.serial))) {
+            continue;
+        }
+        looper->answered = source.serial;
+        WritePollResult(call, out, static_cast<std::int32_t>(source.fd),
+                        static_cast<std::int32_t>(LooperBitsFor(fds[i + 1].revents)), source.data);
         call.Return(source.ident);
         return static_cast<std::int32_t>(source.ident);
     }
-    call.Return(static_cast<std::uint32_t>(kLooperTimeout));
-    return kLooperTimeout;
+    const std::int32_t answer = ran ? kLooperCallback : kLooperTimeout;
+    call.Return(static_cast<std::uint32_t>(answer));
+    return answer;
 }
 
 // ---- platform pump (Throwback32) ---------------------------------------------
@@ -623,8 +669,8 @@ int PumpReadyCallback(int, int, void*) {
     return 1;  // keep the source
 }
 
-std::int32_t PollPumped(HleCall& call, Looper& looper, const std::vector<LooperSource>& sources,
-                        std::int32_t timeout) {
+std::int32_t PollPumped(HleCall& call, const PollOut& out, Looper& looper,
+                        const std::vector<LooperSource>& sources, std::int32_t timeout) {
     // The guest's sources change between waits, and a closed descriptor leaves
     // an epoll set by itself, so every wait rebuilds the set. Only this thread
     // polls the looper, so the record of what is in the set is per thread.
@@ -661,7 +707,7 @@ std::int32_t PollPumped(HleCall& call, Looper& looper, const std::vector<LooperS
         const bool guest_ready = t_guest_sources_ready;
         t_guest_sources_ready = false;
         if (guest_ready) {
-            const std::int32_t answer = PollGuestSources(call, &looper, sources, 0);
+            const std::int32_t answer = PollGuestSources(call, out, &looper, sources, 0);
             if (answer != kLooperTimeout) {
                 return answer;
             }
@@ -672,7 +718,7 @@ std::int32_t PollPumped(HleCall& call, Looper& looper, const std::vector<LooperS
             return kLooperCallback;
         }
         if (result == ALOOPER_POLL_WAKE) {
-            WritePollResult(call, -1, 0, 0);
+            WritePollResult(call, out, -1, 0, 0);
             call.Return(static_cast<std::uint32_t>(kLooperWake));
             return kLooperWake;
         }
@@ -691,7 +737,7 @@ std::int32_t PollPumped(HleCall& call, Looper& looper, const std::vector<LooperS
 
 // One wait on this thread's looper: the guest's sources, and the platform's
 // callbacks as well once the looper is pumped.
-std::int32_t PollLooperOnce(HleCall& call, std::int32_t timeout) {
+std::int32_t PollLooperOnce(HleCall& call, const PollOut& out, std::int32_t timeout) {
     Looper* looper = g_thread_looper;
     if (looper == nullptr) {
         looper = CreateThreadLooper();
@@ -709,9 +755,9 @@ std::int32_t PollLooperOnce(HleCall& call, std::int32_t timeout) {
         sources = looper->sources;
     }
     if (looper->pump != nullptr) {
-        return PollPumped(call, *looper, sources, timeout);
+        return PollPumped(call, out, *looper, sources, timeout);
     }
-    return PollGuestSources(call, looper, sources, timeout);
+    return PollGuestSources(call, out, looper, sources, timeout);
 }
 
 bool PumpCurrentLooper() {
@@ -2332,11 +2378,12 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             call.ReturnPair(static_cast<std::uint32_t>(-1), static_cast<std::uint32_t>(-1));
             return;
         }
-        const std::uint64_t bits = static_cast<std::uint64_t>(call.Arg(1)) |
-                                   (static_cast<std::uint64_t>(call.Arg(2)) << 32);
+        // A 64-bit argument starts on an even register: r2:r3, whence stacked.
+        const std::uint64_t bits = static_cast<std::uint64_t>(call.Arg(2)) |
+                                   (static_cast<std::uint64_t>(call.Arg(3)) << 32);
         const std::int64_t offset = std::bit_cast<std::int64_t>(bits);
         std::uint64_t position = 0;
-        if (!SeekAsset(g_assets[index], offset, call.Arg(3), &position)) {
+        if (!SeekAsset(g_assets[index], offset, call.Arg(4), &position)) {
             call.ReturnPair(static_cast<std::uint32_t>(-1), static_cast<std::uint32_t>(-1));
             return;
         }
@@ -2430,13 +2477,14 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("AAsset_getBuffer", [&registry](HleCall& call) {
         const std::lock_guard asset_lock(g_asset_mutex);
         const std::size_t index = HandleSlot(call.Arg(0));
-        if (index >= g_assets.size() || g_assets[index].closed || g_assets[index].data.empty()) {
+        if (index >= g_assets.size() || g_assets[index].closed) {
             call.Return(0);
             return;
         }
         Asset& asset = g_assets[index];
         if (asset.buffer_cell == 0) {
-            const auto bytes = static_cast<std::uint32_t>(asset.data.size());
+            // An empty file has a buffer too; null is a failed read.
+            const auto bytes = std::max(static_cast<std::uint32_t>(asset.data.size()), 1u);
             // The buffer outlives the call, so it cannot be a temporary: the
             // engine keeps the pointer until AAsset_close. It is mapped in the
             // guest's mmap window, which is the only part of the address space
@@ -2467,8 +2515,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             Asset& asset = g_assets[index];
             if (asset.buffer_cell != 0) {
                 if (asset.buffer_mapped && g_memory != nullptr) {
-                    g_memory->ReleaseAnonymous(asset.buffer_cell,
-                                               static_cast<std::uint32_t>(asset.data.size()));
+                    g_memory->ReleaseAnonymous(
+                        asset.buffer_cell,
+                        std::max(static_cast<std::uint32_t>(asset.data.size()), 1u));
                 } else {
                     registry.ReleaseData(asset.buffer_cell);
                 }
@@ -2541,7 +2590,25 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     });
 
     // ---- window and activity ---------------------------------------------
-    registry.Add("ANativeWindow_setBuffersGeometry", [](HleCall& call) { call.Return(0); });
+    // The size and format the guest renders at; the platform scales. A null or
+    // unknown window answers -EINVAL.
+    registry.Add("ANativeWindow_setBuffersGeometry", [](HleCall& call) {
+        using Set = std::int32_t (*)(void*, std::int32_t, std::int32_t, std::int32_t);
+        static const Set set_geometry = [] {
+            void* library = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+            return library != nullptr
+                       ? reinterpret_cast<Set>(::dlsym(library, "ANativeWindow_setBuffersGeometry"))
+                       : nullptr;
+        }();
+        void* window = LookupHostHandle(call.Arg(0));
+        const std::int32_t result =
+            (window != nullptr && set_geometry != nullptr)
+                ? set_geometry(window, static_cast<std::int32_t>(call.Arg(1)),
+                               static_cast<std::int32_t>(call.Arg(2)),
+                               static_cast<std::int32_t>(call.Arg(3)))
+                : -EINVAL;
+        call.Return(static_cast<std::uint32_t>(result));
+    });
     // The only way a Java-based engine (Unity above all) turns the Surface the
     // framework handed it into the window EGL draws on. The guest calls it with
     // one of the bridge's object handles, so the host reference has to come back
@@ -2820,17 +2887,29 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                     : -1));
             return;
         }
-        const bool removed = looper != nullptr && LooperRemoveSource(*looper, call.Arg(1));
-        call.Return(removed ? 1u : static_cast<std::uint32_t>(-1));
+        // 0 for a descriptor that was not there, as the platform answers.
+        call.Return(looper == nullptr ? static_cast<std::uint32_t>(-1)
+                                      : LooperRemoveSource(*looper, call.Arg(1)) ? 1u : 0u);
     });
     registry.Add("ALooper_pollOnce", [](HleCall& call) {
         call.Return(static_cast<std::uint32_t>(
-            PollLooperOnce(call, static_cast<std::int32_t>(call.Arg(0)))));
+            PollLooperOnce(call, PollOut(call), static_cast<std::int32_t>(call.Arg(0)))));
     });
     registry.Add("ALooper_pollAll", [](HleCall& call) {
-        std::int32_t result = PollLooperOnce(call, static_cast<std::int32_t>(call.Arg(0)));
+        const PollOut out(call);
+        const auto timeout = static_cast<std::int32_t>(call.Arg(0));
+        const auto start = std::chrono::steady_clock::now();
+        std::int32_t result = PollLooperOnce(call, out, timeout);
+        // A callback does not end the wait: it goes on for the time that is left.
         while (result == kLooperCallback) {
-            result = PollLooperOnce(call, 0);
+            std::int32_t left = timeout;
+            if (timeout > 0) {
+                const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count();
+                left = spent >= timeout ? 0 : static_cast<std::int32_t>(timeout - spent);
+            }
+            result = PollLooperOnce(call, out, left);
         }
         call.Return(static_cast<std::uint32_t>(result));
     });
@@ -3165,14 +3244,21 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         const int count = static_cast<int>(call.Arg(3));
         // Ask for a full page of configs even when the caller only wants the
         // count (config_size == 0); some implementations report zero matches
-        // when the output array is too small to hold them.
-        const int capacity = std::max(count, 64);
-        std::vector<void*> configs(static_cast<std::size_t>(capacity), nullptr);
+        // when the output array is too small to hold them. Without an array
+        // the count is of all that match, so a full page asks for a larger one.
+        int capacity = std::max(count, 64);
+        std::vector<void*> configs;
         int found = 0;
-        const int result =
-            (function != nullptr && display != nullptr)
-                ? function(display, attribs.data(), configs.data(), capacity, &found)
-                : 0;
+        int result = 0;
+        for (;; capacity *= 4) {
+            configs.assign(static_cast<std::size_t>(capacity), nullptr);
+            result = (function != nullptr && display != nullptr)
+                         ? function(display, attribs.data(), configs.data(), capacity, &found)
+                         : 0;
+            if (result == 0 || call.Arg(2) != 0 || found < capacity || capacity >= 65536) {
+                break;
+            }
+        }
         if (result != 0 && call.Arg(2) != 0 && count > 0) {
             const int produced = std::min(found, count);
             std::vector<std::uint32_t> handles(static_cast<std::size_t>(produced), 0);

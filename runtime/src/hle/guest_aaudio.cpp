@@ -526,10 +526,11 @@ void RegisterAaudioFunctions(HleRegistry& registry) {
         std::int64_t nanos = 0;
         const std::int32_t result =
             timestamp(stream->host, static_cast<std::int32_t>(call.Arg(1)), &position, &nanos);
-        if (call.Arg(2) != 0) {
+        // A failed call leaves both outputs as the guest has them.
+        if (result == 0 && call.Arg(2) != 0) {
             call.CopyOut(call.Arg(2), &position, sizeof(position));
         }
-        if (call.Arg(3) != 0) {
+        if (result == 0 && call.Arg(3) != 0) {
             call.CopyOut(call.Arg(3), &nanos, sizeof(nanos));
         }
         call.Return(static_cast<std::uint32_t>(result));
