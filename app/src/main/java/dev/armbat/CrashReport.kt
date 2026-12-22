@@ -428,8 +428,11 @@ object CrashReportBuilder {
     /** How many frames of a tombstone's backtrace a report keeps. */
     private const val NATIVE_FRAMES = 40
 
-    /** The signals of a crash; a game that ends itself with SIGKILL or SIGTERM did not crash. */
+    /** The signals of a crash, for an exit that only the platform saw. */
     private val FATAL_SIGNALS = setOf(4, 5, 6, 7, 8, 11, 16, 31)
+
+    /** SIGKILL and SIGTERM: a game that ends itself with one did not crash. */
+    private val CLOSING_SIGNALS = setOf(9, 15)
 
     /**
      * The report for a process that ended, or null when it did not crash
@@ -551,7 +554,7 @@ object CrashReportBuilder {
             val line = lines[index]
             NATIVE.find(line)?.let { match ->
                 val signal = match.groupValues[1].toInt()
-                if (signal !in FATAL_SIGNALS) {
+                if (signal in CLOSING_SIGNALS) {
                     return null
                 }
                 val kind = if (signal == 6) CrashKind.ABORT else CrashKind.NATIVE
