@@ -5,9 +5,11 @@
 // libraries, so their imports of these names bind here instead of to bionic.
 // Each call takes one of three paths by length:
 //
-//   - short (below TB32_INLINE_BYTES): done right here with word loads and
-//     stores. Handing it on to bionic would cost a second call through a
-//     pointer, which the phone measured at ~25% of a 16-64 byte call;
+//   - short (below TB32_INLINE_BYTES; memcpy below its trap length):
+//     done right here with word loads and stores, or 32 bytes at a time through
+//     NEON, whose D registers the JIT moves with one 64-bit load or store each.
+//     Handing it on to bionic would cost a second call through a pointer, which
+//     the phone measured at ~25% of a 16-64 byte call;
 //   - middle: bionic's own function, through the pointer the constructor found;
 //   - long (from the per-function TB32_*_TRAP length): a trap to
 //     runtime/src/hle/fast_calls.cpp, which works on the arena directly. A
@@ -23,6 +25,7 @@
 // Built in ARM state with -fno-builtin: the trap needs a 24-bit SVC immediate,
 // and the loops must not be turned back into calls to these names.
 
+#include <arm_neon.h>
 #include <dlfcn.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -164,9 +167,67 @@ static void move_bytes(void* destination, const void* source, size_t length) {
     }
 }
 
+// memcpy below TB32_MEMCPY_TRAP. Few branches rather than few bytes: a
+// taken branch ends a translated block. Up to 64 bytes are loaded whole, from
+// both ends, before the first store. False when a longer copy overlaps.
+static int copy_short(unsigned char* to, const unsigned char* from, size_t length) {
+    if (length >= 32) {
+        uint8x16_t a = vld1q_u8(from);
+        uint8x16_t b = vld1q_u8(from + 16);
+        const uint8x16_t c = vld1q_u8(from + length - 32);
+        const uint8x16_t d = vld1q_u8(from + length - 16);
+        if (length > 64) {
+            if (overlaps(to, from, length)) {
+                return 0;
+            }
+            unsigned char* const last = to + length - 32;
+            do {
+                vst1q_u8(to, a);
+                vst1q_u8(to + 16, b);
+                to += 32;
+                from += 32;
+                a = vld1q_u8(from);
+                b = vld1q_u8(from + 16);
+            } while (to + 32 < last);
+            vst1q_u8(to, a);
+            vst1q_u8(to + 16, b);
+            vst1q_u8(last, c);
+            vst1q_u8(last + 16, d);
+            return 1;
+        }
+        vst1q_u8(to, a);
+        vst1q_u8(to + 16, b);
+        vst1q_u8(to + length - 32, c);
+        vst1q_u8(to + length - 16, d);
+    } else if (length >= 16) {
+        const uint8x16_t a = vld1q_u8(from);
+        const uint8x16_t b = vld1q_u8(from + length - 16);
+        vst1q_u8(to, a);
+        vst1q_u8(to + length - 16, b);
+    } else if (length >= 8) {
+        const uint8x8_t a = vld1_u8(from);
+        const uint8x8_t b = vld1_u8(from + length - 8);
+        vst1_u8(to, a);
+        vst1_u8(to + length - 8, b);
+    } else if (length >= 4) {
+        const unsigned a = *(const any_word*)from;
+        const unsigned b = *(const any_word*)(from + length - 4);
+        *(any_word*)to = a;
+        *(any_word*)(to + length - 4) = b;
+    } else if (length != 0) {
+        const unsigned char a = from[0];
+        const unsigned char b = from[length / 2];
+        const unsigned char c = from[length - 1];
+        to[0] = a;
+        to[length / 2] = b;
+        to[length - 1] = c;
+    }
+    return 1;
+}
+
 void* memcpy(void* destination, const void* source, size_t length) {
-    if (length < TB32_INLINE_BYTES && !overlaps(destination, source, length)) {
-        copy_up((unsigned char*)destination, (const unsigned char*)source, length);
+    if (length < TB32_MEMCPY_TRAP &&
+        copy_short((unsigned char*)destination, (const unsigned char*)source, length)) {
         return destination;
     }
     if (length >= TB32_MEMCPY_TRAP &&

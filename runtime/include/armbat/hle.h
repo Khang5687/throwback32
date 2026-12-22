@@ -1,5 +1,5 @@
 // Modified for Throwback32: declares RegisterFastCalls; GL call probe for first-error logging; AAudio; NdkMedia; EGL window surface count; guest mmap-window memory for the GLES layer; the stub for unresolved GL names; the ES 3.x core forwarders; the "gles2" debug switch; a shared file mapping in the guest window and the Vulkan bridge; SetWindowFlagsMethod for ANativeActivity_setWindowFlags; the camera and platform (configuration, choreographer, trace, window lock) forwarders; PumpThreadLooperOnHost for platform callbacks on a guest looper; HleRegistry::AddAlias.
-// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork; AcquireHostWindow/ReleaseHostWindow; the recent-call ring's fields are relaxed atomics (ThreadSanitizer, host build); SetHostNativeActivity.
+// Also: SetWindowFlagsMethod hands over GuestNatives.setWindowFormat for ANativeActivity_setWindowFormat too; SetGuestNetworkLookup for android_getaddrinfofornetwork; AcquireHostWindow/ReleaseHostWindow; the recent-call ring's fields are relaxed atomics (ThreadSanitizer, host build); SetHostNativeActivity; a by-name call finds its function without a lock or a string copy, and the recent-call ring is one per thread.
 #pragma once
 
 #include <cstddef>
@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -129,11 +130,12 @@ public:
     std::vector<std::string> RecentFunctions() const;
     std::vector<std::string> RecentFunctions(std::int32_t thread) const;
 
-    // Per-thread tails of the recent-call ring, newest first: one string per
-    // thread, "tid: name@pc ...". Used by the hang watchdog.
+    // The newest calls of each thread that made one of the last few hundred,
+    // newest first: one string per thread, "tid: name@pc ...". Used by the hang
+    // watchdog.
     std::vector<std::string> ThreadTails(std::size_t per_thread) const;
 
-    // Adds an entry to the same ring from outside the HLE table, so a JNI
+    // Adds an entry to the calling thread's ring from outside the HLE table, so a JNI
     // dispatch interleaves with the imports that led to it. The JNI bridge
     // identifies an env call by its table index, and formatting the index into a
     // string on the guest's own thread made every JNI call allocate and take a
@@ -167,13 +169,48 @@ public:
     void SetGlCallProbe(GlCallProbe probe) { gl_probe_ = std::move(probe); }
 
 private:
-    struct RecentCall;
+    // One remembered call. `call` is the HLE or JNI table index and a JNI bit.
+    struct RecentCall {
+        std::uint64_t stamp = 0;
+        std::int32_t thread = 0;
+        std::uint32_t pc = 0;
+        std::uint32_t call = 0;
+    };
+    // The calls one thread made last (hle.cpp). Only that thread writes it.
+    struct CallRing;
+    // What a shim's name address stands for. Never changed once published.
+    struct NameBinding {
+        std::uint32_t address = 0;
+        std::uint32_t index = 0;  // kNoFunction: not implemented, answers zero
+        std::string name;
+    };
+    // Per import, filled in by Prepare so a call compares no names.
+    struct CallInfo {
+        std::atomic<std::uint32_t> count{0};
+        bool counted = false;     // a gl*/egl* import, or a Vulkan present
+        bool swap = false;        // eglSwapBuffers, vkQueuePresentKHR
+        bool probed = false;      // gl* except glGetError
+        // Throwback32 (armbat/bench.h): 1 glCompileShader, 2 glLinkProgram, 3
+        // glProgramBinary(OES); the dispatch times those calls.
+        std::uint8_t bench = 0;
+    };
+
     bool Dispatch(std::uint32_t svc, A32Machine& machine);
     bool DispatchIndex(std::uint32_t index, A32Machine& machine);
-    // The call number of this gl*/egl* import (1 for the first call), or 0 for
-    // any other import.
-    std::uint32_t CensusCall(std::uint32_t index) const;
-    void Record(std::uint32_t index, std::uint32_t pc, bool jni) const;
+    // The binding of a shim's name address: from the cache, or made now. Null
+    // when the name cannot be read.
+    const NameBinding* CachedName(std::uint32_t address) const;
+    const NameBinding* BindName(std::uint32_t address, A32Machine& machine);
+    // The call number of a counted import (1 for the first call).
+    std::uint32_t CensusCall(CallInfo& info, std::uint32_t index) const;
+    // The calling thread's ring; null while the thread is exiting.
+    CallRing* Ring() const;
+    CallRing* AcquireRing() const;
+    static void Record(CallRing& ring, std::uint32_t call, std::uint32_t pc);
+    // The newest kRecentCount calls, oldest first, of `thread` or of all (0).
+    std::vector<RecentCall> RecentCalls(std::int32_t thread) const;
+    // The ring whose import is the newest of all; null before the first call.
+    const CallRing* LastRing() const;
     std::string DescribeRecent(const RecentCall& entry) const;
 
     A32Machine& machine_;
@@ -194,52 +231,29 @@ private:
     // Prepare() can be called again after more functions are added: the stub
     // page grows with the table, but the SVC handler is installed only once.
     bool handler_installed_ = false;
-    // The most recent call, for the watchdog: written by Dispatch and read from
-    // another thread, so the fields are atomics instead of a locked snapshot.
-    std::atomic<std::uint32_t> last_index_{0xFFFFFFFFu};
-    std::array<std::atomic<std::uint32_t>, 4> last_args_{};
     static constexpr std::size_t kRecentCount = 512;
-    struct RecentCall {
-        std::int32_t thread = 0;
-        std::uint32_t pc = 0;
-        std::uint32_t index = 0;
-        bool jni = false;
-    };
-    // A ring of records without a lock: formatting a name per call would
-    // allocate on the guest's thread, and the hang report is the only reader.
-    // Threads that wrap onto one slot, and a report read during a call, may
-    // mix two calls in one record; relaxed atomics keep that a stale record
-    // and not a data race.
-    struct RecentSlot {
-        std::atomic<std::int32_t> thread{0};
-        std::atomic<std::uint32_t> pc{0};
-        std::atomic<std::uint32_t> index{0};
-        std::atomic<bool> jni{false};
-        RecentCall Load() const {
-            return {thread.load(std::memory_order_relaxed), pc.load(std::memory_order_relaxed),
-                    index.load(std::memory_order_relaxed), jni.load(std::memory_order_relaxed)};
-        }
-    };
-    mutable std::array<RecentSlot, kRecentCount> recent_{};
-    mutable std::atomic<std::uint64_t> recent_index_{0};
-    // Per-function call counts. Allocated when the table is complete; a function
-    // added later simply is not counted.
-    mutable std::unique_ptr<std::atomic<std::uint32_t>[]> counts_;
-    mutable std::size_t counts_size_ = 0;
-    // Throwback32 (armbat/bench.h): 1 glCompileShader, 2 glLinkProgram, 3
-    // glProgramBinary(OES) per function index, 0 for every other import; the
-    // dispatch times those calls. Sized with counts_.
-    mutable std::unique_ptr<std::uint8_t[]> bench_slots_;
+    // One per function, allocated when the table is complete; a function added
+    // later simply is not counted.
+    std::unique_ptr<CallInfo[]> info_;
+    std::size_t info_size_ = 0;
     GlCallProbe gl_probe_;
     // The platform shims dispatch by name, and a trampoline always hands over
-    // the address of the same name string. Resolving it through a string hash on
-    // every GL call is pure overhead, so the address is the key of a direct
-    // mapped cache and a hit takes one atomic load. A slot packs
-    // (name address << 32) | (index + 1); zero means empty, 0xFFFFFFFF is a
-    // name that is not implemented.
-    static constexpr std::size_t kNameCacheSlots = 1024;
-    mutable std::array<std::atomic<std::uint64_t>, kNameCacheSlots> name_cache_{};
-    mutable std::mutex name_cache_mutex_;
+    // the address of the same name string. The address is the key of this cache,
+    // and a hit compares the name the guest has there now with the bound one: a
+    // shim library that was closed and another mapped in its place must not run
+    // the old one's function. A hit takes no lock and copies nothing.
+    static constexpr std::size_t kNameCacheSlots = 4096;
+    static constexpr std::size_t kNameCacheProbes = 4;
+    static constexpr std::uint32_t kNoFunction = 0xFFFFFFFFu;
+    static std::size_t NameSlot(std::uint32_t address) {
+        return (address * 2654435761u) >> 20;  // the top 12 bits: 4096 slots
+    }
+    std::array<std::atomic<const NameBinding*>, kNameCacheSlots> name_cache_{};
+    std::mutex name_cache_mutex_;
+    // Guarded by name_cache_mutex_. A binding lives as long as the registry: a
+    // thread may still be reading one that lost its slot.
+    std::deque<NameBinding> bindings_;
+    std::unordered_map<std::uint32_t, const NameBinding*> binding_by_address_;
 };
 
 // Registers the functions Armbat currently implements: the C memory and string

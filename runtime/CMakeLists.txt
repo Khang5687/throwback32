@@ -975,6 +975,31 @@ foreach(_tb32_entry IN LISTS _tb32_bench_list)
     )
     list(APPEND _tb32_bench_outputs "${_tb32_apk}" "${_tb32_exe}")
 endforeach()
+# The guest half of tb32-crossing-bench (tests/speed): a library only, since the
+# calls it times exist only inside the container.
+set(_tb32_crossing_so "${_guest_lib_dir}/libtb32_crossing.so")
+set(_tb32_crossing_apk "${_tb32_bench_dir}/tb32-crossing.apk")
+tb32_guest_command(
+    OUTPUT "${_tb32_crossing_so}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}"
+    COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_ARCH_FLAGS} "-O2" "-fPIC" "-shared"
+            "-Wl,--build-id=none" "-Wl,-soname,libtb32_crossing.so"
+            "${TB32_SPEED_DIR}/crossing.c" -o "${_tb32_crossing_so}" "-lGLESv2"
+    DEPENDS "${TB32_SPEED_DIR}/crossing.c"
+    COMMENT "Building libtb32_crossing.so"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${_tb32_crossing_apk}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_crossing_so}" --name "libtb32_crossing.so"
+            --output "${_tb32_crossing_apk}"
+    DEPENDS "${_tb32_crossing_so}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-crossing.apk"
+    VERBATIM
+)
+list(APPEND _tb32_bench_outputs "${_tb32_crossing_apk}")
 add_custom_target(tb32_bench_guests ALL DEPENDS ${_tb32_bench_outputs})
 
 # The same three programs as static executables, for 64-bit and for 32-bit ARM:

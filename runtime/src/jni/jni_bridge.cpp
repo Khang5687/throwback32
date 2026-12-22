@@ -4,6 +4,7 @@
 // Also: an array released at an address inside its elements (base + buffer offset, AOSP-style GL bindings) copies back and frees the block it came from. A freed reference slot is handed out again once 65536 newer ones were freed (the table grew by one slot per handle ever made: about 100 MB a minute in libGDX games), and the thread-exit and budget lists carry the slot generation so they never release the newer reference; MemoryNote counts the slots. The list of handed-out local references is compacted on every JNI and native call once it passes its limit, not only when the live count is over budget (it grew by one entry per handle: about 37 MB a minute in Apple Flinger); MemoryNote counts it and the method and field tables. 16384 native trampolines (was 512), and a guest RegisterNatives that runs out of them answers JNI_ERR instead of handing ART a null entry. PopLocalFrame holds the kept object by a local reference while the frame is released (it made a new handle from the frame's deleted global).
 // Also: direct-buffer mirrors are written back only before env calls that can run Java code (method calls, constructors, class initialization) and at a native method's return, not before every env call; a mirror of memory Java does not own (no backing array: a camera Image plane, a mapped file) is written back once after each refresh instead of at every boundary for as long as its buffer object lives. ShootAR (Unity 2018.2 Camera2) had 30 such plane mirrors, 40 MB, copied on every PushLocalFrame and ExceptionCheck: rendering stopped the moment the camera started.
 // Also: a guest FindClass the archive's class loader cannot answer falls back to ART's own lookup, which inside a JNI_OnLoad uses the loading library's class loader (Play services' DroidGuard library, loaded by a DexClassLoader, registers natives on its own classes).
+// Also: a guest JNI call takes no lock and allocates nothing in the bridge: reference, method and field tables whose entries never move are read without refs_mutex (a call used to index a vector another thread could be growing), a method's signature is parsed once when its id is made, and the method's name is put into words only for a log line.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -19,17 +20,20 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "armbat/a32_machine.h"
@@ -151,7 +155,16 @@ void Log(const std::string& line) {
     ARMBAT_LOG_TEXT(LogLevel::Info, "Armbat", line);
 }
 
+// The calling thread's environment while it is inside one guest JNI call
+// (HandleSvc), null outside. Not kept longer: other parts of the container
+// attach and detach threads on their own, and a detached thread's environment
+// is gone.
+thread_local JNIEnv* t_call_env = nullptr;
+
 JNIEnv* HostEnv() {
+    if (t_call_env != nullptr) {
+        return t_call_env;
+    }
     if (g_vm == nullptr) {
         return nullptr;
     }
@@ -164,6 +177,72 @@ JNIEnv* HostEnv() {
     }
     return env;
 }
+
+// A table that only grows and whose entries never move. Appending is the
+// owner's to serialise; an index below size() may be read at any time without a
+// lock. Chunk n holds kFirst << n entries.
+template <typename T>
+class StableTable {
+public:
+    StableTable() = default;
+    StableTable(const StableTable&) = delete;
+    StableTable& operator=(const StableTable&) = delete;
+    ~StableTable() {
+        for (auto& chunk : chunks_) {
+            delete[] chunk.load(std::memory_order_relaxed);
+        }
+    }
+
+    std::size_t size() const { return size_.load(std::memory_order_acquire); }
+
+    T& operator[](std::size_t index) const {
+        const std::size_t biased = index + kFirst;
+        const int chunk = std::bit_width(biased) - std::bit_width(kFirst);
+        return chunks_[static_cast<std::size_t>(chunk)].load(
+            std::memory_order_acquire)[biased - (kFirst << chunk)];
+    }
+
+    // `fill` writes the new entry before any other thread can see it. The
+    // entry's 1-based position is the answer.
+    template <typename Fill>
+    std::uint32_t Append(Fill&& fill) {
+        const std::size_t index = size_.load(std::memory_order_relaxed);
+        const std::size_t biased = index + kFirst;
+        const int number = std::bit_width(biased) - std::bit_width(kFirst);
+        auto& chunk = chunks_[static_cast<std::size_t>(number)];
+        if (chunk.load(std::memory_order_relaxed) == nullptr) {
+            chunk.store(new T[kFirst << number], std::memory_order_release);
+        }
+        fill((*this)[index]);
+        size_.store(index + 1, std::memory_order_release);
+        return static_cast<std::uint32_t>(index + 1);
+    }
+
+private:
+    static constexpr std::size_t kFirst = 1024;
+    // Together more entries than a 32-bit handle can name.
+    std::array<std::atomic<T*>, 23> chunks_{};
+    std::atomic<std::size_t> size_{0};
+};
+
+// The arguments of one Java call. Nearly every method has fewer than the
+// inline room; the rest allocate.
+class JavaArguments {
+public:
+    explicit JavaArguments(std::size_t count)
+        : heap_(count > kInline ? new jvalue[count] : nullptr), count_(count) {}
+
+    jvalue* data() { return heap_ != nullptr ? heap_.get() : inline_; }
+    const jvalue* data() const { return heap_ != nullptr ? heap_.get() : inline_; }
+    std::size_t size() const { return count_; }
+    const jvalue& operator[](std::size_t index) const { return data()[index]; }
+
+private:
+    static constexpr std::size_t kInline = 16;
+    jvalue inline_[kInline];
+    std::unique_ptr<jvalue[]> heap_;
+    std::size_t count_;
+};
 
 std::string ArgString(HleCall& call, std::uint32_t address) {
     std::string text;
@@ -509,6 +588,7 @@ void DetachHostThread() {
     if (JniBridge* bridge = CurrentJniBridge()) {
         bridge->ReleaseThreadReferences();
     }
+    t_call_env = nullptr;
     g_vm->DetachCurrentThread();
 }
 
@@ -539,6 +619,17 @@ struct JniBridge::Impl {
         std::string name;
         std::string signature;
         bool is_static = false;
+        // Read out of `signature` once (ParseSignature): one letter per
+        // parameter, 'L' for every object and array.
+        std::string parameters;
+        bool parsed = false;            // false: not a method signature
+        char returns = 'V';             // first letter of the result's descriptor
+        std::size_t result_at = 0;      // where that descriptor starts; 0 for none
+        bool is_get_file_data = false;  // named getFileDataBytes, see CallThrough
+
+        const char* ResultDescriptor() const {
+            return result_at != 0 ? signature.c_str() + result_at : nullptr;
+        }
     };
 
     struct FieldRef {
@@ -559,15 +650,17 @@ struct JniBridge::Impl {
     // Guest references. Index 0 is null, so a handle is 1-based. A slot whose
     // object is null is free and can be reused; a global entry belongs to the
     // guest until it calls DeleteGlobalRef.
+    // Changed under refs_mutex only; Resolve reads `object` and marks
+    // `touched` without it.
     struct Ref {
-        jobject object = nullptr;
+        std::atomic<jobject> object{nullptr};
         bool guest_owned = false;
         std::uint32_t generation = 0;
         bool deleted = false;
         // Set when the guest resolves the handle, cleared by every budget pass.
         // A reference the guest keeps using survives; one it made and left
         // behind is dropped on the second pass.
-        mutable bool touched = false;
+        std::atomic<bool> touched{false};
         // Shallow Java size this reference keeps alive, when it is known. Arrays
         // are the ones that matter: a decoded image is a quarter of a megabyte.
         std::uint32_t bytes = 0;
@@ -575,8 +668,18 @@ struct JniBridge::Impl {
         // host as it is: ART reads a cleared one as null, which is what
         // IsSameObject(weak, NULL) has to answer.
         bool weak = false;
+
+        void Set(jobject new_object, bool owned, std::uint32_t new_generation) {
+            guest_owned = owned;
+            generation = new_generation;
+            deleted = false;
+            bytes = 0;
+            weak = false;
+            touched.store(false, std::memory_order_relaxed);
+            object.store(new_object, std::memory_order_release);
+        }
     };
-    std::vector<Ref> refs;
+    StableTable<Ref> refs;
     // Freed slots, oldest first. A slot is handed out again only once
     // kRecycleDelay newer ones were freed after it (see ReleaseRefLocked).
     std::deque<std::uint32_t> free_refs;
@@ -610,24 +713,24 @@ struct JniBridge::Impl {
     // hence the much smaller window when the byte budget is what blew.
     static constexpr std::size_t kLocalRefRecentLarge = 256;
     std::vector<PendingRef> local_refs;   // guarded by refs_mutex
-    std::vector<std::uint32_t> dropped_refs_;   // guarded by refs_mutex
     std::atomic<std::size_t> local_ref_count{0};
     std::atomic<std::size_t> local_ref_history{0};
     std::atomic<std::size_t> local_ref_bytes{0};
-    std::vector<MethodRef> method_refs;
+    StableTable<MethodRef> method_refs;  // appended to under refs_mutex
     // Real JNI answers the same jmethodID for the same method for the life of the
     // VM. Callers key their own caches by it (Unity's proxy bridge does), so a
     // fresh index per call turns a cached method into an unknown one.
     std::unordered_map<jmethodID, std::uint32_t> method_ids;
-    std::vector<FieldRef> field_refs;
+    StableTable<FieldRef> field_refs;  // appended to under refs_mutex
 
     jobject loader = nullptr;
     jmethodID loader_load_class = nullptr;
 
     std::vector<std::function<void(HleCall&)>> jni_calls;
     std::vector<std::function<void(HleCall&)>> vm_calls;
-    std::vector<bool> warned;
-    std::vector<bool> seen;
+    // Set by the first call of each entry, on whichever thread makes it.
+    std::array<std::atomic<bool>, kJniTableSize> warned{};
+    std::array<std::atomic<bool>, kJniTableSize> seen{};
     int main_calls = 0;
 
     std::uint32_t env_pointer = 0;
@@ -700,7 +803,16 @@ struct JniBridge::Impl {
     // which is worse than no name at all.
     inline static thread_local std::size_t current_env_index = 0;
     inline static thread_local std::uint32_t current_env_lr = 0;
-    inline static thread_local std::string current_call;
+    // The Java method being called, null outside one. Its name is only put
+    // together for a log line (CurrentCallNote).
+    inline static thread_local const MethodRef* current_call = nullptr;
+
+    // " from <name><signature>", or nothing outside a method call.
+    static std::string CurrentCallNote() {
+        return current_call != nullptr
+                   ? " from " + current_call->name + current_call->signature
+                   : std::string();
+    }
 
     // Names the throwable the framework left pending, if any. A pending
     // exception makes every later JNI call return zero, so it has to show up in
@@ -967,15 +1079,14 @@ struct JniBridge::Impl {
                 const std::string thrown = PendingException(env);
                 if (thrown.empty()) {
                     ARMBAT_LOG_ERROR("Armbat",
-                                        "jni: #%zu at 0x%08x produced a null object%s%s",
+                                        "jni: #%zu at 0x%08x produced a null object%s",
                                         current_env_index, current_env_lr,
-                                        current_call.empty() ? "" : " from ", current_call.c_str());
+                                        CurrentCallNote().c_str());
                 } else {
                     ARMBAT_LOG_ERROR("Armbat",
-                                        "jni: #%zu at 0x%08x produced a null object%s%s with %s",
+                                        "jni: #%zu at 0x%08x produced a null object%s with %s",
                                         current_env_index, current_env_lr,
-                                        current_call.empty() ? "" : " from ", current_call.c_str(),
-                                        thrown.c_str());
+                                        CurrentCallNote().c_str(), thrown.c_str());
                 }
             }
             return 0;
@@ -1063,11 +1174,11 @@ struct JniBridge::Impl {
         if (free_refs.size() > kRecycleDelay) {
             const std::uint32_t handle = free_refs.front();
             free_refs.pop_front();
-            refs[handle - 1] = Ref{object, guest_owned, next_generation, false};
+            refs[handle - 1].Set(object, guest_owned, next_generation);
             return handle;
         }
-        refs.push_back(Ref{object, guest_owned, next_generation, false});
-        return static_cast<std::uint32_t>(refs.size());
+        return refs.Append(
+            [&](Ref& entry) { entry.Set(object, guest_owned, next_generation); });
     }
 
     // Frees one handle. A handle of the other kind was not ours to free: the
@@ -1098,6 +1209,14 @@ struct JniBridge::Impl {
         if (generation != 0 && entry.generation != generation) {
             return;
         }
+        FreeRefLocked(env, handle, entry.object.exchange(nullptr));
+    }
+
+    // Caller holds refs_mutex and has taken `object` out of the entry, so that
+    // Resolve no longer hands it out when ART frees it.
+    void FreeRefLocked(JNIEnv* env, std::uint32_t handle, jobject object) {
+        Ref& entry = refs[handle - 1];
+        const bool guest_owned = entry.guest_owned;
         if (entry.bytes != 0) {
             // Under refs_mutex, so the counter is only ever changed by one thread
             // at a time; the read-modify-write cannot lose another release.
@@ -1106,12 +1225,12 @@ struct JniBridge::Impl {
                                   std::memory_order_relaxed);
         }
         if (entry.weak) {
-            env->DeleteWeakGlobalRef(static_cast<jweak>(entry.object));
+            env->DeleteWeakGlobalRef(static_cast<jweak>(object));
         } else {
-            env->DeleteGlobalRef(entry.object);
-            ref_ids.erase(entry.object);
+            env->DeleteGlobalRef(object);
+            ref_ids.erase(object);
         }
-        entry = Ref{};
+        entry.Set(nullptr, false, 0);
         if (!guest_owned) {
             const std::size_t live = local_ref_count.load(std::memory_order_relaxed);
             if (live > 0) {
@@ -1160,6 +1279,24 @@ struct JniBridge::Impl {
         ReleaseRef(handle, guest_owned, entry.generation);
     }
 
+    // Caller holds refs_mutex. Takes the object out of an entry nobody resolved
+    // since the last pass; null, and nothing changed, when somebody did. Resolve
+    // takes no lock: it marks the entry, then reads the object. This hides the
+    // object, then reads the mark, so one of the two sees the other: the entry
+    // stays, or Resolve finds null and looks again under the lock. That needs
+    // all four to be sequentially consistent.
+    static jobject TakeUnused(Ref& entry) {
+        if (entry.touched.load()) {
+            return nullptr;
+        }
+        const jobject object = entry.object.exchange(nullptr);
+        if (entry.touched.load()) {
+            entry.object.store(object);
+            return nullptr;
+        }
+        return object;
+    }
+
     // Drops the local references the guest stopped using once its list is over
     // budget, oldest first. Pure global references are never touched: the guest
     // owns those. Nothing is dropped while the guest holds fewer than the budget,
@@ -1183,11 +1320,13 @@ struct JniBridge::Impl {
         }
         std::size_t kept_count = 0;
         std::size_t dropped_count = 0;
-        dropped_refs_.clear();
+        JNIEnv* const env = HostEnv();
+        if (env == nullptr) {
+            return;
+        }
         {
             const std::lock_guard lock(refs_mutex);
-            // One pass, in place: the list keeps its order (creation order) and
-            // the dropped handles are released below the same lock.
+            // One pass, in place: the list keeps its order (creation order).
             std::size_t write = 0;
             const std::size_t recent = over_bytes ? kLocalRefRecentLarge : kLocalRefRecent;
             const std::size_t recent_from =
@@ -1205,19 +1344,19 @@ struct JniBridge::Impl {
                 }
                 // A compaction pass drops nothing: only a table over budget may
                 // retire a reference the guest has not resolved lately.
-                if ((!over_budget && !over_bytes) || i >= recent_from || entry.touched) {
+                const jobject unused = (over_budget || over_bytes) && i < recent_from
+                                           ? TakeUnused(entry)
+                                           : nullptr;
+                if (unused == nullptr) {
                     entry.touched = false;
                     local_refs[write++] = made;
                 } else {
-                    dropped_refs_.push_back(handle);
+                    FreeRefLocked(env, handle, unused);
+                    ++dropped_count;
                 }
             }
             local_refs.resize(write);
-            for (const std::uint32_t handle : dropped_refs_) {
-                ReleaseRefLocked(handle, false);
-            }
             kept_count = local_refs.size();
-            dropped_count = dropped_refs_.size();
             local_ref_count.store(kept_count, std::memory_order_relaxed);
             local_ref_history.store(kept_count, std::memory_order_relaxed);
             // A reference the guest released itself leaves a dead handle in this
@@ -1322,8 +1461,11 @@ struct JniBridge::Impl {
         }
     }
 
+    // The host reference behind a guest handle. No lock: an entry never moves,
+    // and a handle another thread releases during the call was as dangling the
+    // moment a lock here would have been let go. The mark comes before the read,
+    // see TakeUnused.
     jobject Resolve(std::uint32_t handle) const {
-        const std::lock_guard lock(refs_mutex);
         if (handle == 0 || handle > refs.size()) {
             if (handle != 0) {
                 ARMBAT_LOG_ERROR("Armbat",
@@ -1332,15 +1474,24 @@ struct JniBridge::Impl {
             }
             return nullptr;
         }
-        const Ref& entry = refs[handle - 1];
-        if (entry.object == nullptr && LogAllowed("jni-released", 40)) {
+        Ref& entry = refs[handle - 1];
+        // Read first: most calls name a reference that is marked already, and
+        // the entries of many threads share a cache line.
+        if (!entry.touched.load()) {
+            entry.touched.store(true);
+        }
+        jobject object = entry.object.load();
+        if (object == nullptr) [[unlikely]] {
+            const std::lock_guard lock(refs_mutex);
+            object = entry.object.load();
+        }
+        if (object == nullptr && LogAllowed("jni-released", 40)) {
             // The guest kept a handle past its release, and Java now sees null
             // where the guest passed an object.
             ARMBAT_LOG_ERROR("Armbat", "jni: #%zu at 0x%08x uses released handle %u",
                              current_env_index, current_env_lr, handle);
         }
-        entry.touched = true;
-        return entry.object;
+        return object;
     }
 
     // ---- guest tables -----------------------------------------------------
@@ -1615,9 +1766,7 @@ struct JniBridge::Impl {
 
     bool Prepare(std::string* error) {
         jni_calls.assign(kJniTableSize, nullptr);
-        seen.assign(kJniTableSize, false);
         vm_calls.assign(8, nullptr);
-        warned.assign(kJniTableSize, false);
 
         const std::uint32_t env_table = BuildTable(kJniEnvBase, kJniTableSize);
         if (env_table == 0) {
@@ -2099,9 +2248,7 @@ struct JniBridge::Impl {
                 call.Return(0);
                 return;
             }
-            const std::lock_guard lock(refs_mutex);
-            field_refs.push_back(FieldRef{field, signature, is_static});
-            call.Return(static_cast<std::uint32_t>(field_refs.size()));
+            call.Return(AddField(field, signature, is_static));
         });
 
         add(JNI_IDX(ToReflectedField), [this](HleCall& call) {
@@ -2202,9 +2349,7 @@ struct JniBridge::Impl {
                     return;
                 }
             }
-            const std::lock_guard lock(refs_mutex);
-            field_refs.push_back(FieldRef{field, signature, false});
-            call.Return(static_cast<std::uint32_t>(field_refs.size()));
+            call.Return(AddField(field, signature, false));
         });
 
         add(JNI_IDX(GetStaticFieldID), [this](HleCall& call) {
@@ -2228,9 +2373,7 @@ struct JniBridge::Impl {
                     return;
                 }
             }
-            const std::lock_guard lock(refs_mutex);
-            field_refs.push_back(FieldRef{field, signature, true});
-            call.Return(static_cast<std::uint32_t>(field_refs.size()));
+            call.Return(AddField(field, signature, true));
         });
 
         add(JNI_IDX(ExceptionCheck), [](HleCall& call) {
@@ -2522,10 +2665,65 @@ struct JniBridge::Impl {
         if (const auto found = method_ids.find(method); found != method_ids.end()) {
             return found->second;
         }
-        method_refs.push_back(MethodRef{method, name, signature, is_static});
-        const std::uint32_t id = static_cast<std::uint32_t>(method_refs.size());
+        const std::uint32_t id = method_refs.Append([&](MethodRef& ref) {
+            ref.method = method;
+            ref.name = name;
+            ref.signature = signature;
+            ref.is_static = is_static;
+            ref.is_get_file_data = name == "getFileDataBytes";
+            ParseSignature(ref);
+        });
         method_ids.emplace(method, id);
         return id;
+    }
+
+    std::uint32_t AddField(jfieldID field, const std::string& signature, bool is_static) {
+        const std::lock_guard lock(refs_mutex);
+        return field_refs.Append([&](FieldRef& ref) {
+            ref.field = field;
+            ref.signature = signature;
+            ref.is_static = is_static;
+        });
+    }
+
+    // Reads the parameter letters and the result out of a method signature.
+    // `parsed` stays false when a parameter is not a JNI descriptor.
+    static void ParseSignature(MethodRef& ref) {
+        const std::string& signature = ref.signature;
+        const std::size_t close = signature.find(')');
+        if (close != std::string::npos && close + 1 < signature.size()) {
+            ref.result_at = close + 1;
+            ref.returns = signature[close + 1];
+        }
+        std::size_t at = signature.find('(');
+        if (at == std::string::npos) {
+            return;
+        }
+        ++at;
+        while (at < signature.size() && signature[at] != ')') {
+            const std::size_t start = at;
+            while (at < signature.size() && signature[at] == '[') {
+                ++at;
+            }
+            if (at >= signature.size()) {
+                return;
+            }
+            const char kind = signature[at];
+            if (kind == 'L') {
+                while (at < signature.size() && signature[at] != ';') {
+                    ++at;
+                }
+            }
+            ++at;
+            if (signature[start] == 'L' || signature[start] == '[') {
+                ref.parameters += 'L';
+            } else if (std::strchr("ZBCSIJFD", kind) != nullptr) {
+                ref.parameters += kind;
+            } else {
+                return;
+            }
+        }
+        ref.parsed = true;
     }
 
     // JNI descriptor of a Class object. The reflected name of a primitive is its
@@ -3146,69 +3344,46 @@ struct JniBridge::Impl {
         }
     };
 
-    void ReadArguments(const std::string& signature, GuestArguments& in,
-                       std::vector<jvalue>& out) {
-        std::size_t at = signature.find('(');
-        if (at == std::string::npos) {
-            in.ok = false;
-            return;
-        }
-        ++at;
-        while (at < signature.size() && signature[at] != ')') {
-            const std::size_t start = at;
-            while (at < signature.size() && signature[at] == '[') {
-                ++at;
-            }
-            if (at >= signature.size()) {
-                in.ok = false;
-                return;
-            }
-            const char kind = signature[at];
-            if (kind == 'L') {
-                while (at < signature.size() && signature[at] != ';') {
-                    ++at;
-                }
-            }
-            ++at;
-            const bool object = signature[start] == 'L' || signature[start] == '[';
+    // Reads one value per letter of MethodRef::parameters into `out`. False when
+    // the guest's argument area is not mapped.
+    bool ReadArguments(const std::string& parameters, GuestArguments& in, jvalue* out) {
+        for (const char kind : parameters) {
             jvalue value{};
-            if (object) {
-                value.l = Resolve(in.Word());
-            } else {
-                switch (kind) {
-                    case 'Z': value.z = static_cast<jboolean>(in.Word()); break;
-                    case 'B': value.b = static_cast<jbyte>(in.Word()); break;
-                    case 'C': value.c = static_cast<jchar>(in.Word()); break;
-                    case 'S': value.s = static_cast<jshort>(in.Word()); break;
-                    case 'I': value.i = static_cast<jint>(in.Word()); break;
-                    case 'J': value.j = static_cast<jlong>(in.Wide()); break;
-                    case 'F': {
-                        if (in.jvalue) {
-                            const std::uint32_t bits = in.Word();
-                            std::memcpy(&value.f, &bits, sizeof(bits));
-                        } else {
-                            // Variadic float arguments are promoted to double,
-                            // which is 8 bytes in r-register pairs.
-                            const std::uint64_t bits = in.Wide();
-                            double promoted = 0.0;
-                            std::memcpy(&promoted, &bits, sizeof(promoted));
-                            value.f = static_cast<jfloat>(promoted);
-                        }
-                        break;
-                    }
-                    case 'D': {
+            switch (kind) {
+                case 'L': value.l = Resolve(in.Word()); break;
+                case 'Z': value.z = static_cast<jboolean>(in.Word()); break;
+                case 'B': value.b = static_cast<jbyte>(in.Word()); break;
+                case 'C': value.c = static_cast<jchar>(in.Word()); break;
+                case 'S': value.s = static_cast<jshort>(in.Word()); break;
+                case 'I': value.i = static_cast<jint>(in.Word()); break;
+                case 'J': value.j = static_cast<jlong>(in.Wide()); break;
+                case 'F': {
+                    if (in.jvalue) {
+                        const std::uint32_t bits = in.Word();
+                        std::memcpy(&value.f, &bits, sizeof(bits));
+                    } else {
+                        // Variadic float arguments are promoted to double,
+                        // which is 8 bytes in r-register pairs.
                         const std::uint64_t bits = in.Wide();
-                        std::memcpy(&value.d, &bits, sizeof(bits));
-                        break;
+                        double promoted = 0.0;
+                        std::memcpy(&promoted, &bits, sizeof(promoted));
+                        value.f = static_cast<jfloat>(promoted);
                     }
-                    default: in.ok = false; return;
+                    break;
                 }
+                case 'D': {
+                    const std::uint64_t bits = in.Wide();
+                    std::memcpy(&value.d, &bits, sizeof(bits));
+                    break;
+                }
+                default: break;
             }
-            out.push_back(value);
+            *out++ = value;
             if (!in.ok) {
-                return;
+                return false;
             }
         }
+        return true;
     }
 
     // java.nio.NIOAccess.getBasePointer(Buffer), as the guest looked it up
@@ -3428,22 +3603,17 @@ struct JniBridge::Impl {
             arguments.jvalue = form == 2;
             arguments.address = call.Arg(static_cast<std::size_t>(first_word));
         }
-        std::vector<jvalue> values;
-        ReadArguments(ref.signature, arguments, values);
-        if (!arguments.ok) {
+        JavaArguments values(ref.parameters.size());
+        if (!ref.parsed || !ReadArguments(ref.parameters, arguments, values.data())) {
             call.Return(0);
             return;
         }
-        const std::size_t close = ref.signature.find(')');
-        const bool has_result = close != std::string::npos && close + 1 < ref.signature.size();
-        const char returns = has_result ? ref.signature[close + 1] : 'V';
-        const char* result_descriptor =
-            has_result ? ref.signature.c_str() + close + 1 : nullptr;
+        const char* const result_descriptor = ref.ResultDescriptor();
         // The null-object diagnostic names the method it came from, and says
         // whether the framework threw something the guest then had to deal with.
         // A null answer from the guest's own file reader is silent to the
         // caller, so name the file that was asked for.
-        if (ref.name == "getFileDataBytes") {
+        if (ref.is_get_file_data) {
             if (values.size() == 1 && values[0].l != nullptr) {
                 if (LogAllowed("getfiledata", 80)) {
                     const std::string path = StringOf(env, static_cast<jstring>(values[0].l));
@@ -3458,12 +3628,12 @@ struct JniBridge::Impl {
                                     call.Machine().Reg(2), call.Machine().Reg(3));
             }
         }
-        const std::string previous = current_call;
-        current_call = ref.name + ref.signature;
-        InvokeCall(call, returns, family == 2, family == 1, object, type, ref.method,
-                   values.empty() ? nullptr : values.data(), result_descriptor);
+        const MethodRef* const previous = current_call;
+        current_call = &ref;
+        InvokeCall(call, ref.returns, family == 2, family == 1, object, type, ref.method,
+                   values.size() == 0 ? nullptr : values.data(), result_descriptor);
         current_call = previous;
-        TraceCall(env, call, ref, values, returns, result_descriptor);
+        TraceCall(env, call, ref, values, ref.returns, result_descriptor);
     }
 
     // Debug switch debug.armbat.jnicalls: the Java methods guest code calls,
@@ -3474,7 +3644,7 @@ struct JniBridge::Impl {
     // substrings, or 1 for every method; each method is logged 40 times, so a
     // per-frame poll shows its pattern without using up the rest.
     void TraceCall(JNIEnv* env, HleCall& call, const MethodRef& ref,
-                   const std::vector<jvalue>& values, char returns,
+                   const JavaArguments& values, char returns,
                    const char* result_descriptor) {
         static const std::string filter = LogSwitch("debug.armbat.jnicalls");
         if (filter.empty() || filter == "0" || !TraceMatches(filter, ref.name) ||
@@ -3516,7 +3686,7 @@ struct JniBridge::Impl {
     // out, so the line stays short (setGameState's isLoading flag shows when a
     // Unity game thinks it is loading). Empty when there are none.
     static std::string PlainArguments(JNIEnv* env, const std::string& signature,
-                                      const std::vector<jvalue>& values) {
+                                      const JavaArguments& values) {
         static const std::string kString = "Ljava/lang/String;";
         std::string text;
         std::size_t at = signature.find('(');
@@ -3613,16 +3783,15 @@ struct JniBridge::Impl {
             arguments.jvalue = form == 2;
             arguments.address = call.Arg(3);
         }
-        std::vector<jvalue> values;
-        ReadArguments(ref.signature, arguments, values);
-        if (!arguments.ok) {
+        JavaArguments values(ref.parameters.size());
+        if (!ref.parsed || !ReadArguments(ref.parameters, arguments, values.data())) {
             call.Return(0);
             return;
         }
-        const std::string previous = current_call;
-        current_call = ref.name + ref.signature;
+        const MethodRef* const previous = current_call;
+        current_call = &ref;
         const jobject created =
-            env->NewObjectA(type, ref.method, values.empty() ? nullptr : values.data());
+            env->NewObjectA(type, ref.method, values.size() == 0 ? nullptr : values.data());
         current_call = previous;
         call.Return(Handle(env, created));
     }
@@ -3825,24 +3994,33 @@ struct JniBridge::Impl {
         // typically pushes a frame before ExceptionOccurred, and dropping the
         // throwable there handed Unity a null exception, which it rethrew and
         // then trapped on.
+        //
+        // The environment is looked up once for the whole call: HostEnv answers
+        // it to everything below until the scope ends.
+        struct EnvScope {
+            JNIEnv* const outer = std::exchange(t_call_env, nullptr);
+            JNIEnv* const env = t_call_env = HostEnv();
+            ~EnvScope() { t_call_env = outer; }
+        } const scope;
         jthrowable held = nullptr;
         if (SafeWithPendingException(index)) {
-            held = HoldPendingException(HostEnv());
+            held = HoldPendingException(scope.env);
         } else if (index != JNI_IDX(ExceptionCheck) && index != JNI_IDX(ExceptionOccurred) &&
-                   index != JNI_IDX(ExceptionDescribe) && index != JNI_IDX(ExceptionClear)) {
+                   index != JNI_IDX(ExceptionDescribe) && index != JNI_IDX(ExceptionClear) &&
+                   scope.env->ExceptionCheck()) {
             char context[48];
             std::snprintf(context, sizeof(context), "before call #%zu", index);
-            DropPendingException(HostEnv(), context);
+            DropPendingException(scope.env, context);
         }
+        const std::uint32_t return_address = machine_ref.Reg(14);
         current_env_index = index;
-        current_env_lr = machine_ref.Reg(14);
+        current_env_lr = return_address;
         // Both budgets, and the history list's own limit, are checked inside;
         // the check is three relaxed loads. The byte budget is the one an image
         // loader trips: it keeps its reference count low and its arrays huge.
         TrimLocalRefs();
         HleCall call(machine_ref, arena);
-        if (index < jni_calls.size() && !seen[index]) {
-            seen[index] = true;
+        if (!seen[index].load(std::memory_order_relaxed) && !seen[index].exchange(true)) {
             ARMBAT_LOG_INFO("Armbat",
                                 "env call #%zu tid=%d r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x", index,
                                 ::gettid(), machine_ref.Reg(0), machine_ref.Reg(1),
@@ -3853,7 +4031,7 @@ struct JniBridge::Impl {
             // rendered only if a hang report asks for it. Formatting a string
             // here ran on every JNI call the guest made, and asset loading makes
             // tens of thousands of them.
-            imports.RecordJniCall(static_cast<std::uint32_t>(index), machine_ref.Reg(14));
+            imports.RecordJniCall(static_cast<std::uint32_t>(index), return_address);
         }
         if (index < jni_calls.size() && jni_calls[index]) {
             // The guest may be about to hand control to Java: what it wrote into
@@ -3863,8 +4041,7 @@ struct JniBridge::Impl {
             }
             jni_calls[index](call);
         } else {
-            if (!warned[index]) {
-                warned[index] = true;
+            if (!warned[index].exchange(true)) {
                 // The entry answers 0 to everything the guest asks, which looks
                 // like missing platform data rather than a gap in the bridge;
                 // name it so a missing entry is readable straight from a log.
@@ -3876,7 +4053,7 @@ struct JniBridge::Impl {
             call.Return(0);
         }
         if (held != nullptr) {
-            RestoreHeldException(HostEnv(), held);
+            RestoreHeldException(scope.env, held);
         }
         return true;
     }

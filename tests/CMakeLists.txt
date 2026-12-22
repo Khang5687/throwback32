@@ -134,3 +134,5 @@ foreach(_tb32_entry
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bench")
 endforeach()
 endif()
+
+add_subdirectory(speed)

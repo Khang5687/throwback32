@@ -1,4 +1,4 @@
-// Modified for Throwback32: includes <sys/ioctl.h> for ::ioctl, which bionic's headers bring in on their own and glibc's (the x86_64 host build) do not.
+// Modified for Throwback32: includes <sys/ioctl.h> for ::ioctl, which bionic's headers bring in on their own and glibc's (the x86_64 host build) do not; sysconf answers 4096 for the page size, also on a phone with 16 KB pages.
 #include "armbat/guest_libc.h"
 
 #include <android/log.h>
@@ -412,6 +412,12 @@ void GuestLibc::State::Register() {
     });
 
     registry.Add("sysconf", [](HleCall& call) {
+        // Bionic's _SC_PAGESIZE and _SC_PAGE_SIZE (glibc's differ). Guest pages
+        // are 4 KB whatever the phone's are.
+        if (call.Arg(0) == 0x27 || call.Arg(0) == 0x28) {
+            call.Return(4096);
+            return;
+        }
         const long value = ::sysconf(static_cast<int>(call.Arg(0)));
         call.Return(static_cast<std::uint32_t>(value));
     });

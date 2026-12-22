@@ -1,4 +1,4 @@
-// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps; LiveDataBase finds the data block holding an interior address; the recent-call ring is written and read through relaxed atomics.
+// Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps; LiveDataBase finds the data block holding an interior address; the recent-call ring is written and read through relaxed atomics, one ring per thread; the by-name cache hits (its packed value was cut to 32 bits, so every shim call took the slow path); per-import facts are worked out once, in Prepare.
 #include "armbat/hle.h"
 #include <chrono>
 #include "armbat/bench.h"
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -259,8 +260,97 @@ std::byte* HleCall::Mapped(std::uint32_t address, std::size_t length) {
     return reinterpret_cast<std::byte*>(arena_.Ptr(address));
 }
 
+// The calls one thread made last. A single ring for the process made every call
+// of every thread write the same cache lines; here a call writes only its own
+// thread's. The fields are relaxed atomics because a hang or crash report reads
+// them from outside: a report taken during a call may show one stale record.
+struct alignas(64) HleRegistry::CallRing {
+    static constexpr std::uint64_t kEntries = 256;
+    // Calls between two steps of the shared clock below.
+    static constexpr std::uint64_t kTickCalls = 16;
+    static constexpr std::uint32_t kJniBit = 0x80000000u;
+
+    struct Entry {
+        std::atomic<std::uint64_t> stamp{0};
+        std::atomic<std::uint32_t> pc{0};
+        std::atomic<std::uint32_t> call{0};
+    };
+
+    std::atomic<const HleRegistry*> owner{nullptr};
+    std::atomic<std::int32_t> thread{0};
+    std::atomic<std::uint64_t> written{0};
+    // The last import with its arguments; JNI calls do not touch it.
+    std::atomic<std::uint64_t> last_stamp{0};
+    std::atomic<std::uint32_t> last_index{0};
+    std::array<std::atomic<std::uint32_t>, 4> last_args{};
+    std::array<Entry, kEntries> entries{};
+    CallRing* next = nullptr;  // in the pool's list, set before it is published
+
+    // Empties the ring for a thread's calls into one registry.
+    void Reset(const HleRegistry* registry, std::int32_t tid) {
+        owner.store(nullptr, std::memory_order_relaxed);
+        written.store(0, std::memory_order_relaxed);
+        last_stamp.store(0, std::memory_order_relaxed);
+        thread.store(tid, std::memory_order_relaxed);
+        owner.store(registry, std::memory_order_release);
+    }
+};
+
+// Orders the calls of different threads for a report. Each thread moves it once
+// every kTickCalls calls and otherwise only reads it, so two threads' calls are
+// in order to within that many.
+alignas(64) static std::atomic<std::uint64_t> g_call_clock{0};
+
+// Every ring ever made, and those whose thread is gone. A ring outlives its
+// thread so a report can still show what the thread did last, and is handed to
+// a new thread once kKeepDead others died after it. Never destroyed: threads
+// exit after the static destructors ran.
+template <typename Ring>
+struct RingPool {
+    static constexpr std::size_t kKeepDead = 32;
+    std::atomic<Ring*> all{nullptr};
+    std::mutex mutex;
+    std::deque<Ring*> dead;  // guarded by mutex, oldest first
+
+    static RingPool& Get() {
+        static RingPool* const pool = new RingPool;
+        return *pool;
+    }
+
+    Ring* Take() {
+        const std::lock_guard lock(mutex);
+        if (dead.size() > kKeepDead) {
+            Ring* const ring = dead.front();
+            dead.pop_front();
+            return ring;
+        }
+        Ring* const ring = new Ring;
+        ring->next = all.load(std::memory_order_relaxed);
+        all.store(ring, std::memory_order_release);
+        return ring;
+    }
+
+    void Give(Ring* ring) {
+        const std::lock_guard lock(mutex);
+        dead.push_back(ring);
+    }
+};
+
+// The calling thread's ring, as plain thread-local data: a call made while the
+// thread's destructors run (a pthread key's, in guest code) finds the flag set
+// instead of touching an object that is already gone.
+static thread_local void* t_ring = nullptr;
+static thread_local bool t_ring_returned = false;
+
 HleRegistry::HleRegistry(A32Machine& machine, GuestArena& arena, std::uint32_t stub_base)
-    : machine_(machine), arena_(arena), stub_base_(stub_base) {}
+    : machine_(machine), arena_(arena), stub_base_(stub_base) {
+    // A registry that lived at this address before may have left rings behind.
+    for (CallRing* ring = RingPool<CallRing>::Get().all.load(std::memory_order_acquire);
+         ring != nullptr; ring = ring->next) {
+        const HleRegistry* mine = this;
+        ring->owner.compare_exchange_strong(mine, nullptr, std::memory_order_relaxed);
+    }
+}
 
 void HleRegistry::Add(std::string name, HleFunction function) {
     const auto existing = by_name_.find(name);
@@ -268,6 +358,14 @@ void HleRegistry::Add(std::string name, HleFunction function) {
         functions_[existing->second] = std::move(function);
         names_[existing->second] = std::move(name);
         return;
+    }
+    const std::lock_guard lock(name_cache_mutex_);
+    if (!binding_by_address_.empty()) {
+        // A shim call made before this may have bound the name as missing.
+        for (auto& slot : name_cache_) {
+            slot.store(nullptr, std::memory_order_release);
+        }
+        binding_by_address_.clear();
     }
     by_name_.emplace(name, static_cast<std::uint32_t>(functions_.size()));
     names_.push_back(std::move(name));
@@ -432,18 +530,20 @@ bool HleRegistry::Prepare(std::string* error) {
     }
 
     // Per-function counters for the graphics census, sized once the table is
-    // known. A function registered after this point is simply not counted.
-    if (counts_size_ < functions_.size()) {
-        counts_ = std::make_unique<std::atomic<std::uint32_t>[]>(functions_.size());
-        for (std::size_t i = 0; i < functions_.size(); ++i) {
-            counts_[i].store(0, std::memory_order_relaxed);
-        }
-        counts_size_ = functions_.size();
-        bench_slots_ = std::make_unique<std::uint8_t[]>(functions_.size());
+    // known, with what a call would otherwise read out of the name. A function
+    // registered after this point is simply not counted.
+    if (info_size_ < functions_.size()) {
+        info_ = std::make_unique<CallInfo[]>(functions_.size());
+        info_size_ = functions_.size();
         for (std::size_t i = 0; i < functions_.size(); ++i) {
             const std::string& name = names_[i];
-            bench_slots_[i] = name == "glCompileShader" ? 1 : name == "glLinkProgram" ? 2
-                              : (name == "glProgramBinary" || name == "glProgramBinaryOES") ? 3 : 0;
+            const bool gl = name.rfind("gl", 0) == 0;
+            CallInfo& info = info_[i];
+            info.swap = name == "eglSwapBuffers" || name == "vkQueuePresentKHR";
+            info.counted = gl || info.swap || name.rfind("egl", 0) == 0;
+            info.probed = gl && name != "glGetError";
+            info.bench = name == "glCompileShader" ? 1 : name == "glLinkProgram" ? 2
+                         : (name == "glProgramBinary" || name == "glProgramBinaryOES") ? 3 : 0;
         }
     }
 
@@ -456,85 +556,127 @@ bool HleRegistry::Prepare(std::string* error) {
     return true;
 }
 
-void HleRegistry::Record(std::uint32_t index, std::uint32_t pc, bool jni) const {
-    static thread_local const std::int32_t thread = ::gettid();
-    const std::uint64_t slot = recent_index_.fetch_add(1, std::memory_order_relaxed);
-    RecentSlot& entry = recent_[slot % kRecentCount];
-    entry.thread.store(thread, std::memory_order_relaxed);
+HleRegistry::CallRing* HleRegistry::Ring() const {
+    auto* const ring = static_cast<CallRing*>(t_ring);
+    if (ring != nullptr && ring->owner.load(std::memory_order_relaxed) == this) [[likely]] {
+        return ring;
+    }
+    return AcquireRing();
+}
+
+HleRegistry::CallRing* HleRegistry::AcquireRing() const {
+    if (t_ring_returned) {
+        return nullptr;
+    }
+    if (t_ring == nullptr) {
+        struct Return {
+            ~Return() {
+                t_ring_returned = true;
+                RingPool<CallRing>::Get().Give(static_cast<CallRing*>(t_ring));
+                t_ring = nullptr;
+            }
+        };
+        t_ring = RingPool<CallRing>::Get().Take();
+        static thread_local Return at_exit;
+        (void)at_exit;
+    }
+    auto* const ring = static_cast<CallRing*>(t_ring);
+    ring->Reset(this, ::gettid());
+    return ring;
+}
+
+void HleRegistry::Record(CallRing& ring, std::uint32_t call, std::uint32_t pc) {
+    const std::uint64_t written = ring.written.load(std::memory_order_relaxed);
+    if (written % CallRing::kTickCalls == 0) {
+        g_call_clock.fetch_add(1, std::memory_order_relaxed);
+    }
+    CallRing::Entry& entry = ring.entries[written % CallRing::kEntries];
+    entry.stamp.store(g_call_clock.load(std::memory_order_relaxed), std::memory_order_relaxed);
     entry.pc.store(pc, std::memory_order_relaxed);
-    entry.index.store(index, std::memory_order_relaxed);
-    entry.jni.store(jni, std::memory_order_relaxed);
+    entry.call.store(call, std::memory_order_relaxed);
+    ring.written.store(written + 1, std::memory_order_release);
 }
 
 void HleRegistry::RecordJniCall(std::uint32_t index, std::uint32_t pc) {
-    Record(index, pc, true);
+    if (CallRing* const ring = Ring()) {
+        Record(*ring, index | CallRing::kJniBit, pc);
+    }
 }
 
 std::string HleRegistry::DescribeRecent(const RecentCall& entry) const {
+    const std::uint32_t index = entry.call & ~CallRing::kJniBit;
     char text[128];
-    if (entry.jni) {
-        std::snprintf(text, sizeof(text), "jni#%u@0x%08x", entry.index, entry.pc);
-    } else if (entry.index < names_.size()) {
-        std::snprintf(text, sizeof(text), "%s@0x%08x", names_[entry.index].c_str(), entry.pc);
+    if ((entry.call & CallRing::kJniBit) != 0) {
+        std::snprintf(text, sizeof(text), "jni#%u@0x%08x", index, entry.pc);
+    } else if (index < names_.size()) {
+        std::snprintf(text, sizeof(text), "%s@0x%08x", names_[index].c_str(), entry.pc);
     } else {
-        std::snprintf(text, sizeof(text), "#%u@0x%08x", entry.index, entry.pc);
+        std::snprintf(text, sizeof(text), "#%u@0x%08x", index, entry.pc);
     }
     return text;
 }
 
-std::vector<std::string> HleRegistry::RecentFunctions(std::int32_t thread) const {
-    const std::uint64_t total = recent_index_.load(std::memory_order_relaxed);
-    const std::uint64_t count = std::min<std::uint64_t>(total, kRecentCount);
-    const std::uint64_t start = total - count;
-    std::vector<std::string> out;
-    for (std::uint64_t i = start; i < total; ++i) {
-        const RecentCall entry = recent_[i % kRecentCount].Load();
-        if (entry.thread != thread) {
+std::vector<HleRegistry::RecentCall> HleRegistry::RecentCalls(std::int32_t thread) const {
+    std::vector<RecentCall> calls;
+    for (const CallRing* ring = RingPool<CallRing>::Get().all.load(std::memory_order_acquire);
+         ring != nullptr; ring = ring->next) {
+        const std::int32_t owner = ring->thread.load(std::memory_order_relaxed);
+        if (ring->owner.load(std::memory_order_acquire) != this ||
+            (thread != 0 && owner != thread)) {
             continue;
         }
+        const std::uint64_t written = ring->written.load(std::memory_order_acquire);
+        for (std::uint64_t i = written - std::min(written, CallRing::kEntries); i < written; ++i) {
+            const CallRing::Entry& entry = ring->entries[i % CallRing::kEntries];
+            calls.push_back({entry.stamp.load(std::memory_order_relaxed), owner,
+                             entry.pc.load(std::memory_order_relaxed),
+                             entry.call.load(std::memory_order_relaxed)});
+        }
+    }
+    // Stable: a thread's calls between two steps of the clock share a stamp.
+    std::stable_sort(calls.begin(), calls.end(), [](const RecentCall& a, const RecentCall& b) {
+        return a.stamp < b.stamp;
+    });
+    if (calls.size() > kRecentCount) {
+        calls.erase(calls.begin(), calls.end() - static_cast<std::ptrdiff_t>(kRecentCount));
+    }
+    return calls;
+}
+
+std::vector<std::string> HleRegistry::RecentFunctions(std::int32_t thread) const {
+    std::vector<std::string> out;
+    for (const RecentCall& entry : RecentCalls(thread)) {
         out.push_back(DescribeRecent(entry));
     }
     return out;
 }
 
-std::vector<std::string> HleRegistry::RecentFunctions() const {
-    const std::uint64_t total = recent_index_.load(std::memory_order_relaxed);
-    const std::uint64_t count = std::min<std::uint64_t>(total, kRecentCount);
-    const std::uint64_t start = total - count;
-    std::vector<std::string> out;
-    out.reserve(static_cast<std::size_t>(count));
-    for (std::uint64_t i = start; i < total; ++i) {
-        out.push_back(DescribeRecent(recent_[i % kRecentCount].Load()));
-    }
-    return out;
-}
+std::vector<std::string> HleRegistry::RecentFunctions() const { return RecentFunctions(0); }
 
 std::vector<std::string> HleRegistry::ThreadTails(std::size_t per_thread) const {
-    const std::uint64_t total = recent_index_.load(std::memory_order_relaxed);
-    const std::uint64_t count = std::min<std::uint64_t>(total, kRecentCount);
     struct Tail {
         std::string text;
         std::size_t count = 0;
     };
     std::vector<std::pair<std::int32_t, Tail>> tails;
-    for (std::uint64_t i = count; i > 0; --i) {
-        const RecentCall entry = recent_[(total - i) % kRecentCount].Load();
+    const std::vector<RecentCall> calls = RecentCalls(0);
+    for (auto entry = calls.rbegin(); entry != calls.rend(); ++entry) {
         Tail* tail = nullptr;
         for (auto& candidate : tails) {
-            if (candidate.first == entry.thread) {
+            if (candidate.first == entry->thread) {
                 tail = &candidate.second;
                 break;
             }
         }
         if (tail == nullptr) {
-            tails.push_back({entry.thread, Tail{}});
+            tails.push_back({entry->thread, Tail{}});
             tail = &tails.back().second;
         }
         if (tail->count >= per_thread) {
             continue;
         }
         ++tail->count;
-        tail->text += " " + DescribeRecent(entry);
+        tail->text += " " + DescribeRecent(*entry);
     }
     std::vector<std::string> out;
     out.reserve(tails.size());
@@ -578,6 +720,67 @@ bool LogAllowed(const char* category, unsigned limit) {    static std::mutex mut
     return count <= limit;
 }
 
+const HleRegistry::NameBinding* HleRegistry::CachedName(std::uint32_t address) const {
+    const std::size_t slot = NameSlot(address);
+    for (std::size_t i = 0; i < kNameCacheProbes; ++i) {
+        const NameBinding* const binding =
+            name_cache_[(slot + i) % kNameCacheSlots].load(std::memory_order_acquire);
+        if (binding == nullptr) {
+            return nullptr;
+        }
+        if (binding->address == address) {
+            // The trampoline that passed the address is part of the library the
+            // name is in, so the bytes are mapped as long as one calls.
+            const char* const name = reinterpret_cast<const char*>(arena_.Ptr(address));
+            return binding->name == name ? binding : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+const HleRegistry::NameBinding* HleRegistry::BindName(std::uint32_t address, A32Machine& machine) {
+    const HleCall call(machine, arena_);
+    std::string name;
+    if (!call.ReadCString(address, name, 256) || name.empty()) {
+        ARMBAT_LOG_ERROR("Armbat", "hle: unreadable name pointer 0x%08x", address);
+        return nullptr;
+    }
+    const std::lock_guard lock(name_cache_mutex_);
+    const NameBinding*& bound = binding_by_address_[address];
+    if (bound == nullptr || bound->name != name) {
+        auto it = by_name_.find(name);
+        if (it == by_name_.end()) {
+            // The library exports the whole Android API, the container
+            // implements a subset. An unimplemented call returns zero instead
+            // of faulting, and names itself once so the gap is visible in the
+            // log. A gl* call also raises GL_INVALID_OPERATION through the
+            // GL error stub, so the guest's glGetError sees it.
+            if (LogAllowed(("hle-missing:" + name).c_str(), 1)) {
+                ARMBAT_LOG_WARN("Armbat", "hle: unimplemented %s", name.c_str());
+            }
+            if (name.compare(0, 2, "gl") == 0) {
+                it = by_name_.find(kUnresolvedGlName);
+            }
+        }
+        bound = &bindings_.emplace_back(NameBinding{
+            address, it != by_name_.end() ? it->second : kNoFunction, std::move(name)});
+    }
+    // The slot that holds this address already, else the first free one, else
+    // the first: the name that loses it binds again on its next call.
+    const std::size_t slot = NameSlot(address);
+    std::size_t chosen = slot;
+    for (std::size_t i = 0; i < kNameCacheProbes; ++i) {
+        const std::size_t at = (slot + i) % kNameCacheSlots;
+        const NameBinding* const there = name_cache_[at].load(std::memory_order_relaxed);
+        if (there == nullptr || there->address == address) {
+            chosen = at;
+            break;
+        }
+    }
+    name_cache_[chosen].store(bound, std::memory_order_release);
+    return bound;
+}
+
 bool HleRegistry::Dispatch(std::uint32_t svc, A32Machine& machine) {
     // A platform shim library exports one trampoline per API symbol: it puts the
     // address of its own name into r12 and traps here. That keeps the shim
@@ -585,59 +788,15 @@ bool HleRegistry::Dispatch(std::uint32_t svc, A32Machine& machine) {
     // library serve every guest.
     if (svc == kDispatchByNameSvc) {
         const std::uint32_t name_address = machine.Reg(12);
-        const std::size_t slot =
-            (static_cast<std::size_t>(name_address) * 2654435761u >> 8) & (kNameCacheSlots - 1);
-        const std::uint64_t cached = name_cache_[slot].load(std::memory_order_acquire);
-        if (static_cast<std::uint32_t>(cached >> 32) == name_address) {
-            const std::uint32_t value = static_cast<std::uint32_t>(cached);
-            if (value != 0) {
-                if (value == 0xFFFFFFFFu) {
-                    // A name the container does not implement: the shim gets a
-                    // zero answer, and the fact is already in the log.
-                    machine.SetReg(0, 0);
-                    return true;
-                }
-                return DispatchIndex(value - 1, machine);
-            }
+        const NameBinding* binding = CachedName(name_address);
+        if (binding == nullptr) [[unlikely]] {
+            binding = BindName(name_address, machine);
         }
-
-        HleCall call(machine, arena_);
-        std::string name;
-        if (!call.ReadCString(name_address, name, 256) || name.empty()) {
-            ARMBAT_LOG_ERROR("Armbat",
-                                "hle: unreadable name pointer 0x%08x", name_address);
+        if (binding == nullptr || binding->index == kNoFunction) {
             machine.SetReg(0, 0);
             return true;
         }
-        std::uint32_t packed = 0;
-        {
-            const std::lock_guard lock(name_cache_mutex_);
-            auto it = by_name_.find(name);
-            if (it == by_name_.end()) {
-                // The library exports the whole Android API, the container
-                // implements a subset. An unimplemented call returns zero instead
-                // of faulting, and names itself once so the gap is visible in the
-                // log. A gl* call also raises GL_INVALID_OPERATION through the
-                // GL error stub, so the guest's glGetError sees it.
-                if (LogAllowed(("hle-missing:" + name).c_str(), 1)) {
-                    ARMBAT_LOG_WARN("Armbat", "hle: unimplemented %s",
-                                        name.c_str());
-                }
-                if (name.compare(0, 2, "gl") == 0) {
-                    it = by_name_.find(kUnresolvedGlName);
-                }
-            }
-            if (it == by_name_.end()) {
-                packed = (static_cast<std::uint64_t>(name_address) << 32) | 0xFFFFFFFFu;
-                name_cache_[slot].store(packed, std::memory_order_release);
-                machine.SetReg(0, 0);
-                return true;
-            }
-            packed = (static_cast<std::uint64_t>(name_address) << 32) |
-                     static_cast<std::uint64_t>(it->second + 1);
-            name_cache_[slot].store(packed, std::memory_order_release);
-        }
-        return DispatchIndex(static_cast<std::uint32_t>(packed) - 1, machine);
+        return DispatchIndex(binding->index, machine);
     }
 
     const std::uint32_t index = svc - 1;
@@ -649,30 +808,33 @@ bool HleRegistry::Dispatch(std::uint32_t svc, A32Machine& machine) {
 
 bool HleRegistry::DispatchIndex(std::uint32_t index, A32Machine& machine) {
     HleCall call(machine, arena_);
-    last_index_.store(index, std::memory_order_relaxed);
-    for (std::size_t i = 0; i < 4; ++i) {
-        last_args_[i].store(call.Arg(i), std::memory_order_relaxed);
+    if (CallRing* const ring = Ring()) {
+        Record(*ring, index, machine.Reg(14));
+        for (std::size_t i = 0; i < 4; ++i) {
+            ring->last_args[i].store(machine.Reg(i), std::memory_order_relaxed);
+        }
+        ring->last_index.store(index, std::memory_order_relaxed);
+        ring->last_stamp.store(g_call_clock.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
     }
-    Record(index, machine.Reg(14), false);
     machine.SetHleCall(names_[index].c_str());
-    const std::uint32_t count = CensusCall(index);
-    const std::uint8_t bench_slot = index < counts_size_ && bench_slots_ != nullptr ? bench_slots_[index] : 0;
-    if (bench_slot != 0) {
+    CallInfo* const info = index < info_size_ ? &info_[index] : nullptr;
+    const std::uint32_t count = info != nullptr && info->counted ? CensusCall(*info, index) : 0;
+    if (info != nullptr && info->bench != 0) {
         const auto before = std::chrono::steady_clock::now();
         functions_[index](call);
         const auto elapsed = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - before)
                 .count());
-        (bench_slot == 1 ? bench::g_shader_compile
-                         : bench_slot == 2 ? bench::g_shader_link : bench::g_shader_binary)
+        (info->bench == 1 ? bench::g_shader_compile
+                          : info->bench == 2 ? bench::g_shader_link : bench::g_shader_binary)
             .Add(elapsed);
     } else {
         functions_[index](call);
     }
     machine.SetHleCall(nullptr);
-    if (count != 0 && count <= kGlProbeCalls && gl_probe_ && names_[index][1] == 'l' &&
-        names_[index] != "glGetError") {
+    if (count != 0 && count <= kGlProbeCalls && info->probed && gl_probe_) {
         gl_probe_(names_[index], count);
     }
     return true;
@@ -683,22 +845,14 @@ bool HleRegistry::DispatchIndex(std::uint32_t index, A32Machine& machine) {
 // buffer swaps (eglSwapBuffers, vkQueuePresentKHR) are counted once per 60, the
 // line fps.sh reads. The count is a relaxed increment of a per-function atomic:
 // this runs on every draw.
-std::uint32_t HleRegistry::CensusCall(std::uint32_t index) const {
-    if (counts_ == nullptr || index >= counts_size_) {
-        return 0;
-    }
-    const std::string& name = names_[index];
-    const bool present = name[0] == 'v' && name == "vkQueuePresentKHR";
-    if (!present && name.rfind("gl", 0) != 0 && name.rfind("egl", 0) != 0) {
-        return 0;
-    }
-    const std::uint32_t count = counts_[index].fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count == 1) {
-        ARMBAT_LOG_INFO("Armbat", "gfx: first %s", name.c_str());
+std::uint32_t HleRegistry::CensusCall(CallInfo& info, std::uint32_t index) const {
+    const std::uint32_t count = info.count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1) [[unlikely]] {
+        ARMBAT_LOG_INFO("Armbat", "gfx: first %s", names_[index].c_str());
         return count;
     }
-    if ((present || name == "eglSwapBuffers") && (count <= 3 || count % 60 == 0)) {
-        ARMBAT_LOG_INFO("Armbat", "gfx: %s %u", name.c_str(), count);
+    if (info.swap && (count <= 3 || count % 60 == 0)) {
+        ARMBAT_LOG_INFO("Armbat", "gfx: %s %u", names_[index].c_str(), count);
     }
     return count;
 }
@@ -712,10 +866,10 @@ std::string HleRegistry::CallSummary() const {
     std::string out;
     for (const char* name : kInteresting) {
         const auto it = by_name_.find(name);
-        if (it == by_name_.end() || counts_ == nullptr || it->second >= counts_size_) {
+        if (it == by_name_.end() || it->second >= info_size_) {
             continue;
         }
-        const std::uint32_t count = counts_[it->second].load(std::memory_order_relaxed);
+        const std::uint32_t count = info_[it->second].count.load(std::memory_order_relaxed);
         if (count == 0) {
             continue;
         }
@@ -729,18 +883,38 @@ std::string HleRegistry::CallSummary() const {
     return out;
 }
 
-std::string HleRegistry::LastFunctionName() const {
-    const std::uint32_t index = last_index_.load(std::memory_order_relaxed);
-    if (index >= names_.size()) {
-        return {};
+const HleRegistry::CallRing* HleRegistry::LastRing() const {
+    // A failed load asks on the thread that made the call: with equal stamps its
+    // own ring is the answer.
+    const CallRing* last = nullptr;
+    std::uint64_t newest = 0;
+    for (const CallRing* ring = RingPool<CallRing>::Get().all.load(std::memory_order_acquire);
+         ring != nullptr; ring = ring->next) {
+        if (ring->owner.load(std::memory_order_acquire) != this) {
+            continue;
+        }
+        const std::uint64_t stamp = ring->last_stamp.load(std::memory_order_relaxed);
+        if (stamp > newest || (stamp == newest && stamp != 0 && ring == t_ring)) {
+            newest = stamp;
+            last = ring;
+        }
     }
-    return names_[index];
+    return last;
+}
+
+std::string HleRegistry::LastFunctionName() const {
+    const CallRing* const ring = LastRing();
+    const std::uint32_t index =
+        ring != nullptr ? ring->last_index.load(std::memory_order_relaxed) : kNoFunction;
+    return index < names_.size() ? names_[index] : std::string();
 }
 
 std::array<std::uint32_t, 4> HleRegistry::LastFunctionArgs() const {
     std::array<std::uint32_t, 4> args{};
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        args[i] = last_args_[i].load(std::memory_order_relaxed);
+    if (const CallRing* const ring = LastRing()) {
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            args[i] = ring->last_args[i].load(std::memory_order_relaxed);
+        }
     }
     return args;
 }
