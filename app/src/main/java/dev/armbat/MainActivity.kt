@@ -132,6 +132,9 @@ class MainActivity : ComponentActivity() {
     /** The archive behind the shell that can be resumed, by its path. */
     private var alive by mutableStateOf<String?>(null)
 
+    /** The file picker is open: its answer comes to this process. */
+    private var picking = false
+
     /** This process ends with its archive once it is covered, and [RestartActivity] starts the next one. */
     private var leaving = false
 
@@ -157,6 +160,12 @@ class MainActivity : ComponentActivity() {
         // back to the library.
         playApk = intent?.getStringExtra(EXTRA_PLAY)?.takeIf { savedInstanceState == null }
         intent?.removeExtra(EXTRA_PLAY)
+        // Recents repeats the task's first intent, with what is removed above
+        // still in it: the player opens the container, not that game or file.
+        if ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
+            playApk = null
+            intent = ownStart()
+        }
         // A guest activity waited for another application's answer when the
         // platform ended this process; it is brought back once the shell has
         // the library (see the storage effect in Shell).
@@ -261,6 +270,14 @@ class MainActivity : ComponentActivity() {
 
     /** Back to the archive that is alive. Posted: the tap that asks for it comes from the view this removes. */
     private fun resumeGame() {
+        if (!guest.isRunning()) {
+            // Alive behind another copy of this activity (a file manager
+            // opened this one in its own task): that one comes forward.
+            val name = guest.alivePackage ?: return
+            finish()
+            startActivity(ownStart().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("launch", name))
+            return
+        }
         guest.ask()
         window.decorView.post {
             if (leaving || !guest.isRunning()) {
@@ -360,6 +377,8 @@ class MainActivity : ComponentActivity() {
         keepScreenOn()
         if (guest.isShown()) {
             hideSystemNav()
+        } else {
+            alive = guest.alivePath
         }
         onResumed?.invoke()
         resumes++
@@ -397,13 +416,27 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         if (leaving) {
-            // The process ends here once a world was loaded.
-            guest.destroy()
+            guest.endProcess()
         } else {
-            guest.stop(busy = importer.running)
+            guest.stop(busy = importer.running || picking)
         }
         super.onStop()
     }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        guest.hideLateWindows()
+    }
+
+    // An archive activity is this activity's child: the platform sends its
+    // orientation requests and questions here.
+    override fun setRequestedOrientation(requestedOrientation: Int) {
+        if (!guest.askOrientation(requestedOrientation)) {
+            super.setRequestedOrientation(requestedOrientation)
+        }
+    }
+
+    override fun getRequestedOrientation(): Int = guest.heldOrientation ?: super.getRequestedOrientation()
 
     /**
      * The window was rotated, or the phone turned dark or light. The guest's
@@ -588,7 +621,7 @@ class MainActivity : ComponentActivity() {
         styleBars()
         // The guest hid the system bars; the shell lays itself out around them.
         WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
-        if (alive == null) {
+        if (!guest.isRunning()) {
             overlay = null
             setContent { Shell() }
         } else if (overlay == null) {
@@ -621,6 +654,11 @@ class MainActivity : ComponentActivity() {
      */
     private fun closeGuest() {
         intent?.removeExtra("launch")
+        if (!guest.isRunning() && guest.alivePackage != null) {
+            // Behind another copy of this activity.
+            restartWith(ownStart())
+            return
+        }
         if (!guest.isRunning()) {
             // The notification outlived its guest only if the session was already
             // gone; there is nothing to close.
@@ -866,6 +904,11 @@ class MainActivity : ComponentActivity() {
             if (running == null) {
                 when (guest.choose(app.path)) {
                     GuestPresence.Choice.RESUME -> {
+                        // The copy ends with this activity, when the game is behind another one.
+                        if (importer.running && !guest.isRunning()) {
+                            launchError = getString(R.string.import_title)
+                            return
+                        }
                         resumeGame()
                         return
                     }
@@ -1113,6 +1156,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            picking = false
             importFiles(uris)
         }
 
@@ -1217,7 +1261,10 @@ class MainActivity : ComponentActivity() {
                                 message = launchError,
                                 onLaunch = { run(it) },
                                 onDetails = { screen = Screen.Details(it) },
-                                onAddApk = { picker.launch(arrayOf("*/*")) },
+                                onAddApk = {
+                                    picking = true
+                                    picker.launch(arrayOf("*/*"))
+                                },
                                 onSettings = { screen = Screen.Settings },
                                 banner = {
                                     if (rootRefused) {
@@ -1282,6 +1329,7 @@ class MainActivity : ComponentActivity() {
 
                     Screen.Settings -> SettingsScreen(
                         localeTag = localeTag,
+                        alive = alive != null,
                         logLevel = logLevel,
                         widescreen = widescreen,
                         version = version,

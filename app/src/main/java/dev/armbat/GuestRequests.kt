@@ -1,0 +1,209 @@
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
+package dev.armbat
+
+import java.util.concurrent.ConcurrentLinkedQueue
+
+/**
+ * What the archive asks of its own activities, applied one at a time and never
+ * inside the archive's callback that asked: [hold] keeps the queue while the
+ * container runs lifecycle steps of its own, and drains it after them.
+ *
+ * Any thread may [add]; everything else is the main thread's.
+ */
+internal class GuestRequests<T : Any>(
+    /** False when no session is left to apply a request to. */
+    private val ready: () -> Boolean,
+    private val failed: (Throwable) -> Unit,
+    private val apply: (T) -> Unit,
+) {
+    private val queue = ConcurrentLinkedQueue<T>()
+    private var held = false
+
+    /** The archive moved on while a step of it ran. */
+    fun waiting(): Boolean = queue.isNotEmpty()
+
+    fun any(wanted: (T) -> Boolean): Boolean = queue.any(wanted)
+
+    fun add(request: T) {
+        queue.add(request)
+    }
+
+    fun clear() = queue.clear()
+
+    /** Applies what waits, until the archive asks for no more. Does nothing inside [hold]. */
+    fun drain() {
+        if (held) {
+            return
+        }
+        held = true
+        try {
+            while (ready()) {
+                apply(queue.poll() ?: break)
+            }
+        } catch (error: Throwable) {
+            failed(error)
+        } finally {
+            held = false
+        }
+    }
+
+    /** Runs [steps] with the queue held; the outermost hold drains it. */
+    fun hold(steps: () -> Unit) {
+        if (held) {
+            steps()
+            return
+        }
+        held = true
+        try {
+            steps()
+        } finally {
+            held = false
+            drain()
+        }
+    }
+}
+
+/** How far one activity of the archive is, and the steps that move it. */
+internal abstract class GuestSteps {
+    var started = false
+        private set
+    var resumed = false
+        private set
+
+    /** It had its onStop: the next onStart follows an onRestart. */
+    private var stopped = false
+
+    /** The archive called finish(); the result still has to be handed back. */
+    var finished = false
+    var destroyed = false
+
+    protected abstract fun onStart(again: Boolean)
+    protected abstract fun onResume()
+
+    /** After onResume: the window's focus and what else follows a resume. */
+    protected abstract fun onFront()
+    protected abstract fun onPause()
+    protected abstract fun onStop()
+
+    fun start() {
+        onStart(again = stopped)
+        stopped = false
+        started = true
+    }
+
+    /**
+     * Starts and resumes the activity as far as the container's own state lets
+     * it: a game whose loading ends after the player left stays silent until
+     * the player is back. False when the archive moved on meanwhile; the
+     * caller holds [requests].
+     */
+    fun raise(presence: GuestPresence, requests: GuestRequests<*>): Boolean {
+        if (presence.visible && !started) {
+            start()
+            if (requests.waiting()) {
+                return false
+            }
+        }
+        if (presence.front && !resumed) {
+            onResume()
+            resumed = true
+            onFront()
+            if (requests.waiting()) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** Takes the activity from where it is to paused, and to stopped with [stop]. */
+    fun quiet(stop: Boolean) {
+        if (resumed) {
+            resumed = false
+            onPause()
+        }
+        if (stop && started) {
+            started = false
+            stopped = true
+            onStop()
+        }
+    }
+
+    /**
+     * Another screen came and went over this activity alone and left [answer]:
+     * it is paused, answered and resumed, unless the answer made it finish or
+     * open another one ([top] is then not this). The container never left the
+     * front, so the one it opened is resumed like any other.
+     */
+    fun answered(presence: GuestPresence, requests: GuestRequests<*>, top: () -> GuestSteps?, answer: () -> Unit) {
+        val covered = resumed && top() === this
+        requests.hold {
+            if (covered) {
+                quiet(stop = false)
+            }
+            answer()
+        }
+        if (covered && top() === this && !finished) {
+            requests.hold { raise(presence, requests) }
+        }
+    }
+}
+
+/**
+ * Which copy of the container's activity owns the one game of this process.
+ *
+ * Android builds a second copy in the same process when a file manager opens an
+ * archive in its own task. The native world is the process's, not the copy's
+ * (see GuestLauncher.endWorld). Main thread only, except [used].
+ */
+internal class GuestClaim<T : Any> {
+    var holder: T? = null
+        private set
+    private var loading = false
+    private var left = false
+
+    /** A guest world was built: the process can not build another one. */
+    @Volatile
+    var used = false
+
+    /** No game may start in this process any more, or not now. */
+    val taken: Boolean get() = used || holder != null
+
+    /** [who] starts a game; false when the process is taken. */
+    fun take(who: T): Boolean {
+        if (taken) {
+            return false
+        }
+        holder = who
+        loading = true
+        left = false
+        return true
+    }
+
+    /** The start [take] allowed is over, however it went. */
+    fun loaded() {
+        loading = false
+        if (left) {
+            free()
+        }
+    }
+
+    /** Whether [who] may end the game, its service and the process. */
+    fun mayEnd(who: T): Boolean = holder == null || holder === who
+
+    /** [who] has no game any more. A start still on its way keeps the process taken until [loaded]. */
+    fun release(who: T) {
+        if (holder !== who) {
+            return
+        }
+        left = true
+        if (!loading) {
+            free()
+        }
+    }
+
+    private fun free() {
+        if (!used) {
+            holder = null
+        }
+    }
+}

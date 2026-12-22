@@ -591,6 +591,8 @@ private fun themeName(mode: AppNightMode.Mode): String = when (mode) {
 @Composable
 fun SettingsScreen(
     localeTag: String,
+    /** A game is alive: a new language rebuilds the activity, which would end it. */
+    alive: Boolean,
     logLevel: Int,
     widescreen: Boolean,
     version: String,
@@ -618,7 +620,8 @@ fun SettingsScreen(
             SettingsRow(
                 title = stringResource(R.string.language),
                 summary = languageName(localeTag),
-                onClick = { languageOpen = true },
+                note = if (alive) stringResource(R.string.game_close_first) else null,
+                onClick = { if (!alive) languageOpen = true },
             )
             SettingsRow(
                 title = stringResource(R.string.theme),

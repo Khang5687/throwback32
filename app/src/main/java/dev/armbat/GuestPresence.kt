@@ -19,6 +19,14 @@ internal class GuestPresence(private val now: () -> Long = SystemClock::uptimeMi
     private var resumed = false
     private var asked: Long? = null
 
+    /**
+     * The orientation the archive wants, while the library lies over it: the
+     * library keeps the phone's own, and the last one asked for is applied on
+     * the way back. Null while the archive's requests reach the window.
+     */
+    var orientation: Int? = null
+        private set
+
     /** The archive's activity may be started. */
     val visible: Boolean get() = started && !covered
 
@@ -70,6 +78,23 @@ internal class GuestPresence(private val now: () -> Long = SystemClock::uptimeMi
         return true
     }
 
+    /** From here on [askOrientation] keeps what the archive asks for; [current] is what it had. */
+    fun holdOrientation(current: Int) {
+        orientation = current
+    }
+
+    /** The archive asks for an orientation; false when the window may follow it now. */
+    fun askOrientation(wanted: Int): Boolean {
+        if (orientation == null) {
+            return false
+        }
+        orientation = wanted
+        return true
+    }
+
+    /** What the window has to follow again, once; null when nothing was held. */
+    fun takeOrientation(): Int? = orientation.also { orientation = null }
+
     /** The player asked for the archive that is alive: its way back is timed from here. */
     fun ask() {
         asked = now()
@@ -95,9 +120,10 @@ internal class GuestPresence(private val now: () -> Long = SystemClock::uptimeMi
 
     companion object {
         /**
-         * [alive] is the archive whose session this process holds, [used]
-         * whether it ever built a guest world: there is one per process, and
-         * it can not be built again (GuestLauncher.endWorld).
+         * [alive] is the archive whose session this process holds, in any copy
+         * of the container's activity, [used] whether the process is taken
+         * ([GuestClaim.taken]): there is one guest world per process, and it
+         * can not be built again (GuestLauncher.endWorld).
          */
         fun choose(alive: String?, used: Boolean, wanted: String): Choice = when {
             alive == wanted -> Choice.RESUME
