@@ -1,0 +1,182 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -34,6 +34,7 @@
+         return {
+             .gprs = conf.HasOptimization(OptimizationFlag::PinRegisters) && !conf.page_table && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output,
+             .fprs = conf.HasOptimization(OptimizationFlag::PinVectors) && !conf.very_verbose_debugging_output,
++            .low_fprs = conf.HasOptimization(OptimizationFlag::PinVectors) && conf.HasOptimization(OptimizationFlag::PinLowVectors) && !conf.very_verbose_debugging_output,
+         };
+     }
+     EmitConfig GetEmitConfig() override;
+diff --git a/src/dynarmic/backend/arm64/a32_pins.h b/src/dynarmic/backend/arm64/a32_pins.h
+--- a/src/dynarmic/backend/arm64/a32_pins.h
++++ b/src/dynarmic/backend/arm64/a32_pins.h
+@@ -1,7 +1,7 @@
+ // Throwback32 file, GPL-3.0-or-later; see LICENSE.
+ //
+ // Guest registers that live in fixed host registers while guest code runs
+-// (OptimizationFlag::PinRegisters and PinVectors, EmitConfig::pins).
++// (OptimizationFlag::PinRegisters, PinVectors and PinLowVectors, EmitConfig::pins).
+ //
+ // Between blocks, and at every exit to the prelude, a pin holds the guest
+ // register and its place in A32JitState is stale. The state is written back
+@@ -37,7 +37,11 @@
+ 
+ struct Pins {
+     bool gprs = false;
+-    bool fprs = false;
++    bool fprs = false;      // q8 to q15
++    bool low_fprs = false;  // q0 to q7 too; never without fprs
++
++    int FirstQuad() const { return low_fprs ? 0 : PINNED_FPR_COUNT / 2; }
++    bool HasQuad(size_t quad) const { return fprs && static_cast<int>(quad) >= FirstQuad(); }
+ };
+ 
+ template<typename EmitPair, typename EmitSingle>
+@@ -51,7 +55,7 @@
+         single(oaknut::WReg{PINNED_GPRS[i]}, offset(i));
+     }
+     if (pins.fprs) {
+-        for (int i = 0; i < PINNED_FPR_COUNT; i += 2) {
++        for (int i = pins.FirstQuad(); i < PINNED_FPR_COUNT; i += 2) {
+             pair(oaknut::QReg{PINNED_FPR_BASE + i}, oaknut::QReg{PINNED_FPR_BASE + i + 1}, offsetof(A32JitState, ext_regs) + static_cast<size_t>(i) * 16);
+         }
+     }
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -327,7 +327,7 @@
+     ASSERT(A32::IsSingleExtReg(reg));
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
+ 
+-    if (ctx.reg_alloc.PinsFprs()) {
++    if (ctx.reg_alloc.PinsQuad(index / 4)) {
+         ctx.reg_alloc.DefineAsPinnedFpr<32>(inst, index / 4, index % 4, false);
+         return;
+     }
+@@ -347,7 +347,7 @@
+ 
+     if (A32::IsDoubleExtReg(reg)) {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+-        if (ctx.reg_alloc.PinsFprs()) {
++        if (ctx.reg_alloc.PinsQuad(index / 2)) {
+             // The vector operations work on all 128 bits.
+             ctx.reg_alloc.DefineAsPinnedFpr<64>(inst, index / 2, index % 2, true);
+             return;
+@@ -357,7 +357,7 @@
+         code.LDR(Dresult, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u64) * index);
+     } else {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
+-        if (ctx.reg_alloc.PinsFprs()) {
++        if (ctx.reg_alloc.PinsQuad(index)) {
+             ctx.reg_alloc.DefineAsPinnedFpr<128>(inst, index, 0, false);
+             return;
+         }
+@@ -373,7 +373,7 @@
+     ASSERT(A32::IsDoubleExtReg(reg));
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+ 
+-    if (ctx.reg_alloc.PinsFprs()) {
++    if (ctx.reg_alloc.PinsQuad(index / 2)) {
+         ctx.reg_alloc.DefineAsPinnedFpr<64>(inst, index / 2, index % 2, false);
+         return;
+     }
+@@ -412,7 +412,7 @@
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+-    if (ctx.reg_alloc.PinsFprs()) {
++    if (ctx.reg_alloc.PinsQuad(index / 4)) {
+         ctx.reg_alloc.SetPinnedFpr<32>(inst, index / 4, index % 4, args[1]);
+         return;
+     }
+@@ -431,7 +431,7 @@
+     const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+ 
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+-    if (ctx.reg_alloc.PinsFprs()) {
++    if (ctx.reg_alloc.PinsQuad(index / 2)) {
+         ctx.reg_alloc.SetPinnedFpr<64>(inst, index / 2, index % 2, args[1]);
+         return;
+     }
+@@ -451,7 +451,7 @@
+ 
+     if (A32::IsDoubleExtReg(reg)) {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::D0);
+-        if (ctx.reg_alloc.PinsFprs()) {
++        if (ctx.reg_alloc.PinsQuad(index / 2)) {
+             ctx.reg_alloc.SetPinnedFpr<64>(inst, index / 2, index % 2, args[1]);
+             return;
+         }
+@@ -460,7 +460,7 @@
+         code.STR(Dvalue, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u64) * index);
+     } else {
+         const size_t index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::Q0);
+-        if (ctx.reg_alloc.PinsFprs()) {
++        if (ctx.reg_alloc.PinsQuad(index)) {
+             ctx.reg_alloc.SetPinnedFpr<128>(inst, index, 0, args[1]);
+             return;
+         }
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -388,7 +388,7 @@
+             next_set[static_cast<size_t>(inst.GetArg(0).GetA32RegRef())] = nullptr;
+         } else if (opcode == IR::Opcode::A32SetVector && A32::IsQuadExtReg(inst.GetArg(0).GetA32ExtRegRef())) {
+             const IR::Value value = inst.GetArg(1);
+-            next_set[first_quad + QuadOf(inst.GetArg(0).GetA32ExtRegRef())] = value.IsImmediate() || !pins.fprs ? nullptr : value.GetInst();
++            next_set[first_quad + QuadOf(inst.GetArg(0).GetA32ExtRegRef())] = value.IsImmediate() || !pins.HasQuad(QuadOf(inst.GetArg(0).GetA32ExtRegRef())) ? nullptr : value.GetInst();
+         } else if (inst.NumArgs() != 0 && inst.GetArg(0).GetType() == IR::Type::A32ExtReg) {
+             next_set[first_quad + QuadOf(inst.GetArg(0).GetA32ExtRegRef())] = nullptr;
+         } else if (inst.IsMemoryReadOrWrite() || inst.IsBarrier() || inst.CausesCPUException() || inst.IsCoprocessorInstruction() || opcode == IR::Opcode::CallHostFunction) {
+@@ -399,10 +399,10 @@
+             }
+         }
+ 
+-        if (pins.fprs && inst.NumArgs() != 0 && inst.GetArg(0).GetType() == IR::Type::A32ExtReg) {
++        if (inst.NumArgs() != 0 && inst.GetArg(0).GetType() == IR::Type::A32ExtReg && pins.HasQuad(QuadOf(inst.GetArg(0).GetA32ExtRegRef()))) {
+             plan_high_write(inst, opcode);
+         }
+-        if (pins.fprs && opcode == IR::Opcode::A32SetExtendedRegister64 && whole_writes.contains(&inst) && !inst.GetArg(1).IsImmediate()) {
++        if (opcode == IR::Opcode::A32SetExtendedRegister64 && whole_writes.contains(&inst) && !inst.GetArg(1).IsImmediate()) {
+             // Now a write of the whole register, like that of a vector.
+             next_set[first_quad + QuadOf(inst.GetArg(0).GetA32ExtRegRef())] = inst.GetArg(1).GetInst();
+         }
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -299,7 +299,7 @@
+ 
+     // Throwback32: guest registers in fixed host registers, see a32_pins.h.
+     bool PinsGprs() const { return pins.gprs; }
+-    bool PinsFprs() const { return pins.fprs; }
++    bool PinsQuad(size_t quad) const { return pins.HasQuad(quad); }
+     // Finds the instructions that can write their result straight into the pin
+     // it is later stored to.
+     void PlanPinnedWrites(IR::Block& block);
+diff --git a/src/dynarmic/interface/optimization_flags.h b/src/dynarmic/interface/optimization_flags.h
+--- a/src/dynarmic/interface/optimization_flags.h
++++ b/src/dynarmic/interface/optimization_flags.h
+@@ -47,7 +47,8 @@
+     /// registers.
+     /// This is a safe optimization.
+     PinRegisters = 0x00000100,
+-    /// Throwback32, arm64 A32: the same for q0 to q15.
++    /// Throwback32, arm64 A32: the same for q8 to q15, where compilers
++    /// put vectors first. PinLowVectors adds q0 to q7.
+     /// This is a safe optimization.
+     PinVectors = 0x00000200,
+     /// Throwback32, arm64 A32: 32- and 64-bit loads and stores of floating-point
+@@ -63,6 +64,11 @@
+     /// part of the add, subtract or logical instruction that uses it.
+     /// This is a safe optimization.
+     ShiftedOperands = 0x00001000,
++    /// Throwback32, arm64 A32: PinVectors for q0 to q7 too; nothing without it.
++    /// They hold s0 to s31, and a write of one S register waits for the last
++    /// write to the other three of its Q register, so scalar code can lose.
++    /// This is a safe optimization.
++    PinLowVectors = 0x00002000,
+ 
+     /// This is an UNSAFE optimization that reduces accuracy of fused multiply-add operations.
+     /// This unfuses fused instructions to improve performance on host CPUs without FMA support.

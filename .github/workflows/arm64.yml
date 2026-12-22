@@ -256,7 +256,7 @@ jobs:
         # others leave one out (debug.armbat.jitoff in a32_machine.cpp).
         if: ${{ !cancelled() }}
         run: |
-          for off in 0 40 80 100 200 400 800 1000 1fc0; do
+          for off in 0 2000 200 40 80 100 400 800 1000 3fc0; do
             echo "== without $off"
             env debug.armbat.jitoff=$off tools/bench/arm64_bench.py --build programs --out "switches/$off" --runs 3 || true
           done

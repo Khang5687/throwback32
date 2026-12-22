@@ -1063,9 +1063,13 @@ struct A32Machine::Impl {
         // read when blocks are compiled, and `mrc p15` appears in ordinary code.
         user_config.coprocessors[15] = std::make_shared<Cp15>(&tls_base);
         // debug.armbat.jitoff: hex mask of dynarmic's arm64 code-quality switches
-        // to leave out (HostFlags 0x40 to ShiftedOperands 0x1000).
-        static const std::uint32_t jit_off =
-            static_cast<std::uint32_t>(std::strtoul(LogSwitch("debug.armbat.jitoff").c_str(), nullptr, 16)) & 0x1FC0u;
+        // to leave out (HostFlags 0x40 to PinLowVectors 0x2000), 0 for none.
+        // Unset leaves out PinLowVectors: with s0 to s31 as parts of pinned Q
+        // registers, an int to float loop took 3.3 times as long (Neoverse N2).
+        static const std::uint32_t jit_off = [] {
+            const std::string mask = LogSwitch("debug.armbat.jitoff");
+            return mask.empty() ? 0x2000u : static_cast<std::uint32_t>(std::strtoul(mask.c_str(), nullptr, 16)) & 0x3FC0u;
+        }();
         user_config.optimizations &= ~static_cast<Dynarmic::OptimizationFlag>(jit_off);
         user_config.shared_code = SharedCodeFor(user_config, config);
         auto jit = std::make_unique<Dynarmic::A32::Jit>(user_config);

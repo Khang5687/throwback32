@@ -809,8 +809,9 @@ struct Switch {
 constexpr Switch kSwitches[] = {
     {"0071 HostFlags", 0x40},    {"0072 BlockExits", 0x80}, {"0073 PinRegisters", 0x100},    {"0074 PinVectors", 0x200},
     {"0075 VectorMemory", 0x400}, {"0076 FpcrRuns", 0x800},  {"0077 ShiftedOperands", 0x1000},
+    {"0080 PinLowVectors", 0x2000},
 };
-constexpr uint32_t kAllSwitches = 0x1FC0;
+constexpr uint32_t kAllSwitches = 0x3FC0;
 
 struct Variant {
     std::string name;
@@ -1256,6 +1257,7 @@ int main(int argc, char** argv) {
         variants.push_back({std::string("all on but ") + s.name, s.bit});
     }
     variants.push_back({"all on, memory through callbacks", 0, false});
+    variants.push_back({"all on but 0080 PinLowVectors, memory through callbacks", 0x2000, false});
     variants.push_back({"all on, cycle counting", 0, true, true});
     variants.push_back({"all on, one instruction at a time", 0, true, false, true});
 
