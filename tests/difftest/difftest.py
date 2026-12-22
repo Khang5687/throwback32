@@ -50,7 +50,7 @@ the 32-bit libraries of given APKs or ELF files (real compiler output):
 import argparse
 import collections
 import concurrent.futures
-import faulthandler
+import concurrent.futures.process
 import itertools
 import json
 import multiprocessing
@@ -845,6 +845,23 @@ def reference_worker(args):
     return [(run_reference(uc, c), run_reference(v7, c)["status"]) for c in cases]
 
 
+def reference_alone(args):
+    """reference_worker in a process of its own. On aarch64 Unicorn 2.1.4 dies on
+    some words (SIGILL in its own generated code); halving finds those cases,
+    and they come back as ST_CRASH."""
+    blob, model, v7_model = args
+    with concurrent.futures.ProcessPoolExecutor(1) as pool:
+        try:
+            return pool.submit(reference_worker, args).result()
+        except concurrent.futures.process.BrokenProcessPool:
+            pass
+    count = len(blob) // IN_SIZE
+    if count == 1:
+        return [({"status": ST_CRASH}, ST_CRASH)]
+    half = count // 2 * IN_SIZE
+    return reference_alone((blob[:half], model, v7_model)) + reference_alone((blob[half:], model, v7_model))
+
+
 def unpack_in(raw):
     v = struct.unpack(IN_FMT, raw)
     flags, code_len = v[1], v[2]
@@ -908,6 +925,8 @@ def ours_worker(args):
 def compare(case, ref, ours):
     """The fields that differ, as category names."""
     diffs = []
+    if ref["status"] == ST_CRASH:
+        return diffs  # no reference to compare with
     if ref["status"] != ours["status"]:
         diffs.append("status:%s/%s" % (STATUS_NAMES[ref["status"]], STATUS_NAMES[ours["status"]]))
         return diffs
@@ -1025,10 +1044,14 @@ def execute(blob, count, args, flags):
     shards = max(1, min(args.jobs, count // 200 or 1))
     per = (count + shards - 1) // shards
     chunks = [blob[i * per * IN_SIZE:(i + 1) * per * IN_SIZE] for i in range(shards)]
-    # Not multiprocessing.Pool: it waits for ever when a worker dies, and Unicorn can.
-    with concurrent.futures.ProcessPoolExecutor(args.jobs, initializer=faulthandler.enable) as pool:
+    # Small pieces: one that holds a word Unicorn dies on runs again in halves.
+    piece = 100 * IN_SIZE
+    # Not multiprocessing.Pool: it waits for ever when a worker dies.
+    with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool, \
+            concurrent.futures.ThreadPoolExecutor(args.jobs) as threads:
         ours_later = pool.map(ours_worker, [(c, args.harness, args.qemu, flags) for c in chunks])
-        refs_v7 = sum(pool.map(reference_worker, [(c, args.model, args.v7_model) for c in chunks]), [])
+        refs_v7 = sum(threads.map(reference_alone, [(blob[i:i + piece], args.model, args.v7_model)
+                                                   for i in range(0, len(blob), piece)]), [])
         ours = sum(ours_later, [])
     refs = [r for r, _ in refs_v7]
     v7_status = [s for _, s in refs_v7]
@@ -1203,6 +1226,10 @@ def cmd_run(args):
         json.dump(summary, f, indent=1)
     print("cases %d, mismatching %d, classes %d" % (summary["cases"], summary["mismatching_cases"],
                                                    len(summary["classes"])))
+    dead = collections.Counter(sources[i] for i, ref in enumerate(refs) if ref["status"] == ST_CRASH)
+    if dead:
+        print("no reference for %d cases, Unicorn died on them: %s" % (
+            sum(dead.values()), ", ".join("%s %d" % d for d in dead.most_common(20))))
     totals = collections.Counter()
     for c in summary["classes"]:
         totals[c["category"]] += c["count"]
