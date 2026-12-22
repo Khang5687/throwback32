@@ -58,6 +58,7 @@ std::uint64_t PageUp(std::uint64_t value) { return (value + kPageSize - 1) & ~(k
 GuestMemory::GuestMemory(GuestArena& arena, std::uint32_t map_start, std::uint32_t map_limit,
                          std::uint32_t brk_base, std::uint32_t brk_limit)
     : arena_(arena),
+      host_page_(arena.PageSize()),
       window_start_(PageUp(map_start)),
       window_limit_(PageDown(map_limit)),
       brk_base_(static_cast<std::uint32_t>(PageUp(brk_base))),
@@ -138,16 +139,39 @@ void GuestMemory::Carve(std::uint64_t start, std::uint64_t end, std::vector<Rang
     }
 }
 
+bool GuestMemory::SharedLive(std::uint64_t start, std::uint64_t end) const {
+    auto it = live_.upper_bound(start);
+    if (it != live_.begin() && std::prev(it)->second.end > start) {
+        --it;
+    }
+    for (; it != live_.end() && it->first < end; ++it) {
+        if (it->second.shared) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void GuestMemory::Release(const std::vector<Range>& removed) {
     for (const Range& piece : removed) {
-        if (piece.shared) {
+        // Whole host pages; one that still shows a live piece of the mapping
+        // goes with that piece.
+        std::uint64_t host_start = HostDown(piece.start);
+        std::uint64_t host_end = HostUp(piece.end);
+        if (piece.shared && host_start < piece.start && SharedLive(host_start, piece.start)) {
+            host_start += host_page_;
+        }
+        if (piece.shared && piece.end < host_end && SharedLive(piece.end, host_end)) {
+            host_end -= host_page_;
+        }
+        if (piece.shared && host_start < host_end) {
             // The file's pages are replaced by the arena's private anonymous
             // reservation in one step, before the arena marks the range free.
             // If that fails the file is still mapped under pages the arena
             // would hand out again, and every later write there would land in
             // the file (a save game, a database): the guest ends instead.
-            void* const at = arena_.Base() + piece.start;
-            const std::size_t length = static_cast<std::size_t>(piece.end - piece.start);
+            void* const at = arena_.Base() + host_start;
+            const std::size_t length = static_cast<std::size_t>(host_end - host_start);
             if (::mmap(at, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
                        -1, 0) != at) {
                 ARMBAT_LOG_ERROR("Armbat",
@@ -164,11 +188,55 @@ void GuestMemory::Release(const std::vector<Range>& removed) {
     }
 }
 
+void GuestMemory::UnshareEdges(std::uint64_t start, std::uint64_t end) {
+    const std::uint64_t edges[2] = {HostDown(start), HostDown(end - 1)};
+    for (const std::uint64_t page : edges) {
+        const std::uint64_t page_end = page + host_page_;
+        if ((page >= start && page_end <= end) || !SharedLive(page, page_end)) {
+            continue;  // on a 4 KiB kernel always
+        }
+        void* const at = arena_.Base() + page;
+        const std::size_t length = static_cast<std::size_t>(host_page_);
+        void* const copy = ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        bool done = copy != MAP_FAILED && ::mprotect(at, length, PROT_READ | PROT_WRITE) == 0;
+        if (done) {
+            std::memcpy(copy, at, length);
+            // In one step: another thread using the mapping's other guest pages
+            // never finds the page missing.
+            done = ::mremap(copy, length, length, MREMAP_MAYMOVE | MREMAP_FIXED, at) == at;
+        }
+        if (!done) {
+            ARMBAT_LOG_ERROR("Armbat",
+                             "memory: cannot unshare host page 0x%08llx (%s): guest exited code 134 so no "
+                             "later write reaches the file",
+                             static_cast<unsigned long long>(page), std::strerror(errno));
+            LogFlush();
+            std::fflush(nullptr);
+            ::_exit(134);
+        }
+        SplitAt(page);
+        SplitAt(page_end);
+        for (auto it = live_.lower_bound(page); it != live_.end() && it->first < page_end; ++it) {
+            it->second.shared = false;
+        }
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            ARMBAT_LOG_WARN("Armbat",
+                            "memory: the guest mapped over part of a %llu KiB host page of a shared file at "
+                            "0x%08llx: the rest of that page is a copy now",
+                            static_cast<unsigned long long>(host_page_ / 1024),
+                            static_cast<unsigned long long>(page));
+        }
+    }
+}
+
 // A shared mapping is the file's own pages, as on Linux: a second mapping of
 // the same file, or a write through the descriptor, is seen in every view.
 // PPSSPP maps one ashmem region several times (RAM and its mirrors) and a JIT
 // maps one twice (RW to write code, RX to run it); copies would drift apart.
-// Only possible when the range and offset fall on host pages and the file
+// Only possible when the start and offset fall on host pages, nothing else is
+// in the last host page (a 16 KiB kernel maps a 4 KiB file view as a whole
+// page, of which the guest owns the first quarter) and the file
 // reaches into the range's last host page -- touching a shared page wholly
 // past the end of a file is SIGBUS on the host, while the tail of the file's
 // last page reads as zero, as on Linux (an ashmem region of 100000 bytes is
@@ -178,22 +246,22 @@ void GuestMemory::Release(const std::vector<Range>& removed) {
 // writing).
 bool GuestMemory::MapSharedFile(std::uint64_t start, std::uint64_t size, int fd,
                                 std::uint64_t offset) {
-    const std::uint64_t host_page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
     struct stat file {};
     if (::fstat(fd, &file) != 0 || file.st_size <= 0) {
         return false;  // devices, sockets, pipes, /proc files: always copied
     }
     const char* reason = nullptr;
-    const std::uint64_t file_end =
-        host_page == 0 ? 0 : (static_cast<std::uint64_t>(file.st_size) + host_page - 1) / host_page * host_page;
-    if (host_page == 0 || (start % host_page) != 0 || (size % host_page) != 0 ||
-        (offset % host_page) != 0) {
+    const std::uint64_t end = start + size;
+    const std::uint64_t host_end = HostUp(end);
+    if (HostDown(start) != start || HostDown(offset) != offset) {
         reason = "not on host pages";
-    } else if (file_end < offset + size) {
+    } else if (host_end > arena_.Size() || Overlaps(end, host_end) || AnyMapped(end, host_end)) {
+        reason = "its last host page holds other memory";
+    } else if (HostUp(static_cast<std::uint64_t>(file.st_size)) < offset + size) {
         reason = "past the end of the file";
     } else {
         void* const at = arena_.Base() + start;
-        void* const mapped = ::mmap(at, static_cast<std::size_t>(size), PROT_READ | PROT_WRITE,
+        void* const mapped = ::mmap(at, static_cast<std::size_t>(host_end - start), PROT_READ | PROT_WRITE,
                                     MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(offset));
         if (mapped != MAP_FAILED) {
             return true;
@@ -218,10 +286,9 @@ bool GuestMemory::MapSharedFile(std::uint64_t start, std::uint64_t size, int fd,
     return false;
 }
 
-// Lowest gap of `length` bytes inside the mmap window, on an `align` boundary.
-std::uint64_t GuestMemory::FindGap(std::uint64_t length, std::uint64_t align) const {
-    const auto align_up = [align](std::uint64_t value) { return (value + align - 1) & ~(align - 1); };
-    std::uint64_t cursor = align_up(window_start_);
+std::uint64_t GuestMemory::FindGap(std::uint64_t length) const {
+    length = HostUp(length);
+    std::uint64_t cursor = HostUp(window_start_);
     for (const auto& [start, segment] : live_) {
         if (segment.end <= cursor) {
             continue;
@@ -229,10 +296,10 @@ std::uint64_t GuestMemory::FindGap(std::uint64_t length, std::uint64_t align) co
         if (start >= window_limit_) {
             break;
         }
-        if (start > cursor && start - cursor >= length) {
+        if (start > cursor && HostDown(start) - cursor >= length) {
             return cursor;
         }
-        cursor = align_up(std::max(cursor, segment.end));
+        cursor = HostUp(std::max(cursor, segment.end));
     }
     if (window_limit_ > cursor && window_limit_ - cursor >= length) {
         return cursor;
@@ -243,31 +310,36 @@ std::uint64_t GuestMemory::FindGap(std::uint64_t length, std::uint64_t align) co
 // Makes the pages read as zero. Whole host pages go through MADV_DONTNEED,
 // which also returns the memory to the system; slivers at the edges (the host
 // page can be 16 KiB on recent devices while the guest's is 4 KiB) are cleared
-// by hand, never touching a host page that reaches outside the range.
+// by hand, never purging a host page that reaches outside the range.
 void GuestMemory::PurgeToZero(std::uint64_t start, std::uint64_t length) {
     if (length == 0) {
         return;
     }
-    auto* const base = reinterpret_cast<unsigned char*>(
-        arena_.Ptr(static_cast<std::uint32_t>(start)));
-    if (kArenaIsAnonymous) {
-        static const std::uintptr_t host_page =
-            static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
-        const std::uintptr_t low = reinterpret_cast<std::uintptr_t>(base);
-        const std::uintptr_t high = low + static_cast<std::uintptr_t>(length);
-        if (host_page != 0) {
-            const std::uintptr_t first = (low + host_page - 1) & ~(host_page - 1);
-            const std::uintptr_t last = high & ~(host_page - 1);
-            if (first < last &&
-                ::madvise(reinterpret_cast<void*>(first), last - first, MADV_DONTNEED) == 0) {
-                std::memset(base, 0, static_cast<std::size_t>(first - low));
-                std::memset(reinterpret_cast<void*>(last), 0,
-                            static_cast<std::size_t>(high - last));
-                return;
-            }
+    const std::uint64_t end = start + length;
+    const std::uint64_t first = HostUp(start);
+    const std::uint64_t last = HostDown(end);
+    if (kArenaIsAnonymous && first < last &&
+        ::madvise(arena_.Base() + first, static_cast<std::size_t>(last - first), MADV_DONTNEED) == 0) {
+        ClearPages(start, first);
+        ClearPages(last, end);
+        return;
+    }
+    ClearPages(start, end);
+}
+
+// Pages that are PROT_NONE are opened for the clearing.
+void GuestMemory::ClearPages(std::uint64_t start, std::uint64_t end) {
+    for (std::uint64_t page = start; page < end; page += kPageSize) {
+        const std::uint32_t address = static_cast<std::uint32_t>(page);
+        const bool closed = !arena_.IsMapped(address, kPageSize);
+        if (closed && !arena_.Map(address, kPageSize)) {
+            continue;
+        }
+        std::memset(arena_.Ptr(address), 0, kPageSize);
+        if (closed) {
+            arena_.Unmap(address, kPageSize);
         }
     }
-    std::memset(base, 0, static_cast<std::size_t>(length));
 }
 
 // ---- mmap ------------------------------------------------------------------
@@ -344,12 +416,17 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
         std::vector<Range> removed;
         Carve(start, end, &removed);
         Release(removed);
+        UnshareEdges(start, end);
     } else {
         // A hint is honoured when the range is free, like Linux does: jemalloc
         // checks whether it got the address it asked for and backs off if not.
-        if (address != 0 && (address & (kPageSize - 1)) == 0 &&
-            address >= window_start_ && address + size <= window_limit_ &&
-            !Overlaps(address, address + size)) {
+        // On a 16 KiB kernel it may share a host page with private memory, not
+        // with a shared file, and a shared file itself starts on a host page.
+        const std::uint64_t hint = address;
+        if (hint != 0 && (hint & (kPageSize - 1)) == 0 &&
+            hint >= window_start_ && hint + size <= window_limit_ &&
+            !Overlaps(hint, hint + size) && !SharedLive(HostDown(hint), HostUp(hint + size)) &&
+            ((flags & kMapShared) == 0 || HostDown(hint) == hint)) {
             start = address;
         } else {
             start = FindGap(size);
@@ -421,39 +498,45 @@ void GuestMemory::SplitAt(std::uint64_t at) {
     }
 }
 
-// The arena commits whole host pages, so a host page faults only when no
+// The arena protects whole host pages, so a host page faults only when no
 // guest page in it may be touched; on a 16 KiB host a lone 4 KiB guard page
-// next to live data stays reachable.
+// next to live data stays reachable for guest code, and only the container's
+// own accesses are refused.
 void GuestMemory::SyncAccess(std::uint64_t start, std::uint64_t end) {
-    const std::uint64_t host = arena_.PageSize();
-    const std::uint64_t first = start & ~(host - 1);
-    const std::uint64_t last = std::min((end + host - 1) & ~(host - 1), arena_.Size());
+    const std::uint64_t last = std::min(end, arena_.Size());
     enum Kind { kKeep, kOpen, kClose };
     Kind run = kKeep;
-    std::uint64_t run_start = first;
+    std::uint64_t run_start = start;
     const auto flush = [&](std::uint64_t at) {
         if (run == kOpen) {
             arena_.Map(static_cast<std::uint32_t>(run_start), at - run_start);
         } else if (run == kClose) {
             arena_.Unmap(static_cast<std::uint32_t>(run_start), at - run_start);
-        }
-    };
-    for (std::uint64_t page = first; page < last; page += host) {
-        bool committed = false;
-        bool reachable = false;
-        for (std::uint64_t guest = page; guest < page + host; guest += kPageSize) {
-            auto it = live_.upper_bound(guest);
-            if (it != live_.begin() && std::prev(it)->second.end > guest) {
-                committed = true;
-                reachable = reachable || std::prev(it)->second.prot != 0;
-            } else if (foreign_none_.count(guest) != 0) {
-                committed = true;
-            } else if (arena_.IsMapped(static_cast<std::uint32_t>(guest), kPageSize)) {
-                committed = true;
-                reachable = true;
+            if (HostDown(run_start) != run_start || HostDown(at) != at) {
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    ARMBAT_LOG_WARN("Armbat",
+                                    "memory: PROT_NONE 0x%08llx-0x%08llx is not on %llu KiB host pages: "
+                                    "guest code faults there only where no other page in them is in use",
+                                    static_cast<unsigned long long>(run_start),
+                                    static_cast<unsigned long long>(at),
+                                    static_cast<unsigned long long>(host_page_ / 1024));
+                }
             }
         }
-        const bool open = arena_.IsMapped(static_cast<std::uint32_t>(page), host);
+    };
+    for (std::uint64_t page = start; page < last; page += kPageSize) {
+        const bool open = arena_.IsMapped(static_cast<std::uint32_t>(page), kPageSize);
+        bool committed = open;
+        bool reachable = open;
+        auto it = live_.upper_bound(page);
+        if (it != live_.begin() && std::prev(it)->second.end > page) {
+            committed = true;
+            reachable = std::prev(it)->second.prot != 0;
+        } else if (foreign_none_.count(page) != 0) {
+            committed = true;
+            reachable = false;
+        }
         Kind kind = kKeep;
         if (committed && reachable && !open) {
             kind = kOpen;
@@ -774,8 +857,6 @@ std::int32_t GuestMemory::Sync(std::uint32_t address, std::uint32_t length, int 
     }
     const std::uint64_t start = address;
     const std::uint64_t end = std::min<std::uint64_t>(PageUp(start + length), kAddressSpace);
-    static const std::uintptr_t host_page =
-        static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
 
     std::lock_guard<std::mutex> lock(mutex_);
     bool gap = false;
@@ -795,11 +876,8 @@ std::int32_t GuestMemory::Sync(std::uint32_t address, std::uint32_t length, int 
         // call wants host-page alignment (16 KiB on some devices), and syncing
         // a little more of the same file mapping is harmless.
         if (it->second.shared) {
-            const std::uintptr_t low = reinterpret_cast<std::uintptr_t>(
-                arena_.Ptr(static_cast<std::uint32_t>(piece_start)));
-            const std::uintptr_t high = low + static_cast<std::uintptr_t>(piece_end - piece_start);
-            const std::uintptr_t aligned = low & ~(host_page - 1);
-            if (::msync(reinterpret_cast<void*>(aligned), high - aligned, flags) != 0) {
+            const std::uint64_t aligned = HostDown(piece_start);
+            if (::msync(arena_.Base() + aligned, static_cast<std::size_t>(piece_end - aligned), flags) != 0) {
                 return -errno;
             }
         }
@@ -912,6 +990,7 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
     const std::uint64_t grown_end = old_start + new_size;
     if (!fixed && model.anonymous && grown_end <= kTaskSize && grown_end <= arena_.Size() &&
         !Overlaps(old_end, grown_end) && !HasForeignMapping(old_end, grown_end) &&
+        !SharedLive(old_end, HostUp(grown_end)) &&
         arena_.Map(static_cast<std::uint32_t>(old_end), grown_end - old_end)) {
         PurgeToZero(old_end, grown_end - old_end);
         live_.emplace(old_end, Segment{grown_end, true, false, model.prot, 0, nullptr});
@@ -926,23 +1005,26 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
     }
 
     // Moving. A shared range moves as host pages, so both ends of the move sit
-    // on host pages.
-    const std::uint64_t align = model.shared ? std::max<std::uint64_t>(arena_.PageSize(), kPageSize) : kPageSize;
-    if (model.shared && (old_start % align) != 0) {
+    // on host pages and nothing else is in the last one.
+    if (model.shared && HostDown(old_start) != old_start) {
         return fail(ENOMEM);
     }
     std::uint64_t target = 0;
     if (fixed) {
         target = new_address;
-        if (target + new_size > arena_.Size() || (target % align) != 0 ||
-            HasForeignMapping(target, target + new_size)) {
+        const std::uint64_t target_end = target + new_size;
+        if (target_end > arena_.Size() || HasForeignMapping(target, target_end) ||
+            (model.shared && (HostDown(target) != target || HostUp(target_end) > arena_.Size() ||
+                              Overlaps(target_end, HostUp(target_end)) ||
+                              AnyMapped(target_end, HostUp(target_end))))) {
             return fail(ENOMEM);
         }
         std::vector<Range> removed;
-        Carve(target, target + new_size, &removed);
+        Carve(target, target_end, &removed);
         Release(removed);
+        UnshareEdges(target, target_end);
     } else {
-        target = FindGap(new_size, align);
+        target = FindGap(new_size);
         if (target == 0 || HasForeignMapping(target, target + new_size)) {
             return fail(ENOMEM);
         }

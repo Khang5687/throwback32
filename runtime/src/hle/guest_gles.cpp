@@ -1290,6 +1290,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         // stays filtered to the subset this container implements, including
         // the OES framebuffer entry points registered below.
         if (name == 0x1f02) {  // GL_VERSION
+            // Which GPU a log comes from: the guest's own answers never say it.
+            static std::once_flag driver;
+            std::call_once(driver, [&] {
+                const auto* gpu = function(0x1f01);  // GL_RENDERER
+                ARMBAT_LOG_INFO("Armbat", "gles: driver %s, %s",
+                                gpu != nullptr ? reinterpret_cast<const char*>(gpu) : "?",
+                                value.c_str());
+            });
             if (CurrentClientVersion() == 1) {
                 // A fixed-function context. Engines of that age parse the
                 // version for "1.0"/"1.1"/"2.0": cocos2d-x 1.x

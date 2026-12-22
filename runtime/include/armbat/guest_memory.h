@@ -1,4 +1,4 @@
-// Modified for Throwback32: MAP_SHARED file mappings are the host file mapped into the arena, so two views of one file alias (ashmem/memfd mirrors, JIT RW+RX views); each range keeps its protection, file and offset; PROT_NONE is enforced (the pages fault); the guest's /proc/self/maps is written from this table; nothing is mapped at or above 0xfffff000, the 32-bit task size of an arm64 kernel; Sync is msync; Remap is mremap; KeepOnUnmap leaves chosen pages mapped through one munmap.
+// Modified for Throwback32: MAP_SHARED file mappings are the host file mapped into the arena, so two views of one file alias (ashmem/memfd mirrors, JIT RW+RX views); each range keeps its protection, file and offset; PROT_NONE is enforced (the pages fault); the guest's /proc/self/maps is written from this table; nothing is mapped at or above 0xfffff000, the 32-bit task size of an arm64 kernel; Sync is msync; Remap is mremap; KeepOnUnmap leaves chosen pages mapped through one munmap; the guest keeps 4 KiB pages on a 16 KiB kernel.
 #pragma once
 
 #include <cstdint>
@@ -31,6 +31,13 @@ class GuestArena;
 // garbage thread-local resolver state and then as free(0xffffffff). Purge
 // therefore has to mean purge, and the range table has to be exact, because a
 // range that is both free and live is memory handed out twice.
+//
+// The guest's page is 4 KiB on every host. On a 16 KiB kernel four guest pages
+// share a host page, which the arena opens while any of them is mapped; two
+// rules keep files safe there. Memory placed by FindGap starts on a host page
+// and shares none with another range, as an mmap on such a kernel does. And a
+// host page that shows a file (MAP_SHARED) holds nothing but that mapping:
+// before anything else is put in it, it becomes a private copy (UnshareEdges).
 //
 // All entry points take mutex_: guest threads are real host threads and call
 // these concurrently.
@@ -128,22 +135,32 @@ private:
     bool HasForeignMapping(std::uint64_t start, std::uint64_t end) const;
     bool AnyMapped(std::uint64_t start, std::uint64_t end) const;
     void Carve(std::uint64_t start, std::uint64_t end, std::vector<Range>* removed);
+    std::uint64_t HostDown(std::uint64_t value) const { return value & ~(host_page_ - 1); }
+    std::uint64_t HostUp(std::uint64_t value) const { return HostDown(value + host_page_ - 1); }
     // Hands removed ranges back to the arena; a shared piece first gets the
     // arena's own anonymous reservation back in place of the file.
     void Release(const std::vector<Range>& removed);
     bool MapSharedFile(std::uint64_t start, std::uint64_t size, int fd, std::uint64_t offset);
-    // Lowest gap of `length` bytes inside the mmap window, starting on an
-    // `align` boundary (a power of two, at least a guest page).
-    std::uint64_t FindGap(std::uint64_t length, std::uint64_t align = 4096) const;
+    // Whether a shared mapping of live_ reaches into [start, end).
+    bool SharedLive(std::uint64_t start, std::uint64_t end) const;
+    // Turns the shared host pages that [start, end) only partly covers into
+    // private copies, so what is put in the range never reaches the file.
+    void UnshareEdges(std::uint64_t start, std::uint64_t end);
+    // Lowest gap for `length` bytes inside the mmap window, starting on a host
+    // page and reaching into no host page of another range.
+    std::uint64_t FindGap(std::uint64_t length) const;
     void PurgeToZero(std::uint64_t start, std::uint64_t length);
+    // PurgeToZero for guest pages that are only part of a host page.
+    void ClearPages(std::uint64_t start, std::uint64_t end);
     // Splits the live_ node that straddles `at`, if any.
     void SplitAt(std::uint64_t at);
-    // Makes the arena's (host) pages of [start, end) fault exactly where no
-    // guest page in them may be touched: PROT_NONE ranges of the guest's own
-    // and container pages the guest protected.
+    // Closes the arena's pages of [start, end) that may not be touched and
+    // opens the others: PROT_NONE ranges of the guest's own and container pages
+    // the guest protected.
     void SyncAccess(std::uint64_t start, std::uint64_t end);
 
     GuestArena& arena_;
+    const std::uint64_t host_page_;
     mutable std::mutex mutex_;
     std::map<std::uint64_t, Segment> live_;
     // Container pages (outside live_) the guest made PROT_NONE, by guest page.

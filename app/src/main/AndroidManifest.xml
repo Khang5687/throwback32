@@ -207,6 +207,18 @@
         <uses-library android:name="android.test.base" android:required="false" />
 
         <!--
+            From Android 16 an application that targets 36 has its orientation
+            requests ignored on a display 600dp wide or more (tablets, the inner
+            screen of a foldable), games excepted by their category. The archive
+            asks through this container, and one built for landscape has no
+            portrait layout. This keeps its requests until the container targets
+            37, where only android:appCategory="game" still does.
+        -->
+        <property
+            android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+            android:value="true" />
+
+        <!--
             A guest reads its manifest meta-data through the container's
             package, because it has none of its own, and the platform answers a
             package without meta-data with a null Bundle. SDKs that look up a
@@ -265,11 +277,17 @@
             android:exported="true"
             android:process=":dexstore" />
 
+        <!--
+            The guest lives in this activity, so a restart of it ends the game.
+            A change not listed here is a restart: folding a phone (screenLayout,
+            smallestScreenSize, density), the evening's dark mode (uiMode), a
+            controller or keyboard that connects (keyboard, navigation).
+        -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|colorMode|keyboard|keyboardHidden|navigation"
             android:theme="@style/Theme.Armbat">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

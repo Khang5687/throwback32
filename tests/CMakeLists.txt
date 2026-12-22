@@ -93,6 +93,15 @@ foreach(_tb32_test tb32-texture-decode-test tb32-shader-repair-test)
     target_compile_features(${_tb32_test} PRIVATE cxx_std_20)
 endforeach()
 
+# Throwback32: `tb32-guest-pages`: the guest's 4 KiB pages (arena and
+# mmap/munmap/mprotect/madvise/mremap) on 4 KiB and on 16 KiB host pages; the
+# 16 KiB rules run on any kernel, the page size is a parameter of the arena.
+add_executable(tb32-guest-pages runtime/guest_pages_test.cpp)
+target_link_libraries(tb32-guest-pages PRIVATE armbat_core armbat_warnings)
+target_link_options(tb32-guest-pages PRIVATE
+    -Wl,--wrap=mmap,--wrap=mprotect,--wrap=madvise,--wrap=msync,--wrap=mremap)
+target_compile_features(tb32-guest-pages PRIVATE cxx_std_20)
+
 # --- Speed tests (Throwback32) -------------------------------------------------
 # Native arm64 builds of tests/bench (`cpubench`, `fpops`) and of
 # tests/speed (`neonf`, `fastcalls`), the baseline for the translated runs built

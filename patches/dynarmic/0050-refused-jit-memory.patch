@@ -1,0 +1,16 @@
+diff --git a/externals/oaknut/include/oaknut/code_block.hpp b/externals/oaknut/include/oaknut/code_block.hpp
+index bfa87d96..5c873631 100644
+--- a/externals/oaknut/include/oaknut/code_block.hpp
++++ b/externals/oaknut/include/oaknut/code_block.hpp
+@@ -44,6 +44,11 @@ public:
+         m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
+ #endif
+ 
++#if !defined(_WIN32)
++        if (m_memory == MAP_FAILED)
++            m_memory = nullptr;
++#endif
++
+         if (m_memory == nullptr)
+             throw std::bad_alloc{};
+     }
