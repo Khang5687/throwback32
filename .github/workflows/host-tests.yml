@@ -1,0 +1,62 @@
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
+#
+# The runtime's headless tests on x86-64, with AddressSanitizer and with
+# ThreadSanitizer (tools/host/README.md). Runs for main, for test/** branches
+# and by hand; publishes nothing.
+name: host-tests
+
+on:
+  push:
+    branches: [main, "test/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: host-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    # gcc 13, the compiler the sanitizer suppressions were written against.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [asan, tsan]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Android cmdline tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: SDK components
+        # The guest test programs are 32-bit ARM, built with the NDK.
+        run: sdkmanager --install "ndk;29.0.13113456" "cmake;3.31.6"
+
+      - name: Tests
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.13113456"
+          export ARMBAT_CMAKE="$ANDROID_HOME/cmake/3.31.6/bin/cmake"
+          export ARMBAT_NINJA="$ANDROID_HOME/cmake/3.31.6/bin/ninja"
+          mkdir -p build
+          tools/host/run-tests.sh ${{ matrix.flavour }}
+
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-tests-${{ matrix.flavour }}
+          path: |
+            build/*.configure.log
+            build/host-x64-*/host-build.log
+            build/host-x64-*/host-tests/*.log
+          retention-days: 14
