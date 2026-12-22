@@ -89,7 +89,15 @@ jobs:
       - name: Host tests
         run: tools/host/run-tests.sh plain
 
+      - name: Difftest and speed test programs
+        # Also when a test failed: the measurements stand on their own.
+        if: ${{ !cancelled() }}
+        run: |
+          export ARMBAT_NINJA="$(command -v ninja)"
+          cmake --build --preset host-arm64-plain --target tb32-a32-difftest throwback32-run tb32_bench_guests tb32_bench_static
+
       - name: Difftest
+        if: ${{ !cancelled() }}
         # The regress command fails when an instruction the patches fixed goes
         # wrong again. The random runs are a report: their mismatches need
         # reading (encodings no ARMv7 CPU has, forms the manual leaves open).
@@ -108,9 +116,11 @@ jobs:
         shell: bash
 
       - name: Pack the programs for the speed tests
+        if: ${{ !cancelled() }}
         run: tar czf programs.tar.gz -C build/host-arm64-plain tests/throwback32-run bench
 
       - name: Upload the programs
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: programs
@@ -173,7 +183,8 @@ jobs:
             build/host-arm64-*/host-tests/*.log
 
   bench:
-    needs: plain
+    needs: [guest, plain]
+    if: ${{ !cancelled() && needs.guest.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     strategy:

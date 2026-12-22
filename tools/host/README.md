@@ -67,9 +67,9 @@ Both sides must come from the same commit. `ARMBAT_GUEST_PREBUILT` works on
 x86_64 too: no NDK is needed there then.
 
 `.github/workflows/arm64.yml` does all of it on GitHub's free ARM machines (by
-hand, or on a push to a branch `x100/**` or `test/**`): the tests in three flavours, the A32
-difftest (`tests/difftest`) on the CPU itself instead of under qemu-user, and
-the CPU speed tests (`tools/bench/arm64_bench.py`).
+hand, or on a push to a branch `x100/**` or `test/**`): the tests in three
+flavours, the A32 difftest (`tests/difftest`) on the CPU itself instead of under
+qemu-user, and the CPU speed tests (`tools/bench/arm64_bench.py`).
 `tools/host/ci-arm64-setup.sh` prepares such a machine: ninja and zlib,
 `kernel.pid_max=65535` instead of Docker, the ICU data file at the phone's
 path. It changes the machine it runs on; do not use it on your own.
