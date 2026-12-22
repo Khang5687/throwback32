@@ -106,6 +106,12 @@ internal object GuestSurfaces {
             if (!engine) {
                 return
             }
+            // The window asks for 60 Hz too; this names the surface that draws.
+            runCatching {
+                holder.surface.setFrameRate(
+                    GuestFrameRate.RATE, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                )
+            }.onFailure { ArmbatLog.w(TAG, "surface: frame rate not set for $name: $it") }
             // This callback was added after the guest's own, so the guest has
             // already seen this change: a window surface it makes from now on
             // shows in the count.

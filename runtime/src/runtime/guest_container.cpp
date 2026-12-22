@@ -42,6 +42,7 @@
 // Also: SetNativeLibraryDir names an installed app's own library folder; a guest dlopen of a file there by full path gets the copy the container already loaded, not a second instance (the root module, module/).
 // Also: StartNativeActivity takes the entry point's name (the manifest's android.app.func_name); NativeWindow answers the window's guest handle (the root module's NativeActivity shim).
 // Also: startup names the game for saved translations (SaveTranslations, code_cache/translations) and opens each of the archive's libraries in a fixed slot of a zone at the top of the mmap window (SetGuestLibraryZone, ElfLoadSpan), so it loads at the same address every run.
+// Also: SaveTranslations is called before bionic boots, so the boot's own blocks come from an earlier run too; symbol names are read from a mapped library (MappedFile) instead of a copy of the whole file; the contexts line says how long making them took and how much of it was building machines.
 #include "armbat/guest_container.h"
 
 #include <chrono>
@@ -62,6 +63,7 @@
 
 #include "armbat/log.h"
 #include <dynarmic/interface/exclusive_monitor.h>
+#include <dynarmic/interface/translation_stats.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <sys/stat.h>
@@ -91,6 +93,7 @@
 #include "armbat/guest_stdio.h"
 #include "armbat/crash_handler.h"
 #include "armbat/hle.h"
+#include "armbat/mapped_file.h"
 #include "guest_unwind.h"
 #include "guest_attach.h"
 #include "armbat/jni_bridge.h"
@@ -333,9 +336,10 @@ std::string ResidentByMapping(std::uintptr_t arena_begin, std::uintptr_t arena_e
     return text;
 }
 
-// Reads a whole file into memory. Used to inspect an application library's
-// dynamic symbols: on the bionic path the guest's linker owns the mapping, so
-// the file is the only place its export names can be read from.
+// Reads a whole file into memory. Used to inspect a library the guest brought
+// along itself, which it may rewrite at any time: a mapping of such a file
+// could lose its pages, a copy can not. The archive's own libraries are only
+// ever replaced by rename and are mapped (MappedFile).
 std::vector<unsigned char> ReadWholeFile(const std::string& path) {
     std::vector<unsigned char> bytes;
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -624,7 +628,11 @@ struct GuestContainer::Impl {
                 }
             }
             config.processor_id = processor;
+            const auto building = std::chrono::steady_clock::now();
             auto child = std::make_shared<A32Machine>(arena, config);
+            const std::int64_t built_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - building).count();
+            machine_build_us.fetch_add(built_us, std::memory_order_relaxed);
             child->SetTickBudget(kUnlimitedTicks);
             child->CopySvcHandlersFrom(*machine);
             child->CopySafePointHandlerFrom(*machine);
@@ -641,7 +649,7 @@ struct GuestContainer::Impl {
                 const std::lock_guard lock(host_threads_mutex);
                 ++host_threads;
             }
-            std::thread([this, child, start, tid_ready]() mutable {
+            std::thread([this, child, start, tid_ready, built_us]() mutable {
                 const std::uint32_t self = static_cast<std::uint32_t>(::gettid());
                 // Registered before clone() returns its tid: a signal the parent
                 // sends at once (a collector's first stop) must find the thread.
@@ -649,9 +657,17 @@ struct GuestContainer::Impl {
                 armbat::RegisterLiveGuestThread(*child);
                 tid_ready->set_value(self);
                 kernel->PrepareThread(start);
+                // A game that starts its threads one after another waits for
+                // each. Two of these lines tell what the wait was: the machine,
+                // the blocks copied in between, or neither.
+                const Dynarmic::TranslationStats translated = Dynarmic::GetTranslationStats();
                 ARMBAT_LOG_INFO("Armbat",
-                                    "clone: tid=%u entry=0x%08x sp=0x%08x tls=0x%08x thumb=%d",
-                                    self, start.entry, start.sp, start.tls, start.thumb ? 1 : 0);
+                                    "clone: tid=%u entry=0x%08x sp=0x%08x tls=0x%08x thumb=%d "
+                                    "machine_us=%lld process_copied=%llu process_copy_us=%llu",
+                                    self, start.entry, start.sp, start.tls, start.thumb ? 1 : 0,
+                                    static_cast<long long>(built_us),
+                                    static_cast<unsigned long long>(translated.shared_copied),
+                                    static_cast<unsigned long long>(translated.shared_copy_ns / 1000));
                 child->EnterClonedThread(start.regs, start.entry, start.sp, start.tls,
                                          start.thumb);
                 armbat::UnregisterLiveGuestThread(*child);
@@ -896,6 +912,8 @@ struct GuestContainer::Impl {
                              static_cast<int>(attr_answer));
             return;
         }
+        const auto making = std::chrono::steady_clock::now();
+        const std::int64_t built_before = machine_build_us.load(std::memory_order_relaxed);
         int started = 0;
         for (std::uint32_t i = 0; i < kWorkerSlots; ++i) {
             const std::uint32_t context = kWorkerJobsAddr + i * sizeof(WorkerContext);
@@ -951,8 +969,13 @@ struct GuestContainer::Impl {
             }
             return nullptr;
         });
-        ARMBAT_LOG_INFO("Armbat", "contexts: %d guest threads at 0x%08x",
-                            context_count, contexts_addr);
+        ARMBAT_LOG_INFO("Armbat",
+                            "contexts: %d guest threads at 0x%08x in %lld ms, %lld ms of it building machines",
+                            context_count, contexts_addr,
+                            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - making).count()),
+                            static_cast<long long>(
+                                (machine_build_us.load(std::memory_order_relaxed) - built_before) / 1000));
     }
 
     // A machine for a platform thread, built on a lent context. Its own machine
@@ -1455,6 +1478,8 @@ struct GuestContainer::Impl {
     // run out of them in a long session; they are handed back here instead.
     std::mutex processor_mutex;
     std::vector<std::uint32_t> free_processors;
+    // Time spent building guest threads' machines, for the contexts line.
+    std::atomic<std::int64_t> machine_build_us{0};
     // Host threads of clone()d guest threads that have not finished, and how
     // many of them are past the guest's exit (see ~Impl).
     std::mutex host_threads_mutex;
@@ -1631,7 +1656,7 @@ std::uint32_t GuestContainer::FindExport(const std::string& name) {
     // opened library's dependencies.
     for (auto library = impl_->deferred.begin(); library != impl_->deferred.end(); ++library) {
         const std::string path = impl_->app_lib_dir + "/" + library->file;
-        const std::vector<unsigned char> image = ReadWholeFile(path);
+        const MappedFile image(path);
         const std::vector<std::string> names = ReadDynamicFunctionNames(image.data(), image.size());
         if (std::find(names.begin(), names.end(), name) == names.end()) {
             continue;
@@ -2240,6 +2265,9 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     SetGuestApk(impl_->apk.get());
 
 #if ARMBAT_GUEST_RUNTIME_BIONIC
+    // Blocks an earlier run of this game translated, before the first guest
+    // code: bionic's boot and the lent contexts run a few thousand of them.
+    SaveTranslations(cache_dir + "/translations", impl_->package_name);
     if (!impl_->StartBionic(cache_dir, target_sdk, error)) {
         char line[192];
         std::snprintf(line, sizeof(line), "bionic: syscalls=%llu last=0x%x unimplemented=0x%x\n",
@@ -2249,8 +2277,6 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         return report + line + "bionic: failed: " + *error + impl_->kernel->RecentPaths() + "\n";
     }
     report += impl_->bionic->Describe() + "\n";
-    // Blocks an earlier run of this game translated, before its libraries load.
-    SaveTranslations(cache_dir + "/translations", impl_->package_name);
 
     // Startup cost is the container's own problem: a phone kills an activity
     // whose main thread is busy for five seconds, and one number per step says
@@ -2359,8 +2385,7 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     // The dynamic function names of every library, read once.
     std::vector<std::vector<std::string>> functions(extracted.size());
     for (std::size_t index = 0; index < extracted.size(); ++index) {
-        const std::vector<unsigned char> image =
-            ReadWholeFile(impl_->app_lib_dir + "/" + extracted[index].file);
+        const MappedFile image(impl_->app_lib_dir + "/" + extracted[index].file);
         functions[index] = ReadDynamicFunctionNames(image.data(), image.size());
     }
 

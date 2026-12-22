@@ -1,0 +1,30 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -373,7 +373,10 @@
+ 
+     prelude_info.end_of_prelude = code.offset();
+ 
+-    mem.invalidate_all();
++    // Only the prelude is code so far, and each block is invalidated as it is
++    // written. Going over the whole cache faults in every one of its pages,
++    // for each Jit made.
++    mem.invalidate(mem.ptr(), static_cast<std::size_t>(prelude_info.end_of_prelude));
+     ProtectCodeMemory();
+ }
+ 
+diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -538,7 +538,10 @@
+ 
+     prelude_info.end_of_prelude = code.offset();
+ 
+-    mem.invalidate_all();
++    // Only the prelude is code so far, and each block is invalidated as it is
++    // written. Going over the whole cache faults in every one of its pages,
++    // for each Jit made.
++    mem.invalidate(mem.ptr(), static_cast<std::size_t>(prelude_info.end_of_prelude));
+     ProtectCodeMemory();
+ }
+ 

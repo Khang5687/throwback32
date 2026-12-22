@@ -51,6 +51,12 @@ add_executable(tb32-late-library runtime/late_library.cpp)
 target_link_libraries(tb32-late-library PRIVATE armbat_core armbat_warnings)
 target_compile_features(tb32-late-library PRIVATE cxx_std_20)
 
+# Throwback32: `tb32-library-stamps <cache>`: a start keeps the libraries an
+# earlier one extracted, unless the archive or the file changed.
+add_executable(tb32-library-stamps runtime/library_stamps.cpp)
+target_link_libraries(tb32-library-stamps PRIVATE armbat_core armbat_warnings z)
+target_compile_features(tb32-library-stamps PRIVATE cxx_std_20)
+
 # Throwback32: the JIT half of the A32/T32 differential tester
 # (tests/difftest/difftest.py). Static, so qemu-aarch64 runs it on the build
 # host next to the reference CPU.

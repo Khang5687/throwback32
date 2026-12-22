@@ -5,6 +5,9 @@
 // Also: the guest lifecycle moves the platform fragment manager as Activity.perform* does (platformFragments), so an android.app.DialogFragment shows its dialog.
 // Also: the media read permissions the platform splits from READ_EXTERNAL_STORAGE are answered from all files access like their parent (STORAGE_FROM_ALL_FILES), so Unity 5's startup permission check finds nothing to ask.
 // Also: the dev launch takes `-e dev.armbat.type <mime>` with its data URI, as a file manager sends both (setDataAndType).
+// Also: a launch parses the archive's manifest once instead of four times (prepare), and opens the class path on a thread of its own while the native world boots; its log line says how long that took and whether Android compiled any of it.
+// Also: while a guest runs, the window asks for the panel's 60 Hz mode and not only for the rate, and the log follows the panel (GuestFrameRate).
+// Also: the flags of the API 34 bindService forms are read from their field (GuestReflection); the platform blocks the getter.
 // Also: an exception the archive's own activity callback throws ends the process as on a phone (crash dialog, then our crash report), instead of being logged as a failed launch.
 package dev.armbat
 
@@ -51,6 +54,8 @@ import java.io.FileOutputStream
 import java.net.URL
 import java.util.Collections
 import java.util.Enumeration
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 import java.util.zip.ZipFile
 import kotlin.math.min
 
@@ -834,11 +839,12 @@ class GuestLauncher(private val host: Activity) {
 
         /**
          * The API 34 forms carry their flags in a BindServiceFlags whose only
-         * reader is hidden (getValue). When the platform refuses that read, the
-         * call goes to the platform as before, and the log says so.
+         * reader, getValue, is blocked, so its field is read instead. When that
+         * fails too, the call goes to the platform, and the log says so.
          */
         private fun flagsOf(flags: Context.BindServiceFlags): Int? = runCatching {
-            (Context.BindServiceFlags::class.java.getMethod("getValue").invoke(flags) as Long).toInt()
+            GuestReflection.getDeclaredField(Context.BindServiceFlags::class.java, "mValue")
+                .apply { isAccessible = true }.getLong(flags).toInt()
         }.onFailure { ArmbatLog.w(TAG, "bindService: BindServiceFlags unreadable, the platform takes the call: $it") }
             .getOrNull()
 
@@ -1377,6 +1383,7 @@ class GuestLauncher(private val host: Activity) {
 
     private var session: Session? = null
     private var hosted: Hosted? = null
+    private val frameRate = GuestFrameRate(host)
 
     /**
      * Activities of the archive the container already ended. The platform
@@ -1517,15 +1524,20 @@ class GuestLauncher(private val host: Activity) {
     )
 
     private fun prepare(apkPath: String): Prepared {
-        val activity = launchableActivity(apkPath)
+        // Everything the launch needs from the manifest, in one parse: each
+        // call reads and parses the whole of it again.
+        @Suppress("DEPRECATION")
+        val archive = host.packageManager.getPackageArchiveInfo(
+            apkPath,
+            PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA or PackageManager.GET_PERMISSIONS,
+        )
+        val activity = archive?.let { launchableActivity(it, apkPath) }
             ?: throw IllegalStateException(host.getString(R.string.error_no_activity))
         val name = activity.name
         // The archive's package names its data and obb folder on the shared
         // storage. The guest itself answers as the container's package, so this
         // is read from the manifest rather than from the guest's context.
-        @Suppress("DEPRECATION")
-        val archivePackage = host.packageManager.getPackageArchiveInfo(apkPath, 0)
-            ?.packageName.orEmpty()
+        val archivePackage = archive.packageName.orEmpty()
         GuestStorage.ensure(archivePackage)
         GuestProcess.guestPackage = archivePackage
         ArmbatLog.i(TAG, "guest package: $archivePackage")
@@ -1571,18 +1583,13 @@ class GuestLauncher(private val host: Activity) {
         // against.
         val targetSdk = activity.applicationInfo?.targetSdkVersion ?: 0
         GuestAlarms.targetSdk = targetSdk
-        GuestAlarms.requestedPermissions = archivePermissions(host, apkPath)
+        GuestAlarms.requestedPermissions = archive.requestedPermissions?.toSet().orEmpty()
         GuestAccounts.start(host, apkPath, archivePackage)
         stage(LaunchStage.NATIVE)
-        val nativeDir = nativeLibraries(host, apkPath)
-        val loader = GuestClassLoader(
-            dexFiles.joinToString(File.pathSeparator) { it.absolutePath },
-            host.codeCacheDir.absolutePath,
-            nativeDir,
-            host.classLoader,
-            apkPath,
-            apacheHttpLegacy(host.applicationInfo.sharedLibraryFiles, targetSdk),
-        )
+        // Android checks every dex file as it opens it, and no class is loaded
+        // before the native world exists, so the two run side by side.
+        val classPath = FutureTask { openClassPath(dexFiles, apkPath, targetSdk) }
+        Thread(classPath, "armbat-classpath").start()
         applyReadOnlyDexRule(targetSdk)
         // The archive's own libraries have to be mapped before its static
         // initializers run: they call System.loadLibrary and then straight
@@ -1604,6 +1611,11 @@ class GuestLauncher(private val host: Activity) {
         // cannot build another one (see worldLoaded).
         worldLoaded = true
         ArmbatLog.i(TAG, "launch: native world loaded")
+        val loader = try {
+            classPath.get()
+        } catch (error: ExecutionException) {
+            throw error.cause ?: error
+        }
         // The archive's native methods have to be bound before its Java part
         // calls any of them, which starts with onCreate.
         GuestNatives.registerNatives(loader)
@@ -1637,12 +1649,8 @@ class GuestLauncher(private val host: Activity) {
         stage(LaunchStage.RESOURCES)
         val resources =
             ApkResources.of(host, apkPath, screen, ApkResources.webViewPaths()) ?: host.resources
-        val archiveInfo = runCatching {
-            host.packageManager.getPackageArchiveInfo(
-                apkPath,
-                PackageManager.GET_META_DATA,
-            )?.applicationInfo
-        }.getOrNull()
+        // A copy: the activity's own applicationInfo is this very object.
+        val archiveInfo = archive.applicationInfo?.let { android.content.pm.ApplicationInfo(it) }
         return Prepared(
             name = name,
             activityActivity = activity,
@@ -1657,6 +1665,40 @@ class GuestLauncher(private val host: Activity) {
             virtualHeight = virtualHeight,
             densityDpi = densityDpi,
         )
+    }
+
+    /**
+     * The guest's class loader over [dexFiles], with the stand-ins its
+     * System.loadLibrary finds. The log line says what it cost and how many of
+     * the files Android has compiled code for: the background job of an idle,
+     * charging phone puts it in an oat folder beside the dex, and a debuggable
+     * process runs without it even then.
+     */
+    private fun openClassPath(dexFiles: List<File>, apkPath: String, targetSdk: Int): GuestClassLoader {
+        val started = android.os.SystemClock.elapsedRealtime()
+        val nativeDir = nativeLibraries(host, apkPath)
+        val standIns = android.os.SystemClock.elapsedRealtime()
+        val loader = GuestClassLoader(
+            dexFiles.joinToString(File.pathSeparator) { it.absolutePath },
+            host.codeCacheDir.absolutePath,
+            nativeDir,
+            host.classLoader,
+            apkPath,
+            apacheHttpLegacy(host.applicationInfo.sharedLibraryFiles, targetSdk),
+        )
+        val opened = android.os.SystemClock.elapsedRealtime()
+        val compiled = dexFiles.count {
+            File(it.parentFile, "oat/arm64/${it.nameWithoutExtension}.odex").isFile
+        }
+        val debuggable =
+            host.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ArmbatLog.i(
+            TAG,
+            "launch: class path open, stand-ins ${standIns - started} ms, " +
+                "${dexFiles.size} dex files ${opened - standIns} ms " +
+                "($compiled compiled by Android, debuggable=$debuggable)",
+        )
+        return loader
     }
 
     /**
@@ -1680,13 +1722,7 @@ class GuestLauncher(private val host: Activity) {
         if (prepared.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
             host.requestedOrientation = prepared.screenOrientation
         }
-        // The window belongs to a current application, so a 120 Hz phone gives
-        // it 120 frames a second, and a guest that steps its world once per
-        // frame runs at double speed. Ask the display for the rate the guest
-        // was written for; a zero rate means "no preference".
-        val panel = host.window.attributes
-        panel.preferredRefreshRate = GUEST_FRAME_RATE
-        host.window.attributes = panel
+        frameRate.ask("launch")
         val (virtualWidth, virtualHeight) = prepared.virtualWidth to prepared.virtualHeight
         ArmbatLog.i(
             TAG,
@@ -3055,6 +3091,7 @@ class GuestLauncher(private val host: Activity) {
 
     fun resume() {
         val hosted = hosted ?: return
+        frameRate.ask("resume")
         runCatching {
             lifecycle(hosted.activity, "onResume")
             windowFocus(hosted.activity, true)
@@ -3074,6 +3111,7 @@ class GuestLauncher(private val host: Activity) {
      */
     fun onConfigurationChanged(config: Configuration) {
         val session = session ?: return
+        frameRate.ask("configuration")
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (landscape == session.virtualWidth > session.virtualHeight) {
             return
@@ -3198,12 +3236,7 @@ class GuestLauncher(private val host: Activity) {
         // The library is a list, and a list belongs to whatever way the user
         // holds the phone; the archive's orientation only applies while it runs.
         runCatching { host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
-        // No guest, no guest frame rate: the window goes back to the panel's.
-        runCatching {
-            val panel = host.window.attributes
-            panel.preferredRefreshRate = 0f
-            host.window.attributes = panel
-        }
+        runCatching { frameRate.clear() }
         GuestService.stop(host)
         endWorld()
     }
@@ -3466,12 +3499,10 @@ class GuestLauncher(private val host: Activity) {
     private fun satisfiedWithoutAsking(): Set<String> =
         if (GuestStorage.isAvailable()) STORAGE_FROM_ALL_FILES else emptySet()
 
-    private fun launchableActivity(apkPath: String): android.content.pm.ActivityInfo? {
-        @Suppress("DEPRECATION")
-        val archive = host.packageManager.getPackageArchiveInfo(
-            apkPath,
-            PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA,
-        ) ?: return null
+    private fun launchableActivity(
+        archive: android.content.pm.PackageInfo,
+        apkPath: String,
+    ): android.content.pm.ActivityInfo? {
         val activities = archive.activities ?: return null
         for (activity in activities) {
             ArmbatLog.i(TAG, "activity in manifest: ${activity.name}")
@@ -3668,11 +3699,6 @@ class GuestLauncher(private val host: Activity) {
          */
         fun guestLibraryDir(context: Context): String =
             File(context.codeCacheDir, "armbat/app-libs").absolutePath
-        // The frame rate the guest's era assumes. Every archive the container
-        // can run is 32-bit, so none of them was written for a faster panel: the
-        // engine advances its simulation once per presented frame and counts on
-        // sixty of them a second.
-        const val GUEST_FRAME_RATE = 60f
         // The storage permissions of the Android 4 era, plus the media location
         // one that arrived with scoped storage, which all files access strictly
         // subsumes: the container itself runs from all files access and the

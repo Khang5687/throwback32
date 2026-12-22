@@ -1,4 +1,5 @@
 // Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split; Extract replaces a file by rename instead of truncating it in place; an empty deflated entry reads as an empty file.
+// Also: ExtractNativeLibraries unpacks a library once, not once to read its name and once to write it, and keeps the file of an earlier start while the archive and the file are unchanged (a stamp per library in <directory>.stamps).
 #include "armbat/guest_apk.h"
 
 #include <zlib.h>
@@ -10,6 +11,8 @@
 #include <limits>
 #include <set>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -17,6 +20,8 @@
 
 #include "armbat/dynamic_loader.h"
 #include "armbat/elf32_loader.h"
+#include "armbat/log.h"
+#include "armbat/mapped_file.h"
 
 namespace armbat {
 namespace {
@@ -497,17 +502,16 @@ std::vector<std::string> GuestApk::ListAssets(const std::string& directory) cons
     return names;
 }
 
+namespace {
+
 // The bytes go to a file of their own, which is then renamed over the target.
 // Truncating the target in place would pull the pages out from under any
 // process that has the old file mapped: a guest service slot boots a second
 // world from the same archive while the main process runs its libraries from
 // these very files, and a truncated mapping is SIGBUS on the next page-in.
-bool GuestApk::Extract(const std::string& name, const std::string& host_path,
-                       std::string* error) const {
-    std::vector<std::uint8_t> bytes;
-    if (!Read(name, &bytes, error)) {
-        return false;
-    }
+// `about`, when given, gets the new file's stat, all zero when that failed.
+bool ReplaceFile(const std::vector<std::uint8_t>& bytes, const std::string& host_path,
+                 struct stat* about, std::string* error) {
     const std::string temporary = host_path + ".tmp-" + std::to_string(::getpid());
     std::FILE* file = std::fopen(temporary.c_str(), "wb");
     if (file == nullptr) {
@@ -515,7 +519,11 @@ bool GuestApk::Extract(const std::string& name, const std::string& host_path,
         return false;
     }
     const bool written =
-        bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+        (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size()) &&
+        std::fflush(file) == 0;
+    if (about != nullptr && ::fstat(::fileno(file), about) != 0) {
+        *about = {};
+    }
     const bool closed = std::fclose(file) == 0;
     if (!written || !closed) {
         ::unlink(temporary.c_str());
@@ -529,6 +537,94 @@ bool GuestApk::Extract(const std::string& name, const std::string& host_path,
         return false;
     }
     return true;
+}
+
+std::int64_t Nanoseconds(const struct timespec& time) {
+    return static_cast<std::int64_t>(time.tv_sec) * 1000000000 + time.tv_nsec;
+}
+
+std::string StampPath(const std::string& directory, const std::string& library) {
+    return directory + ".stamps/" + library;
+}
+
+// What an extracted library was made from: the archive's path, size and times
+// and the entry's place in it. Every game's libraries share one folder and
+// often one name (libmain.so), so the path is part of it.
+std::string LibrarySource(const std::string& archive_path, const struct stat& archive,
+                          const GuestApk::Entry& entry) {
+    char line[192];
+    std::snprintf(line, sizeof(line), "1 %lld %lld %lld %u %llu %llu %llu\n",
+                  static_cast<long long>(archive.st_size),
+                  static_cast<long long>(Nanoseconds(archive.st_mtim)),
+                  static_cast<long long>(Nanoseconds(archive.st_ctim)), unsigned{entry.method},
+                  static_cast<unsigned long long>(entry.compressed_size),
+                  static_cast<unsigned long long>(entry.size),
+                  static_cast<unsigned long long>(entry.local_offset));
+    return line + archive_path + "\n" + entry.name + "\n";
+}
+
+// The stamp's text: the source, then the extracted file as it was left. A
+// write to the file, or another file under its name, changes that part.
+std::string LibraryStamp(const std::string& source, const struct stat& file) {
+    char line[128];
+    std::snprintf(line, sizeof(line), "%llu %lld %lld %lld\n",
+                  static_cast<unsigned long long>(file.st_ino),
+                  static_cast<long long>(file.st_size),
+                  static_cast<long long>(Nanoseconds(file.st_mtim)),
+                  static_cast<long long>(Nanoseconds(file.st_ctim)));
+    return source + line;
+}
+
+// Whether `host_path` still is the file an earlier start extracted from `source`.
+bool AlreadyExtracted(const std::string& source, const std::string& host_path,
+                      const std::string& stamp_path) {
+    struct stat file {};
+    if (::stat(host_path.c_str(), &file) != 0 || !S_ISREG(file.st_mode)) {
+        return false;
+    }
+    const MappedFile stamp(stamp_path);
+    const std::string expected = LibraryStamp(source, file);
+    return stamp.size() == expected.size() &&
+           std::memcmp(stamp.data(), expected.data(), expected.size()) == 0;
+}
+
+struct WrittenLibrary {
+    std::string source;
+    std::string host_path;
+    std::string stamp_path;
+    struct stat about {};
+};
+
+// Stamps the libraries this start extracted. A stamp may only reach the disk
+// after the library's own bytes did, or a crash of the phone could leave a
+// broken library that every later start trusts. Waiting for the disk is not
+// the start's business, so this runs on a thread of its own; a process that
+// ends before it is done has no stamp, and the next start extracts again.
+void StampLibraries(const std::vector<WrittenLibrary>& written) {
+    for (const WrittenLibrary& library : written) {
+        const int fd = ::open(library.host_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        struct stat file {};
+        const bool ours = ::fsync(fd) == 0 && ::fstat(fd, &file) == 0 &&
+                          file.st_ino == library.about.st_ino &&
+                          file.st_size == library.about.st_size &&
+                          Nanoseconds(file.st_mtim) == Nanoseconds(library.about.st_mtim);
+        ::close(fd);
+        if (ours) {
+            const std::string stamp = LibraryStamp(library.source, file);
+            ReplaceFile({stamp.begin(), stamp.end()}, library.stamp_path, nullptr, nullptr);
+        }
+    }
+}
+
+}  // namespace
+
+bool GuestApk::Extract(const std::string& name, const std::string& host_path,
+                       std::string* error) const {
+    std::vector<std::uint8_t> bytes;
+    return Read(name, &bytes, error) && ReplaceFile(bytes, host_path, nullptr, error);
 }
 
 bool GuestApk::LoadNativeLibraries(DynamicLoader& dynamic, Elf32Loader& loader,
@@ -569,7 +665,7 @@ bool GuestApk::LoadNativeLibraries(DynamicLoader& dynamic, Elf32Loader& loader,
             }
             entry.needed = std::move(identity.needed);
         }
-        if (!Extract(entry.name, entry.path, error)) {
+        if (!ReplaceFile(image, entry.path, nullptr, error)) {
             return false;
         }
         pending.push_back(std::move(entry));
@@ -662,28 +758,60 @@ bool GuestApk::ExtractNativeLibraries(const std::string& directory,
         libraries->clear();
     }
     ::mkdir(directory.c_str(), 0755);
+    ::mkdir((directory + ".stamps").c_str(), 0755);
+    struct stat archive {};
+    const bool archive_known = ::fstat(fd_, &archive) == 0;
+    std::vector<WrittenLibrary> written;
+    std::size_t kept = 0;
     for (const std::string& library : NativeLibraries()) {
         const std::string entry_name = LibraryEntryName(*this, library);
-        std::vector<std::uint8_t> image;
-        if (!Read(entry_name, &image, error)) {
+        const Entry* entry = Find(entry_name);
+        if (entry == nullptr) {
+            if (error) *error = "'" + entry_name + "' is not in the archive";
             return false;
         }
+        const std::string host_path = directory + "/" + library;
+        const std::string stamp_path = StampPath(directory, library);
+        const std::string source = LibrarySource(path_, archive, *entry);
+
         ExtractedNative extracted;
         extracted.file = library;
         extracted.soname = library;
         ImageIdentity identity;
-        if (ReadImageIdentity(image.data(), image.size(), &identity)) {
+        bool identified = false;
+        if (archive_known && AlreadyExtracted(source, host_path, stamp_path)) {
+            const MappedFile image(host_path);
+            identified = ReadImageIdentity(image.data(), image.size(), &identity);
+            ++kept;
+        } else {
+            std::vector<std::uint8_t> image;
+            WrittenLibrary file;
+            if (!Read(entry_name, &image, error) ||
+                !ReplaceFile(image, host_path, &file.about, error)) {
+                return false;
+            }
+            identified = ReadImageIdentity(image.data(), image.size(), &identity);
+            if (archive_known) {
+                file.source = source;
+                file.host_path = host_path;
+                file.stamp_path = stamp_path;
+                written.push_back(std::move(file));
+            }
+        }
+        if (identified) {
             if (!identity.soname.empty()) {
                 extracted.soname = identity.soname;
             }
             extracted.needed = std::move(identity.needed);
         }
-        if (!Extract(entry_name, directory + "/" + library, error)) {
-            return false;
-        }
         if (libraries != nullptr) {
             libraries->push_back(std::move(extracted));
         }
+    }
+    ARMBAT_LOG_INFO("Armbat", "startup: %zu libraries kept from an earlier start, %zu extracted",
+                    kept, written.size());
+    if (!written.empty()) {
+        std::thread([written = std::move(written)] { StampLibraries(written); }).detach();
     }
     return true;
 }
