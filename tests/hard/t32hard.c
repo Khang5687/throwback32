@@ -1,6 +1,6 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
-// Tango test kit row H1: t32hard.c (2026-11-15), unchanged below this
-// header. throwback32-run calls main(0, NULL), so it runs the default counts.
+// Tango test kit row H1: t32hard.c (2026-11-15), with code_replaced added.
+// throwback32-run calls main(0, NULL), so it runs the default counts.
 // t32hard: armv7 probe for the hardest translator cases (2026-11-15).
 // Prints one "HARD <name> PASS|FAIL detail" line per check.
 #define _GNU_SOURCE
@@ -111,6 +111,26 @@ static void jit(void) {
     }
     R("jit_dual_map", bad == 0, "5000 writes via RW alias, run via RX alias, wrong=%d", bad);
   } else R("jit_dual_map", 0, "memfd failed");
+  // One library goes, another comes to its address: mapped from a file, so the
+  // guest has nothing to flush. By munmap, by MAP_FIXED over the old one, and
+  // with the old pages turned back to RW first.
+  enum { PAGES = 60 };
+  int lib = syscall(__NR_memfd_create, "t32lib", 0);
+  uint32_t page[1024];
+  bad = 0;
+  for (i = 0; i < PAGES; i++) {
+    page[0] = 0xe3a00000 | i; page[1] = 0xe12fff1e;
+    if (write(lib, page, 4096) != 4096) bad++;
+  }
+  uint32_t *at = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, lib, 0);
+  for (i = 1; i < PAGES && at != MAP_FAILED; i++) {
+    if (((fn0)at)() != i - 1) bad++;
+    if (i % 3 == 1) munmap(at, 4096);
+    if (i % 3 == 2) mprotect(at, 4096, PROT_READ | PROT_WRITE);
+    if (mmap(at, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, lib, i * 4096) != at) bad++;
+    if (((fn0)at)() != i) bad++;
+  }
+  R("code_replaced", bad == 0 && at != MAP_FAILED, "%d libraries at one address, wrong=%d", PAGES, bad);
 }
 
 // --- deliberate SIGSEGV handled and resumed (Mono/ART null checks, GC barriers) ---
