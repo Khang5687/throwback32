@@ -59,9 +59,9 @@ internal object UpdateRules {
      */
     fun due(last: Long, now: Long, period: Long): Boolean = last <= 0L || now - last >= period || now < last
 
-    private fun parts(version: String): List<Int> =
+    private fun parts(version: String): List<Long> =
         version.trim()
             .removePrefix("v")
             .split('.', '-', '+')
-            .map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+            .map { it.takeWhile(Char::isDigit).toLongOrNull() ?: 0 }
 }

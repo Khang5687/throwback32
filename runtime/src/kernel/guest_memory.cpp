@@ -455,6 +455,12 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
             name.inode = about.st_ino;
         }
         file = std::make_shared<const FileName>(std::move(name));
+        // Asked before anything is taken away: a descriptor that cannot be read
+        // (closed, write-only, a directory) must leave a MAP_FIXED range as it is.
+        char first = 0;
+        if (::pread(fd, &first, 1, static_cast<off_t>(page_offset) * static_cast<off_t>(kPageSize)) < 0) {
+            return fail(errno);
+        }
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -488,12 +494,15 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
         // A hint is honoured when the range is free, like Linux does: jemalloc
         // checks whether it got the address it asked for and backs off if not.
         // On a 16 KiB kernel it may share a host page with private memory, not
-        // with a shared file, and a shared file itself starts on a host page.
+        // with a shared file, and a shared file itself starts on a host page and
+        // has its last one for itself (MapSharedFile), or it would be a copy.
         const std::uint64_t hint = address;
+        const bool shared_file = !anonymous && (flags & kMapShared) != 0;
         if (hint != 0 && (hint & (kPageSize - 1)) == 0 &&
             hint >= window_start_ && hint + size <= window_limit_ &&
             !Overlaps(hint, hint + size) && !SharedLive(HostDown(hint), HostUp(hint + size)) &&
-            ((flags & kMapShared) == 0 || HostDown(hint) == hint)) {
+            (!shared_file || (HostDown(hint) == hint && !Overlaps(hint + size, HostUp(hint + size)) &&
+                              !AnyMapped(hint + size, HostUp(hint + size))))) {
             start = address;
         } else {
             start = FindGap(size);
@@ -1165,6 +1174,10 @@ std::uint32_t GuestMemory::Break(std::uint32_t requested) {
     }
     const std::uint32_t wanted = static_cast<std::uint32_t>(PageUp(requested));
     if (wanted > brk_mapped_end_) {
+        // Like Linux: the heap never grows over another mapping.
+        if (Overlaps(brk_mapped_end_, wanted) || AnyMapped(brk_mapped_end_, wanted)) {
+            return brk_current_;
+        }
         const auto used = arena_.UsedPages(brk_mapped_end_, wanted);
         if (!arena_.Map(brk_mapped_end_, wanted - brk_mapped_end_)) {
             return brk_current_;
@@ -1173,16 +1186,12 @@ std::uint32_t GuestMemory::Break(std::uint32_t requested) {
         Report(wanted - brk_mapped_end_);
         brk_mapped_end_ = wanted;
     } else if (requested < brk_current_) {
-        // Memory given back has to read as zero when the break grows again.
-        // The purge returns it to the kernel, whatever its size.
-        const std::uint64_t from = PageUp(requested);
-        const std::uint64_t old_end = PageUp(brk_current_);
-        if (from < old_end) {
-            PurgeToZero(from, old_end - from);
-            if (HostUp(from) < HostDown(old_end)) {
-                given_back_ += HostDown(old_end) - HostUp(from);
-            }
-            Report(old_end - from);
+        // Unmapped, whatever mprotect made of the pages: they fault, go back to
+        // the kernel, and are open and zero when the break grows again.
+        if (wanted < brk_mapped_end_) {
+            foreign_none_.erase(foreign_none_.lower_bound(wanted), foreign_none_.lower_bound(brk_mapped_end_));
+            Release({Range{wanted, brk_mapped_end_, false}});
+            brk_mapped_end_ = wanted;
         }
     }
     brk_current_ = requested;

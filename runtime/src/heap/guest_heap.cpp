@@ -111,13 +111,17 @@ void GuestHeap::UnlinkFree(std::uint32_t address) {
     std::memcpy(&next, arena_.Ptr(address + kHeaderSize), sizeof(next));
     std::memcpy(&previous, arena_.Ptr(address + kHeaderSize + 4), sizeof(previous));
 
-    if (next != 0 && (next < base_ || next >= base_ + size_)) {
+    // The links lie in freed memory, which the guest may have written to.
+    const auto not_a_block = [this](std::uint32_t link) {
+        return link < base_ || link - base_ > size_ - kMinBlock || (link - base_) % kAlign != 0;
+    };
+    if (next != 0 && not_a_block(next)) {
         ARMBAT_LOG_ERROR("Armbat",
                             "heap: corrupt free list block=0x%08x next=0x%08x prev=0x%08x",
                             address, next, previous);
         next = 0;
     }
-    if (previous != 0 && (previous < base_ || previous >= base_ + size_)) {
+    if (previous != 0 && not_a_block(previous)) {
         ARMBAT_LOG_ERROR("Armbat",
                             "heap: corrupt free list block=0x%08x next=0x%08x prev=0x%08x",
                             address, next, previous);
@@ -322,7 +326,7 @@ std::uint32_t GuestHeap::Allocate(std::uint32_t size) {
 }
 
 std::uint32_t GuestHeap::AllocateAligned(std::uint32_t alignment, std::uint32_t size) {
-    if (alignment <= kAlign) {
+    if (alignment <= kHeaderSize) {  // what malloc gives anyway
         return Allocate(size);
     }
     if ((alignment & (alignment - 1)) != 0) {
@@ -355,6 +359,9 @@ std::uint32_t GuestHeap::Reallocate(std::uint32_t address, std::uint32_t size) {
         Release(address);
         return 0;
     }
+    if (size > size_ - kMinBlock) {
+        return 0;  // and close to 4 GiB the rounding below would wrap
+    }
 
     std::uint32_t payload = address;
     const auto aligned_entry = aligned_.find(address);
@@ -382,7 +389,7 @@ std::uint32_t GuestHeap::Reallocate(std::uint32_t address, std::uint32_t size) {
         if (fresh == 0) {
             return 0;
         }
-        std::memcpy(arena_.Ptr(fresh), arena_.Ptr(address), std::min(old_payload, size));
+        std::memcpy(arena_.Ptr(fresh), arena_.Ptr(address), std::min(old_payload - (address - payload), size));
         Release(address);
         return fresh;
     }
@@ -490,7 +497,7 @@ bool GuestHeap::Release(std::uint32_t address) {
 
     std::uint32_t size = BlockSize(block);
     const std::uint32_t end = base_ + size_;
-    if (size < kMinBlock || size % kAlign != 0 || block + size > end) {
+    if (size < kMinBlock || size % kAlign != 0 || std::uint64_t(block) + size > end) {
         ARMBAT_LOG_ERROR("Armbat",
                             "heap: free 0x%08x has corrupt header 0x%08x size=%u", address, block,
                             size);
@@ -532,6 +539,9 @@ bool GuestHeap::Release(std::uint32_t address) {
                         address, previous, previous_block_size);
                 } else {
                     UnlinkFree(previous);
+                    // This header stays behind inside the joined block: a second
+                    // free of the same address must not find it in use.
+                    SetBlockSize(block, size, false);
                     size += previous_size;
                     block = previous;
                 }
@@ -571,7 +581,7 @@ std::uint32_t GuestHeap::UsableSize(std::uint32_t address) const {
         std::uint64_t(block) + size > std::uint64_t(base_) + size_) {
         return 0;
     }
-    return size - kHeaderSize;
+    return size - kHeaderSize - (address - payload);
 }
 
 void GuestHeap::RegisterFunctions(HleRegistry& registry) {

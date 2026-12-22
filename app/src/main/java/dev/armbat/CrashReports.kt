@@ -236,14 +236,18 @@ object CrashReports {
      * The newest log file process [pid] wrote to. A launch since then has moved
      * its log from <stem>.log to <stem>.1.log and so on (log.cpp), and a file
      * says on its first line whose it is; one that continues a full file does
-     * not, and belongs to the run that is being looked for.
+     * not, and belongs to the run of the next older file that does (to the one
+     * looked for when that file is gone).
      */
     fun logOf(path: String, pid: Int): String {
         val stem = path.removeSuffix(".log")
-        return (listOf(path) + (1..4).map { "$stem.$it.log" }).firstOrNull { candidate ->
-            val first = runCatching { File(candidate).bufferedReader().use { it.readLine() } }.getOrNull()
-            first != null && (LOG_OWNER.find(first)?.let { it.groupValues[1] == pid.toString() } ?: true)
-        }.orEmpty()
+        val files = (listOf(path) + (1..4).map { "$stem.$it.log" }).filter { File(it).isFile }
+        val owners = files.map { file ->
+            runCatching { File(file).bufferedReader().use { it.readLine() } }.getOrNull()?.let { LOG_OWNER.find(it)?.groupValues?.get(1) }
+        }
+        return files.filterIndexed { index, _ ->
+            owners.drop(index).firstNotNullOfOrNull { it }.let { it == null || it == pid.toString() }
+        }.firstOrNull().orEmpty()
     }
 
     /** The last lines of the run's log file; a reader starts at a line break. */
@@ -298,7 +302,8 @@ object CrashReports {
         File(dir, "${report.id}.txt").writeText(report.toText())
         // The oldest reports go once there are more than KEEP of them.
         dir.listFiles { file -> file.name.endsWith(".json") && !file.name.startsWith(SESSION_PREFIX) }
-            ?.sortedByDescending { it.lastModified() }
+            // The new one first: a clock set back makes it look older than the rest.
+            ?.sortedWith(compareByDescending<File> { it.name == "${report.id}.json" }.thenByDescending { it.lastModified() })
             ?.drop(KEEP)
             ?.forEach { old ->
                 old.delete()

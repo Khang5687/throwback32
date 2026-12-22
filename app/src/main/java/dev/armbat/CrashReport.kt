@@ -172,13 +172,15 @@ data class CrashReport(
                 .put("point", crash.point)
                 .put("exit_reason", crash.exitReason)
                 .put("time", time)
-                .put("play_seconds", playMillis / 1000)
+                // A start that crashed at once counts as a second: 0 is "unknown".
+                .put("play_seconds", if (playMillis in 1..999) 1 else playMillis / 1000)
                 // Only a service process is named; absent means the game's own.
                 .apply { if (crash.inService) put("process", crash.process) },
         )
         .put("frames", JSONArray(frames))
         .put("log", JSONArray(log))
-        .put("note", note)
+        // Redaction can make a note longer than it was typed.
+        .put("note", note.take(NOTE_MAX))
 
     /**
      * The file the phone keeps: [toJson] plus its own bookkeeping, which never
@@ -214,6 +216,9 @@ data class CrashReport(
 
     companion object {
         const val SCHEMA = 1
+
+        /** The server refuses a longer note (supabase/migrations). */
+        const val NOTE_MAX = 500
 
         fun fromJson(json: JSONObject): CrashReport {
             val game = json.getJSONObject("game")
@@ -290,32 +295,41 @@ data class CrashReport(
  * photos, downloads and other media.
  */
 object CrashRedaction {
-    private val EMAIL = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
+    private val EMAIL = Regex("""(?<![\p{L}\p{N}._%+-])[\p{L}\p{N}._%+-]+(?:@|%40)[\p{L}\p{N}.-]+\.\p{L}{2,}""")
 
     // Account {name=..., type=...} as Account.toString() prints it.
-    private val ACCOUNT = Regex("""Account \{name=[^,}]*""")
+    private val ACCOUNT = Regex("""Account \{name=.*?(?=, type=|$)""")
 
-    // key=value and key: value for the names an account or a user goes by.
+    // key=value, key: value and "key": value (also inside a JSON string) for
+    // the names an account or a user goes by, and for what signs one in.
     private val NAMED = Regex(
-        """(?i)\b(account_?name|accountName|authAccount|account|user_?name|userName|user|login|e-?mail|phone_?number|phoneNumber|msisdn)(\s*[=:]\s*)("[^"]*"|[^\s,;}\])]+)""",
+        """(?i)\b(account_?name|authAccount|account|user_?name|user|login|e-?mail|phone_?number|msisdn|\w*token|password)""" +
+            """(\\?["']?\s*[=:]\s*)(\\".*?\\"|"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}\])&]+)""",
     )
+    private val BEARER = Regex("""(?i)\b(Bearer)\s+[\w.~+/=-]{8,}""")
 
     // An international number (+ and 7..15 digits with separators), a
     // North American one written 555-123-4567, and tel: URIs. Timestamps,
     // pids and hex addresses do not fit either shape.
-    private val PHONE_INTL = Regex("""(?<![\w.+/:-])\+\d[\d\s().-]{5,17}\d(?![\w.])""")
-    private val PHONE_NANP = Regex("""(?<![\w.:/-])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?![\w.:-])""")
-    private val TEL = Regex("""tel:[^\s"']+""")
+    private val PHONE_INTL = Regex("""(?<![\w.+/-])\+\d[\d\s().-]{5,17}\d(?!\w|\.\d)""")
+    private val PHONE_NANP = Regex("""(?<![\w./-]|\d:)\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\w|[.:-]\d)""")
+    private val TEL = Regex("""tel:(?:\+?[\d\s().-]*\d|[^\s"']+)""")
 
     // An IMEI-shaped number.
-    private val IMEI = Regex("""(?<![\w.])\d{15}(?![\w.])""")
+    private val IMEI = Regex("""(?<![\w.])\d{15}(?!\w|\.\d)""")
 
-    private val MAC = Regex("""(?<![\w:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![\w:])""")
+    private val MAC = Regex("""(?<!\w|\b[0-9A-Fa-f]{2}:)(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?!\w|:\w)""")
 
     // The roots of the user's shared storage, the SD card and its FUSE views.
+    private const val ROOT =
+        """(/storage/emulated/\d+|/storage/self/primary|/sdcard|/mnt/sdcard|(?:/storage|/mnt/media_rw)/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|/data/media/\d+|/mnt/user/\d+/[^/\s]+)"""
+
+    // A name with spaces goes on to its next '/' or its extension; between
+    // quotes it ends where they do.
     private val STORAGE = Regex(
-        """(/storage/emulated/\d+|/storage/self/primary|/sdcard|/mnt/sdcard|/storage/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|/data/media/\d+|/mnt/user/\d+/[^/\s]+)(/[^\s'",;)\]}]*)?""",
+        ROOT + """(/[^\s'",;)\]}]*(?:(?<!\.[A-Za-z0-9]{2,4})(?: +[^\s/'",;:\]}=]+){1,6}?(?:/[^\s'",;)\]}]*|\.[A-Za-z][A-Za-z0-9]{1,4}(?!\w)))*)?""",
     )
+    private val STORAGE_QUOTED = Regex("""(["'])((?:file://)?)$ROOT(/(?:(?!\1).)*)\1""")
 
     // A content URI's path names the user's own file (a photo, a document).
     private val CONTENT = Regex("""content://([^/\s'"]+)/[^\s'",;)\]}]+""")
@@ -332,19 +346,27 @@ object CrashRedaction {
         var out = text
         out = ACCOUNT.replace(out, "Account {name=<redacted>")
         out = EMAIL.replace(out, "<email>")
-        out = NAMED.replace(out) { it.groupValues[1] + it.groupValues[2] + "<redacted>" }
+        // Before the names: a number has spaces, which end a value.
         out = TEL.replace(out, "tel:<phone>")
         out = PHONE_INTL.replace(out, "<phone>")
         out = PHONE_NANP.replace(out, "<phone>")
+        out = BEARER.replace(out) { it.groupValues[1] + " <redacted>" }
+        out = NAMED.replace(out) { it.groupValues[1] + it.groupValues[2] + "<redacted>" }
         out = IMEI.replace(out, "<number>")
         out = MAC.replace(out, "<mac>")
+        out = STORAGE_QUOTED.replace(out) { match ->
+            val (quote, scheme, root, rest) = match.destructured
+            quote + scheme + storagePath(root, rest) + quote
+        }
         out = STORAGE.replace(out) { match -> storagePath(match.groupValues[1], match.groupValues[2]) }
         out = CONTENT.replace(out) { "content://${it.groupValues[1]}/<redacted>" }
         return out
     }
 
     /** The lines a report may carry: raw memory dropped, the rest redacted. */
-    fun lines(lines: List<String>): List<String> = lines.filterNot { RAW_MEMORY.containsMatchIn(it) }.map(::line)
+    fun lines(lines: List<String>): List<String> = lines.filterNot { RAW_MEMORY.containsMatchIn(it) }
+        // A file cut off by a power loss ends in zero bytes, which PostgreSQL's jsonb refuses.
+        .map { line(it.replace("\u0000", "")) }
 
     /**
      * A shared-storage path keeps its root and, inside Android/ (an app's own
@@ -384,6 +406,9 @@ object CrashReportBuilder {
      */
     const val LOG_BYTES = 40_000
 
+    /** How many bytes the frames may take: a stack line can be as long as a log line. */
+    private const val FRAME_BYTES = 16_000
+
     /** How many frames a Java crash keeps. */
     private const val JAVA_FRAMES = 40
 
@@ -411,10 +436,13 @@ object CrashReportBuilder {
     // The symbol after an address is a demangled C++ name, so it can hold
     // spaces, commas and parentheses of its own: "(Shape::draw(int, char)+0x4)".
     private val NATIVE = Regex(
-        """guest killed by signal (\d+) \(([^,)]*)[^)]*\) on tid \d+, sender (?:tid|timer) \d+(?: \(kill\))?, pc (.+?)(?:, frames:\s*(.*?))?'?\s*$""",
+        """guest killed by signal (\d{1,3}) \(([^,)]*)[^)]*\) on tid \d+, sender (?:tid|timer) \d+(?: \(kill\))?, pc (.+?)(?:, frames:\s*(.*?))?'?\s*$""",
     )
     private val JNI_FATAL = Regex("""jni: FatalError called by the guest at (0x[0-9a-fA-F]+): (.*)$""")
     private val UNCAUGHT = Regex("""uncaught in (.+)$""")
+
+    /** The time a log line starts with, in the container's log and in logcat's. */
+    private val TIME = Regex("""^[\d-]+ [\d:.]+ """)
 
     // The root module's reports carry the process's logcat (threadtime) instead
     // of the container's log: ART's uncaught-exception record and bionic's
@@ -422,7 +450,7 @@ object CrashReportBuilder {
     // runtime's NATIVE line above, in either log), and for a native crash the
     // head of its tombstone, each line marked TOMBSTONE (RootCrashes).
     private val FATAL_EXCEPTION = Regex("""AndroidRuntime\s*: FATAL EXCEPTION: """)
-    private val FATAL_SIGNAL = Regex("""Fatal signal (\d+) \(([A-Z0-9]+)\)(.*)$""")
+    private val FATAL_SIGNAL = Regex("""Fatal signal (\d{1,3}) \(([A-Z0-9]+)\)(.*)$""")
     private val BACKTRACE = Regex("""^${RootCrashes.TOMBSTONE}\s*#\d+ pc (.*?)(?:\s*\(BuildId: [0-9a-f]+\))?\s*$""")
 
     /** How many frames of a tombstone's backtrace a report keeps. */
@@ -459,7 +487,8 @@ object CrashReportBuilder {
             app = app,
             phone = phone,
             crash = crash.first.copy(exitReason = exit?.reason ?: "unknown", process = session.process),
-            frames = CrashRedaction.lines(crash.second),
+            // The innermost frames say the most.
+            frames = tail(CrashRedaction.lines(crash.second).reversed(), FRAME_BYTES).reversed(),
             log = tail(CrashRedaction.lines(allLines(logLines, record)).takeLast(LOG_LINES), LOG_BYTES),
         )
     }
@@ -587,13 +616,15 @@ object CrashReportBuilder {
     /**
      * An uncaught exception: the container logs it as one record, the
      * exception and its stack trace on the lines after the marker, each with
-     * the marker line's prefix (time, level, tag, thread). ART's own record in
+     * the marker line's prefix (level, tag, thread) and a time of its own;
+     * other threads can write in between. ART's own record in
      * logcat has a "Process: <name>, PID: <pid>" line first, which is dropped.
      */
     private fun javaCrash(lines: List<String>, index: Int, messageAt: Int): Pair<CrashReport.Crash, List<String>> {
-        val prefix = lines[index].take(messageAt)
+        val prefix = lines[index].take(messageAt).replace(TIME, "")
         val record = lines.drop(index + 1)
-            .takeWhile { it.startsWith(prefix) }
+            .map { it.replace(TIME, "") }
+            .filter { it.startsWith(prefix) }
             .map { it.substring(prefix.length) }
             .filterNot { it.startsWith("Process: ") }
         val exception = record.firstOrNull()?.trim().orEmpty()
@@ -647,7 +678,7 @@ object GitHubIssue {
     const val MAX_URL = 8000
 
     fun title(report: CrashReport): String =
-        "Crash: ${report.game.label} ${report.game.version}: ${report.crash.kind.label} at ${report.crash.point}".take(200)
+        "Crash: ${report.game.label} ${report.game.version}: ${report.crash.kind.label} at ${report.crash.point}".cut(200)
 
     fun url(report: CrashReport): String {
         val title = title(report)
@@ -668,9 +699,16 @@ object GitHubIssue {
             return build()
         }
         // Only a very long note is left: cut it, never the facts above it.
-        val length = largestFitting(report.note.length) { build(report.note.take(it)).length <= MAX_URL }
-        return build(report.note.take(length) + "…").let { if (it.length <= MAX_URL) it else build("") }
+        val length = largestFitting(report.note.length) { build(report.note.cut(it) + "…").length <= MAX_URL }
+        build(report.note.cut(length) + "…").let { if (it.length <= MAX_URL) return it }
+        // The facts alone are too long (a name of the game's own making): as many as fit.
+        val facts = body(report, 0, 0, "")
+        fun link(length: Int) = NEW_ISSUE + "?title=" + encode(title) + "&body=" + encode(facts.cut(length))
+        return link(largestFitting(facts.length) { link(it).length <= MAX_URL })
     }
+
+    /** The first [length] characters, never half of one (an emoji is two chars). */
+    private fun String.cut(length: Int): String = take(length).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
 
     /** The largest n in 0..max for which [fits] holds, given that it holds for 0 (or for nothing). */
     private fun largestFitting(max: Int, fits: (Int) -> Boolean): Int {

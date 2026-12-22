@@ -72,7 +72,10 @@ data class CrashRecord(
             if (lines.first() != HEADER) {
                 return null
             }
-            val log = lines.indexOf("log").let { if (it < 0) lines.size else it }
+            val log = lines.indexOf("log").let {
+                // Cut before the log: the last line may be half of one ("signal 1" of 11).
+                if (it < 0) lines.size - 1 else it
+            }
             val head = lines.subList(0, log)
             fun value(key: String) = head.firstOrNull { it.startsWith("$key ") }?.substring(key.length + 1)
             val fault = value("fault")?.split(' ')?.takeIf { it.size == 3 }

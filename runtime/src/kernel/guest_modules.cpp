@@ -239,8 +239,14 @@ std::string DescribeGuestAddress(std::uint32_t address) {
     std::uint32_t offset = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        // The file mapped at the address itself, before one that only has
+        // mappings on both sides of it (an APK mapped twice, a library between).
+        const auto owner = std::find_if(g_mappings.begin(), g_mappings.end(), [&](const GuestMapping& mapping) {
+            return address >= mapping.base && address - mapping.base < mapping.length;
+        });
         for (const GuestModule& module : Merged()) {
-            if (address >= module.base && address < module.end) {
+            if (owner != g_mappings.end() ? module.path == owner->path
+                                          : address >= module.base && address < module.end) {
                 path = module.path;
                 offset = address - module.base;
                 break;

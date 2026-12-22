@@ -270,10 +270,12 @@ object RootCrashes {
           cat "${'$'}r/meta"
           echo "@@exit"
           cat "${'$'}r/exit.txt" 2>/dev/null
-          echo "@@log"
+          # A line of its own, also after a file cut short.
+          echo; echo "@@log"
           cat "${'$'}r/log.txt" 2>/dev/null
-          echo "@@tombstone"
+          echo; echo "@@tombstone"
           cat "${'$'}r/tombstone.txt" 2>/dev/null
+          echo
         done
         true
     """.trimIndent()
@@ -322,7 +324,7 @@ object RootCrashes {
                 line == "@@tombstone" -> section = "tombstone"
                 section == "meta" -> line.indexOf('=').takeIf { it > 0 }?.let { meta[line.substring(0, it)] = line.substring(it + 1) }
                 section == "exit" -> exit += line
-                section == "log" -> log += line
+                section == "log" -> if (line.isNotEmpty()) log += line
                 section == "tombstone" -> tombstone += line
             }
         }
