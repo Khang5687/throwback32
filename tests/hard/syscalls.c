@@ -23,6 +23,7 @@
 
 // By number, so that a header cannot hide a wrong one.
 enum {
+    NR_exit = 1,
     NR_link = 9,
     NR_setuid32 = 213,
     NR_times = 43,
@@ -37,6 +38,7 @@ enum {
     NR_fsetxattr = 228,
     NR_fgetxattr = 231,
     NR_sendfile64 = 239,
+    NR_set_tid_address = 256,
     NR_clock_settime = 262,
     NR_arm_fadvise64_64 = 270,
     NR_splice = 340,
@@ -262,12 +264,77 @@ static void process(void) {
     check("clock.unknown", rc == -1 && errno == EINVAL, rc);
 }
 
+// The word a thread leaves cleared when it ends. bionic's detached threads take
+// theirs back before they free their stack; clearing it all the same wrote a
+// zero into whatever thread had been given that memory since.
+static volatile int moved_word = 0x5a5a;
+
+static void* leave_with_moved_word(void* arg) {
+    (void)arg;
+    syscall(NR_set_tid_address, &moved_word);
+    syscall(NR_exit, 0);
+    return NULL;
+}
+
+static int becomes_zero(volatile int* word) {
+    for (int waited = 0; waited < 5000; ++waited) {
+        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) == 0) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+// clone() for a thread that exits at once, on its own stack and without a TLS
+// block: no C runs in it.
+static __attribute__((noinline)) long clone_and_exit(unsigned flags, void* stack, volatile int* word) {
+    register long r0 __asm__("r0") = (long)flags;
+    register void* r1 __asm__("r1") = stack;
+    register volatile int* r2 __asm__("r2") = word;
+    register long r3 __asm__("r3") = 0;
+    register volatile int* r4 __asm__("r4") = word;
+    __asm__ volatile(
+        "push {r7}\n"
+        "mov r7, #120\n"
+        "svc #0\n"
+        "cmp r0, #0\n"
+        "bne 1f\n"
+        "mov r7, #1\n"
+        "svc #0\n"
+        "1: pop {r7}\n"
+        : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4) : "cc", "memory");
+    return r0;
+}
+
+static void thread_words(void) {
+    pthread_t thread;
+    pthread_create(&thread, NULL, leave_with_moved_word, NULL);
+    const int tid = pthread_gettid_np(thread);
+    check("set_tid_address.new_word", becomes_zero(&moved_word), moved_word);
+    check("set_tid_address.old_word", tid > 0 && pthread_gettid_np(thread) == tid,
+          pthread_gettid_np(thread));
+
+    // The tid is stored before the thread runs, so its end is what stays.
+    static char stack[16384] __attribute__((aligned(16)));
+    static volatile int word;
+    const unsigned flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                           CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+    int stuck = 0;
+    long rc = 0;
+    for (int round = 0; round < 100 && stuck == 0 && rc >= 0; ++round) {
+        word = -1;
+        rc = clone_and_exit(flags, stack + sizeof(stack), &word);
+        stuck += rc > 0 && !becomes_zero(&word);
+    }
+    check("clone.tid_word", rc > 0 && stuck == 0, rc);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     timers();
     files();
     sockets();
     process();
+    thread_words();
     printf("%s syscalls: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
     return failures;
 }
