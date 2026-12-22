@@ -49,6 +49,8 @@ the 32-bit libraries of given APKs or ELF files (real compiler output):
 
 import argparse
 import collections
+import concurrent.futures
+import faulthandler
 import itertools
 import json
 import multiprocessing
@@ -1023,10 +1025,11 @@ def execute(blob, count, args, flags):
     shards = max(1, min(args.jobs, count // 200 or 1))
     per = (count + shards - 1) // shards
     chunks = [blob[i * per * IN_SIZE:(i + 1) * per * IN_SIZE] for i in range(shards)]
-    with multiprocessing.Pool(args.jobs) as pool:
-        ours_async = pool.map_async(ours_worker, [(c, args.harness, args.qemu, flags) for c in chunks])
+    # Not multiprocessing.Pool: it waits for ever when a worker dies, and Unicorn can.
+    with concurrent.futures.ProcessPoolExecutor(args.jobs, initializer=faulthandler.enable) as pool:
+        ours_later = pool.map(ours_worker, [(c, args.harness, args.qemu, flags) for c in chunks])
         refs_v7 = sum(pool.map(reference_worker, [(c, args.model, args.v7_model) for c in chunks]), [])
-        ours = sum(ours_async.get(), [])
+        ours = sum(ours_later, [])
     refs = [r for r, _ in refs_v7]
     v7_status = [s for _, s in refs_v7]
     assert len(refs) == len(ours) == count, (len(refs), len(ours), count)

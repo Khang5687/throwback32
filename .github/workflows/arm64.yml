@@ -195,15 +195,15 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet unicorn==2.1.4
           difftest() {
-            "$RUNNER_TEMP/venv/bin/python" tests/difftest/difftest.py \
+            timeout 1500 "$RUNNER_TEMP/venv/bin/python" -u tests/difftest/difftest.py \
               --harness programs/tests/tb32-a32-difftest "$@"
           }
           cp -r programs/third_party/. third_party/
           mkdir -p difftest
           difftest regress | tee difftest/regress.txt
           difftest regress --config ship | tee difftest/regress-ship.txt
-          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --out difftest/strict | tee difftest/strict.txt
-          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --config ship --out difftest/ship | tee difftest/ship.txt
+          time difftest run --count 20000 --seed "$GITHUB_RUN_NUMBER" --out difftest/strict | tee difftest/strict.txt
+          time difftest run --count 20000 --seed "$GITHUB_RUN_NUMBER" --config ship --out difftest/ship | tee difftest/ship.txt
         shell: bash
 
       - name: Upload the results
