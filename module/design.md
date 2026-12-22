@@ -200,6 +200,34 @@ before us. The module logs it and stays idle.
   oat mapped, none of the 32-bit ones, and 0 "is 32-bit instead of 64-bit" lines. `msoak.sh` runs it before and
   after every game.
 
+## Java fixes
+
+The container app rewrites a guest's Java calls (GuestDex). Here ART runs the installed app as it is, so a fix
+for the app's Java side goes in through a seam the platform has. `src/fixes/java` holds the module's side; the
+rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`, `FrameRates.java`,
+`GuestSurfaces.java`), so both modes follow one source. `src/fixes/build.sh` compiles them into one dex, which
+`libtb32_runtime.so` carries.
+
+- **Who gets it.** The packages in `kFixes` (`src/runtime/java_fixes.cpp`), and apps with a library linked against
+  OpenGL or Vulkan (`GuestContainer::DrawsItself`), for their windows. Nothing is in the zygote.
+- **When.** The listed fixes: when ART makes the first linker namespace for the app (`createNamespace`), inside
+  `handleBindApplication` and before the app's code. The windows: when the app's first library loads.
+- **How it is loaded.** `InMemoryDexClassLoader` with the boot loader as parent: no file in the app's folders, and
+  the app's classes and ours never see each other. It runs on a thread of its own, because ART trusts a JNI
+  lookup from a thread without a Java frame (`GetJniAccessContext`, `art/runtime/jni/jni_internal.cc`), so
+  hidden API rules do not refuse `URL.handlers` or `ActivityThread.currentApplication`.
+- **http.** `java.net.URL.handlers["http"]` is replaced by a handler that asks GuestHttp first and calls the
+  platform's for everything else. Not `URL.setURLStreamHandlerFactory`: a process may call it once, and the
+  game's own call would throw.
+- **Frame rate.** An activity callback asks the window for the rate and its display mode, 60 unless the user
+  picked another. The choice is the switch file `debug.armbat.framerate` in the game's own data folder, written by
+  the app through `su`: the game has to read it, and an app cannot read another app's files.
+- **Surfaces.** An engine that was not ready when Android handed it the surface is told of it again, 1.5, 4 and 10
+  seconds later, while the guest has made no EGL window surface (`GuestSurfaces.java`): Spider-Man Unlimited.
+
+A new per-game fix: a rule in the app's code, an entry point in `ModuleFixes.java`, a line in `kFixes`, and a case
+in `tools/java-fixes-test.sh`.
+
 ## Crash reports (rooted app)
 
 - **Abort, so the platform sees the crash (0.2.1).** A guest crash ends in `KillGuestProcess`

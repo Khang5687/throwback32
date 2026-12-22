@@ -25,9 +25,23 @@ target_link_libraries(tb32_slot PRIVATE log)
 target_compile_options(tb32_slot PRIVATE -Wall -Wextra)
 add_dependencies(tb32_launcher tb32_slot)
 
+# The Java side of the per-game fixes (fixes/java), compiled into one dex that libtb32_runtime.so carries. The
+# files from app/ are the container app's own.
+set(TB32_FIXES_DEX ${CMAKE_CURRENT_BINARY_DIR}/tb32_fixes.dex)
+set(TB32_APP_JAVA ${PROJECT_SOURCE_DIR}/app/src/main/java/dev/armbat)
+file(GLOB TB32_FIXES_JAVA CONFIGURE_DEPENDS fixes/java/dev/armbat/*.java)
+add_custom_command(OUTPUT ${TB32_FIXES_DEX}
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/fixes/build.sh ${TB32_FIXES_DEX}
+    DEPENDS fixes/build.sh ${TB32_FIXES_JAVA} ${TB32_APP_JAVA}/FrameRates.java ${TB32_APP_JAVA}/GuestHttp.java
+        ${TB32_APP_JAVA}/GuestSurfaces.java ${TB32_APP_JAVA}/GuestWebView.java
+    VERBATIM)
+set_source_files_properties(runtime/fixes_dex.S PROPERTIES
+    COMPILE_DEFINITIONS "TB32_FIXES_DEX=\"${TB32_FIXES_DEX}\""
+    OBJECT_DEPENDS ${TB32_FIXES_DEX})
+
 # The translator, dlopened by libtb32nb.so in app children only. libandroid: the NativeActivity shim (input queue,
 # window, activity calls).
-add_library(tb32_runtime SHARED runtime/tb32_runtime.cpp)
+add_library(tb32_runtime SHARED runtime/tb32_runtime.cpp runtime/java_fixes.cpp runtime/fixes_dex.S)
 target_link_libraries(tb32_runtime PRIVATE armbat_core android log nativehelper armbat_warnings)
 target_compile_options(tb32_runtime PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
 # Only tb32_runtime_v1 is exported (runtime/tb32_runtime.map); armbat_core and Dynarmic stay local.

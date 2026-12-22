@@ -10,6 +10,8 @@ module must be off while this one is on (same service, same file).
 
 ## Build
 
+Besides the NDK it needs a JDK and the SDK's `platforms;android-36` and `build-tools;36.0.0` (`src/fixes/build.sh`).
+
 ```sh
 cmake --preset arm64                                   # the repo's Android arm64 build, build/arm64
 ninja -C build/arm64 tb32nb tb32_launcher tb32_runtime # module targets are not part of "all"
@@ -70,6 +72,9 @@ Props, set with `resetprop -n` in post-fs-data (not saved; gone after a reboot w
 Files, overlaid on `/system` for this boot: `bin/app_process32` (launcher), `bin/tb32_app_process64` (the
 boot-time copy of the stock app_process64), `lib64/libtb32nb.so` (native bridge), `lib64/libtb32_runtime.so`
 (translator, loaded only in 32-bit app processes).
+
+A frame rate you pick for a game in the Throwback32 app is a small file in that game's own folder
+(`files/throwback32/switches/debug.armbat.framerate`). It goes when the game does.
 
 Not set on purpose: `ro.dalvik.vm.isa.arm`. It makes 64-bit processes load the 32-bit libraries of
 WebView and Play services (see `design.md`).
@@ -215,10 +220,17 @@ Release (a bad update reaches every installed copy at once, and the URL is baked
   confine bwrap with the AppArmor profile `bwrap-userns-restrict`, which refuses every mount: unload it
   (`sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`); CI does. CI runs it on every push
   (`module-check`).
+- `sh tools/java-fixes-test.sh`: no phone. Runs the Java fixes and the code that installs them (`design.md`,
+  "Java fixes") in a JVM against what a game does: a listed game's dead http address opens over https, and
+  nothing changes for any other address or app.
 - `python3 tools/check-update-json.py [--zip <zip>] [--tag module-v<version>]`: the release gate (Updates).
 - `tools/msoak.sh <package> <minutes> [tap file]`: play test of one 32-bit game (pid, fps, memory, crashes,
   screenshots, proof that it runs in our zygote), plus the 64-bit check below before and after.
 - `tools/webview64-check.sh`: the 64-bit app `testapp/webview64` must still load WebView with the module on.
 - `tools/reinstall.sh`: push, install, reboot, status. `testapp/`: the 32-bit JNI test app.
+
+The runtime's developer switches (`debug.armbat.*`) work for one app without a system property: as root, put a
+file with the switch's name and value in `/data/data/<package>/files/throwback32/switches/`, with the app's owner
+and label (`chown` and `chcon` as `/data/data/<package>` has them), and start the app again.
 
 More: `design.md` (how it works, with source lines).

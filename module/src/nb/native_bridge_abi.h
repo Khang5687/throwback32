@@ -80,10 +80,12 @@ struct NativeBridgeCallbacks {
 // The table libtb32_runtime.so exports as "tb32_runtime_v1". libtb32nb.so dlopens the runtime only in an
 // app child, never in the zygote.
 struct Tb32RuntimeV1 {
-    uint32_t version;  // 1
+    uint32_t version;  // 2
     bool (*initialize)(const char* private_dir, const char* instruction_set);
     void* (*load_library)(const char* path, int flag, const char* search_paths);
     void* (*get_trampoline)(void* handle, const char* name, const char* shorty, uint32_t len,
                             int call_type);
     const char* (*get_error)();
+    // The app's class loader is being made: none of its code has run yet. Called once, on that thread.
+    void (*before_app_code)();
 };

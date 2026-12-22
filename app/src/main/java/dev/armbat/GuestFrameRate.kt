@@ -4,10 +4,8 @@ package dev.armbat
 import android.app.Activity
 import android.content.Context
 import android.hardware.display.DisplayManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.view.Display
 import kotlin.math.abs
 
 /**
@@ -27,9 +25,6 @@ import kotlin.math.abs
  * pace themselves by what Display answers.
  */
 internal class GuestFrameRate(private val host: Activity) : DisplayManager.DisplayListener {
-    /** One display mode, as [Display.Mode] has it. */
-    data class Mode(val id: Int, val width: Int, val height: Int, val rate: Float)
-
     private var logged: String? = null
     private var listening = false
     private val main = Handler(Looper.getMainLooper())
@@ -37,7 +32,7 @@ internal class GuestFrameRate(private val host: Activity) : DisplayManager.Displ
     // Choreographer and eglSwapInterval follow the panel, Display answers [chosen].
     private val compare = Runnable {
         val rate = host.display?.refreshRate ?: return@Runnable
-        if (abs(rate - chosen) > TOLERANCE) {
+        if (abs(rate - chosen) > FrameRates.TOLERANCE) {
             ArmbatLog.w(TAG, "display: the guest is told $chosen Hz, the panel runs at $rate Hz")
         }
     }
@@ -46,7 +41,7 @@ internal class GuestFrameRate(private val host: Activity) : DisplayManager.Displ
     fun start(packageName: String) {
         val display = host.display
         val stored = stored(host, packageName)
-        chosen = if (display == null) RATE else usable(stored, choices(display))
+        chosen = if (display == null) FrameRates.RATE else FrameRates.usable(stored, FrameRates.choices(display))
         ArmbatLog.i(TAG, "display: $packageName runs at $chosen Hz (stored $stored)")
         ask("launch")
     }
@@ -57,26 +52,7 @@ internal class GuestFrameRate(private val host: Activity) : DisplayManager.Displ
      * user picks; asking for what is already asked for changes nothing.
      */
     fun ask(why: String) {
-        val display = host.display
-        val current = display?.mode?.let(::modeOf)
-        val offered = display?.supportedModes?.map(::modeOf).orEmpty()
-        val wanted = current?.let { modeAt(chosen, it, offered) }
-        val window = host.window.attributes
-        val id = wanted?.id ?: 0
-        if (window.preferredRefreshRate != chosen || window.preferredDisplayModeId != id) {
-            window.preferredRefreshRate = chosen
-            window.preferredDisplayModeId = id
-            host.window.attributes = window
-            ArmbatLog.i(
-                TAG,
-                if (wanted != null) {
-                    "display: $why asks for mode $id (${wanted.width}x${wanted.height} at ${wanted.rate} Hz)"
-                } else {
-                    // Another mode would be a wrong speed, not a second best.
-                    "display: $why finds no $chosen Hz mode of this size, only the rate is asked for; offered $offered"
-                },
-            )
-        }
+        FrameRates.ask(host.window, host.display, chosen)?.let { ArmbatLog.i(TAG, "display: $why $it") }
         if (!listening) {
             listening = true
             host.getSystemService(DisplayManager::class.java)
@@ -131,61 +107,21 @@ internal class GuestFrameRate(private val host: Activity) : DisplayManager.Displ
         private const val TAG = "Armbat"
         private const val SETTLE_MS = 2_000L
 
-        /**
-         * The frame rate the guest's era assumes. Every archive the container
-         * can run is 32-bit, so none of them was written for a faster panel:
-         * the engine advances its simulation once per presented frame and
-         * counts on sixty of them a second.
-         */
-        const val RATE = 60f
-
-        /** The rates a game may be given; [RATE] is the default. */
-        private val RATES = listOf(RATE, 90f, 120f)
-
         private const val PREFS = "armbat.frame_rate"
 
         /** The rate of the guest that runs in this process. */
         @Volatile
-        var chosen = RATE
+        var chosen = FrameRates.RATE
             private set
 
         fun stored(context: Context, packageName: String): Float =
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat(packageName, RATE)
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat(packageName, FrameRates.RATE)
 
         /** Keeps [rate] for [packageName]'s next start; the default is not stored. */
         fun store(context: Context, packageName: String, rate: Float) {
             val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            if (rate == RATE) edit.remove(packageName) else edit.putFloat(packageName, rate)
+            if (rate == FrameRates.RATE) edit.remove(packageName) else edit.putFloat(packageName, rate)
             edit.apply()
         }
-
-        /** The rates [display] can show a game at now. */
-        fun choices(display: Display): List<Float> =
-            choices(modeOf(display.mode), display.supportedModes.map(::modeOf), Build.VERSION.SDK_INT)
-
-        /**
-         * [RATE], and the faster rates the panel has at [current]'s size. Before
-         * Android 14 a virtual screen always answers 60 Hz, so a faster panel
-         * would contradict what the guest reads, and only [RATE] is offered.
-         */
-        fun choices(current: Mode, offered: List<Mode>, sdk: Int): List<Float> =
-            RATES.filter {
-                it == RATE || sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && modeAt(it, current, offered) != null
-            }
-
-        /** [stored] while the panel still offers it, else [RATE]. */
-        fun usable(stored: Float, choices: List<Float>): Float = if (stored in choices) stored else RATE
-
-        // Panels report 59.94 or 60.000004 for the same mode.
-        private const val TOLERANCE = 0.5f
-
-        private fun modeOf(mode: Display.Mode) =
-            Mode(mode.modeId, mode.physicalWidth, mode.physicalHeight, mode.refreshRate)
-
-        /** The mode of [current]'s size at [rate], [current] itself when it is one; null when there is none. */
-        fun modeAt(rate: Float, current: Mode, offered: List<Mode>): Mode? =
-            (listOf(current) + offered).firstOrNull {
-                it.width == current.width && it.height == current.height && abs(it.rate - rate) <= TOLERANCE
-            }
     }
 }

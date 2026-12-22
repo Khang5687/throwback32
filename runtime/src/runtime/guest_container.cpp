@@ -1463,6 +1463,7 @@ struct GuestContainer::Impl {
         std::string soname;
     };
     std::vector<FailedLibrary> failed;
+    bool draws_itself = false;  // DrawsItself
     // Java_* entry points of the libraries the bionic path loaded, for the JNI
     // bridge to register with the host runtime.
     std::vector<GuestExport> bionic_exports;
@@ -1933,6 +1934,10 @@ std::string LibraryFileName(const std::string& library) {
 
 }  // namespace
 
+bool GuestContainer::DrawsItself() const {
+    return impl_->draws_itself;
+}
+
 std::string GuestContainer::FailedLibraryPath(const std::string& library) const {
     const std::string file = LibraryFileName(library);
     for (const Impl::FailedLibrary& entry : impl_->failed) {
@@ -2376,6 +2381,9 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     std::vector<std::vector<std::size_t>> dependencies(extracted.size());
     for (std::size_t index = 0; index < extracted.size(); ++index) {
         for (const std::string& needed : extracted[index].needed) {
+            if (needed.rfind("libGLESv", 0) == 0 || needed == "libvulkan.so") {
+                impl_->draws_itself = true;
+            }
             const auto found = by_name.find(needed);
             if (found != by_name.end() && found->second != index) {
                 dependencies[index].push_back(found->second);

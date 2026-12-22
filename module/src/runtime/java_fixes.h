@@ -1,0 +1,25 @@
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
+// The per-game fixes that have to be made in Java, for the root module (../fixes/java).
+#pragma once
+
+#include <jni.h>
+
+#include <cstddef>
+#include <string>
+
+namespace tb32 {
+
+// Installs the fixes `package` is listed for (the table in java_fixes.cpp); returns at once for any other
+// package, before anything of ours reaches its Java side. `dex` is the compiled ../fixes/java. Call it once,
+// on the thread that binds the app, before the app's code runs. A fix that cannot be installed is logged and
+// left out: the game then runs as it would without it.
+void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, std::size_t dex_size);
+
+// The windows of an app that draws with OpenGL or Vulkan itself, from now on. Each asks the panel for `rate`, or for
+// the default 60 when the panel does not have it or it is 0 (FrameRates.java): a 120 Hz panel runs a game that steps
+// its world once per frame at double speed. And an engine that missed its surface is told of it again
+// (GuestSurfaces.java); `window_surfaces` says how many EGL window surfaces the guest made so far.
+void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass), const void* dex,
+                        std::size_t dex_size);
+
+}  // namespace tb32

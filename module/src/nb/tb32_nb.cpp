@@ -117,8 +117,8 @@ bool Initialize(const NativeBridgeRuntimeCallbacks* runtime_cbs, const char* pri
         return true;
     }
     const auto* table = static_cast<const Tb32RuntimeV1*>(dlsym(handle, "tb32_runtime_v1"));
-    if (table == nullptr || table->version != 1) {
-        NB_WARN("initialize: %s has no tb32_runtime_v1 table (v1): stub mode", kRuntimeName);
+    if (table == nullptr || table->version != 2) {
+        NB_WARN("initialize: %s has no tb32_runtime_v1 table (version 2): stub mode", kRuntimeName);
         return true;
     }
     if (!table->initialize(private_dir, instruction_set)) {
@@ -233,6 +233,13 @@ native_bridge_namespace_t* CreateNamespace(const char* name, const char* ld_libr
            static_cast<unsigned long long>(type),
            permitted_when_isolated_path != nullptr ? permitted_when_isolated_path : "",
            parent_ns != nullptr ? FromNamespace(parent_ns)->name : "(none)", store);
+    // The first one is the app's own class loader (LoadedApk, on the thread that binds the app; libnativeloader
+    // makes one namespace at a time, under its lock).
+    static bool app_code_next = true;
+    if (g_runtime != nullptr && app_code_next) {
+        app_code_next = false;
+        g_runtime->before_app_code();
+    }
     return AsNamespace(store);
 }
 

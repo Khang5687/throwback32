@@ -309,7 +309,12 @@ jobs:
         run: |
           sdkmanager --install \
             "ndk;29.0.13113456" \
-            "cmake;3.31.6"
+            "cmake;3.31.6" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Test the Java fixes
+        run: sh module/tools/java-fixes-test.sh
 
       - name: Build the module
         run: |

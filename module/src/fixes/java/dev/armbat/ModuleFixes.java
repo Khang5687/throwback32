@@ -1,0 +1,190 @@
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
+package dev.armbat;
+
+import android.app.Activity;
+import android.app.Application;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Display;
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.net.Proxy;
+import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
+
+/**
+ * The Java side of the root module's per-game fixes. The container app
+ * rewrites a guest's calls (GuestDex) and drives its activities; under the
+ * module the game is an installed app with its own classes, so the same fixes
+ * go in through the platform's own seams. java_fixes.cpp loads this class
+ * from memory, only in the processes that need it, and calls the entry points
+ * below. What a fix does is the app's own code: GuestHttp, GuestWebView,
+ * FrameRates, GuestSurfaces.
+ */
+public final class ModuleFixes {
+    private ModuleFixes() {
+    }
+
+    /** The process's http handler: GuestHttp's addresses, then {@code platform}, the one it replaces. */
+    public static URLStreamHandler http(URLStreamHandler platform) throws NoSuchMethodException {
+        return new HttpHandler(platform);
+    }
+
+    /** GuestWebView for every activity. {@code currentApplication} is ActivityThread's. */
+    public static void webView(Method currentApplication) {
+        watch(currentApplication, new WebViews());
+    }
+
+    /**
+     * Every activity's window asks for {@code rate}, or for the default when
+     * the panel no longer has it, and its surfaces are watched (GuestSurfaces).
+     */
+    public static void gameWindows(Method currentApplication, float rate) {
+        watch(currentApplication, new GameWindows(rate));
+    }
+
+    /** How many EGL window surfaces the guest made so far (java_fixes.cpp registers it). */
+    static native int windowSurfaces();
+
+    /**
+     * Before the Application exists, it is asked for again from the front of
+     * the main thread's queue: that is after the bind that runs now and before
+     * the first activity's launch. This class may not look the method up itself
+     * (hidden API), so java_fixes.cpp hands it over.
+     */
+    private static void watch(Method currentApplication, Application.ActivityLifecycleCallbacks watcher) {
+        if (!register(currentApplication, watcher)) {
+            new Handler(Looper.getMainLooper()).postAtFrontOfQueue(() -> {
+                if (!register(currentApplication, watcher)) {
+                    // The game runs on without the fix, as it did before it.
+                    ArmbatLog.INSTANCE.w("Armbat", "module fixes: no application to watch");
+                }
+            });
+        }
+    }
+
+    private static boolean register(Method currentApplication, Application.ActivityLifecycleCallbacks watcher) {
+        try {
+            Application application = (Application) currentApplication.invoke(null);
+            if (application == null) {
+                return false;
+            }
+            application.registerActivityLifecycleCallbacks(watcher);
+            return true;
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    private static final class HttpHandler extends URLStreamHandler {
+        private final URLStreamHandler platform;
+        // Protected in URLStreamHandler, so another handler's can only be
+        // called this way. Part of the public API: no hidden API rule applies.
+        private final Method open;
+        private final Method openWithProxy;
+
+        HttpHandler(URLStreamHandler platform) throws NoSuchMethodException {
+            this.platform = platform;
+            open = URLStreamHandler.class.getDeclaredMethod("openConnection", URL.class);
+            openWithProxy = URLStreamHandler.class.getDeclaredMethod("openConnection", URL.class, Proxy.class);
+            open.setAccessible(true);
+            openWithProxy.setAccessible(true);
+        }
+
+        @Override
+        protected URLConnection openConnection(URL url) throws IOException {
+            URL address = GuestHttp.address(url);
+            return address == url ? platform(open, url) : address.openConnection();
+        }
+
+        @Override
+        protected URLConnection openConnection(URL url, Proxy proxy) throws IOException {
+            URL address = url == null ? null : GuestHttp.address(url);
+            return address == url ? platform(openWithProxy, url, proxy) : address.openConnection(proxy);
+        }
+
+        @Override
+        protected int getDefaultPort() {
+            return 80;
+        }
+
+        private URLConnection platform(Method method, Object... arguments) throws IOException {
+            try {
+                return (URLConnection) method.invoke(platform, arguments);
+            } catch (InvocationTargetException thrown) {
+                Throwable cause = thrown.getCause();
+                if (cause instanceof IOException) {
+                    throw (IOException) cause;
+                }
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                throw (Error) cause;
+            } catch (IllegalAccessException impossible) {
+                throw new AssertionError(impossible);
+            }
+        }
+    }
+
+    private static final class GameWindows extends Watcher {
+        private final float stored;
+
+        GameWindows(float stored) {
+            this.stored = stored;
+        }
+
+        // Before the game's onCreate, so its first surface is made at this rate.
+        @Override
+        public void onActivityPreCreated(Activity activity, Bundle state) {
+            ask(activity, "created");
+        }
+
+        @Override
+        public void onActivityResumed(Activity activity) {
+            float rate = ask(activity, "resumed");
+            // The window reaches the screen after this, so the first surface is seen too.
+            GuestSurfaces.watch(activity.getWindow().getDecorView(), ModuleFixes::windowSurfaces, rate);
+        }
+
+        private float ask(Activity activity, String why) {
+            Display display = activity.getDisplay();
+            float rate = display == null ? FrameRates.RATE : FrameRates.usable(stored, FrameRates.choices(display));
+            String asked = FrameRates.ask(activity.getWindow(), display, rate);
+            if (asked != null) {
+                ArmbatLog.INSTANCE.i("Armbat", "display: " + activity.getClass().getName() + " " + why + " " + asked);
+            }
+            return rate;
+        }
+    }
+
+    private static final class WebViews extends Watcher {
+        // The two places the container app does it: after onCreate, and when
+        // the activity is shown with a WebView it made later.
+        @Override
+        public void onActivityPostCreated(Activity activity, Bundle state) {
+            // One that finished in onCreate gets no decor from the platform,
+            // and asking for one builds it.
+            if (!activity.isFinishing()) {
+                GuestWebView.prepare(activity.getWindow().getDecorView());
+            }
+        }
+
+        @Override
+        public void onActivityResumed(Activity activity) {
+            GuestWebView.prepare(activity.getWindow().getDecorView());
+        }
+
+    }
+
+    private abstract static class Watcher implements Application.ActivityLifecycleCallbacks {
+        @Override public void onActivityCreated(Activity activity, Bundle state) { }
+        @Override public void onActivityStarted(Activity activity) { }
+        @Override public void onActivityPaused(Activity activity) { }
+        @Override public void onActivityStopped(Activity activity) { }
+        @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) { }
+        @Override public void onActivityDestroyed(Activity activity) { }
+    }
+}

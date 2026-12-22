@@ -449,39 +449,57 @@ private fun SavedTranslationsRow(savedBytes: Long, enabled: Boolean, alive: Bool
 private fun FrameRateRow(app: ApkInfo) {
     val context = LocalContext.current
     val choices = remember(app.packageName) {
-        runCatching { GuestFrameRate.choices(context.display) }.getOrDefault(emptyList())
+        runCatching { FrameRates.choices(context.display) }.getOrDefault(emptyList())
     }
     if (choices.size < 2) {
         return
     }
     var stored by remember(app.packageName) { mutableStateOf(GuestFrameRate.stored(context, app.packageName)) }
     var picking by remember { mutableStateOf(false) }
-    val rate = GuestFrameRate.usable(stored, choices)
+    val rate = FrameRates.usable(stored, choices)
     SettingsRow(
         title = stringResource(R.string.frame_rate),
         summary = stringResource(R.string.frame_rate_value, rate.toInt()),
         onClick = { picking = true },
     )
     if (picking) {
-        ChoiceDialog(
+        FrameRateDialog(
             title = stringResource(R.string.frame_rate),
-            options = choices.map {
-                Choice(
-                    it,
-                    stringResource(R.string.frame_rate_value, it.toInt()),
-                    if (it == GuestFrameRate.RATE) stringResource(R.string.frame_rate_default) else null,
-                )
-            },
-            selected = rate,
+            rate = rate,
+            choices = choices,
             onPick = {
                 GuestFrameRate.store(context, app.packageName, it)
                 stored = it
                 picking = false
             },
             onDismiss = { picking = false },
-            description = stringResource(R.string.frame_rate_detail),
         )
     }
+}
+
+/** One of [choices] for a game; root mode's home shows it too. */
+@Composable
+internal fun FrameRateDialog(
+    title: String,
+    rate: Float,
+    choices: List<Float>,
+    onPick: (Float) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ChoiceDialog(
+        title = title,
+        options = choices.map {
+            Choice(
+                it,
+                stringResource(R.string.frame_rate_value, it.toInt()),
+                if (it == FrameRates.RATE) stringResource(R.string.frame_rate_default) else null,
+            )
+        },
+        selected = rate,
+        onPick = onPick,
+        onDismiss = onDismiss,
+        description = stringResource(R.string.frame_rate_detail),
+    )
 }
 
 @Composable

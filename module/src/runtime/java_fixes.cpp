@@ -1,0 +1,220 @@
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
+// Puts the per-game Java fixes (../fixes/java) into a module game's process.
+//
+// The container app rewrites a guest's own calls before it runs them. Here the game is an installed app that
+// ART runs as it is, so a fix goes in through a seam the platform has: java.net.URL's table of protocol
+// handlers, and the Application's activity callbacks. Not URL.setURLStreamHandlerFactory: it may be called only
+// once in a process, and the game's own call (OkHttp's, say) would then throw "factory already defined".
+//
+// The dex is loaded from memory (InMemoryDexClassLoader), so nothing is written to the game's folders, and
+// nothing of it is in the zygote or in an app that needs none of it.
+#include "java_fixes.h"
+
+#include <android/log.h>
+
+#include <chrono>
+#include <string_view>
+#include <thread>
+
+namespace tb32 {
+namespace {
+
+#define FIX_LOG(...) __android_log_print(ANDROID_LOG_INFO, "tb32nb", __VA_ARGS__)
+#define FIX_WARN(...) __android_log_print(ANDROID_LOG_WARN, "tb32nb", __VA_ARGS__)
+
+struct Fixes {
+    std::string_view package;  // ending in '.': every package that starts with it
+    bool http;                 // ModuleFixes.http: servers that moved to https
+    bool web_view;             // ModuleFixes.webView: what WebView pages had in their era
+};
+
+constexpr Fixes kFixes[] = {
+    {"com.gameloft.", true, false},          // dl.gameloft.com (Asphalt 8's 1.4 GB of data)
+    {"it.greenaddress.cordova", false, true},  // its pages need applicationCache
+};
+
+const Fixes* FixesFor(std::string_view package) {
+    for (const Fixes& fixes : kFixes) {
+        const bool family = fixes.package.back() == '.';
+        if (family ? package.substr(0, fixes.package.size()) == fixes.package : package == fixes.package) {
+            return &fixes;
+        }
+    }
+    return nullptr;
+}
+
+// True, and the exception is logged and cleared, when the last JNI call threw.
+bool Threw(JNIEnv* env, const char* step) {
+    if (!env->ExceptionCheck()) {
+        return false;
+    }
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    FIX_WARN("java fixes: %s failed; the game runs without", step);
+    return true;
+}
+
+// dev.armbat.ModuleFixes out of the dex, under a class loader of its own. Its parent is the boot class loader,
+// so the game's classes and ours never see each other. Null when a step failed.
+jclass LoadFixes(JNIEnv* env, const void* dex, std::size_t dex_size) {
+    static constexpr char kStep[] = "loading the dex";
+    jclass class_class = env->FindClass("java/lang/Class");
+    jclass loader_class = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+    if (Threw(env, kStep)) {
+        return nullptr;
+    }
+    const jmethodID get_loader = env->GetMethodID(class_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    const jmethodID create =
+        env->GetMethodID(loader_class, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+    if (Threw(env, kStep)) {
+        return nullptr;
+    }
+    const jmethodID load = env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    // The runtime copies the buffer when it opens the dex.
+    jobject buffer = env->NewDirectByteBuffer(const_cast<void*>(dex), static_cast<jlong>(dex_size));
+    jobject boot = env->CallObjectMethod(class_class, get_loader);
+    if (Threw(env, kStep)) {
+        return nullptr;
+    }
+    jobject loader = env->NewObject(loader_class, create, buffer, boot);
+    if (Threw(env, kStep)) {
+        return nullptr;
+    }
+    jobject fixes = env->CallObjectMethod(loader, load, env->NewStringUTF("dev.armbat.ModuleFixes"));
+    return Threw(env, kStep) ? nullptr : static_cast<jclass>(fixes);
+}
+
+void InstallHttp(JNIEnv* env, jclass fixes) {
+    static constexpr char kHandlerToHandler[] = "(Ljava/net/URLStreamHandler;)Ljava/net/URLStreamHandler;";
+    jclass url = env->FindClass("java/net/URL");
+    jclass table_class = env->FindClass("java/util/Hashtable");
+    const jmethodID get = env->GetStaticMethodID(url, "getURLStreamHandler",
+                                                 "(Ljava/lang/String;)Ljava/net/URLStreamHandler;");
+    if (Threw(env, "URL.getURLStreamHandler")) {
+        return;
+    }
+    const jfieldID handlers = env->GetStaticFieldID(url, "handlers", "Ljava/util/Hashtable;");
+    if (Threw(env, "URL.handlers")) {
+        return;
+    }
+    const jmethodID wrap = env->GetStaticMethodID(fixes, "http", kHandlerToHandler);
+    if (Threw(env, "ModuleFixes.http")) {
+        return;
+    }
+    const jmethodID put =
+        env->GetMethodID(table_class, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    jstring http = env->NewStringUTF("http");
+    jobject platform = env->CallStaticObjectMethod(url, get, http);
+    if (Threw(env, "the platform's http handler")) {
+        return;
+    }
+    jobject ours = env->CallStaticObjectMethod(fixes, wrap, platform);
+    if (Threw(env, "our http handler")) {
+        return;
+    }
+    env->CallObjectMethod(env->GetStaticObjectField(url, handlers), put, http, ours);
+    if (!Threw(env, "the handler table")) {
+        FIX_LOG("java fixes: http handler installed");
+    }
+}
+
+// ActivityThread.currentApplication, which the fixes that follow the app's activities start from; else null.
+jobject CurrentApplication(JNIEnv* env) {
+    jclass activity_thread = env->FindClass("android/app/ActivityThread");
+    if (Threw(env, "ActivityThread")) {
+        return nullptr;
+    }
+    const jmethodID current =
+        env->GetStaticMethodID(activity_thread, "currentApplication", "()Landroid/app/Application;");
+    if (Threw(env, "ActivityThread.currentApplication")) {
+        return nullptr;
+    }
+    return env->ToReflectedMethod(activity_thread, current, JNI_TRUE);
+}
+
+void InstallWebView(JNIEnv* env, jclass fixes) {
+    jobject current = CurrentApplication(env);
+    if (current == nullptr) {
+        return;
+    }
+    const jmethodID watch = env->GetStaticMethodID(fixes, "webView", "(Ljava/lang/reflect/Method;)V");
+    if (Threw(env, "ModuleFixes.webView")) {
+        return;
+    }
+    env->CallStaticVoidMethod(fixes, watch, current);
+    if (!Threw(env, "the WebView fix")) {
+        FIX_LOG("java fixes: WebViews watched");
+    }
+}
+
+// Runs `install` with ModuleFixes on a thread of its own and waits for it.
+//
+// A thread without a Java frame: ART takes the caller of a JNI lookup from the first Java frame on the stack and
+// trusts a thread that has none, so its hidden API rules let URL.handlers and the rest through on every release
+// (GetJniAccessContext, art/runtime/jni/jni_internal.cc). On the calling thread the frame is the framework's or
+// the app's, which those rules may refuse.
+template <typename Install>
+void WithFixes(JavaVM* vm, const void* dex, std::size_t dex_size, Install install) {
+    std::thread worker([&] {
+        const auto started = std::chrono::steady_clock::now();
+        JNIEnv* env = nullptr;
+        if (vm->AttachCurrentThreadAsDaemon(&env, nullptr) != JNI_OK) {
+            FIX_WARN("java fixes: no JNIEnv; the game runs without");
+            return;
+        }
+        // One frame for every local reference made here.
+        if (env->PushLocalFrame(32) == JNI_OK) {
+            jclass fixes = LoadFixes(env, dex, dex_size);
+            if (fixes != nullptr) {
+                install(env, fixes);
+            }
+            env->PopLocalFrame(nullptr);
+        }
+        vm->DetachCurrentThread();
+        const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - started;
+        FIX_LOG("java fixes: took %.1f ms", took.count());
+    });
+    worker.join();
+}
+
+}  // namespace
+
+void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, std::size_t dex_size) {
+    const Fixes* wanted = FixesFor(package);
+    if (wanted == nullptr) {
+        return;
+    }
+    WithFixes(vm, dex, dex_size, [&](JNIEnv* env, jclass fixes) {
+        if (wanted->http) {
+            InstallHttp(env, fixes);
+        }
+        if (wanted->web_view) {
+            InstallWebView(env, fixes);
+        }
+    });
+}
+
+void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass), const void* dex,
+                        std::size_t dex_size) {
+    WithFixes(vm, dex, dex_size, [&](JNIEnv* env, jclass fixes) {
+        const JNINativeMethod count{"windowSurfaces", "()I", reinterpret_cast<void*>(window_surfaces)};
+        env->RegisterNatives(fixes, &count, 1);
+        if (Threw(env, "ModuleFixes.windowSurfaces")) {
+            return;
+        }
+        jobject current = CurrentApplication(env);
+        if (current == nullptr) {
+            return;
+        }
+        const jmethodID watch = env->GetStaticMethodID(fixes, "gameWindows", "(Ljava/lang/reflect/Method;F)V");
+        if (Threw(env, "ModuleFixes.gameWindows")) {
+            return;
+        }
+        env->CallStaticVoidMethod(fixes, watch, current, static_cast<double>(rate));
+        if (!Threw(env, "watching the game's windows")) {
+            FIX_LOG("java fixes: frame rate asked for, stored %g Hz", static_cast<double>(rate));
+        }
+    });
+}
+
+}  // namespace tb32

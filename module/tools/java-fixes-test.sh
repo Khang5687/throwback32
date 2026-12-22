@@ -1,0 +1,40 @@
+#!/bin/sh
+# Throwback32 file, GPL-3.0-or-later; see LICENSE.
+# Tests the root module's Java fixes on the PC: builds the dex (src/fixes/build.sh), then runs the file that
+# installs it on the phone (src/runtime/java_fixes.cpp) in a JVM and does what a game does (java-fixes/Game.java):
+# a listed game's dead http address opens over https, and nothing else changes, for it or for any other app.
+# Needs a JDK (11 or later), g++ and the Android SDK and NDK. Usage: java-fixes-test.sh [work dir]
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+work=${1:-$(mktemp -d)}
+mkdir -p "$work/fixes" "$work/game"
+sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}
+android=$sdk/platforms/android-36/android.jar
+ndk=${ANDROID_NDK_ROOT:-$sdk/ndk/29.0.13113456}
+app=$root/app/src/main/java/dev/armbat
+jdk=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")
+
+sh "$root/module/src/fixes/build.sh" "$work/fixes.dex"
+# The same sources for the JVM, with this folder's Log in place of android.jar's, which only throws.
+javac -nowarn -d "$work/fixes" -classpath "$android" "$here/java-fixes/android/util/Log.java" \
+    "$root/module/src/fixes/java/dev/armbat/"*.java "$app/FrameRates.java" "$app/GuestHttp.java" \
+    "$app/GuestSurfaces.java" "$app/GuestWebView.java"
+javac -nowarn -d "$work/game" "$here/java-fixes/Game.java" "$here/java-fixes/dalvik/system/InMemoryDexClassLoader.java"
+# The NDK's jni.h: the calls sit at the same places in the JVM's table.
+g++ -std=c++20 -Wall -Wextra -I"$root/runtime/host/include" \
+    -DARMBAT_NDK_JNI_H="\"$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h\"" \
+    -o "$work/java-fixes-test" "$here/java-fixes/main.cpp" "$root/module/src/runtime/java_fixes.cpp" \
+    -L"$jdk/lib/server" -Wl,-rpath,"$jdk/lib/server" -ljvm -pthread
+
+bad=0
+run() {
+  "$work/java-fixes-test" "$work/fixes.dex" "$work/game" "$work/fixes:$android" "$@" || bad=1
+}
+run com.gameloft.android.ANMP.GloftA8HM 1 1
+run com.example.game 0 0
+run com.gameloftish.game 0 0
+# On this JVM there is no ActivityThread: a fix that cannot be installed must leave the app as it was.
+run it.greenaddress.cordova 0 1
+[ "$bad" = 0 ] && echo "java-fixes: PASS" || echo "java-fixes: FAIL"
+exit "$bad"

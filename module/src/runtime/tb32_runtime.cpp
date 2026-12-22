@@ -39,6 +39,11 @@
 #include "armbat/log.h"
 
 #include "../nb/native_bridge_abi.h"
+#include "java_fixes.h"
+
+// The compiled ../fixes/java (fixes_dex.S).
+extern "C" const unsigned char tb32_fixes_dex[];
+extern "C" const unsigned char tb32_fixes_dex_end[];
 
 namespace {
 
@@ -352,6 +357,11 @@ std::vector<std::string> SplitsOf(const std::string& apk) {
     return splits;
 }
 
+// The compiled Java fixes' size, which the assembler's two marks give.
+std::size_t FixesDexSize() {
+    return static_cast<std::size_t>(tb32_fixes_dex_end - tb32_fixes_dex);
+}
+
 bool EnsureContainer(JNIEnv* env, const std::string& apk) {
     if (g_container != nullptr) {
         return true;
@@ -391,6 +401,14 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
     container->Jni().DropGuestException("after LoadApk");
     g_container = container;
     g_loaded_apk = apk;
+    JavaVM* vm = nullptr;
+    if (container->DrawsItself() && env->GetJavaVM(&vm) == JNI_OK) {
+        tb32::InstallGameWindows(
+            // The rate the user chose for this game in the Throwback32 app (RootModule.setFrameRate), or 0.
+            vm, strtof(armbat::LogSwitch("debug.armbat.framerate").c_str(), nullptr),
+            [](JNIEnv*, jclass) { return static_cast<jint>(armbat::GuestWindowSurfaceCount()); }, tb32_fixes_dex,
+            FixesDexSize());
+    }
     return true;
 }
 
@@ -681,6 +699,14 @@ bool Initialize(const char* private_dir, const char* /*instruction_set*/) {
     return true;
 }
 
+void BeforeAppCode() {
+    JNIEnv* env = CurrentEnv();
+    JavaVM* vm = nullptr;
+    if (env != nullptr && env->GetJavaVM(&vm) == JNI_OK) {
+        tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize());
+    }
+}
+
 void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
     const std::lock_guard lock(g_mutex);
     std::string path = path_c;
@@ -809,5 +835,5 @@ const char* GetError() {
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) const Tb32RuntimeV1 tb32_runtime_v1 = {
-    1, &Initialize, &LoadLibrary, &GetTrampoline, &GetError,
+    2, &Initialize, &LoadLibrary, &GetTrampoline, &GetError, &BeforeAppCode,
 };

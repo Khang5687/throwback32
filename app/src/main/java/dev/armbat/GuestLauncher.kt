@@ -2386,7 +2386,7 @@ class GuestLauncher(private val host: Activity) {
         }
         this.hosted = hosted
         ArmbatLog.i(TAG, "guest activity shown: ${hosted.info.name}")
-        GuestSurfaces.watch(hosted.window.decorView)
+        GuestSurfaces.watch(hosted.window.decorView, GuestNatives::windowSurfaces, GuestFrameRate.chosen)
     }
 
     private fun hideBars(frame: View) {
@@ -3687,7 +3687,7 @@ class GuestLauncher(private val host: Activity) {
         // The one mode this screen reports has the rate asked for here, 60 when
         // none is: the guest's Display then says what its window asked the panel for.
         val rate = GuestFrameRate.chosen
-        val display = if (rate != GuestFrameRate.RATE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val display = if (rate != FrameRates.RATE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             manager.createVirtualDisplay(
                 VirtualDisplayConfig.Builder("armbat-guest", width, height, densityDpi)
                     .setSurface(surface)

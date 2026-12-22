@@ -114,6 +114,10 @@ public:
     // (OpenGuestFile) when it loads the library, as the platform would.
     std::string FailedLibraryPath(const std::string& library) const;
 
+    // Whether a library of the archive LoadApk opened is linked against OpenGL or Vulkan: the archive draws its
+    // own frames, as a game engine does, and does not leave them to Android's views.
+    bool DrawsItself() const;
+
     // The address of an exported symbol of the libraries LoadApk opened on the
     // bionic path, as the guest's own dlsym answers it for each library in load
     // order; zero when none exports it. When none does, a library LoadApk

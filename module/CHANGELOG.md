@@ -6,6 +6,16 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 
 ## Unreleased
 
+- Asphalt 8 can download its data: Gameloft's server moved to https, and the game still asks over http. The same
+  for other Gameloft games that use that server.
+- Games run at 60 frames a second on a faster screen, as they were made for; some ran too fast at 120. To pick
+  90 or 120 for one game, hold it in the Throwback32 app's list. Apps that are not drawn by their own engine
+  keep the phone's rate.
+- A game that was not ready when Android handed it the screen gets the screen again, as in the app, instead of
+  staying black (Spider-Man Unlimited; not yet seen on a phone under the module).
+- A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when
+  that fails. Before, the module reported success and the library was missing (Facebook).
+- GreenAddress's pages get the browser feature Chrome removed (`applicationCache`).
 - Phones without OnePlus's 32-bit app slot (Pixel, Samsung, Xiaomi, other Android 14+ phones) can install the
   module. **Untested on all of them**: the installer says so and asks first (volume keys). The module then starts
   its own second zygote, and only turns 32-bit apps on after a trial on that phone passed, so the first install
