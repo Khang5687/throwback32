@@ -26,11 +26,13 @@ struct Fixes {
     std::string_view package;  // ending in '.': every package that starts with it
     bool http;                 // ModuleFixes.http: servers that moved to https
     bool web_view;             // ModuleFixes.webView: what WebView pages had in their era
+    bool telephony;            // ModuleFixes.telephony: the network type without READ_PHONE_STATE
 };
 
 constexpr Fixes kFixes[] = {
-    {"com.gameloft.", true, false},          // dl.gameloft.com (Asphalt 8's 1.4 GB of data)
-    {"it.greenaddress.cordova", false, true},  // its pages need applicationCache
+    // dl.gameloft.com (Asphalt 8's 1.4 GB of data); UtilsNetworkStateReceiver asks for the network type.
+    {"com.gameloft.", true, false, true},
+    {"it.greenaddress.cordova", false, true, false},  // its pages need applicationCache
 };
 
 const Fixes* FixesFor(std::string_view package) {
@@ -132,6 +134,53 @@ jobject CurrentApplication(JNIEnv* env) {
     return env->ToReflectedMethod(activity_thread, current, JNI_TRUE);
 }
 
+// TelephonyManager keeps the phone service in a static field and asks the system for it only while that is null.
+void InstallTelephony(JNIEnv* env, jclass fixes) {
+    static constexpr char kField[] = "Lcom/android/internal/telephony/ITelephony;";
+    jclass manager = env->FindClass("android/telephony/TelephonyManager");
+    if (Threw(env, "TelephonyManager")) {
+        return;
+    }
+    const jfieldID kept = env->GetStaticFieldID(manager, "sITelephony", kField);
+    if (Threw(env, "TelephonyManager.sITelephony")) {
+        return;
+    }
+    jclass type = env->FindClass("com/android/internal/telephony/ITelephony");
+    jclass stub = env->FindClass("com/android/internal/telephony/ITelephony$Stub");
+    jclass services = env->FindClass("android/os/ServiceManager");
+    if (Threw(env, "ITelephony")) {
+        return;
+    }
+    const jmethodID get = env->GetStaticMethodID(services, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;");
+    if (Threw(env, "ServiceManager.getService")) {
+        return;
+    }
+    const jmethodID as_interface = env->GetStaticMethodID(
+        stub, "asInterface", "(Landroid/os/IBinder;)Lcom/android/internal/telephony/ITelephony;");
+    if (Threw(env, "ITelephony.Stub.asInterface")) {
+        return;
+    }
+    const jmethodID wrap =
+        env->GetStaticMethodID(fixes, "telephony", "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;");
+    if (Threw(env, "ModuleFixes.telephony")) {
+        return;
+    }
+    jobject binder = env->CallStaticObjectMethod(services, get, env->NewStringUTF("phone"));
+    if (Threw(env, "the phone service") || binder == nullptr) {
+        return;  // a tablet without one: TelephonyManager then answers "unknown" itself
+    }
+    jobject phone = env->CallStaticObjectMethod(stub, as_interface, binder);
+    if (Threw(env, "the phone service's interface")) {
+        return;
+    }
+    jobject quiet = env->CallStaticObjectMethod(fixes, wrap, phone, type);
+    if (Threw(env, "our phone service")) {
+        return;
+    }
+    env->SetStaticObjectField(manager, kept, quiet);
+    FIX_LOG("java fixes: the phone service answers without READ_PHONE_STATE");
+}
+
 void InstallWebView(JNIEnv* env, jclass fixes) {
     jobject current = CurrentApplication(env);
     if (current == nullptr) {
@@ -190,6 +239,9 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
         }
         if (wanted->web_view) {
             InstallWebView(env, fixes);
+        }
+        if (wanted->telephony) {
+            InstallTelephony(env, fixes);
         }
     });
 }

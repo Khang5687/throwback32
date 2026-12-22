@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Display;
+import android.view.WindowManager;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -31,6 +32,29 @@ public final class ModuleFixes {
     /** The process's http handler: GuestHttp's addresses, then {@code platform}, the one it replaces. */
     public static URLStreamHandler http(URLStreamHandler platform) throws NoSuchMethodException {
         return new HttpHandler(platform);
+    }
+
+    /**
+     * The phone service (ITelephony, {@code type}) as an app of the game's age
+     * knew it: asked for the network type without a permission the game never
+     * heard of, it answers "unknown". To an app that targets Android 11 or
+     * later it throws, and the game's network receiver takes the game down.
+     */
+    public static Object telephony(Object phone, Class<?> type) {
+        return java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
+                (proxy, method, arguments) -> {
+                    try {
+                        return method.invoke(phone, arguments);
+                    } catch (InvocationTargetException thrown) {
+                        String name = method.getName();
+                        if (thrown.getCause() instanceof SecurityException
+                                && (name.equals("getNetworkTypeForSubscriber")
+                                        || name.equals("getDataNetworkTypeForSubscriber"))) {
+                            return 0; // TelephonyManager.NETWORK_TYPE_UNKNOWN
+                        }
+                        throw thrown.getCause();
+                    }
+                });
     }
 
     /** GuestWebView for every activity. {@code currentApplication} is ActivityThread's. */
@@ -139,6 +163,9 @@ public final class ModuleFixes {
         // Before the game's onCreate, so its first surface is made at this rate.
         @Override
         public void onActivityPreCreated(Activity activity, Bundle state) {
+            // Video ads need it (host_java.cpp, which serves the activity whose
+            // onCreate loads the first library; the others get it here).
+            activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
             ask(activity, "created");
         }
 
