@@ -1,0 +1,28 @@
+--- a/src/dynarmic/backend/x64/a32_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+@@ -755,8 +755,10 @@
+         Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(conf.callbacks).EmitCall(code);
+         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], code.ABI_RETURN);
+         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+-        code.SwitchMxcsrOnEntry();
+-    }
++    }
++    // Throwback32: without cycle counting too, or the guest's floats go on in
++    // the host's rounding and flush mode and their flags are lost.
++    code.SwitchMxcsrOnEntry();
+ }
+ 
+ void A32EmitX64::EmitA32ExceptionRaised(A32EmitContext& ctx, IR::Inst* inst) {
+@@ -783,8 +785,10 @@
+         Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(conf.callbacks).EmitCall(code);
+         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], code.ABI_RETURN);
+         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+-        code.SwitchMxcsrOnEntry();
+-    }
++    }
++    // Throwback32: without cycle counting too, or the guest's floats go on in
++    // the host's rounding and flush mode and their flags are lost.
++    code.SwitchMxcsrOnEntry();
+ }
+ 
+ static u32 GetFpscrImpl(A32JitState* jit_state) {

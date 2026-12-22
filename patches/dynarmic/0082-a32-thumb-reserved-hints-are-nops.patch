@@ -1,0 +1,14 @@
+--- a/src/dynarmic/frontend/A32/decoder/thumb32.inc
++++ b/src/dynarmic/frontend/A32/decoder/thumb32.inc
+@@ -94,8 +94,9 @@
+ INST(thumb32_WFI,            "WFI",                      "11110011101011111000000000000011")
+ INST(thumb32_SEV,            "SEV",                      "11110011101011111000000000000100")
+ INST(thumb32_SEVL,           "SEVL",                     "11110011101011111000000000000101")
+-//INST(thumb32_DBG,            "DBG",                      "111100111010----10-0-0001111----")
+-//INST(thumb32_CPS,            "CPS",                      "111100111010----10-0------------")
++// Throwback32: a hint this CPU does not know (CSDB, DBG) is a NOP, and so is
++// CPS in User mode. Refused, they stopped the app with SIGILL.
++INST(thumb32_NOP,            "Reserved hint, CPS",       "111100111010111110000-----------")
+ 
+ //INST(thumb32_ENTERX,         "ENTERX",                   "111100111011----10-0----0001----")
+ //INST(thumb32_LEAVEX,         "LEAVEX",                   "111100111011----10-0----0000----")
