@@ -139,15 +139,27 @@ owner said yes in the installer (`own_slot` in the module folder). Sources read:
 phone that never finishes booting. So nothing is announced before the same system version has shown that the zygote
 runs:
 
-1. *Trial boot* (after an install, a module update, a system update, or a boot that did not complete): files are
+1. *Trial boot* (after an install, a module update, a system update, or a trial boot that did not complete): files are
    staged, no prop is set. After `sys.boot_completed` `tb32_slot trial` starts the zygote, asks its ABI list, looks
-   for our bridge in its maps and stops it. Pass: `slot_ok` = `ro.build.fingerprint|versionCode`. Fail: module off.
+   for our bridge in its maps and stops it. Pass: `slot_ok` =
+   `ro.build.fingerprint|ro.build.version.incremental|versionCode`, as post-fs-data read them. Fail: module off.
    A trial that never returns (kernel panic) leaves `trial_pending`, and the next boot turns the module off.
 2. *Live boot* (`slot_ok` fits): props in post-fs-data (zygote64 fixes `Build.SUPPORTED_ABIS` when it starts), then
    `tb32_slot run` from service.sh. No answer within 30 s, or 5 quick deaths: the props go back to what they were.
    Before the boot completed the module also turns itself off and restarts zygote64 (`ctl.restart`), so this boot
    ends as a stock one.
-3. The guard of two failed boots counts as on OnePlus.
+   A live boot that hangs or is cut short turns the module off in the very next boot, which is stock: `live_pending`
+   is on the disk before the first prop is set, and goes when a live boot completed. A trial never clears it, for it
+   says nothing about a boot with the props set. Only the owner turns the module on again, and a trial comes first.
+   A battery pulled during a live boot looks the same and ends the same.
+3. Three live boots in a row that end within 2 minutes of completing turn the module off too (`live_short`): a phone
+   that goes down right after each boot has completed every one of them. Three quick reboots by hand do the same.
+4. The guard of two failed boots counts as on OnePlus; what is left for it are the trial boots.
+
+Every mark is synced before the step it guards and goes only after what replaces it is synced; files with content are
+written beside the old one and renamed. Storage that takes no mark: nothing is announced. One rough edge: when a root
+tool's safe mode turned the module off after a hang, `live_pending` is still there, so the first switch-on in the
+manager ends in one stock boot and "off" again; the second one gets its trial (`phone/toggle.sh on` at once).
 
 **What `tb32_slot` does in init's place** (`src/launcher/tb32_slot.c`): the two sockets (`init/util.cpp`
 `CreateSocket`: 0660 root:system, `zygote_socket`), zygote64's environment (`BOOTCLASSPATH` and friends, nothing of

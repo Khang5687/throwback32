@@ -15,6 +15,7 @@
 # Needs: bwrap (bubblewrap) with user namespaces, busybox (a static one, like busybox-static), and cc with a
 # static libc.
 # TB32_FAKE_ONLY='own-*' runs only the scenarios whose name and arguments match (a shell pattern).
+# TB32_FAKE_FULL=1 cuts the power at every command of the boot scripts, not at every 11th (some minutes more).
 # Exit 0 when every check passes.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -67,7 +68,11 @@ out=$work/results
 run() {
   # shellcheck disable=SC2254
   case "$*" in ${TB32_FAKE_ONLY:-*}) ;; *) return ;; esac
-  sandbox -- "$@" | tee -a "$out"
+  {
+    sandbox -- "$@"
+    rc=$?
+    [ $rc -le 1 ] || echo "FAIL $*: ended with $rc (124: over 2 minutes)"
+  } | tee -a "$out"
 }
 
 for tool in ksu magisk apatch; do
@@ -129,7 +134,25 @@ run own-trial-panic
 run own-trial-script
 run own-early-zygote
 run own-failed-boots
-run own-one-failed-boot
+run own-alternate
+run own-cut-trials
+run own-short-boots
+run own-torn-state
+run own-no-space
+run own-safe-mode
+# Every order of 4 boots of 3 kinds (a de Bruijn sequence, in parts that overlap by 3).
+for order in GGGGHGGGEGGHHGG HGGHEGGEHGGEEGH EGHGHGEGHHHGHHE HHEGHEHGHEEGEGE EGEHHGEHEGEEHGE HGEEEHHHHEHHEEH \
+  EEHEHEEEEGGG; do
+  run own-orders $order
+done
+# Power loss: at every command in 5 parts, or at some.
+if [ "${TB32_FAKE_FULL:-}" = 1 ]; then from="1 2 3 4 5" step=5; else from=5 step=11; fi
+for writes in kept lost; do
+  for first in $from; do
+    for state in hung trial live; do run own-power-loss $state $writes $first $step; done
+    for state in trial completed off; do run own-power-loss-service $state $writes $first $step; done
+  done
+done
 run own-system-update
 run own-update
 run own-no-marker

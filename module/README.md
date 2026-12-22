@@ -77,7 +77,8 @@ WebView and Play services (see `design.md`).
 ## Bootloop guard
 
 post-fs-data marks each boot; service.sh clears the mark once `sys.boot_completed` is 1. Two boots in a row
-that never complete make the module touch its own `disable` and do nothing: the third boot is stock.
+that never complete make the module touch its own `disable` and do nothing: the third boot is stock. On a phone without
+OnePlus's 32-bit slot one is enough once 32-bit apps are on ([Other phones](#other-phones)).
 
 Test it on purpose: `su -c 'sh phone/guard-test.sh arm'`, reboot, wait for 3 boots (2 are cut short before
 they complete). `guard-test.sh show` prints the log ("2 boots in a row did not complete: module turned off");
@@ -128,6 +129,10 @@ when you press Volume UP. It takes two reboots: the first one is a trial that ch
 turns 32-bit apps on if the trial passed. The module's text in your root manager says where you are. If the trial
 fails, the module turns itself off; the reason is in `/data/adb/throwback32/tb32.log`. After a system update the
 trial runs again.
+
+If the phone ever hangs in a boot with 32-bit apps on, force a restart: the next boot is a normal one, and the module
+stays off until you turn it on again. The same happens after three boots in a row that each last under 2 minutes, also
+when you rebooted by hand.
 
 The installer stops, and changes nothing, on Android 13 and older, on a phone that already runs 32-bit apps, and
 when the kernel or root tool lacks a needed part.

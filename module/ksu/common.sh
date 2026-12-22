@@ -37,6 +37,9 @@ tb32_log() {
   return 0
 }
 
+# tb32_put <file> <text>: the whole new content or the old one, never a file cut short by a power loss.
+tb32_put() { echo "$2" > "$1.new" && mv -f "$1.new" "$1"; }
+
 # 0 when the tango32 module is installed and not turned off: it owns the same service and file.
 tb32_tango32_on() {
   [ -d /data/adb/modules/tango32 ] || return 1

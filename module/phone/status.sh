@@ -9,8 +9,9 @@ if [ -f /data/adb/modules/throwback32/own_slot ]; then
   zt=$(cat /data/adb/throwback32/slot.pid 2>/dev/null)
   echo "== own second zygote (no OnePlus service) on $(cat /data/adb/modules/throwback32/own_slot)"
   sed -n 's/^description=//p' /data/adb/modules/throwback32/module.prop
-  echo "system: $(getprop ro.build.fingerprint)"
+  echo "system: $(getprop ro.build.fingerprint)|$(getprop ro.build.version.incremental)"
   echo "trial passed for: $(cat /data/adb/throwback32/slot_ok 2>/dev/null)"
+  echo "marks: $(ls /data/adb/throwback32 | grep -e '_pending$' -e '^live_short$' | tr '\n' ' ')"
 fi
 echo "== zygote_tango $zt exe=$(readlink /proc/$zt/exe) tb32=$(grep tb32 /proc/$zt/maps | awk '{print $6}' | sort -u | xargs)"
 z64=$(pidof zygote64)

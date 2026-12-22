@@ -376,7 +376,7 @@ scn_crashwatch_trim() {
 # --- phones without OnePlus' zygote_tango service (own.sh, tb32_slot).
 ST=/data/adb/throwback32
 STOCK=/fake/props.stock
-export TB32_TRIAL_DELAY=0 TB32_AGREE_S=1
+export TB32_TRIAL_DELAY=0 TB32_AGREE_S=1 TB32_SETTLED_S=1
 
 # within <seconds> <command...>: true as soon as the command is.
 within() {
@@ -406,6 +406,7 @@ own_phone() {
   echo "$3" > $STOCK/ro.product.manufacturer
   echo "$4" > $STOCK/ro.product.model
   echo "$5" > $STOCK/ro.build.fingerprint
+  echo 1001 > $STOCK/ro.build.version.incremental
   echo "$6" > $STOCK/ro.build.version.sdk
   echo $(($6 - 20)) > $STOCK/ro.build.version.release
   echo zygote64 > $STOCK/ro.zygote
@@ -507,7 +508,7 @@ own_live() { # installed, trial passed, second boot running
   own_install up
   own_boot
   within 20 [ -f $ST/slot_ok ]
-  within 20 [ ! -e $ST/trial_pending ]
+  settled
 }
 # The phone's own props, whatever the module did: the ABI ones and the dialog switch.
 stock_props() {
@@ -681,7 +682,7 @@ scn_own_fails_later() {
   own_live pixel
   own_boot
   within 20 running
-  within 10 has $ST/tb32.log "guard cleared"
+  within 20 no_guard
   break_zygote exit
   kill -9 "$(cat $ST/slot.pid)"
   check "it gives up" within 30 has $ST/tb32.log "own: the second zygote is gone"
@@ -771,39 +772,326 @@ scn_own_early_zygote() { # Samsung's early zygote, or root loaded into a running
   show_on_fail
 }
 
+announced() { [ "$(cat /data/props/ro.product.cpu.abilist32)" = armeabi-v7a,armeabi ]; }
+is_off() { [ -e "$M/disable" ]; }
+marks() { for m in boot_pending trial_pending live_pending live_short; do [ ! -e $ST/$m ] || echo $m; done; }
+no_marks() { [ -z "$(marks)" ]; }
+# The module has done all it does in a boot that completed.
+settled() { within 30 no_marks; }
+# The same, without the wait that makes a live boot a long one.
+no_guard() { [ ! -e $ST/live_pending -a ! -e $ST/boot_pending -a ! -e $ST/trial_pending ]; }
+trial_passed() { within 20 [ -f $ST/slot_ok ] && settled; }
+
 scn_own_failed_boots() {
   own_live xiaomi
   own_boot cut
-  own_boot cut
+  check "32-bit apps were on in the boot that hung" announced
   own_boot
-  check "two boots that did not complete: module off" [ -e "$M/disable" ]
-  check "nothing mounted in the third" [ "$(grep -c '^KSU ' /proc/mounts)" = 0 ]
+  check "one live boot that did not complete: module off" is_off
+  check "nothing mounted in the boot after it" [ "$(grep -c '^KSU ' /proc/mounts)" = 0 ]
   check "props the phone's own" stock_props
   check "a new trial is needed" [ ! -e $ST/slot_ok ]
+  check "the manager says why" says "OFF: the phone did not finish a boot with 32-bit apps on"
+  check "nothing left to count against a later try" no_marks
   rm "$M/disable"
   own_boot
   check "turned on again: trial first" stock_props
-  check "and it passes" within 20 [ -f $ST/slot_ok ]
+  check "and it passes" trial_passed
   own_install up
   check "an update of a module that is on does not ask again" hasnt /data/cust.out "Volume UP"
   rm -rf /data/adb/modules_update/throwback32
   : > "$M/disable"
   own_install none
   check "a module that is off asks again" has /data/cust.out "Volume UP"
+  rm "$M/disable"
+  : > $ST/live_pending
+  own_install none
+  check "so does one whose last boot hung" has /data/cust.out "Volume UP"
+  check "no answer keeps the mark" [ -e $ST/live_pending ]
+  own_install up
+  check "a yes takes it away" [ ! -e $ST/live_pending ]
   show_on_fail
 }
 
-scn_own_one_failed_boot() {
+# A boot that hangs with the props set, then a good one, again and again (a reviewer's test): the good one in
+# between must not excuse the hang.
+scn_own_alternate() {
   own_live pixel
   own_boot cut
+  check "round 1: the live boot that hung had 32-bit announced" announced
   own_boot
-  check "after one bad boot nothing is announced" stock_props
-  check "the module is still on" [ ! -e "$M/disable" ]
-  check "it tries again" within 20 [ -f $ST/slot_ok ]
-  within 10 [ ! -e $ST/boot_pending ]
-  own_boot
-  check "and is back in the boot after that" within 20 running
+  within 10 no_guard
+  check "round 1: module turned off after the hang" is_off
+  for i in 2 3 4 5; do
+    own_boot cut
+    check "round $i: a cut boot is a stock one" stock_props
+    own_boot
+    check "round $i: so is the next, and the module stays off" [ -e "$M/disable" -a ! -e $ST/slot_ok ]
+  done
   show_on_fail
+}
+
+# Boots without the props that do not complete: the guard of two, as on OnePlus.
+scn_own_cut_trials() {
+  own_phone pixel ksu
+  own_install up
+  own_boot cut
+  own_boot
+  check "one cut trial boot: still on" not is_off
+  check "it tries again" trial_passed
+  own_boot
+  check "and is on in the boot after that" within 20 running
+  settled
+  rm $ST/slot_ok
+  own_boot cut
+  own_boot cut
+  own_boot
+  check "two cut trial boots in a row: off" is_off
+  check "the third is stock" stock_props
+  check "no marks left" no_marks
+  show_on_fail
+}
+
+# The phone goes down soon after each boot completed.
+scn_own_short_boots() {
+  own_live pixel
+  settled
+  export TB32_SETTLED_S=60
+  for i in 1 2 3; do
+    own_boot
+    check "short live boot $i: on" announced
+    within 20 no_guard
+  done
+  own_boot
+  check "after three: off" is_off
+  check "and stock" stock_props
+  rm "$M/disable"
+  own_boot
+  trial_passed
+  for i in 1 2; do
+    own_boot
+    within 20 no_guard
+  done
+  export TB32_SETTLED_S=0
+  own_boot
+  check "one that lasts starts the count again" settled
+  own_boot
+  check "still on" announced
+  show_on_fail
+}
+
+# State files a power loss left empty or half written.
+scn_own_torn_state() {
+  own_live pixel
+  settled
+  whole=$(cat $ST/slot_ok)
+  for text in "" "${whole%?}" "|" "$whole$whole"; do
+    printf '%s' "$text" > $ST/slot_ok
+    own_boot cut
+    check "slot_ok '$text' is no pass" stock_props
+    rm -f $ST/boot_pending
+  done
+  own_boot
+  trial_passed
+  for text in "" x 1x; do
+    printf '%s' "$text" > $ST/live_short
+    printf '%s' "$text" > $ST/fail_count
+    own_boot
+    check "counts '$text': still on" announced
+    check "counts '$text': set right" settled
+  done
+  : > $ST/live_pending # empty is how it is written: that it is there counts
+  own_boot
+  check "an empty live mark turns the module off" is_off
+  show_on_fail
+}
+
+# The state folder takes no new file: no props without the mark.
+scn_own_no_space() {
+  own_live pixel
+  settled
+  power_off
+  cp $ST/slot_ok /data/slot_ok
+  mount -t tmpfs -o size=1m,nr_inodes=20 full $ST
+  cp /data/slot_ok $ST/
+  : > $ST/tb32.log
+  i=0
+  while touch $ST/fill$i 2> /dev/null; do i=$((i + 1)); done
+  rm $ST/fill0 # room for boot_pending only
+  own_boot cut
+  check "storage full: nothing announced" stock_props
+  check "the log says why" has $ST/tb32.log "own: cannot write to"
+  power_off
+  umount -l $ST
+  show_on_fail
+}
+
+# The owner's switch while the mark of a hung boot is still there: safe mode turned the module off, not we.
+scn_own_safe_mode() {
+  own_live pixel
+  own_boot cut
+  : > "$M/disable"
+  own_boot
+  check "safe mode: stock" stock_props
+  rm "$M/disable"
+  own_boot
+  check "first switch-on: off again" is_off
+  check "and stock" stock_props
+  rm "$M/disable"
+  own_boot
+  check "second switch-on: a trial" stock_props
+  check "that passes" trial_passed
+  own_boot cut
+  : > "$M/disable"
+  own_boot
+  tool_files ksu
+  ash "$MODSRC/phone/toggle.sh" on > /dev/null
+  rm "$M/disable" # what ksud does
+  own_boot
+  check "after phone/toggle.sh on: a trial at once" stock_props
+  check "that passes too" trial_passed
+  # The guard test: its second cut must not wait for the day the module is turned on again.
+  ash "$MODSRC/phone/guard-test.sh" arm > /dev/null
+  own_boot cut
+  own_boot
+  check "guard test: off after one cut live boot" is_off
+  check "guard test: no cut left over" [ ! -e $ST/test_fail_boots -a ! -e $ST/test_reboot ]
+  show_on_fail
+}
+
+# scn_own_orders <string of G, H, E>: good boots, boots that hang, and boots cut right after the guard's own mark.
+# The owner turns the module on again each time it went off. Whatever came before: the boot after a hung live boot
+# is stock and leaves the module off, and no live boot comes without a trial passed since the last bad one.
+scn_own_orders() {
+  own_live pixel
+  settled
+  rest=$1 bad= n=0 lives=0 offs=0 hung= trial=1
+  while [ -n "$rest" ]; do
+    b=${rest%"${rest#?}"}
+    rest=${rest#?}
+    n=$((n + 1))
+    if is_off; then
+      offs=$((offs + 1))
+      no_marks || bad="$bad $n:marks-after-off"
+      rm "$M/disable"
+      trial= hung=
+    fi
+    if [ $b = E ]; then
+      power_off
+      : > $ST/boot_pending
+      trial=
+      continue
+    fi
+    if [ $b = H ]; then own_boot cut; else own_boot; fi
+    if announced; then
+      lives=$((lives + 1))
+      [ -z "$hung" ] || bad="$bad $n:live-after-hung"
+      [ -n "$trial" ] || bad="$bad $n:live-without-trial"
+      [ $b = G ] || hung=1
+    elif [ -n "$hung" ]; then
+      is_off || bad="$bad $n:on-after-hung"
+    elif [ $b = G ] && ! is_off; then
+      if trial_passed; then trial=1; else bad="$bad $n:no-trial"; fi
+    fi
+    if [ $b = H ]; then trial=; else settled || bad="$bad $n:marks-stay"; fi
+  done
+  check "$n boots, $lives live, off $offs times: no hung live boot is forgotten$bad" [ -z "$bad" ]
+}
+
+# --- the power goes at any one command. sync, renamed in the module's scripts, copies /data/adb to /data/disk; a
+# cut then keeps every write, or loses all since the last sync.
+own_disk() {
+  sed -i 's/^\( *\)sync$/\1fakesync/' "$M"/*.sh
+  cat > /fake/bin/fakesync << 'EOF'
+#!/busybox ash
+rm -rf /data/disk.new
+cp -a /data/adb /data/disk.new
+rm -rf /data/disk
+mv /data/disk.new /data/disk
+EOF
+  chmod 755 /fake/bin/fakesync
+  power_off
+  rm -rf /data/before
+  cp -a /data/adb /data/before
+}
+own_disk_reset() {
+  power_off
+  rm -rf /data/adb
+  cp -a /data/before /data/adb
+  fakesync
+}
+# cut_run <n> <script> <kept|lost>: runs it and kills it before its n-th command; 1 when it ended by itself.
+cut_run() {
+  echo "$1" > /data/cut
+  rm -rf /data/was_cut /data/cut.lock
+  # PS4 is expanded before each command.
+  PS4='$(ash /stubs/cut.sh $$)' setsid ash -x "$2" > /data/boot.out 2>&1
+  [ -e /data/was_cut ] || return 1
+  if [ "$3" = lost ]; then
+    rm -rf /data/adb
+    cp -a /data/disk /data/adb
+  fi
+}
+
+# scn_own_power_loss <hung|trial|live> <kept|lost> <first> <step>: post-fs-data.sh after a live boot that hung, a
+# trial that never came back, or a good boot, cut before every step-th command.
+scn_own_power_loss() {
+  at=$3 bad= n=0
+  own_live pixel
+  settled
+  case $1 in
+    hung) own_boot cut ;;
+    trial) rm $ST/slot_ok; : > $ST/trial_pending ;;
+  esac
+  own_disk
+  while :; do
+    own_disk_reset
+    cut_run "$at" "$M/post-fs-data.sh" "$2" || break
+    n=$((n + 1))
+    went=
+    stock_props || went=1
+    own_boot cut
+    if [ $1 != live ]; then
+      [ -z "$went" ] && stock_props || bad="$bad $at:announced"
+      is_off || bad="$bad $at:still-on"
+    elif [ -n "$went" ]; then
+      is_off && stock_props || bad="$bad $at:live-again"
+    fi
+    has "$M/module.prop" '^id=throwback32$' || bad="$bad $at:module.prop"
+    at=$((at + $4))
+  done
+  check "$n cut points: the next boot is right after each$bad" [ $n -gt 3 -a -z "$bad" ]
+}
+
+# scn_own_power_loss_service <trial|completed|off> <kept|lost> <first> <step>: the same in service.sh's background
+# work, after a real post-fs-data.sh.
+scn_own_power_loss_service() {
+  at=$3 bad= n=0
+  own_live pixel
+  settled
+  [ $1 != trial ] || rm $ST/slot_ok
+  own_disk
+  case $1 in trial | completed) call=tb32_own_$1 ;; off) call='tb32_own_off "test."' ;; esac
+  printf 'MODDIR=%s\n. $MODDIR/common.sh\n. $MODDIR/own.sh\n%s\n' "$M" "$call" > /data/part.sh
+  while :; do
+    own_disk_reset
+    run_boot
+    start_zygote64
+    echo 1 > /data/props/sys.boot_completed
+    rm $ST/boot_pending
+    cut_run "$at" /data/part.sh "$2" || break
+    n=$((n + 1))
+    own_boot cut
+    case $1 in
+      # Live only with the whole pass on the disk.
+      trial) ! announced || has $ST/slot_ok '|1001|[0-9]*$' || bad="$bad $at:live-without-pass" ;;
+      completed) is_off || announced || bad="$bad $at:neither" ;;
+      off) is_off && stock_props || bad="$bad $at:live-again" ;;
+    esac
+    has "$M/module.prop" '^id=throwback32$' || bad="$bad $at:module.prop"
+    at=$((at + $4))
+  done
+  check "$n cut points: the next boot is right after each$bad" [ $n -gt 1 -a -z "$bad" ]
 }
 
 scn_own_system_update() {
@@ -813,6 +1101,15 @@ scn_own_system_update() {
   check "a new system version starts with a trial" stock_props
   new_pass() { has $ST/slot_ok '16\.1|'; }
   check "and passes it" within 20 new_pass
+  settled
+  echo 1002 > $STOCK/ro.build.version.incremental
+  own_boot
+  check "so does a new build with the old fingerprint" stock_props
+  # Another module changes the fingerprint while the phone runs.
+  echo other/phone:1 > /data/props/ro.build.fingerprint
+  check "and passes it" trial_passed
+  own_boot
+  check "for the system that boots, whatever the fingerprint became later" announced
   show_on_fail
 }
 

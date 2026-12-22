@@ -14,15 +14,19 @@ fails=$(cat "$TB32_STATE/fail_count" 2>/dev/null)
 case "$fails" in '' | *[!0-9]*) fails=0 ;; esac
 if [ -f "$TB32_STATE/boot_pending" ]; then
   fails=$((fails + 1))
-  echo "$fails" > "$TB32_STATE/fail_count"
+  tb32_put "$TB32_STATE/fail_count" "$fails"
   tb32_log "guard: previous boot did not complete ($fails in a row)"
 fi
 if [ "$fails" -ge 2 ]; then
   tb32_log "guard: 2 boots in a row did not complete: module turned off (touch disable), nothing done"
+  if [ ! -f "$TB32_RC" ] && [ -f "$MODDIR/own_slot" ]; then
+    . "$MODDIR/own.sh"
+    tb32_own_off "two boots in a row did not complete."
+    exit 0
+  fi
   touch "$MODDIR/disable"
-  # slot_ok: without OnePlus' service (own.sh) the phone has to pass a new trial when the module is turned on.
-  rm -f "$TB32_STATE/boot_pending" "$TB32_STATE/slot_ok"
-  echo 0 > "$TB32_STATE/fail_count"
+  rm -f "$TB32_STATE/boot_pending"
+  tb32_put "$TB32_STATE/fail_count" 0
   exit 0
 fi
 : > "$TB32_STATE/boot_pending"
@@ -131,10 +135,10 @@ if [ -z "$own" ]; then
   echo "$TB32_PROPS" | while IFS='=' read -r k v; do
     resetprop -n "$k" "$v" || tb32_log "props: resetprop $k failed"
   done
-elif tb32_own_live; then
-  tb32_own_set_props
+elif tb32_own_live && tb32_own_announce; then
   tb32_log "own: live boot, 32-bit apps announced"
 else
+  echo "$TB32_OWN_KEY" > "$TB32_OWN_KEYFILE"
   tb32_log "own: trial boot, no props set; the second zygote is tried once the boot completed"
 fi
 tb32_log "post-fs-data: done ($(ls -Z "/system/bin/$slot" 2>&1))"

@@ -30,8 +30,9 @@ fi
 (
   while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 3; done
   rm -f "$TB32_STATE/boot_pending"
-  echo 0 > "$TB32_STATE/fail_count"
+  tb32_put "$TB32_STATE/fail_count" 0
   if [ "$own" = live ]; then
+    tb32_own_completed
     # tb32_slot notes the pid once the zygote answers, about when the boot completes.
     n=0
     while [ ! -s "$TB32_OWN_PID" ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
