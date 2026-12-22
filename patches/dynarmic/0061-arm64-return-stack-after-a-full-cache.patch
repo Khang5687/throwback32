@@ -1,0 +1,55 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 982c1967..454a7708 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -385,12 +385,22 @@ void A32AddressSpace::EmitPrelude() {
+ 
+         code.LDR(X0, l_this);
+         code.MOV(X1, Xstate);
++        code.ADD(X2, SP, 0);
+         code.LDR(Xscratch0, l_addr);
+         code.BLR(Xscratch0);
+         code.BR(X0);
+ 
+-        const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
+-            return self.GetOrEmit(context.GetLocationDescriptor());
++        const auto fn = [](A32AddressSpace& self, A32JitState& context, StackLayout& stack) -> CodePtr {
++            const u64 clears = self.clears;
++            const CodePtr entry = self.GetOrEmit(context.GetLocationDescriptor());
++            if (self.clears != clears) [[unlikely]] {
++                // Throwback32: the cache was full and started over, so the
++                // return stack points at code that is being overwritten.
++                for (RSBEntry& saved : stack.rsb) {
++                    saved.code_ptr = mcl::bit_cast<u64>(self.prelude_info.return_to_dispatcher);
++                }
++            }
++            return entry;
+         };
+ 
+         code.align(8);
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 8bf3f84c..6dc85089 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -622,6 +622,7 @@ void AddressSpace::ClearCache() {
+     links.clear();
+     code.set_offset(prelude_info.end_of_prelude);
+     translate_after_flush = true;
++    ++clears;
+ }
+ 
+ void AddressSpace::DumpDisassembly() const {
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 9b4ae3a5..03f14b6b 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -72,6 +72,9 @@ protected:
+     void VerifySaved(IR::LocationDescriptor descriptor, const A32::SharedBlock& block);
+     A32::SharedCode::Impl* shared = nullptr;
+     bool translate_after_flush = false;
++    // How often ClearCache() ran. The dispatcher compares it to see that a full
++    // cache was started over in the middle of a run.
++    u64 clears = 0;
+ 
+     // Copies not yet added to TranslationStatsCounters. Every thread adds to
+     // those, and that costs more than the rest of the counting, so it is done

@@ -1270,8 +1270,10 @@ struct A32Machine::Impl {
                           static_cast<std::uint32_t>(HaltReason::UserDefined2)) != 0) {
                 target.HaltExecution(HaltReason::UserDefined2);
             }
+            // Run() cleared this reason together with the ranges it stood for.
+            // Never clear it here: another thread may have asked for the next
+            // flush since, and without the reason that one is not seen.
             if (halt_reason == HaltReason::CacheInvalidation) {
-                target.ClearHalt(HaltReason::CacheInvalidation);
                 continue;
             }
             if (static_cast<std::uint32_t>(halt_reason) != 0) {
@@ -1566,7 +1568,6 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     impl_->PopJit();
 
     nested.ClearHalt(HaltReason::UserDefined1);
-    nested.ClearHalt(HaltReason::CacheInvalidation);
     outer.Regs()[0] = result;
     outer.Regs()[1] = nested.Regs()[1];  // 64-bit results live in r0:r1
     return result;
@@ -1666,7 +1667,6 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     impl_->PopJit();
 
     nested.ClearHalt(HaltReason::UserDefined1);
-    nested.ClearHalt(HaltReason::CacheInvalidation);
     outer.Regs()[0] = result;
     outer.Regs()[1] = nested.Regs()[1];  // 64-bit results live in r0:r1
     return result;
@@ -1722,7 +1722,6 @@ A32Machine::ContextEnd A32Machine::RunGuestContext(GuestContext& context,
 
     nested.ClearHalt(HaltReason::UserDefined1);
     nested.ClearHalt(HaltReason::UserDefined2);
-    nested.ClearHalt(HaltReason::CacheInvalidation);
     context.regs = nested.Regs();
     context.cpsr = nested.Cpsr();
     context.ext = nested.ExtRegs();

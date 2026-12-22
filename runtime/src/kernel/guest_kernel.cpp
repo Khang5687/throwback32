@@ -2103,8 +2103,12 @@ void GuestKernel::ForwardLogRecord(const void* data, std::size_t size) {
 }
 
 void GuestKernel::DropCode(std::uint32_t address, std::uint32_t length) {
-    if (memory_.HeldCode(address, length)) {
-        CallingMachine(machine_).InvalidateCacheRange(address, length);
+    // Whole pages, as the call that follows takes them.
+    const std::uint64_t pages = (std::uint64_t{length} + 0xFFFu) & ~std::uint64_t{0xFFFu};
+    const auto bytes = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(pages, (std::uint64_t{1} << 32) - 1 - address));
+    if (memory_.HeldCode(address, bytes)) {
+        CallingMachine(machine_).InvalidateCacheRange(address, bytes);
     }
 }
 

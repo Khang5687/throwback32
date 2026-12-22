@@ -1,0 +1,80 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index 07d9761e..0b1d71fa 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -119,6 +119,8 @@ struct TranslatorVisitor final {
+     // Coprocessor instructions
+     bool arm_CDP(Cond cond, size_t opc1, CoprocReg CRn, CoprocReg CRd, size_t coproc_no, size_t opc2, CoprocReg CRm);
+     bool arm_LDC(Cond cond, bool p, bool u, bool d, bool w, Reg n, CoprocReg CRd, size_t coproc_no, Imm<8> imm8);
++    // Throwback32: emits the barrier when the MCR is one of the ARMv6 ones.
++    bool OldBarrier(bool two, size_t opc1, CoprocReg CRn, size_t coproc_no, size_t opc2, CoprocReg CRm);
+     bool arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, size_t coproc_no, size_t opc2, CoprocReg CRm);
+     bool arm_MCRR(Cond cond, Reg t2, Reg t, size_t coproc_no, size_t opc, CoprocReg CRm);
+     bool arm_MRC(Cond cond, size_t opc1, CoprocReg CRn, Reg t, size_t coproc_no, size_t opc2, CoprocReg CRm);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+index b0a74b62..7e37ffbf 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+@@ -58,6 +58,24 @@ bool TranslatorVisitor::arm_LDC(Cond cond, bool p, bool u, bool d, bool w, Reg n
+     return true;
+ }
+ 
++// Throwback32: the ARMv6 barriers (CP15 c7) are real barriers. Libraries built
++// for ARMv5/ARMv6 order their locks with these, not with DMB. ISB (the flush of
++// the prefetch buffer) is taken as the stronger DSB.
++bool TranslatorVisitor::OldBarrier(bool two, size_t opc1, CoprocReg CRn, size_t coproc_no, size_t opc2, CoprocReg CRm) {
++    if (two || coproc_no != 15 || opc1 != 0 || CRn != CoprocReg::C7) {
++        return false;
++    }
++    if (CRm == CoprocReg::C10 && opc2 == 5) {
++        ir.DataMemoryBarrier();
++        return true;
++    }
++    if ((CRm == CoprocReg::C10 || CRm == CoprocReg::C5) && opc2 == 4) {
++        ir.DataSynchronizationBarrier();
++        return true;
++    }
++    return false;
++}
++
+ // MCR{2}<c> <coproc_no>, #<opc1>, <Rt>, <CRn>, <CRm>, #<opc2>
+ bool TranslatorVisitor::arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, size_t coproc_no, size_t opc2, CoprocReg CRm) {
+     if ((coproc_no & 0b1110) == 0b1010) {
+@@ -74,20 +92,9 @@ bool TranslatorVisitor::arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
+-        // Throwback32: the ARMv6 barriers (CP15 c7) are real barriers. Libraries
+-        // built for ARMv5/ARMv6 order their locks with these, not with DMB. ISB
+-        // (the flush of the prefetch buffer) is taken as the stronger DSB.
+-        if (!two && coproc_no == 15 && opc1 == 0 && CRn == CoprocReg::C7) {
+-            if (CRm == CoprocReg::C10 && opc2 == 5) {
+-                ir.DataMemoryBarrier();
+-                return true;
+-            }
+-            if ((CRm == CoprocReg::C10 && opc2 == 4) || (CRm == CoprocReg::C5 && opc2 == 4)) {
+-                ir.DataSynchronizationBarrier();
+-                return true;
+-            }
++        if (!OldBarrier(two, opc1, CRn, coproc_no, opc2, CRm)) {
++            ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
+         }
+-        ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
+     }
+     return true;
+ }
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp
+index 23eedab2..2a6e23ac 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb32_coprocessor.cpp
+@@ -99,7 +99,9 @@ bool TranslatorVisitor::thumb32_MCR(bool two, size_t opc1, CoprocReg CRn, Reg t,
+     if (!CoprocessorInstalled(coproc_no)) {
+         return thumb32_UDF();
+     }
+-    ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
++    if (!OldBarrier(two, opc1, CRn, coproc_no, opc2, CRm)) {
++        ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
++    }
+     return true;
+ }
+ 
