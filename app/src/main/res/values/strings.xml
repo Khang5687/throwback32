@@ -221,4 +221,8 @@
     <string name="saved_code_size">%1$s. The game\'s next start is slower while it is translated again.</string>
     <string name="saved_code_none">Nothing saved yet</string>
     <string name="saved_code_running">Not while the game is starting</string>
+    <string name="frame_rate">Frame rate</string>
+    <string name="frame_rate_value" translatable="false">%1$d Hz</string>
+    <string name="frame_rate_default">Default. Old games were made for this.</string>
+    <string name="frame_rate_detail">A higher rate looks smoother, but some old games then run too fast. The change counts from the game\'s next start.</string>
 </resources>

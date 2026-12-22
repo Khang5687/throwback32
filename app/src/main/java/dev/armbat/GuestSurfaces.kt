@@ -106,10 +106,10 @@ internal object GuestSurfaces {
             if (!engine) {
                 return
             }
-            // The window asks for 60 Hz too; this names the surface that draws.
+            // The window asks for the game's rate too; this names the surface that draws.
             runCatching {
                 holder.surface.setFrameRate(
-                    GuestFrameRate.RATE, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    GuestFrameRate.chosen, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                 )
             }.onFailure { ArmbatLog.w(TAG, "surface: frame rate not set for $name: $it") }
             // This callback was added after the guest's own, so the guest has

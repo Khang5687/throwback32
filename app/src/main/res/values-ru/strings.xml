@@ -111,4 +111,7 @@
     <string name="saved_code_size">%1$s. Следующий запуск игры будет медленнее, пока код транслируется заново.</string>
     <string name="saved_code_none">Пока ничего не сохранено</string>
     <string name="saved_code_running">Недоступно, пока игра запускается</string>
+    <string name="frame_rate">Частота кадров</string>
+    <string name="frame_rate_default">По умолчанию. Старые игры сделаны под неё.</string>
+    <string name="frame_rate_detail">С более высокой частотой картинка плавнее, но некоторые старые игры идут слишком быстро. Изменение действует со следующего запуска игры.</string>
 </resources>

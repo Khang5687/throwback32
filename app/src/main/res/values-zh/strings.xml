@@ -132,4 +132,7 @@
     <string name="saved_code_size">%1$s。游戏下次启动会较慢，因为要重新转译。</string>
     <string name="saved_code_none">尚未保存任何内容</string>
     <string name="saved_code_running">游戏启动时不可用</string>
+    <string name="frame_rate">帧率</string>
+    <string name="frame_rate_default">默认。老游戏就是按这个帧率制作的。</string>
+    <string name="frame_rate_detail">帧率越高画面越流畅，但有些老游戏会运行得过快。更改在游戏下次启动时生效。</string>
 </resources>

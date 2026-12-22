@@ -108,4 +108,7 @@
     <string name="saved_code_size">%1$s। गेम की अगली शुरुआत धीमी होगी, क्योंकि उसे फिर से ट्रांसलेट किया जाएगा।</string>
     <string name="saved_code_none">अभी कुछ सहेजा नहीं गया</string>
     <string name="saved_code_running">गेम शुरू होते समय नहीं</string>
+    <string name="frame_rate">फ़्रेम रेट</string>
+    <string name="frame_rate_default">डिफ़ॉल्ट। पुराने गेम इसी के लिए बने थे।</string>
+    <string name="frame_rate_detail">ज़्यादा रेट पर गेम ज़्यादा स्मूद दिखता है, लेकिन कुछ पुराने गेम बहुत तेज़ चलने लगते हैं। बदलाव गेम की अगली शुरुआत से लागू होगा।</string>
 </resources>

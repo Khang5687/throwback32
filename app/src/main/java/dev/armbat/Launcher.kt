@@ -1,4 +1,4 @@
-// Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it.
+// Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it; the details screen offers the game's frame rate.
 // Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet) and a "Clear saved translations" row with their size (SavedTranslations), greyed out while the game starts or when nothing is saved.
 @file:OptIn(ExperimentalMaterial3Api::class)
 
@@ -85,6 +85,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -407,6 +408,49 @@ private fun SavedTranslationsRow(savedBytes: Long, enabled: Boolean, onClear: ()
     )
 }
 
+/**
+ * The frame rate [app] is started with, picked from what the panel offers now.
+ * Not shown on a panel that has only the default to offer.
+ */
+@Composable
+private fun FrameRateRow(app: ApkInfo) {
+    val context = LocalContext.current
+    val choices = remember(app.packageName) {
+        runCatching { GuestFrameRate.choices(context.display) }.getOrDefault(emptyList())
+    }
+    if (choices.size < 2) {
+        return
+    }
+    var stored by remember(app.packageName) { mutableStateOf(GuestFrameRate.stored(context, app.packageName)) }
+    var picking by remember { mutableStateOf(false) }
+    val rate = GuestFrameRate.usable(stored, choices)
+    SettingsRow(
+        title = stringResource(R.string.frame_rate),
+        summary = stringResource(R.string.frame_rate_value, rate.toInt()),
+        onClick = { picking = true },
+    )
+    if (picking) {
+        ChoiceDialog(
+            title = stringResource(R.string.frame_rate),
+            options = choices.map {
+                Choice(
+                    it,
+                    stringResource(R.string.frame_rate_value, it.toInt()),
+                    if (it == GuestFrameRate.RATE) stringResource(R.string.frame_rate_default) else null,
+                )
+            },
+            selected = rate,
+            onPick = {
+                GuestFrameRate.store(context, app.packageName, it)
+                stored = it
+                picking = false
+            },
+            onDismiss = { picking = false },
+            description = stringResource(R.string.frame_rate_detail),
+        )
+    }
+}
+
 @Composable
 fun DetailsScreen(
     app: ApkInfo,
@@ -445,6 +489,7 @@ fun DetailsScreen(
                 InfoLine("ARMv7", arm32Label(app))
                 InfoLine("ARM64", arm64Label(app))
                 SavedTranslationsRow(savedBytes, enabled = !launching && savedBytes > 0, onClear = onClearSaved)
+                FrameRateRow(app)
                 SectionTitle(stringResource(R.string.libraries))
                 val libraries = app.arm32 + app.arm64
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {

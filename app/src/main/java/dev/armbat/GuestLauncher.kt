@@ -6,7 +6,7 @@
 // Also: the media read permissions the platform splits from READ_EXTERNAL_STORAGE are answered from all files access like their parent (STORAGE_FROM_ALL_FILES), so Unity 5's startup permission check finds nothing to ask.
 // Also: the dev launch takes `-e dev.armbat.type <mime>` with its data URI, as a file manager sends both (setDataAndType).
 // Also: a launch parses the archive's manifest once instead of four times (prepare), and opens the class path on a thread of its own while the native world boots; its log line says how long that took and whether Android compiled any of it.
-// Also: while a guest runs, the window asks for the panel's 60 Hz mode and not only for the rate, and the log follows the panel (GuestFrameRate).
+// Also: while a guest runs, the window asks for the panel's 60 Hz mode and not only for the rate, and the log follows the panel (GuestFrameRate); a rate chosen for the game replaces 60, for the window and for the virtual screen the guest reads.
 // Also: the flags of the API 34 bindService forms are read from their field (GuestReflection); the platform blocks the getter.
 // Also: an exception the archive's own activity callback throws ends the process as on a phone (crash dialog, then our crash report), instead of being logged as a failed launch.
 package dev.armbat
@@ -31,6 +31,7 @@ import android.content.res.Resources
 import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.hardware.display.VirtualDisplayConfig
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -1724,7 +1725,7 @@ class GuestLauncher(private val host: Activity) {
         if (prepared.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
             host.requestedOrientation = prepared.screenOrientation
         }
-        frameRate.ask("launch")
+        frameRate.start(GuestProcess.guestPackage)
         val (virtualWidth, virtualHeight) = prepared.virtualWidth to prepared.virtualHeight
         ArmbatLog.i(
             TAG,
@@ -3461,14 +3462,20 @@ class GuestLauncher(private val host: Activity) {
         val texture = SurfaceTexture(0)
         texture.setDefaultBufferSize(width, height)
         val surface = Surface(texture)
-        val display = manager.createVirtualDisplay(
-            "armbat-guest",
-            width,
-            height,
-            densityDpi,
-            surface,
-            0,
-        )
+        // The one mode this screen reports has the rate asked for here, 60 when
+        // none is: the guest's Display then says what its window asked the panel for.
+        val rate = GuestFrameRate.chosen
+        val display = if (rate != GuestFrameRate.RATE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            manager.createVirtualDisplay(
+                VirtualDisplayConfig.Builder("armbat-guest", width, height, densityDpi)
+                    .setSurface(surface)
+                    .setRequestedRefreshRate(rate)
+                    .build(),
+            )
+        } else {
+            manager.createVirtualDisplay("armbat-guest", width, height, densityDpi, surface, 0)
+        } ?: throw IllegalStateException("the platform gave no virtual screen")
+        ArmbatLog.i(TAG, "display: the guest reads ${display.display.refreshRate} Hz")
         return VirtualScreen(display, surface, texture)
     }
 

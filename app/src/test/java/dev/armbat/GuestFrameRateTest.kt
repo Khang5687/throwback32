@@ -29,4 +29,24 @@ class GuestFrameRateTest {
         val current = mode(7, 59.94f)
         assertEquals(current, GuestFrameRate.modeAt(60f, current, listOf(mode(1, 60f), current)))
     }
+
+    @Test
+    fun offersOnlyRatesThePanelHasAtItsCurrentSize() {
+        val offered = listOf(mode(1, 60f), mode(2, 120.00001f), mode(3, 90f, 1080, 2376), mode(4, 144f))
+        assertEquals(listOf(60f, 120f), GuestFrameRate.choices(mode(1, 60f), offered, 35))
+    }
+
+    @Test
+    fun beforeAndroid14OnlyTheDefaultIsOffered() {
+        // The guest's screen cannot report another rate there.
+        val offered = listOf(mode(1, 60f), mode(2, 90f), mode(3, 120f))
+        assertEquals(listOf(60f), GuestFrameRate.choices(mode(2, 90f), offered, 33))
+        assertEquals(listOf(60f, 90f, 120f), GuestFrameRate.choices(mode(2, 90f), offered, 34))
+    }
+
+    @Test
+    fun aStoredRateThePanelNoLongerOffersFallsBackToTheDefault() {
+        assertEquals(120f, GuestFrameRate.usable(120f, listOf(60f, 90f, 120f)))
+        assertEquals(60f, GuestFrameRate.usable(120f, listOf(60f, 90f)))
+    }
 }

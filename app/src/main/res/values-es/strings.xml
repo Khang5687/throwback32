@@ -109,4 +109,7 @@
     <string name="saved_code_size">%1$s. El próximo inicio del juego será más lento mientras se traduce de nuevo.</string>
     <string name="saved_code_none">Aún no hay nada guardado</string>
     <string name="saved_code_running">No mientras el juego se inicia</string>
+    <string name="frame_rate">Fotogramas por segundo</string>
+    <string name="frame_rate_default">Predeterminado. Los juegos antiguos se hicieron para esto.</string>
+    <string name="frame_rate_detail">Un valor más alto se ve más fluido, pero algunos juegos antiguos van demasiado rápido. El cambio se aplica en el próximo inicio del juego.</string>
 </resources>
