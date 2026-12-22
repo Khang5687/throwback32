@@ -96,21 +96,25 @@ foreach(_tb32_patch IN LISTS _tb32_dynarmic_patches)
         list(APPEND _tb32_prefix_trees "${_tb32_series_tree}")
     endif()
 endforeach()
-unset(ENV{GIT_INDEX_FILE})
-file(REMOVE "${_tb32_index}")
-# The longest prefix the working tree equals; -1 for none.
+# The longest prefix the working tree equals; -1 for none. Compared through the
+# scratch index: the submodule's own does not know the files the series adds,
+# and a tree that holds them would never equal any prefix.
 list(LENGTH _tb32_prefix_trees _tb32_i)
 math(EXPR _tb32_i "${_tb32_i} - 1")
 set(_tb32_held -1)
 while(_tb32_i GREATER_EQUAL 0 AND _tb32_held LESS 0)
     list(GET _tb32_prefix_trees ${_tb32_i} _tb32_series_tree)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --quiet "${_tb32_series_tree}" -- .
+    execute_process(COMMAND "${GIT_EXECUTABLE}" read-tree "${_tb32_series_tree}"
+        WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_series_ok OUTPUT_QUIET ERROR_QUIET)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --quiet -- .
         WORKING_DIRECTORY "${_tb32_dynarmic_dir}" RESULT_VARIABLE _tb32_differs OUTPUT_QUIET ERROR_QUIET)
-    if(_tb32_differs EQUAL 0)
+    if(_tb32_series_ok EQUAL 0 AND _tb32_differs EQUAL 0)
         set(_tb32_held ${_tb32_i})
     endif()
     math(EXPR _tb32_i "${_tb32_i} - 1")
 endwhile()
+unset(ENV{GIT_INDEX_FILE})
+file(REMOVE "${_tb32_index}")
 if(_tb32_held GREATER_EQUAL 0)
     math(EXPR _tb32_i "${_tb32_held} + 1")
     list(LENGTH _tb32_dynarmic_patches _tb32_n)
