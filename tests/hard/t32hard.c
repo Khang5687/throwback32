@@ -1,5 +1,6 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
-// Tango test kit row H1: t32hard.c (2026-11-15), with code_replaced added.
+// Tango test kit row H1: t32hard.c (2026-11-15), with code_replaced and
+// code_flushed_by_other added.
 // throwback32-run calls main(0, NULL), so it runs the default counts.
 // t32hard: armv7 probe for the hardest translator cases (2026-11-15).
 // Prints one "HARD <name> PASS|FAIL detail" line per check.
@@ -63,6 +64,42 @@ static void maps(void) {
 
 // --- JIT + self-modifying code ---
 typedef int (*fn0)(void);
+
+// One thread rewrites a function, flushes it and says which version is out;
+// this one calls it all the time. Once a version is out, no older one may run.
+static uint32_t *other_code;
+static int other_version, other_stop;
+static void *call_flushed(void *arg) {
+  (void)arg;
+  long bad = 0;
+  while (!__atomic_load_n(&other_stop, __ATOMIC_ACQUIRE)) {
+    int out = __atomic_load_n(&other_version, __ATOMIC_ACQUIRE);
+    if (((fn0)other_code)() < out) bad++;
+  }
+  return (void *)bad;
+}
+static void flushed_by_other(void) {
+  other_code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (other_code == MAP_FAILED) { R("code_flushed_by_other", 0, "mmap RWX failed"); return; }
+  other_code[0] = 0xe3000000;  // movw r0, #0
+  other_code[1] = 0xe12fff1e;  // bx lr
+  __builtin___clear_cache((char *)other_code, (char *)(other_code + 2));
+  pthread_t caller;
+  if (pthread_create(&caller, NULL, call_flushed, NULL) != 0) { R("code_flushed_by_other", 0, "no thread"); return; }
+  int version = 0;
+  double end = now() + 4;
+  while (version < 65535 && now() < end) {
+    version++;
+    other_code[0] = 0xe3000000 | (version >> 12) << 16 | (version & 0xfff);
+    __builtin___clear_cache((char *)other_code, (char *)(other_code + 2));
+    __atomic_store_n(&other_version, version, __ATOMIC_RELEASE);
+  }
+  usleep(20000);
+  __atomic_store_n(&other_stop, 1, __ATOMIC_RELEASE);
+  void *bad;
+  pthread_join(caller, &bad);
+  R("code_flushed_by_other", bad == NULL, "%d versions, %ld old calls", version, (long)bad);
+}
 static void jit(void) {
   uint32_t *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) { R("jit_rwx_mmap", 0, "mmap RWX failed"); return; }
@@ -223,7 +260,7 @@ static void atomics(void) {
 int main(int argc, char **argv) {
   if (argc > 1) iters = atoi(argv[1]);
   printf("HARD start pid=%d\n", getpid());
-  cpuinfo(); maps(); jit(); segv(); neon(); atomics();
+  cpuinfo(); maps(); jit(); flushed_by_other(); segv(); neon(); atomics();
   printf("HARD DONE fails=%d\n", fails);
   return fails != 0;
 }

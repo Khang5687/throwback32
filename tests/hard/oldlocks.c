@@ -99,6 +99,11 @@ static void old_barrier(void) {
     __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" : : "r"(0) : "memory");
 }
 
+// The same word in Thumb code, which the translator reads elsewhere.
+__attribute__((target("thumb"), noinline)) static void old_barrier_thumb(void) {
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" : : "r"(0) : "memory");
+}
+
 static volatile int go, stuck;
 static volatile int counter;
 static volatile int64_t counter64 __attribute__((aligned(8)));
@@ -171,6 +176,52 @@ static void* add_cmpxchg64(void* arg) {
 LOCK_WORKER(add_word_lock, swap_word, word_lock)
 LOCK_WORKER(add_byte_lock, swap_byte, byte_locks[1])
 
+// Two threads each store their own cell, pass the barrier and read the other's.
+// Both reading 0 means a barrier did nothing; x86-64 shows that as well.
+#define BARRIER_ROUNDS 200000
+static struct { volatile int value; char apart[124]; } mine, theirs, round_open, round_done, seen;
+static void (*barrier_under_test)(void);
+
+static void* barrier_partner(void* arg) {
+    (void)arg;
+    for (int i = 1; i <= BARRIER_ROUNDS; ++i) {
+        for (int spins = 0; __atomic_load_n(&round_open.value, __ATOMIC_ACQUIRE) != i; ++spins) {
+            if (spins > 1000) sched_yield();
+        }
+        theirs.value = 1;
+        barrier_under_test();
+        seen.value = mine.value;
+        __atomic_store_n(&round_done.value, i, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static void barrier_orders(const char* name, void (*barrier)(void)) {
+    int both_missed = 0;
+    pthread_t partner;
+    barrier_under_test = barrier;
+    round_open.value = round_done.value = 0;
+    if (pthread_create(&partner, NULL, barrier_partner, NULL) != 0) {
+        check(name, 0, -1, 0);
+        return;
+    }
+    for (int i = 1; i <= BARRIER_ROUNDS; ++i) {
+        mine.value = theirs.value = 0;
+        __atomic_store_n(&round_open.value, i, __ATOMIC_RELEASE);
+        for (volatile int delay = i & 63; delay > 0; --delay) {
+        }
+        mine.value = 1;
+        barrier();
+        const int here = theirs.value;
+        for (int spins = 0; __atomic_load_n(&round_done.value, __ATOMIC_ACQUIRE) != i; ++spins) {
+            if (spins > 1000) sched_yield();
+        }
+        both_missed += here == 0 && seen.value == 0;
+    }
+    pthread_join(partner, NULL);
+    check(name, both_missed == 0, both_missed, 0);
+}
+
 static void hammer(void* (*worker)(void*)) {
     pthread_t threads[THREADS];
     int started = 0;
@@ -215,6 +266,8 @@ int main(void) {
     hammer(add_byte_lock);
     check("swpb.total", guarded == total, guarded, total);
     check("swpb.neighbours", !byte_locks[0] && !byte_locks[2] && !byte_locks[3], 1, 0);
+    barrier_orders("barrier.arm", old_barrier);
+    barrier_orders("barrier.thumb", old_barrier_thumb);
 
     printf("%s oldlocks: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
     return failures;
