@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <csignal>
 #include <ctime>
 #include <condition_variable>
@@ -1330,6 +1331,22 @@ struct A32Machine::Impl {
     std::atomic<std::uint64_t> pending_signals{0};
     std::atomic<std::uint64_t> blocked_signals{0};
     std::array<std::atomic<std::uint32_t>, 64> signal_origins{};
+    // Orders senders and the taker; the atomics above are for readers.
+    std::mutex signal_mutex;
+    std::array<std::deque<std::uint32_t>, 33> realtime_again;  // origins, 32 to 64
+    std::uint32_t taken_origin = 0;
+
+    // Takes `signal` off the pending set; signal_mutex is held.
+    void Take(std::uint32_t signal) {
+        taken_origin = signal_origins[signal - 1].load(std::memory_order_relaxed);
+        if (signal >= 32 && !realtime_again[signal - 32].empty()) {
+            auto& again = realtime_again[signal - 32];
+            signal_origins[signal - 1].store(again.front(), std::memory_order_relaxed);
+            again.pop_front();
+            return;  // the next one waits now
+        }
+        pending_signals.fetch_and(~(1ull << (signal - 1)), std::memory_order_acq_rel);
+    }
     std::atomic<std::uint64_t> pending_since{0};
     // Bumped by RequestSignal and waited on by rt_sigsuspend, so a thread that
     // suspends on a signal is resumed by the sender rather than by a timeout.
@@ -1420,6 +1437,7 @@ struct A32Machine::Impl {
         std::array<std::uint32_t, 16> regs{};
         std::uint32_t cpsr = 0;
         std::uint32_t fpscr = 0;
+        std::array<std::uint32_t, 16> saved{};  // d8-d15: all a call keeps of the ext registers
     };
     std::vector<LendFrame> lend_frames;
     std::unique_ptr<A32Machine> stand_in;
@@ -1582,6 +1600,7 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     Dynarmic::A32::Jit& nested = *impl_->jits[depth];
     nested.Regs() = outer.Regs();
     nested.SetCpsr(outer.Cpsr());
+    nested.SetFpscr(outer.Fpscr());  // the rounding mode is the thread's
 
     // Start below the outer frame: the stack grows down, so reusing the base
     // pointer would overwrite the caller's locals.
@@ -1595,6 +1614,7 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     nested.ClearHalt(HaltReason::UserDefined1);
     outer.Regs()[0] = result;
     outer.Regs()[1] = nested.Regs()[1];  // 64-bit results live in r0:r1
+    outer.SetFpscr(nested.Fpscr());
     return result;
 }
 
@@ -1685,6 +1705,7 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     Dynarmic::A32::Jit& nested = *impl_->jits[depth];
     nested.Regs() = outer.Regs();
     nested.SetCpsr(outer.Cpsr());
+    nested.SetFpscr(outer.Fpscr());  // the rounding mode is the thread's
 
     const std::uint32_t nested_sp = (nested.Regs()[13] - 64u) & ~7u;
     impl_->PushJit(&nested);
@@ -1694,6 +1715,7 @@ std::uint32_t A32Machine::CallNested(std::uint32_t entry,
     nested.ClearHalt(HaltReason::UserDefined1);
     outer.Regs()[0] = result;
     outer.Regs()[1] = nested.Regs()[1];  // 64-bit results live in r0:r1
+    outer.SetFpscr(nested.Fpscr());
     return result;
 }
 
@@ -1778,9 +1800,17 @@ void A32Machine::RequestSignal(std::uint32_t signal, std::uint32_t origin) {
     if (signal == 0 || signal > 64) {
         return;
     }
-    impl_->signal_origins[signal - 1].store(origin, std::memory_order_relaxed);
     const std::uint64_t bit = 1ull << (signal - 1);
-    impl_->pending_signals.fetch_or(bit, std::memory_order_release);
+    {
+        const std::lock_guard lock(impl_->signal_mutex);
+        const bool waits = (impl_->pending_signals.load(std::memory_order_relaxed) & bit) != 0;
+        if (waits && signal >= 32 && (origin & kSignalFromTimer) == 0) {
+            impl_->realtime_again[signal - 32].push_back(origin);
+        } else {
+            impl_->signal_origins[signal - 1].store(origin, std::memory_order_relaxed);
+            impl_->pending_signals.fetch_or(bit, std::memory_order_release);
+        }
+    }
     if ((impl_->blocked_signals.load(std::memory_order_acquire) & bit) == 0) {
         std::uint64_t expected = 0;
         impl_->pending_since.compare_exchange_strong(expected, SteadyNanos(),
@@ -1811,6 +1841,8 @@ std::uint32_t A32Machine::SignalOrigin(std::uint32_t signal) const {
     }
     return impl_->signal_origins[signal - 1].load(std::memory_order_relaxed);
 }
+
+std::uint32_t A32Machine::TakenSignalOrigin() const { return impl_->taken_origin; }
 
 void A32Machine::RequestTraceStop() {
     {
@@ -1849,7 +1881,8 @@ void A32Machine::EnterHostCall(bool lendable) {
         // The call is open from here: a proxy may take this thread's signals,
         // on the register file the call was made with.
         const Dynarmic::A32::Jit& jit = impl_->Current();
-        impl_->lend_frames.push_back(Impl::LendFrame{jit.Regs(), jit.Cpsr(), jit.Fpscr()});
+        Impl::LendFrame& frame = impl_->lend_frames.emplace_back(Impl::LendFrame{jit.Regs(), jit.Cpsr(), jit.Fpscr()});
+        std::copy_n(jit.ExtRegs().begin() + 16, frame.saved.size(), frame.saved.begin());
         impl_->lend.store(Impl::kLendOpen, std::memory_order_release);
     }
     if (impl_->trace_stop.load(std::memory_order_acquire)) {
@@ -1877,7 +1910,7 @@ namespace {
 void MoveDeliverableSignals(A32Machine& from, A32Machine& to) {
     for (std::uint32_t signal = from.TakePendingSignal(); signal != 0;
          signal = from.TakePendingSignal()) {
-        to.RequestSignal(signal, from.SignalOrigin(signal));
+        to.RequestSignal(signal, from.TakenSignalOrigin());
     }
 }
 
@@ -1909,6 +1942,7 @@ bool A32Machine::TakeHostCall() {
     jit.Regs() = frame.regs;
     jit.SetCpsr(frame.cpsr);
     jit.SetFpscr(frame.fpscr);
+    std::copy(frame.saved.begin(), frame.saved.end(), jit.ExtRegs().begin() + 16);
     stand_in.impl_->sp = frame.regs[13];
     stand_in.SetTlsBase(impl_->tls_base);
     stand_in.SetBlockedSignals(BlockedSignals());
@@ -1925,16 +1959,15 @@ bool A32Machine::ReturnHostCall() {
     A32Machine& stand_in = *impl_->stand_in;
     {
         const std::lock_guard lock(impl_->lend_mutex);
+        // A handler may have changed the mask in its frame: it is the thread's.
+        SetBlockedSignals(stand_in.BlockedSignals());
         // What the stand-in still holds (blocked there, or sent while its
         // handler ran) is the owner's again.
-        const std::uint64_t left =
-            stand_in.impl_->pending_signals.exchange(0, std::memory_order_acq_rel);
-        stand_in.impl_->pending_since.store(0, std::memory_order_relaxed);
-        for (std::uint32_t signal = 1; signal <= 64; ++signal) {
-            if ((left & (1ull << (signal - 1))) != 0) {
-                RequestSignal(signal, stand_in.SignalOrigin(signal));
-            }
+        for (std::uint32_t signal = stand_in.TakePendingSignalIn(~0ull); signal != 0;
+             signal = stand_in.TakePendingSignalIn(~0ull)) {
+            RequestSignal(signal, stand_in.TakenSignalOrigin());
         }
+        stand_in.impl_->pending_since.store(0, std::memory_order_relaxed);
         if (HasPendingSignal()) {
             // Another pass, from the call's register file and mask again.
             const Impl::LendFrame& frame = impl_->lend_frames.back();
@@ -1942,6 +1975,7 @@ bool A32Machine::ReturnHostCall() {
             jit.Regs() = frame.regs;
             jit.SetCpsr(frame.cpsr);
             jit.SetFpscr(frame.fpscr);
+            std::copy(frame.saved.begin(), frame.saved.end(), jit.ExtRegs().begin() + 16);
             stand_in.SetBlockedSignals(BlockedSignals());
             MoveDeliverableSignals(*this, stand_in);
             return false;
@@ -2044,39 +2078,30 @@ bool A32Machine::WaitForSignalFor(std::uint32_t ticket, std::chrono::nanoseconds
 }
 
 std::uint32_t A32Machine::TakePendingSignal() {
+    const std::lock_guard lock(impl_->signal_mutex);
     const std::uint64_t blocked = impl_->blocked_signals.load(std::memory_order_acquire);
-    std::uint64_t pending = impl_->pending_signals.load(std::memory_order_acquire);
-    while ((pending & ~blocked) != 0) {
-        const std::uint32_t signal =
-            static_cast<std::uint32_t>(__builtin_ctzll(pending & ~blocked)) + 1;
-        const std::uint64_t rest = pending & ~(1ull << (signal - 1));
-        if (impl_->pending_signals.compare_exchange_weak(pending, rest,
-                                                         std::memory_order_acq_rel,
-                                                         std::memory_order_acquire)) {
-            impl_->pending_since.store((rest & ~blocked) != 0 ? SteadyNanos() : 0,
-                                       std::memory_order_relaxed);
-            return signal;
-        }
+    const std::uint64_t due = impl_->pending_signals.load(std::memory_order_acquire) & ~blocked;
+    if (due == 0) {
+        return 0;
     }
-    return 0;
+    const std::uint32_t signal = static_cast<std::uint32_t>(__builtin_ctzll(due)) + 1;
+    impl_->Take(signal);
+    impl_->pending_since.store(HasPendingSignal() ? SteadyNanos() : 0, std::memory_order_relaxed);
+    return signal;
 }
 
 std::uint32_t A32Machine::TakePendingSignalIn(std::uint64_t set) {
-    const std::uint64_t blocked = impl_->blocked_signals.load(std::memory_order_acquire);
-    std::uint64_t pending = impl_->pending_signals.load(std::memory_order_acquire);
-    while ((pending & set) != 0) {
-        const std::uint32_t signal = static_cast<std::uint32_t>(__builtin_ctzll(pending & set)) + 1;
-        const std::uint64_t rest = pending & ~(1ull << (signal - 1));
-        if (impl_->pending_signals.compare_exchange_weak(pending, rest,
-                                                         std::memory_order_acq_rel,
-                                                         std::memory_order_acquire)) {
-            if ((rest & ~blocked) == 0) {
-                impl_->pending_since.store(0, std::memory_order_relaxed);
-            }
-            return signal;
-        }
+    const std::lock_guard lock(impl_->signal_mutex);
+    const std::uint64_t waits = impl_->pending_signals.load(std::memory_order_acquire) & set;
+    if (waits == 0) {
+        return 0;
     }
-    return 0;
+    const std::uint32_t signal = static_cast<std::uint32_t>(__builtin_ctzll(waits)) + 1;
+    impl_->Take(signal);
+    if (!HasPendingSignal()) {
+        impl_->pending_since.store(0, std::memory_order_relaxed);
+    }
+    return signal;
 }
 
 bool A32Machine::TakeInterruptedSyscall(InterruptedSyscall* out) {
@@ -2204,12 +2229,14 @@ bool A32Machine::SvcEntrySafePoint() {
             if (sp < run.stack_low || sp >= run.stack_high) {
                 // The handler's code is no longer on its stack: a longjmp took
                 // the thread back into the code the signal interrupted. That
-                // code now runs on the handler's Jit; the run ends after this
-                // SVC, and the delivery adopts the register file as the
-                // interrupted run's own.
+                // code now runs on the handler's Jit; the run ends here, the
+                // delivery adopts the register file as the interrupted run's
+                // own, and that run makes this SVC: it may be the sigreturn of
+                // its own handler.
                 run.abandoned = true;
+                jit.Regs()[15] -= (jit.Cpsr() & kThumbBit) != 0 ? 2u : 4u;
                 jit.HaltExecution(HaltReason::UserDefined1);
-                return true;
+                return false;
             }
         }
     }

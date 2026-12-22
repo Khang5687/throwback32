@@ -174,6 +174,9 @@ public:
     static constexpr std::uint32_t kSignalTimerIdMask = 0x3fffffffu;
     void RequestSignal(std::uint32_t signal, std::uint32_t origin = 0);
     std::uint32_t SignalOrigin(std::uint32_t signal) const;
+    // The origin of the signal TakePendingSignal(In) returned last. Real-time
+    // signals (32 and up) queue: one sent while it waits runs again.
+    std::uint32_t TakenSignalOrigin() const;
 
     // ptrace-style stops, for a guest crash reporter whose dumper attaches to
     // the other threads (Breakpad). RequestTraceStop halts every Jit level the

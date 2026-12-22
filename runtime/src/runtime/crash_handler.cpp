@@ -240,10 +240,16 @@ bool ReadGuestImage(const A32Machine& machine, std::uint32_t start, std::uint32_
     }
     image.name[0] = '\0';
     if (strings != 0 && soname != 0) {
-        for (std::uint32_t at = 0; at + 4 < sizeof(image.name); at += 4) {
-            const std::uint32_t word = GuestWord(machine, bias + strings + soname + at);
-            std::memcpy(image.name + at, &word, sizeof(word));
-            image.name[at + 4] = '\0';
+        // By aligned words: the name may end with the library's last byte, and
+        // a word that crosses into unmapped memory cannot be read.
+        for (std::uint32_t at = 0; at + 1 < sizeof(image.name); ++at) {
+            const std::uint32_t address = bias + strings + soname + at;
+            const std::uint32_t word = GuestWord(machine, address & ~3u);
+            image.name[at] = static_cast<char>(word >> (8 * (address & 3)));
+            image.name[at + 1] = '\0';
+            if (image.name[at] == '\0') {
+                break;
+            }
         }
     }
     if (image.name[0] == '\0') {

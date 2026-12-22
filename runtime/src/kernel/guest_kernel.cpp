@@ -190,6 +190,7 @@ enum SyscallNumber : std::uint32_t {
     kSysDup2 = 63,
     kSysGetppid = 64,
     kSysSigaction = 67,
+    kSysSigsuspend = 72,
     kSysSigpending = 73,
     kSysSetrlimit = 75,
     // ARM kept the 32-bit `ugetrlimit` and bionic calls it directly, so a
@@ -3567,6 +3568,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return 0;
     }
 
+    case kSysSigsuspend:
+        // The old call: the mask itself, 32 bits, in the third argument.
+        return GuestSigsuspend(CallingMachine(machine_), args[2]);
+
     case kSysRtSigsuspend: {
         // A thread suspends here until a signal its temporary mask lets through
         // arrives; libmono's Boehm collector parks every stopped thread this
@@ -4148,15 +4153,25 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         std::vector<epoll_event> host_events(static_cast<std::size_t>(max_events));
-        // The guest's sigset_t is a 4-byte mask and the kernel ABI carries 8;
-        // the container never delivers guest signals, so the mask is dropped
-        // here the same way the HLE epoll_pwait drops it.
-        const int result =
-            number == kSysEpollPwait
-                ? ::epoll_pwait(epoll_fd, host_events.data(), max_events, timeout, nullptr)
-                : ::epoll_wait(epoll_fd, host_events.data(), max_events, timeout);
+        // epoll_pwait's mask is this thread's mask for the wait, as in ppoll.
+        const bool masked = number == kSysEpollPwait && args[4] != 0;
+        A32Machine& caller = CallingMachine(machine_);
+        if (masked) {
+            std::uint64_t mask = 0;
+            const int mask_result = ReadWaitMask(arena_, args[4], args[5], &mask);
+            if (mask_result < 0) {
+                return mask_result;
+            }
+            if (!GuestBeginMaskedWait(caller, mask)) {
+                return -EINTR;
+            }
+        }
+        const int result = ::epoll_wait(epoll_fd, host_events.data(), max_events, timeout);
+        const int error = errno;
+        if (masked) {
+            GuestEndMaskedWait(caller, result < 0 && error == EINTR);
+        }
         if (result < 0) {
-            const int error = errno;
             if (error != EINTR) {
                 LogEpollWaitFailure(epoll_fd, asked, events, timeout, error);
             }

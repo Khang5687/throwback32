@@ -298,6 +298,17 @@ bool Discarded(int signal, const GuestSigaction& action) {
     return action.handler == kSigDfl && DefaultAction(signal) == Default::kIgnore;
 }
 
+// Drops what is due and has nothing to run, as the kernel does before it
+// decides whether a wait has ended.
+void DropDiscarded(A32Machine& machine) {
+    const std::uint64_t due = machine.PendingSignals() & ~machine.BlockedSignals();
+    for (int signal = 1; due != 0 && signal <= 64; ++signal) {
+        if ((due & Bit(signal)) != 0 && Discarded(signal, GetGuestSignalAction(signal))) {
+            machine.TakePendingSignalIn(Bit(signal));
+        }
+    }
+}
+
 std::atomic<bool> g_fatal_abort{false};
 
 // The signals the platform's crash_dump takes (bionic's debuggerd handler).
@@ -1146,8 +1157,19 @@ int SetGuestSignalAction(int signal, const GuestSigaction& action) {
     }
     GuestSigaction stored = action;
     stored.mask &= ~(Bit(SIGKILL) | Bit(SIGSTOP));
-    const std::lock_guard lock(g_actions_mutex);
-    g_actions[signal] = stored;
+    {
+        const std::lock_guard lock(g_actions_mutex);
+        g_actions[signal] = stored;
+    }
+    if (Discarded(signal, stored)) {
+        // POSIX: a signal that waits when its action becomes "ignore" is
+        // dropped, blocked or not.
+        VisitLiveGuestThreads([&](A32Machine& machine, std::uint32_t) {
+            while (machine.TakePendingSignalIn(Bit(signal)) != 0) {
+            }
+            return false;
+        });
+    }
     return 0;
 }
 
@@ -1167,7 +1189,7 @@ void DeliverGuestSignals(A32Machine& machine) {
             break;
         }
         // A deleted timer's signal is dropped with the timer, whatever its action.
-        const auto info = TakeSiginfo(signal, machine.SignalOrigin(static_cast<std::uint32_t>(signal)));
+        const auto info = TakeSiginfo(signal, machine.TakenSignalOrigin());
         if (!info.has_value()) {
             continue;
         }
@@ -1184,7 +1206,7 @@ void DeliverGuestSignals(A32Machine& machine) {
                                 signal);
                 continue;
             case Default::kTerminate:
-                KillGuestProcess(machine, signal, machine.SignalOrigin(static_cast<std::uint32_t>(signal)));
+                KillGuestProcess(machine, signal, machine.TakenSignalOrigin());
             }
         }
         if (interrupted) {
@@ -1294,12 +1316,15 @@ bool DeliverSynchronous(A32Machine& machine, int signal, std::uint32_t code,
             retry_pc = fault_pc;
             retries = 0;
         }
-        return true;  // retry the instruction: the handler left the context alone
+        break;  // retry the instruction: the handler left the context alone
     case Outcome::kResumed:
+        retry_pc = 0;
+        retries = 0;
         break;
     }
-    retry_pc = 0;
-    retries = 0;
+    if (machine.HasPendingSignal()) {
+        machine.Redispatch();  // the handler's return let it through
+    }
     return true;
 }
 
@@ -1372,6 +1397,7 @@ int GuestSigsuspend(A32Machine& machine, std::uint64_t mask) {
     // to sleep then.
     for (;;) {
         const std::uint32_t ticket = machine.SignalTicket();
+        DropDiscarded(machine);
         if (machine.HasPendingSignal()) {
             break;
         }
@@ -1395,7 +1421,7 @@ int GuestSigtimedwait(A32Machine& machine, std::uint64_t set, std::array<std::ui
         // wait below cannot sleep through it.
         const std::uint32_t ticket = machine.SignalTicket();
         if (const std::uint32_t signal = machine.TakePendingSignalIn(set); signal != 0) {
-            const auto taken = TakeSiginfo(static_cast<int>(signal), machine.SignalOrigin(signal));
+            const auto taken = TakeSiginfo(static_cast<int>(signal), machine.TakenSignalOrigin());
             if (!taken.has_value()) {
                 continue;  // a deleted timer's
             }
@@ -1437,6 +1463,7 @@ int GuestSigtimedwait(A32Machine& machine, std::uint64_t set, std::array<std::ui
 bool GuestBeginMaskedWait(A32Machine& machine, std::uint64_t mask) {
     t_suspend_mask = machine.BlockedSignals();
     machine.SetBlockedSignals(mask);
+    DropDiscarded(machine);
     // A signal queued after this check wakes the host wait with EINTR (or the
     // resend loop does, if the wakeup lands before the wait blocks).
     return !machine.HasPendingSignal();
