@@ -227,6 +227,12 @@ Dynarmic side is `patches/dynarmic/0029-arm64-saved-translations.patch`,
 `0031-saved-translations-smaller-records.patch` and
 `0040-saved-and-shared-blocks-as-one-piece-of-memory.patch`.
 
+`debug.armbat.jitoff` is a hex mask of JIT code-quality switches to leave out:
+`40` HostFlags, `80` BlockExits, `100` PinRegisters, `200` PinVectors, `400`
+VectorMemory, `800` FpcrRuns, `1000` ShiftedOperands, `2000` PinLowVectors.
+Unset means `2000` and `0` means all on, so to take one more out of the default
+set `2000` plus its bit (`2100` is the default without PinRegisters).
+
 ## Build requirements
 
 JDK 21, Android SDK with NDK 29.0.13113456 and CMake 3.31.6, Python 3.8+. NDK and

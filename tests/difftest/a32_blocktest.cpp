@@ -461,7 +461,15 @@ private:
     static uint32_t Vn(uint32_t n, bool dbl) { return dbl ? (n & 15) << 16 | (n >> 4) << 7 : (n >> 1) << 16 | (n & 1) << 7; }
     static uint32_t Vm(uint32_t n, bool dbl) { return dbl ? (n & 15) | (n >> 4) << 5 : (n >> 1) | (n & 1) << 5; }
     // Few registers, so that S, D and Q views of the same one meet often.
-    uint32_t F(bool dbl) { return Chance(70) ? Below(dbl ? 6 : 12) : Below(32); }
+    // And often d13 to d18: the arm64 JIT may keep q8 up in host registers and
+    // the ones below in memory.
+    uint32_t F(bool dbl) {
+        const uint32_t kind = Below(100);
+        if (kind < 45) {
+            return Below(dbl ? 6 : 12);
+        }
+        return kind < 80 ? (dbl ? 13 + Below(6) : 26 + Below(6)) : Below(32);
+    }
 
     // Core registers straight from vector ones into a long multiply, where every
     // bit above the word would count.
@@ -529,7 +537,7 @@ private:
             Put({cond, 0x0D000A00u, (Chance(55) ? 0x00100000u : 0), (Chance(70) ? 0x00800000u : 0), sz, (base_ << 16), d, Below(256)});
         } else {  // vldm / vstm
             const uint32_t count = 1 + Below(6);
-            const uint32_t first = Below(12);
+            const uint32_t first = Chance(50) ? Below(12) : (dbl ? 11 : 20) + Below(6);
             Put(cond | 0x0C800A00u | (Chance(55) ? 0x00100000u : 0) | sz | (base_ << 16) | Vd(first, dbl) | (dbl ? count * 2 : count));
         }
     }
@@ -590,6 +598,10 @@ private:
             Put(0xEE800B10u | (quad ? 0x00200000u : 0) | (Free() << 12) | (d & 0xF000u) << 4 | (d & 0x00400000u) >> 15);  // vdup from core
         } else if (kind < 92) {
             Put({0xF2800010u, (Below(16) << 8), Below(16), (Below(8) << 16), u, q, d});  // vmov / vorr / vbic immediate
+        } else if (kind < 94) {  // vtbl / vtbx
+            const uint32_t length = 1 + Below(4);
+            const uint32_t first = std::min(F(true), 32 - length);
+            Put({0xF3B00800u, ((length - 1) << 8), (Below(2) << 6), d, Vn(first, true), Vm(F(true), true)});
         } else {
             NeonMemory(size);
         }
@@ -599,7 +611,7 @@ private:
         const uint32_t load = Chance(55) ? 0x00200000u : 0;
         const uint32_t address = Free();
         Put(0xE2800000u | (base_ << 16) | (address << 12) | (Below(16) * 8));
-        const uint32_t d = Below(12);
+        const uint32_t d = Chance(50) ? Below(12) : 12 + Below(6);
         if (Chance(70)) {
             static constexpr uint32_t kTypes[] = {0x7, 0xA, 0x6, 0x2, 0x8};  // vld1 of 1 to 4, vld2
             Put({0xF400000Fu, load, (address << 16), Vd(d, true), (kTypes[Below(5)] << 8), ((Chance(80) ? 2 : size) << 6)});
@@ -1019,7 +1031,8 @@ struct Known {
     Values regs, ext, memory;    // before: number or address, value
     Values want_regs, want_ext, want_memory;
     // The access that reaches kGuardAddr aborts there with register `base` as it
-    // was. Then the page is mapped and the instruction runs again.
+    // was. Then the page is mapped and the instruction runs again. An S register
+    // that is not in want_ext keeps its value, at the abort and at the end.
     std::optional<uint32_t> base{};
 };
 
@@ -1030,6 +1043,16 @@ std::vector<Known> KnownCases() {
     constexpr uint32_t kOne = 0x3F800000, kTiny = 0x33000000;  // 1.0f, 2^-25
     constexpr uint32_t kRoundUp = 0x00400000, kFlush = 0x01000000, kDefaultNan = 0x02000000;
     const uint32_t end = kCodeAddr + 4;  // of a program of one word
+    // d14 to d17 as eight words, there and in memory, and d13 and d18 beside them.
+    const Known::Values kLoaded{{28, 11}, {29, 12}, {30, 13}, {31, 14}, {32, 15}, {33, 16}, {34, 17}, {35, 18}};
+    const Known::Values kSides{{26, 1}, {27, 2}, {36, 3}, {37, 4}};
+    const auto words = [](uint32_t at) {
+        Known::Values values;
+        for (uint32_t i = 0; i < 8; ++i) {
+            values.push_back({at + i * 4, 11 + i});
+        }
+        return values;
+    };
     return {
         // The mode VMSR sets holds from the next instruction on.
         // vmsr fpscr, r0; vadd.f32 s2, s0, s1; vmsr fpscr, r1; vadd.f32 s3, s0, s1
@@ -1038,7 +1061,7 @@ std::vector<Known> KnownCases() {
         {"vmsr in Thumb: round up", {0x0A10EEE1, 0x1A20EE30, kBxPc}, true,
          {{0, kRoundUp}}, {{0, kOne}, {1, kTiny}}, {}, {}, {{2, kOne + 1}}, {}},
         {"vmsr: round up, across a supervisor call", {0xEEE10A10, 0xEF000007, 0xEE301A20}, false,
-         {{0, kRoundUp}}, {{0, kOne}, {1, kTiny}}, {}, {}, {{2, kOne + 1}}, {}},
+         {{0, kRoundUp}}, {{0, kOne}, {1, kTiny}}, {}, {}, {{2, kOne + 1}, {21, kRoundUp + 1}}, {}},  // the call changes s21
         // ... vadd.f32 s4, s5, s6 and s7, s5, s6
         {"vmsr: denormals to zero, then kept", {0xEEE10A10, 0xEE322A83, 0xEEE11A10, 0xEE723A83}, false,
          {{0, kFlush}, {1, 0}}, {{5, 1}, {6, 0}}, {}, {}, {{4, 0}, {7, 1}}, {}},
@@ -1082,8 +1105,41 @@ std::vector<Known> KnownCases() {
 
         // The cumulative flags of a conversion stay when more follows a read of FPSCR.
         {"vmrs; vcvt.f32.s32; vadd; vmrs", {0xEEF10A10, 0xF3BB0603, 0xEE3AAA8B, 0xEEF11A10}, false, {}, {{6, 0x4220C82F}}, {},
-         {{0, 0}, {1, 0x10}}, {}, {}},
+         {{0, 0}, {1, 0x10}}, {{0, 0x4E844190}}, {}},
         {"vcvt.f32.u32 before the end", {0xEEF10A10, 0xF3BB0683}, false, {}, {{6, 0x4220C82F}}, {}, {{0, 0}}, {{0, 0x4E844190}}, {}},
+
+        // Across d15 and d16: q0 to q7 can live in memory while q8 to q15 are in host registers.
+        {"vldm r0!, {d14-d17}", {0xECB0EB08}, false, {{0, kDataAddr}}, kSides, words(kDataAddr), {{0, kDataAddr + 32}}, kLoaded, {}},
+        {"vldm r0, {d14-d17}", {0xEC90EB08}, false, {{0, kDataAddr}}, kSides, words(kDataAddr), {{0, kDataAddr}}, kLoaded, {}},
+        {"vstm r0!, {d14-d17}", {0xECA0EB08}, false, {{0, kDataAddr}}, kLoaded, {}, {{0, kDataAddr + 32}}, {}, words(kDataAddr)},
+        {"vstm r0, {d14-d17}", {0xEC80EB08}, false, {{0, kDataAddr}}, kLoaded, {}, {{0, kDataAddr}}, {}, words(kDataAddr)},
+        {"vld1.32 {d14-d17}, [r0]!", {0xF420E28D}, false, {{0, kDataAddr}}, kSides, words(kDataAddr), {{0, kDataAddr + 32}}, kLoaded, {}},
+        {"vst1.32 {d14-d17}, [r0]!", {0xF400E28D}, false, {{0, kDataAddr}}, kLoaded, {}, {{0, kDataAddr + 32}}, {}, words(kDataAddr)},
+        {"vswp d15, d16", {0xF3B2F020}, false, {}, kLoaded, {}, {}, {{30, 15}, {31, 16}, {32, 13}, {33, 14}}, {}},
+        {"vswp q0, q8", {0xF3B20060}, false, {}, {{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 5}, {31, 6}, {32, 7}, {33, 8}, {34, 9}, {35, 10}, {36, 11}}, {}, {},
+         {{0, 7}, {1, 8}, {2, 9}, {3, 10}, {32, 1}, {33, 2}, {34, 3}, {35, 4}}, {}},
+        // Byte n of the table is 0x10 + n in the first two, 8 + n in the third; an index past it gives 0, or keeps the byte.
+        {"vtbl.8 d0, {d15, d16}, d1", {0xF3BF0901}, false, {},
+         {{2, 0x0F080700}, {3, 0x0C030910}, {30, 0x13121110}, {31, 0x17161514}, {32, 0x1B1A1918}, {33, 0x1F1E1D1C}}, {}, {},
+         {{0, 0x1F181710}, {1, 0x1C131900}}, {}},
+        {"vtbl.8 d16, {d15, d16}, d1", {0xF3FF0901}, false, {},
+         {{2, 0x0F080700}, {3, 0x0C030910}, {30, 0x13121110}, {31, 0x17161514}, {32, 0x1B1A1918}, {33, 0x1F1E1D1C}}, {}, {},
+         {{32, 0x1F181710}, {33, 0x1C131900}}, {}},
+        {"vtbx.8 d0, {d14-d17}, d1", {0xF3BE0B41}, false, {},
+         {{1, 0xAABBCCDD}, {2, 0x18100800}, {3, 0x0F07201F}, {28, 0x0B0A0908}, {29, 0x0F0E0D0C}, {30, 0x13121110}, {31, 0x17161514},
+          {32, 0x1B1A1918}, {33, 0x1F1E1D1C}, {34, 0x23222120}, {35, 0x27262524}}, {}, {},
+         {{0, 0x20181008}, {1, 0x170FCC27}}, {}},
+        // d16 or d17 past the edge, or d16 across it.
+        {"vldm r0!, {d14-d17}, d16 past the edge", {0xECB0EB08}, false, {{0, G - 16}}, kSides, words(G - 16), {{0, G + 16}}, kLoaded, {}, 0},
+        {"vldm r0!, {d14-d17}, d17 past the edge", {0xECB0EB08}, false, {{0, G - 24}}, kSides, words(G - 24), {{0, G + 8}}, kLoaded, {}, 0},
+        {"vldm r0!, {d14-d17}, d16 over the edge", {0xECB0EB08}, false, {{0, G - 20}}, kSides, words(G - 20), {{0, G + 12}}, kLoaded, {}, 0},
+        {"vldm r0, {d14-d17}, d16 past the edge", {0xEC90EB08}, false, {{0, G - 16}}, kSides, words(G - 16), {{0, G - 16}}, kLoaded, {}, 0},
+        {"vstm r0!, {d14-d17}, d16 past the edge", {0xECA0EB08}, false, {{0, G - 16}}, kLoaded, {}, {{0, G + 16}}, {}, words(G - 16), 0},
+        {"vstm r0!, {d14-d17}, d17 past the edge", {0xECA0EB08}, false, {{0, G - 24}}, kLoaded, {}, {{0, G + 8}}, {}, words(G - 24), 0},
+        {"vstm r0!, {d14-d17}, d16 over the edge", {0xECA0EB08}, false, {{0, G - 20}}, kLoaded, {}, {{0, G + 12}}, {}, words(G - 20), 0},
+        {"vstm r0, {d14-d17}, d16 past the edge", {0xEC80EB08}, false, {{0, G - 16}}, kLoaded, {}, {{0, G - 16}}, {}, words(G - 16), 0},
+        {"vpop {d14-d17}, d16 past the edge", {0xECBDEB08}, false, {{13, G - 16}}, kSides, words(G - 16), {{13, G + 16}}, kLoaded, {}, 13},
+        {"vpush {d14-d17}, d16 past the edge", {0xED2DEB08}, false, {{13, G + 16}}, kLoaded, {}, {{13, G - 16}}, {}, words(G - 16), 13},
 
         // One access over the edge: the address of the abort is the edge.
         {"vstr d0 over the edge", {0xED800B00}, false, {{0, G - 4}}, {{0, 11}, {1, 12}}, {}, {{0, G - 4}}, {}, {{G - 4, 11}, {G, 12}}, 0},
@@ -1148,8 +1204,20 @@ int TestKnown(uint8_t* base, const std::vector<Variant>& variants) {
                 jit.ClearHalt(Dynarmic::HaltReason::UserDefined1);
                 jit.ClearHalt(Dynarmic::HaltReason::MemoryAbort);
             };
+            const auto check_other_ext = [&](const char* what) {
+                std::array<uint32_t, 64> before{};
+                for (const auto& [reg, value] : known.ext) {
+                    before[reg] = value;
+                }
+                for (uint32_t e = 0; e < 64; ++e) {
+                    if (std::none_of(known.want_ext.begin(), known.want_ext.end(), [&](const auto& want) { return want.first == e; })) {
+                        check(what, e, before[e], jit.ExtRegs()[e]);
+                    }
+                }
+            };
             run();
             if (known.base) {
+                check_other_ext("at the abort, s");
                 check("the first end,", 0, kAbort, env.result.status);
                 check("the abort's address,", 0, kGuardAddr, env.result.where);
                 for (const auto& [reg, value] : known.regs) {
@@ -1170,6 +1238,7 @@ int TestKnown(uint8_t* base, const std::vector<Variant>& variants) {
             for (const auto& [reg, value] : known.want_regs) {
                 check("r", reg, value, jit.Regs()[reg]);
             }
+            check_other_ext("untouched s");
             for (const auto& [reg, value] : known.want_ext) {
                 check("s", reg, value, jit.ExtRegs()[reg]);
             }
