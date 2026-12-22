@@ -59,6 +59,8 @@ export ARMBAT_NINJA=~/Android/Sdk/cmake/3.31.6/bin/ninja
 | `unix-socket` | `throwback32-run bench/tb32-unixsock.apk`: a too-long AF_UNIX socket name in the guest's data tree; its node goes to `<cache dir>/../sockets` |
 | `fifo` | `throwback32-run bench/tb32-fifo.apk`: a Realm-style FIFO in the guest's data tree; its node goes to `<cache dir>/../fifos` |
 | `tmpfile` | `throwback32-run bench/tb32-tmpfile.apk`: the guest's `$TMPDIR` is its cache directory, `tmpfile()` opens there, `utime`/`futimens` set a file's times |
+| `syscalls` | `throwback32-run bench/tb32-syscalls.apk`: system calls by their 32-bit ARM numbers (timerfd, eventfd, fallocate, preadv, sendmmsg, sendfile, ids, clocks), each checked by what it does |
+| `names` | `throwback32-run bench/tb32-names.apk`: `getaddrinfo()` and `gethostbyname()` keep bionic's rules (a name is not an address, service names, null host), with no network |
 | `log-ring` | `tb32-log-ring <cache dir>`: eight threads flood the log until it drops records; a record written after the writer caught up must reach `current.log` |
 
 Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine

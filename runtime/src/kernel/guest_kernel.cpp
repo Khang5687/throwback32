@@ -8,6 +8,7 @@
 // Also: a filesystem-named AF_UNIX socket the guest binds, connects or sends to lives in a short private host directory (SetSocketDirectory), named by a hash of the guest's name, and getsockname/getpeername/accept answer the guest's name again; a stale node there (nobody listening) is replaced on bind. The guest's own folders are on shared storage, whose paths pass the 108-byte sun_path limit and where an app cannot make socket nodes: Opera Mini's turboproxy bind failed and it tore its proxy down. getsockname/getpeername/accept copy at most the guest's buffer.
 // Also: a FIFO the guest makes with mknod/mkfifo lives in a private host directory (SetFifoDirectory), named by a hash of the guest's path, and every later path call on that guest path reaches it (MapPath). Shared storage refuses FIFOs (EACCES): Netflix's Realm database could not make its notification pipe and the app never started.
 // Also: utimensat (348) sets a file's times through the path mapping (bionic's utime, utimes, futimens and futimes all end in it).
+// Also: the timerfd calls answer under their ARM numbers (353/354; 351 is eventfd and 352 fallocate, which ran as timerfd calls) and their descriptors are the guest's to close; sched_getparam fills its answer; the rest of the 32-bit ARM table a program can reach (see "The rest of the 32-bit ARM table" in Dispatch), covered by tests/hard/syscalls.c; clock_gettime and clock_getres take the per-thread and per-process CPU clocks; clock_nanosleep writes the time left when it is interrupted, not when it is done; faccessat (334) has no flags argument, so a stray r3 is not one.
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
@@ -54,6 +55,9 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/sysinfo.h>
+#include <sys/sendfile.h>
+#include <sys/times.h>
+#include <sys/xattr.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/system_properties.h>
@@ -353,7 +357,8 @@ enum SyscallNumber : std::uint32_t {
     kSysClockNanosleep = 265,
     kSysStatfs64 = 266,
     kSysFstatfs64 = 267,
-    kSysSchedGetscheduler = 155,
+    kSysSchedSetparam = 154,
+    kSysSchedGetparam = 155,
     kSysSchedSetscheduler = 156,
     kSysSchedGetPriorityMax = 159,
     kSysSchedGetPriorityMin = 160,
@@ -363,8 +368,10 @@ enum SyscallNumber : std::uint32_t {
     // network thread, for one -- lands here instead of on 252.
     kSysEpollPwait = 346,
     kSysTimerfdCreate = 350,
-    kSysTimerfdSettime = 351,
-    kSysTimerfdGettime = 352,
+    kSysEventfd = 351,
+    kSysFallocate = 352,
+    kSysTimerfdSettime = 353,
+    kSysTimerfdGettime = 354,
     kSysPselect6 = 335,
     // Throwback32: UC Browser's analytics locks its files with flock, its
     // WebView's sqlite grows a mapped database with mremap, and its helper
@@ -375,7 +382,117 @@ enum SyscallNumber : std::uint32_t {
     kSysGetpgid = 132,
     kSysFlock = 143,
     kSysMremap = 163,
+    // Throwback32: the rest of the 32-bit ARM table a program can reach, by
+    // bionic's own wrappers or by syscall().
+    kSysCreat = 8,
+    kSysLink = 9,
+    kSysExecve = 11,
+    kSysLchown = 16,
+    kSysMount = 21,
+    kSysSetuid = 23,
+    kSysTimes = 43,
+    kSysSetgid = 46,
+    kSysAcct = 51,
+    kSysUmount2 = 52,
+    kSysChroot = 61,
+    kSysGetpgrp = 65,
+    kSysSetsid = 66,
+    kSysSetreuid = 70,
+    kSysSetregid = 71,
+    kSysSethostname = 74,
+    kSysSettimeofday = 79,
+    kSysGetgroups = 80,
+    kSysSetgroups = 81,
+    kSysSymlink = 83,
+    kSysSwapon = 87,
+    kSysReboot = 88,
+    kSysFchown = 95,
+    kSysSyslog = 103,
+    kSysSwapoff = 115,
+    kSysSetdomainname = 121,
+    kSysAdjtimex = 124,
+    kSysInitModule = 128,
+    kSysDeleteModule = 129,
+    kSysQuotactl = 131,
+    kSysGetsid = 147,
+    kSysMlock = 150,
+    kSysMunlock = 151,
+    kSysMlockall = 152,
+    kSysMunlockall = 153,
+    kSysSchedRrGetInterval = 161,
+    kSysSetresuid = 164,
+    kSysGetresuid = 165,
+    kSysSetresgid = 170,
+    kSysGetresgid = 171,
+    kSysChown = 182,
+    kSysCapget = 184,
+    kSysCapset = 185,
+    kSysSendfile = 187,
+    kSysLchown32 = 198,
+    kSysSetreuid32 = 203,
+    kSysSetregid32 = 204,
+    kSysGetgroups32 = 205,
+    kSysSetgroups32 = 206,
+    kSysFchown32 = 207,
+    kSysSetresuid32 = 208,
+    kSysGetresuid32 = 209,
+    kSysSetresgid32 = 210,
+    kSysGetresgid32 = 211,
+    kSysChown32 = 212,
+    kSysSetuid32 = 213,
+    kSysSetgid32 = 214,
+    kSysSetfsuid32 = 215,
+    kSysSetfsgid32 = 216,
+    kSysPivotRoot = 218,
+    kSysReadahead = 225,
+    kSysSetxattr = 226,
+    kSysLsetxattr = 227,
+    kSysFsetxattr = 228,
+    kSysGetxattr = 229,
+    kSysLgetxattr = 230,
+    kSysFgetxattr = 231,
+    kSysListxattr = 232,
+    kSysLlistxattr = 233,
+    kSysFlistxattr = 234,
+    kSysRemovexattr = 235,
+    kSysLremovexattr = 236,
+    kSysFremovexattr = 237,
+    kSysSendfile64 = 239,
+    kSysClockSettime = 262,
+    kSysArmFadvise6464 = 270,
+    kSysWaitid = 280,
+    kSysIoprioSet = 314,
+    kSysIoprioGet = 315,
+    kSysUnshare = 337,
+    kSysSplice = 340,
+    kSysArmSyncFileRange = 341,
+    kSysTee = 342,
+    kSysVmsplice = 343,
+    kSysGetcpu = 345,
+    kSysPreadv = 361,
+    kSysPwritev = 362,
+    kSysPerfEventOpen = 364,
+    kSysRecvmmsg = 365,
+    kSysClockAdjtime = 372,
+    kSysSyncfs = 373,
+    kSysSendmmsg = 374,
+    kSysSetns = 375,
+    kSysFinitModule = 379,
+    kSysRenameat2 = 382,
 };
+
+// The user and group every guest process runs as.
+constexpr std::uint32_t kGuestId = 10000;
+
+// An owner the guest names, for the host's chown: its own id is this process's.
+uid_t HostOwner(std::uint32_t id) {
+    return id == kGuestId ? ::getuid() : static_cast<uid_t>(id);
+}
+
+// The 16-bit id calls name "leave it" with 0xFFFF.
+std::uint32_t WideId(std::uint32_t id) {
+    return (id & 0xFFFFu) == 0xFFFFu ? 0xFFFFFFFFu : id & 0xFFFFu;
+}
 
 // Process groups as a device has them, without touching the host's: an app
 // process leads its own group, and a child its clone() makes (a fake process,
@@ -2449,10 +2566,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (!ReadString(args[at ? 1 : 0], path)) {
             return -EFAULT;
         }
+        // The kernel's call has no flags; r3 is whatever the caller left there.
         const int mode = static_cast<int>(args[at ? 2 : 1]);
-        const int flags = at ? static_cast<int>(args[3]) : 0;
         const std::string host_path = MapPath(GuestPathAt(directory, path));
-        return ::faccessat(directory, host_path.c_str(), mode, flags) == 0 ? 0 : -errno;
+        return ::faccessat(directory, host_path.c_str(), mode, 0) == 0 ? 0 : -errno;
     }
 
     // A game builds its own data tree -- directories, world saves, options --
@@ -2607,7 +2724,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         const std::string host_path = MapPath(GuestPathAt(static_cast<int>(args[0]), path));
         return ::fchownat(static_cast<int>(args[0]), host_path.c_str(),
-                          static_cast<uid_t>(args[2]), static_cast<gid_t>(args[3]),
+                          HostOwner(args[2]), HostOwner(args[3]),
                           static_cast<int>(args[4])) == 0
                    ? 0
                    : -errno;
@@ -2995,12 +3112,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (!arena_.IsMapped(buffer, sizeof(GuestTimespec))) {
             return -EFAULT;
         }
-        const int clock = static_cast<int>(args[0]);
-        if (clock < 0 || clock > 7) {
-            return -EINVAL;
-        }
         timespec host{};
-        if (::clock_gettime(static_cast<clockid_t>(clock), &host) != 0) {
+        // A negative id is a process's or thread's CPU clock, with the pid or
+        // tid inside it; both are the host's own numbers.
+        if (::clock_gettime(static_cast<clockid_t>(args[0]), &host) != 0) {
             return -errno;
         }
         const GuestTimespec guest{static_cast<std::int32_t>(host.tv_sec),
@@ -3011,12 +3126,15 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysClockGetres: {
         const std::uint32_t buffer = args[1];
-        if (!arena_.IsMapped(buffer, sizeof(GuestTimespec))) {
+        if (buffer != 0 && !arena_.IsMapped(buffer, sizeof(GuestTimespec))) {
             return -EFAULT;
         }
         timespec host{};
         if (::clock_getres(static_cast<clockid_t>(args[0]), &host) != 0) {
             return -errno;
+        }
+        if (buffer == 0) {
+            return 0;
         }
         const GuestTimespec guest{static_cast<std::int32_t>(host.tv_sec),
                                   static_cast<std::int32_t>(host.tv_nsec)};
@@ -4499,15 +4617,14 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const struct timespec host = ToHostTimespec(guest);
         struct timespec left{};
         const int result = ::clock_nanosleep(static_cast<clockid_t>(clock), flags, &host, &left);
-        if (result != 0) {
-            // clock_nanosleep answers with the error itself, not -1/errno.
-            return -result;
-        }
-        if (remain != 0 && arena_.IsMapped(remain, sizeof(GuestTimespec))) {
+        // The time left is written only for a relative sleep a signal cut short.
+        if (result == EINTR && (flags & TIMER_ABSTIME) == 0 && remain != 0 &&
+            arena_.IsMapped(remain, sizeof(GuestTimespec))) {
             const GuestTimespec out = FromHostTimespec(left);
             std::memcpy(arena_.Ptr(remain), &out, sizeof(out));
         }
-        return 0;
+        // clock_nanosleep answers with the error itself, not -1/errno.
+        return -result;
     }
 
     case kSysPoll: {
@@ -4711,7 +4828,17 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return 0;
     }
 
-    case kSysSchedGetscheduler:
+    case kSysSchedGetparam: {
+        // bionic's pthread_getschedparam hands this answer on unchecked: left
+        // unwritten, the thread's priority was whatever its stack held.
+        const std::int32_t priority = 0;
+        if (!arena_.IsMapped(args[1], sizeof(priority))) {
+            return -EINVAL;
+        }
+        std::memcpy(arena_.Ptr(args[1]), &priority, sizeof(priority));
+        return 0;
+    }
+    case kSysSchedSetparam:
     case kSysSchedSetscheduler:
     case kSysSchedGetPriorityMax:
     case kSysSchedGetPriorityMin:
@@ -4890,7 +5017,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysTimerfdCreate: {
         const int fd = ::timerfd_create(static_cast<int>(args[0]), static_cast<int>(args[1]));
-        return fd < 0 ? -errno : fd;
+        if (fd < 0) {
+            return -errno;
+        }
+        TrackGuestFd(fd);
+        return fd;
     }
 
     case kSysTimerfdSettime: {
@@ -5060,6 +5191,517 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         t_halt_requested = true;
         return 0;
     }
+
+    // --- The rest of the 32-bit ARM table -----------------------------------
+    // What is still missing answers ENOSYS on purpose: calls newer than the
+    // kernel uname() names (3.18: statx, the *_time64 calls, clone3, ...), whose
+    // callers fall back on every kernel of that age; calls Android's own 32-bit
+    // filter refuses (System V IPC, message queues, aio); signalfd, because the
+    // guest's signals are not the host's; and fork, vfork (a second address
+    // space, see kSysClone).
+
+    case kSysEventfd: {
+        const std::uint32_t forward[6] = {args[0], 0, 0, 0, 0, 0};
+        return Dispatch(kSysEventfd2, forward);
+    }
+
+    // creat, link and symlink have no 64-bit call: the *at forms are theirs.
+    case kSysCreat: {
+        const std::uint32_t forward[6] = {args[0], O_CREAT | O_WRONLY | O_TRUNC, args[1], 0, 0, 0};
+        return Dispatch(kSysOpen, forward);
+    }
+    case kSysLink: {
+        const auto here = static_cast<std::uint32_t>(AT_FDCWD);
+        const std::uint32_t forward[6] = {here, args[0], here, args[1], 0, 0};
+        return Dispatch(kSysLinkat, forward);
+    }
+    case kSysSymlink: {
+        const std::uint32_t forward[6] = {args[0], static_cast<std::uint32_t>(AT_FDCWD), args[1],
+                                          0, 0, 0};
+        return Dispatch(kSysSymlinkat, forward);
+    }
+    case kSysRenameat2: {
+        if (args[4] == 0) {
+            return Dispatch(kSysRenameat, args);
+        }
+        std::string from;
+        std::string to;
+        if (!ReadString(args[1], from) || !ReadString(args[3], to)) {
+            return -EFAULT;
+        }
+        const int from_directory = static_cast<int>(args[0]);
+        const int to_directory = static_cast<int>(args[2]);
+        const std::string host_from = MapPath(GuestPathAt(from_directory, from));
+        const std::string host_to = MapPath(GuestPathAt(to_directory, to));
+        const long result = ::syscall(__NR_renameat2, from_directory, host_from.c_str(),
+                                      to_directory, host_to.c_str(), args[4]);
+        return result == 0 ? 0 : -errno;
+    }
+
+    case kSysChown:
+    case kSysLchown:
+    case kSysChown32:
+    case kSysLchown32: {
+        const bool narrow = number == kSysChown || number == kSysLchown;
+        const bool follow = number == kSysChown || number == kSysChown32;
+        const std::uint32_t forward[6] = {
+            static_cast<std::uint32_t>(AT_FDCWD), args[0], narrow ? WideId(args[1]) : args[1],
+            narrow ? WideId(args[2]) : args[2],
+            follow ? 0u : static_cast<std::uint32_t>(AT_SYMLINK_NOFOLLOW), 0};
+        return Dispatch(kSysFchownat, forward);
+    }
+    case kSysFchown:
+    case kSysFchown32: {
+        const bool narrow = number == kSysFchown;
+        return ::fchown(static_cast<int>(args[0]),
+                        HostOwner(narrow ? WideId(args[1]) : args[1]),
+                        HostOwner(narrow ? WideId(args[2]) : args[2])) == 0
+                   ? 0
+                   : -errno;
+    }
+
+    // Extended attributes: the names and values are plain bytes on both ABIs;
+    // a size of 0 asks how large the answer is.
+    case kSysSetxattr:
+    case kSysLsetxattr:
+    case kSysFsetxattr:
+    case kSysGetxattr:
+    case kSysLgetxattr:
+    case kSysFgetxattr:
+    case kSysListxattr:
+    case kSysLlistxattr:
+    case kSysFlistxattr:
+    case kSysRemovexattr:
+    case kSysLremovexattr:
+    case kSysFremovexattr: {
+        const std::uint32_t form = (number - kSysSetxattr) % 3;  // path, link, descriptor
+        const std::uint32_t action = (number - kSysSetxattr) / 3;  // set, get, list, remove
+        const int fd = static_cast<int>(args[0]);
+        std::string path;
+        if (form != 2) {
+            if (!ReadString(args[0], path)) {
+                return -EFAULT;
+            }
+            path = MapPath(ResolveGuestPath(path));
+        }
+        const bool list = action == 2;
+        std::string name;
+        if (!list && !ReadString(args[1], name)) {
+            return -EFAULT;
+        }
+        const std::uint32_t buffer = args[list ? 1 : 2];
+        const std::uint32_t size = action == 3 ? 0 : args[list ? 2 : 3];
+        if (size != 0 && !arena_.IsMapped(buffer, size)) {
+            return -EFAULT;
+        }
+        void* bytes = size != 0 ? arena_.Ptr(buffer) : nullptr;
+        ssize_t result = 0;
+        if (action == 0) {
+            const int flags = static_cast<int>(args[4]);
+            result = form == 0   ? ::setxattr(path.c_str(), name.c_str(), bytes, size, flags)
+                     : form == 1 ? ::lsetxattr(path.c_str(), name.c_str(), bytes, size, flags)
+                                 : ::fsetxattr(fd, name.c_str(), bytes, size, flags);
+        } else if (action == 1) {
+            result = form == 0   ? ::getxattr(path.c_str(), name.c_str(), bytes, size)
+                     : form == 1 ? ::lgetxattr(path.c_str(), name.c_str(), bytes, size)
+                                 : ::fgetxattr(fd, name.c_str(), bytes, size);
+        } else if (list) {
+            char* names = static_cast<char*>(bytes);
+            result = form == 0   ? ::listxattr(path.c_str(), names, size)
+                     : form == 1 ? ::llistxattr(path.c_str(), names, size)
+                                 : ::flistxattr(fd, names, size);
+        } else {
+            result = form == 0   ? ::removexattr(path.c_str(), name.c_str())
+                     : form == 1 ? ::lremovexattr(path.c_str(), name.c_str())
+                                 : ::fremovexattr(fd, name.c_str());
+        }
+        return result < 0 ? -errno : ClampSize(result);
+    }
+
+    // 64-bit offsets and lengths come in register pairs that start at an even
+    // register; ARM's own forms of these two calls put the int before them.
+    case kSysFallocate:
+        return ::fallocate(static_cast<int>(args[0]), static_cast<int>(args[1]),
+                           static_cast<off_t>(Split64(args[2], args[3])),
+                           static_cast<off_t>(Split64(args[4], args[5]))) == 0
+                   ? 0
+                   : -errno;
+    case kSysArmFadvise6464:
+        // posix_fadvise answers with the error itself.
+        return -::posix_fadvise(static_cast<int>(args[0]),
+                                static_cast<off_t>(Split64(args[2], args[3])),
+                                static_cast<off_t>(Split64(args[4], args[5])),
+                                static_cast<int>(args[1]));
+    case kSysArmSyncFileRange:
+        return ::sync_file_range(static_cast<int>(args[0]),
+                                 static_cast<off_t>(Split64(args[2], args[3])),
+                                 static_cast<off_t>(Split64(args[4], args[5])), args[1]) == 0
+                   ? 0
+                   : -errno;
+    case kSysReadahead:
+        return ::readahead(static_cast<int>(args[0]), static_cast<off_t>(Split64(args[2], args[3])),
+                           args[4]) == 0
+                   ? 0
+                   : -errno;
+    case kSysSyncfs:
+        return ::syncfs(static_cast<int>(args[0])) == 0 ? 0 : -errno;
+
+    case kSysSendfile:
+    case kSysSendfile64: {
+        const std::uint32_t width = number == kSysSendfile ? 4 : 8;
+        off_t offset = 0;
+        if (args[2] != 0) {
+            if (!arena_.IsMapped(args[2], width)) {
+                return -EFAULT;
+            }
+            std::memcpy(&offset, arena_.Ptr(args[2]), width);
+            if (width == 4) {
+                offset = static_cast<std::int32_t>(offset);
+            }
+        }
+        const ssize_t result =
+            ::sendfile(static_cast<int>(args[0]), static_cast<int>(args[1]),
+                       args[2] != 0 ? &offset : nullptr, std::min<std::uint32_t>(args[3], INT32_MAX));
+        if (result < 0) {
+            return -errno;
+        }
+        if (args[2] != 0) {
+            std::memcpy(arena_.Ptr(args[2]), &offset, width);
+        }
+        return ClampSize(result);
+    }
+
+    case kSysSplice: {
+        loff_t offsets[2] = {0, 0};
+        const std::uint32_t guest_offsets[2] = {args[1], args[3]};
+        for (int i = 0; i < 2; ++i) {
+            if (guest_offsets[i] == 0) {
+                continue;
+            }
+            if (!arena_.IsMapped(guest_offsets[i], sizeof(loff_t))) {
+                return -EFAULT;
+            }
+            std::memcpy(&offsets[i], arena_.Ptr(guest_offsets[i]), sizeof(loff_t));
+        }
+        const ssize_t result =
+            ::splice(static_cast<int>(args[0]), args[1] != 0 ? &offsets[0] : nullptr,
+                     static_cast<int>(args[2]), args[3] != 0 ? &offsets[1] : nullptr, args[4],
+                     args[5]);
+        if (result < 0) {
+            return -errno;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (guest_offsets[i] != 0) {
+                std::memcpy(arena_.Ptr(guest_offsets[i]), &offsets[i], sizeof(loff_t));
+            }
+        }
+        return ClampSize(result);
+    }
+    case kSysTee: {
+        const ssize_t result =
+            ::tee(static_cast<int>(args[0]), static_cast<int>(args[1]), args[2], args[3]);
+        return result < 0 ? -errno : ClampSize(result);
+    }
+
+    case kSysVmsplice:
+    case kSysPreadv:
+    case kSysPwritev: {
+        const int fd = static_cast<int>(args[0]);
+        if (args[2] > kMaxIoVecs) {
+            return -EINVAL;
+        }
+        std::vector<iovec> iov;
+        if (!TranslateGuestIoVecs(arena_, args[1], args[2], iov)) {
+            return -EFAULT;
+        }
+        if (number == kSysVmsplice) {
+            const ssize_t result = ::vmsplice(fd, iov.data(), iov.size(), args[3]);
+            return result < 0 ? -errno : ClampSize(result);
+        }
+        // The one 64-bit offset that is not a register pair: low word, then high.
+        const auto offset = static_cast<off_t>(Split64(args[3], args[4]));
+        if (number == kSysPwritev) {
+            const ssize_t result =
+                ::pwritev(fd, iov.data(), static_cast<int>(iov.size()), offset);
+            return result < 0 ? -errno : ClampSize(result);
+        }
+        if (!IsRegularFile(fd)) {
+            const ssize_t result = ::preadv(fd, iov.data(), static_cast<int>(iov.size()), offset);
+            return result < 0 ? -errno : ClampSize(result);
+        }
+        // A regular file answers in full, as for read (ReadFully).
+        ssize_t total = 0;
+        for (const iovec& part : iov) {
+            const ssize_t got = PreadFully(fd, part.iov_base, part.iov_len, offset + total);
+            if (got < 0) {
+                return total == 0 ? -errno : ClampSize(total);
+            }
+            total += got;
+            if (static_cast<std::size_t>(got) != part.iov_len) {
+                break;
+            }
+        }
+        return ClampSize(total);
+    }
+
+    // Several messages in one call: each is a sendmsg or recvmsg, and an error
+    // after the first is the next call's to report. The entries are a msghdr
+    // and the length of what moved.
+    case kSysSendmmsg:
+    case kSysRecvmmsg: {
+        constexpr std::uint32_t kWaitForOne = 0x10000;  // MSG_WAITFORONE
+        constexpr std::uint32_t kEntry = sizeof(GuestMsghdr) + 4;
+        const bool sending = number == kSysSendmmsg;
+        const std::uint32_t count = std::min<std::uint32_t>(args[2], kMaxIoVecs);
+        if (count != 0 && !arena_.IsMapped(args[1], count * kEntry)) {
+            return -EFAULT;
+        }
+        // The kernel looks at the timeout only between messages.
+        std::uint64_t deadline = 0;
+        if (!sending && args[4] != 0) {
+            if (!arena_.IsMapped(args[4], sizeof(GuestTimespec))) {
+                return -EFAULT;
+            }
+            GuestTimespec timeout{};
+            std::memcpy(&timeout, arena_.Ptr(args[4]), sizeof(timeout));
+            if (timeout.seconds < 0 || timeout.nanoseconds < 0 ||
+                timeout.nanoseconds >= 1'000'000'000) {
+                return -EINVAL;
+            }
+            deadline = SteadyNanos() + std::uint64_t(timeout.seconds) * 1'000'000'000ull +
+                       static_cast<std::uint64_t>(timeout.nanoseconds);
+        }
+        std::uint32_t flags = args[3] & ~kWaitForOne;
+        std::uint32_t done = 0;
+        for (; done < count; ++done) {
+            const std::uint32_t entry = args[1] + done * kEntry;
+            const std::uint32_t forward[6] = {args[0], entry, flags, 0, 0, 0};
+            const std::int32_t moved = Dispatch(sending ? kSysSendmsg : kSysRecvmsg, forward);
+            if (moved < 0) {
+                if (done == 0) {
+                    return moved;
+                }
+                break;
+            }
+            std::memcpy(arena_.Ptr(entry + sizeof(GuestMsghdr)), &moved, sizeof(moved));
+            if (!sending && (args[3] & kWaitForOne) != 0) {
+                flags |= MSG_DONTWAIT;
+            }
+            if (deadline != 0 && SteadyNanos() >= deadline) {
+                ++done;
+                break;
+            }
+        }
+        return static_cast<std::int32_t>(done);
+    }
+
+    // Memory locks: the host's limit for an app applies, as on a device. All of
+    // the guest's memory is past any such limit.
+    case kSysMlock:
+    case kSysMunlock: {
+        if (args[1] == 0) {
+            return 0;
+        }
+        if (!arena_.IsMapped(args[0], args[1])) {
+            return -ENOMEM;
+        }
+        const int result = number == kSysMlock ? ::mlock(arena_.Ptr(args[0]), args[1])
+                                               : ::munlock(arena_.Ptr(args[0]), args[1]);
+        return result == 0 ? 0 : -errno;
+    }
+    case kSysMlockall:
+        return -ENOMEM;
+    case kSysMunlockall:
+        return 0;
+
+    case kSysTimes: {
+        struct tms host{};
+        const clock_t ticks = ::times(&host);
+        if (args[0] != 0) {
+            const std::int32_t guest[4] = {static_cast<std::int32_t>(host.tms_utime),
+                                           static_cast<std::int32_t>(host.tms_stime),
+                                           static_cast<std::int32_t>(host.tms_cutime),
+                                           static_cast<std::int32_t>(host.tms_cstime)};
+            if (!arena_.IsMapped(args[0], sizeof(guest))) {
+                return -EFAULT;
+            }
+            std::memcpy(arena_.Ptr(args[0]), guest, sizeof(guest));
+        }
+        return static_cast<std::int32_t>(ticks);
+    }
+
+    case kSysGetcpu: {
+        const std::uint32_t answers[2] = {static_cast<std::uint32_t>(::sched_getcpu()), 0};
+        for (int i = 0; i < 2; ++i) {
+            if (args[i] == 0) {
+                continue;
+            }
+            if (!arena_.IsMapped(args[i], sizeof(answers[i]))) {
+                return -EFAULT;
+            }
+            std::memcpy(arena_.Ptr(args[i]), &answers[i], sizeof(answers[i]));
+        }
+        return 0;
+    }
+
+    case kSysSchedRrGetInterval: {
+        if (!arena_.IsMapped(args[1], sizeof(GuestTimespec))) {
+            return -EFAULT;
+        }
+        timespec host{};
+        if (::sched_rr_get_interval(static_cast<pid_t>(args[0]), &host) != 0) {
+            return -errno;
+        }
+        const GuestTimespec guest = FromHostTimespec(host);
+        std::memcpy(arena_.Ptr(args[1]), &guest, sizeof(guest));
+        return 0;
+    }
+
+    // An I/O class is only advice; the guest's stays the host's default (0).
+    case kSysIoprioSet:
+    case kSysIoprioGet:
+        return 0;
+
+    case kSysGetpgrp: {
+        const std::uint32_t forward[6] = {};
+        return Dispatch(kSysGetpgid, forward);
+    }
+    case kSysGetsid: {
+        const auto pid = static_cast<std::int32_t>(args[0]);
+        const pid_t session = ::getsid(pid == GuestSelfPid() ? 0 : pid);
+        return session < 0 ? -errno : static_cast<std::int32_t>(session);
+    }
+    case kSysSetsid: {
+        const std::int32_t self = GuestSelfPid();
+        if (GuestProcessGroup(self) == self) {
+            return -EPERM;  // a group leader, which an app's process is
+        }
+        const std::lock_guard<std::mutex> lock(g_process_groups_mutex);
+        g_process_groups[self] = self;
+        return self;
+    }
+
+    // The guest's children are only a crash dumper's, which wait4 collects.
+    case kSysWaitid:
+        return -ECHILD;
+
+    case kSysGetgroups:
+    case kSysGetgroups32: {
+        const int size = static_cast<int>(args[0]);
+        std::vector<gid_t> groups(static_cast<std::size_t>(std::clamp(size, 0, 65536)));
+        const int count = size < 0 ? -1 : ::getgroups(static_cast<int>(groups.size()), groups.data());
+        if (count < 0) {
+            return size < 0 ? -EINVAL : -errno;
+        }
+        if (size == 0 || count == 0) {
+            return count;
+        }
+        const std::uint32_t width = number == kSysGetgroups ? 2 : 4;
+        if (!arena_.IsMapped(args[1], static_cast<std::uint32_t>(count) * width)) {
+            return -EFAULT;
+        }
+        for (int i = 0; i < count; ++i) {
+            // An id that does not fit the 16-bit call is the overflow id.
+            const std::uint32_t id = width == 2 && groups[i] > 0xFFFFu ? 65534u : groups[i];
+            std::memcpy(arena_.Ptr(args[1] + static_cast<std::uint32_t>(i) * width), &id, width);
+        }
+        return count;
+    }
+
+    case kSysGetresuid:
+    case kSysGetresgid:
+    case kSysGetresuid32:
+    case kSysGetresgid32: {
+        const std::uint32_t width = number == kSysGetresuid || number == kSysGetresgid ? 2 : 4;
+        for (int i = 0; i < 3; ++i) {
+            if (!arena_.IsMapped(args[i], width)) {
+                return -EFAULT;
+            }
+            std::memcpy(arena_.Ptr(args[i]), &kGuestId, width);
+        }
+        return 0;
+    }
+
+    // An app has one user and one group: naming them changes nothing, any other
+    // id is refused.
+    case kSysSetuid:
+    case kSysSetgid:
+    case kSysSetuid32:
+    case kSysSetgid32:
+    case kSysSetreuid:
+    case kSysSetregid:
+    case kSysSetreuid32:
+    case kSysSetregid32:
+    case kSysSetresuid:
+    case kSysSetresgid:
+    case kSysSetresuid32:
+    case kSysSetresgid32: {
+        const bool one = number == kSysSetuid || number == kSysSetgid || number == kSysSetuid32 ||
+                         number == kSysSetgid32;
+        const bool three = number == kSysSetresuid || number == kSysSetresgid ||
+                           number == kSysSetresuid32 || number == kSysSetresgid32;
+        const bool narrow = number < kSysChown;
+        for (int i = 0; i < (one ? 1 : three ? 3 : 2); ++i) {
+            const std::uint32_t id = narrow ? WideId(args[i]) : args[i];
+            if (id != kGuestId && (one || id != 0xFFFFFFFFu)) {
+                return -EPERM;
+            }
+        }
+        return 0;
+    }
+    case kSysSetfsuid32:
+    case kSysSetfsgid32:
+        return static_cast<std::int32_t>(kGuestId);  // the id before the call, never an error
+
+    // Both structures are plain 32-bit words on either ABI.
+    case kSysCapget:
+    case kSysCapset: {
+        constexpr std::uint32_t kCapabilityVersion1 = 0x19980330;
+        if (!arena_.IsMapped(args[0], 8)) {
+            return -EFAULT;
+        }
+        std::uint32_t version = 0;
+        std::memcpy(&version, arena_.Ptr(args[0]), sizeof(version));
+        if (args[1] != 0 &&
+            !arena_.IsMapped(args[1], version == kCapabilityVersion1 ? 12u : 24u)) {
+            return -EFAULT;
+        }
+        void* data = args[1] != 0 ? arena_.Ptr(args[1]) : nullptr;
+        const long result = ::syscall(number == kSysCapget ? __NR_capget : __NR_capset,
+                                      arena_.Ptr(args[0]), data);
+        return result == 0 ? 0 : -errno;
+    }
+
+    // What only the system may do: an app's kernel answers EPERM. Asked of the
+    // host, its filter for apps would end the process instead.
+    case kSysMount:
+    case kSysAcct:
+    case kSysUmount2:
+    case kSysChroot:
+    case kSysSethostname:
+    case kSysSettimeofday:
+    case kSysSetgroups:
+    case kSysSetgroups32:
+    case kSysSwapon:
+    case kSysReboot:
+    case kSysSyslog:
+    case kSysSwapoff:
+    case kSysSetdomainname:
+    case kSysAdjtimex:
+    case kSysInitModule:
+    case kSysDeleteModule:
+    case kSysQuotactl:
+    case kSysPivotRoot:
+    case kSysClockSettime:
+    case kSysUnshare:
+    case kSysClockAdjtime:
+    case kSysSetns:
+    case kSysFinitModule:
+        return -EPERM;
+    // Refused by the security policy, not for want of a capability.
+    case kSysExecve:
+    case kSysPerfEventOpen:
+        return -EACCES;
 
     default:
         last_unimplemented_ = number;

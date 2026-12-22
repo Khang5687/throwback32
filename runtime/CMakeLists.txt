@@ -29,6 +29,8 @@
 # AF_UNIX socket names.
 # Also: the tb32-fifo guest test (tests/hard/fifo.c), the guest's own FIFOs.
 # Also: the tb32-tmpfile guest test (tests/hard/tmpfile.c), $TMPDIR, tmpfile() and file times.
+# Also: the tb32-syscalls guest test (tests/hard/syscalls.c), system calls by their 32-bit ARM numbers.
+# Also: the tb32-names guest test (tests/hard/names.c), the guest's getaddrinfo() family.
 # Also: the GLES shims are built with gl.xml (--gl), so they export the ES 2+ extension commands.
 add_library(armbat_core STATIC
     src/armbat/version.cpp
@@ -878,7 +880,8 @@ set(_tb32_bench_outputs)
 # and H2), the SQLite-WAL/MMKV mapping test (mapshared), the thread-churn
 # guest (threadchurn, driven by tb32-thread-churn), the lock-free stack ABA
 # guest (abastack), the AF_UNIX socket-name test (unixsock), the FIFO test
-# (fifo) and the temporary-file test (tmpfile) are not speed tests but are built the same way: the library runs
+# (fifo), the temporary-file test (tmpfile), the system-call test (syscalls)
+# and the name-lookup test (names) are not speed tests but are built the same way: the library runs
 # under throwback32-run, the executable is the native reference.
 set(_tb32_bench_list
     "cpubench=${TB32_BENCH_DIR}/cpubench.c"
@@ -893,7 +896,9 @@ set(_tb32_bench_list
     "abastack=${PROJECT_SOURCE_DIR}/tests/hard/abastack.c"
     "unixsock=${PROJECT_SOURCE_DIR}/tests/hard/unixsock.c"
     "fifo=${PROJECT_SOURCE_DIR}/tests/hard/fifo.c"
-    "tmpfile=${PROJECT_SOURCE_DIR}/tests/hard/tmpfile.c")
+    "tmpfile=${PROJECT_SOURCE_DIR}/tests/hard/tmpfile.c"
+    "syscalls=${PROJECT_SOURCE_DIR}/tests/hard/syscalls.c"
+    "names=${PROJECT_SOURCE_DIR}/tests/hard/names.c")
 foreach(_tb32_entry IN LISTS _tb32_bench_list)
     string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")
     list(GET _tb32_parts 0 _tb32_name)

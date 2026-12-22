@@ -1,4 +1,5 @@
 // Modified for Throwback32: android_getaddrinfofornetwork (libandroid, API 23) checks the network handle as libandroid does and answers through the same host lookup; the HLE libandroid entry calls it.
+// Also: AI_NUMERICHOST never looks a name up, a service may be a name, a null host without AI_PASSIVE is loopback, AI_CANONNAME is filled, and gethostbyname2()/gethostbyname_r() answer here too.
 // The guest's own libc cannot answer a name lookup on this platform: bionic
 // forwards getaddrinfo() to netd over a socket, and a container has no netd.
 // This library is mapped into the global symbol group before the application,
@@ -9,9 +10,12 @@
 // back, and addrinfo is built here with the guest's allocator so that the
 // application frees what it was given.
 
+#include <arpa/inet.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,18 +52,63 @@ static unsigned int armbat_padded(unsigned int length) {
 
 void freeaddrinfo(struct addrinfo* list);
 
-static unsigned short armbat_port(const char* service, int* ok) {
-    *ok = 1;
+// The port in network order, from a number or from bionic's own services table.
+static int armbat_port(const char* service, const struct addrinfo* settings,
+                       unsigned short* port) {
+    *port = 0;
     if (service == NULL) {
         return 0;
     }
     char* end = NULL;
     const long value = strtol(service, &end, 10);
-    if (end == service || end == NULL || *end != '\0' || value < 0 || value > 65535) {
-        *ok = 0;
+    if (end != service && *end == '\0') {
+        if (value < 0 || value > 65535) {
+            return EAI_SERVICE;
+        }
+        *port = htons((unsigned short)value);
         return 0;
     }
-    return htons((unsigned short)value);
+    if ((settings->ai_flags & AI_NUMERICSERV) != 0) {
+        return EAI_NONAME;
+    }
+    const struct servent* known =
+        getservbyname(service, settings->ai_socktype == SOCK_DGRAM ? "udp" : "tcp");
+    if (known == NULL) {
+        return EAI_SERVICE;
+    }
+    *port = (unsigned short)known->s_port;
+    return 0;
+}
+
+// A numeric address, with an optional IPv6 "%scope"; 0 when `node` is a name.
+static unsigned int armbat_numeric(const char* node, unsigned char bytes[16],
+                                   unsigned int* scope) {
+    *scope = 0;
+    if (inet_pton(AF_INET, node, bytes) == 1) {
+        return AF_INET;
+    }
+    char address[INET6_ADDRSTRLEN];
+    const char* percent = strchr(node, '%');
+    const size_t length = percent != NULL ? (size_t)(percent - node) : strlen(node);
+    if (length >= sizeof(address)) {
+        return 0;
+    }
+    memcpy(address, node, length);
+    address[length] = '\0';
+    if (inet_pton(AF_INET6, address, bytes) != 1) {
+        return 0;
+    }
+    if (percent != NULL) {
+        *scope = if_nametoindex(percent + 1);
+        if (*scope == 0) {
+            char* end = NULL;
+            *scope = (unsigned int)strtoul(percent + 1, &end, 10);
+            if (end == percent + 1 || *end != '\0') {
+                return 0;
+            }
+        }
+    }
+    return AF_INET6;
 }
 
 static struct addrinfo* armbat_entry(unsigned int family, const void* bytes,
@@ -97,6 +146,21 @@ static struct addrinfo* armbat_entry(unsigned int family, const void* bytes,
     return entry;
 }
 
+// Hands `head` out, with ai_canonname on its first entry when the caller asked
+// for it. The host's answer carries no alias, so it is the name asked for.
+static int armbat_named(struct addrinfo* head, const char* node, const struct addrinfo* settings,
+                        struct addrinfo** result) {
+    if ((settings->ai_flags & AI_CANONNAME) != 0) {
+        head->ai_canonname = strdup(node);
+        if (head->ai_canonname == NULL) {
+            freeaddrinfo(head);
+            return EAI_MEMORY;
+        }
+    }
+    *result = head;
+    return 0;
+}
+
 static int armbat_getaddrinfo(const char* node, const char* service,
                               const struct addrinfo* hints, struct addrinfo** result) {
     if (result == NULL) {
@@ -116,17 +180,22 @@ static int armbat_getaddrinfo(const char* node, const char* service,
         settings.ai_socktype = SOCK_STREAM;
     }
 
-    int port_ok = 1;
-    const unsigned short port = armbat_port(service, &port_ok);
-    if (!port_ok) {
-        return EAI_SERVICE;
+    if (node == NULL && service == NULL) {
+        return EAI_NONAME;
+    }
+    unsigned short port = 0;
+    const int port_error = armbat_port(service, &settings, &port);
+    if (port_error != 0) {
+        return port_error;
     }
 
-    // A server asks for the local wildcard address, not for a name: there is
-    // nothing to resolve, and every port-based server in a LAN game starts here.
+    // A server asks for the local wildcard address (AI_PASSIVE), not for a name:
+    // there is nothing to resolve, and every port-based server in a LAN game
+    // starts here. Without AI_PASSIVE a null name is this device itself.
     if (node == NULL) {
-        static const unsigned char any4[4] = {0, 0, 0, 0};
-        static const unsigned char any6[16] = {0};
+        const int passive = (settings.ai_flags & AI_PASSIVE) != 0;
+        const unsigned char any4[4] = {passive ? 0 : 127, 0, 0, passive ? 0 : 1};
+        const unsigned char any6[16] = {[15] = passive ? 0 : 1};
         const unsigned int families[2] = {AF_INET, AF_INET6};
         struct addrinfo* head = NULL;
         struct addrinfo** tail = &head;
@@ -150,6 +219,28 @@ static int armbat_getaddrinfo(const char* node, const char* service,
         }
         *result = head;
         return 0;
+    }
+
+    // An address needs no lookup. AI_NUMERICHOST is how a program asks whether
+    // it holds an address or a name (folly's SocketAddress, for one), so a name
+    // must fail here: Facebook's certificate check took "graph.facebook.com"
+    // for an address while this flag was ignored, and refused every server.
+    unsigned char number[16];
+    unsigned int scope = 0;
+    const unsigned int numeric = armbat_numeric(node, number, &scope);
+    if (numeric != 0 &&
+        (settings.ai_family == AF_UNSPEC || settings.ai_family == (int)numeric)) {
+        struct addrinfo* entry = armbat_entry(numeric, number, &settings, port);
+        if (entry == NULL) {
+            return EAI_MEMORY;
+        }
+        if (numeric == AF_INET6) {
+            ((struct sockaddr_in6*)entry->ai_addr)->sin6_scope_id = scope;
+        }
+        return armbat_named(entry, node, &settings, result);
+    }
+    if (numeric != 0 || (settings.ai_flags & AI_NUMERICHOST) != 0) {
+        return EAI_NONAME;
     }
 
     unsigned char packed[4 + ARMBAT_RESULT_ENTRIES * (8 + 16)];
@@ -192,8 +283,7 @@ static int armbat_getaddrinfo(const char* node, const char* service,
     if (head == NULL) {
         return EAI_NONAME;
     }
-    *result = head;
-    return 0;
+    return armbat_named(head, node, &settings, result);
 }
 
 int getaddrinfo(const char* node, const char* service, const struct addrinfo* hints,
@@ -267,42 +357,100 @@ const char* gai_strerror(int error) {
     }
 }
 
-// The IPv4-only entry point an older engine still calls. The answer is kept in
-// statics because that is the interface bionic exposes.
-struct hostent* gethostbyname(const char* name) {
-    static struct hostent entry;
-    static struct in_addr address;
-    static char* aliases[1];
-    static char* addresses[2];
-    static char name_buffer[256];
-
-    if (name == NULL || name[0] == '\0') {
-        return NULL;
+// The entry points an older engine still calls. An answer is laid out in the
+// caller's buffer: the address list, the addresses, then the name.
+int gethostbyname2_r(const char* name, int family, struct hostent* entry, char* buffer,
+                     size_t capacity, struct hostent** result, int* error) {
+    *result = NULL;
+    *error = HOST_NOT_FOUND;
+    if (name == NULL || name[0] == '\0' || (family != AF_INET && family != AF_INET6)) {
+        return 0;
     }
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = family;
     hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* result = NULL;
-    if (armbat_getaddrinfo(name, NULL, &hints, &result) != 0 || result == NULL) {
-        return NULL;
+    struct addrinfo* found = NULL;
+    if (armbat_getaddrinfo(name, NULL, &hints, &found) != 0) {
+        return 0;
     }
-    const struct sockaddr_in* found = (const struct sockaddr_in*)result->ai_addr;
-    address = found->sin_addr;
-    freeaddrinfo(result);
+    size_t count = 0;
+    for (const struct addrinfo* node = found; node != NULL; node = node->ai_next) {
+        ++count;
+    }
+    const size_t size = family == AF_INET ? 4 : 16;
+    const size_t name_size = strlen(name) + 1;
+    const size_t skip = (0u - (uintptr_t)buffer) & (sizeof(char*) - 1);
+    if (capacity < skip + (count + 1) * sizeof(char*) + count * size + name_size) {
+        freeaddrinfo(found);
+        *error = NETDB_INTERNAL;
+        return ERANGE;
+    }
+    char** addresses = (char**)(buffer + skip);
+    char* bytes = (char*)(addresses + count + 1);
+    size_t index = 0;
+    for (const struct addrinfo* node = found; node != NULL; node = node->ai_next) {
+        addresses[index++] = bytes;
+        memcpy(bytes,
+               family == AF_INET
+                   ? (const void*)&((const struct sockaddr_in*)node->ai_addr)->sin_addr
+                   : (const void*)&((const struct sockaddr_in6*)node->ai_addr)->sin6_addr,
+               size);
+        bytes += size;
+    }
+    freeaddrinfo(found);
+    addresses[count] = NULL;
+    memcpy(bytes, name, name_size);
+    entry->h_name = bytes;
+    entry->h_aliases = addresses + count;
+    entry->h_addrtype = family;
+    entry->h_length = (int)size;
+    entry->h_addr_list = addresses;
+    *result = entry;
+    *error = NETDB_SUCCESS;
+    return 0;
+}
 
-    const unsigned long length = strlen(name);
-    if (length >= sizeof(name_buffer)) {
-        return NULL;
+int gethostbyname_r(const char* name, struct hostent* entry, char* buffer, size_t capacity,
+                    struct hostent** result, int* error) {
+    return gethostbyname2_r(name, AF_INET, entry, buffer, capacity, result, error);
+}
+
+// The two without a buffer keep one answer per thread, as bionic does: an engine
+// looks names up from several threads at once.
+struct armbat_host {
+    struct hostent entry;
+    char buffer[1024];
+};
+
+static pthread_key_t g_host_key;
+static pthread_once_t g_host_once = PTHREAD_ONCE_INIT;
+
+static void armbat_host_key(void) {
+    pthread_key_create(&g_host_key, free);
+}
+
+struct hostent* gethostbyname2(const char* name, int family) {
+    pthread_once(&g_host_once, armbat_host_key);
+    struct armbat_host* host = (struct armbat_host*)pthread_getspecific(g_host_key);
+    if (host == NULL) {
+        host = (struct armbat_host*)malloc(sizeof(*host));
+        if (host == NULL) {
+            h_errno = NETDB_INTERNAL;
+            return NULL;
+        }
+        pthread_setspecific(g_host_key, host);
     }
-    memcpy(name_buffer, name, length + 1);
-    aliases[0] = NULL;
-    addresses[0] = (char*)&address;
-    addresses[1] = NULL;
-    entry.h_name = name_buffer;
-    entry.h_aliases = aliases;
-    entry.h_addrtype = AF_INET;
-    entry.h_length = 4;
-    entry.h_addr_list = addresses;
-    return &entry;
+    struct hostent* result = NULL;
+    int error = NETDB_SUCCESS;
+    gethostbyname2_r(name, family, &host->entry, host->buffer, sizeof(host->buffer), &result,
+                     &error);
+    if (result == NULL) {
+        h_errno = error;
+    }
+    return result;
+}
+
+struct hostent* gethostbyname(const char* name) {
+    return gethostbyname2(name, AF_INET);
 }

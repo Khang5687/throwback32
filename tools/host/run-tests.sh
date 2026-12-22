@@ -6,8 +6,8 @@
 #
 #   tools/host/run-tests.sh [asan|tsan|all] [test ...]
 #
-# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile log-ring
-# texture-decode shader-repair guest-pages (default: all). A test fails when it exits non-zero or when its sanitizer reports
+# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile syscalls names
+# log-ring texture-decode shader-repair guest-pages (default: all). A test fails when it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-x64-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
 #
@@ -39,8 +39,8 @@ all) flavours=(asan tsan) ;;
     exit 2
     ;;
 esac
-all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile log-ring
-    texture-decode shader-repair guest-pages)
+all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile syscalls names
+    log-ring texture-decode shader-repair guest-pages)
 if [[ $# -gt 0 ]]; then
     tests=("$@")
 else
@@ -168,6 +168,8 @@ for f in "${flavours[@]}"; do
         unix-socket) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-unixsock.apk" "$cache") ;;
         fifo) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-fifo.apk" "$cache") ;;
         tmpfile) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-tmpfile.apk" "$cache") ;;
+        syscalls) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-syscalls.apk" "$cache") ;;
+        names) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-names.apk" "$cache") ;;
         log-ring) cmd=("$build/tests/tb32-log-ring" "$cache") ;;
         texture-decode) cmd=("$build/tests/tb32-texture-decode-test") ;;
         shader-repair) cmd=("$build/tests/tb32-shader-repair-test") ;;
