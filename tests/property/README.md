@@ -8,6 +8,8 @@ the bug broke, so its relatives are caught too.
   no list to add it to. It uses `property.h`.
 - Kotlin: `forAll` in `app/src/test/java/dev/armbat/Property.kt`, in classes
   named `*PropertyTest`.
+- Python: `module_<name>.py` tests the root module's scripts and the phone tools.
+  It uses `module_common.py`.
 - The translator has its own random tests: `tests/difftest/`.
 
 ## Run
@@ -16,10 +18,11 @@ the bug broke, so its relatives are caught too.
 tools/host/run-tests.sh plain prop-format     # one
 tools/host/run-tests.sh all                   # every host test, with sanitizers
 ./gradlew :app:testDebugUnitTest --tests '*PropertyTest'
+tests/property/run-module.sh                  # the Python ones
 ```
 
 A failure prints its seed. `TB32_PROP_SEEDS=<seed>` runs that seed alone and
-`TB32_PROP_SEEDS=100001:5000` runs 5000 new ones, in both languages.
+`TB32_PROP_SEEDS=100001:5000` runs 5000 new ones, in all three languages.
 
 ## Write one
 

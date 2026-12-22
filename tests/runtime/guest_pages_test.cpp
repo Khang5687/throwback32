@@ -3,7 +3,10 @@
 // `tb32-guest-pages [rounds]`
 //
 // The guest's 4 KiB pages on 4 KiB and on 16 KiB host pages: GuestArena and
-// GuestMemory (mmap, munmap, mprotect, madvise, mremap, msync, brk).
+// GuestMemory (mmap, munmap, mprotect, madvise, mremap, msync, brk). Exact
+// cases, and random calls against a page table (Pages, below) that print the
+// shortest list of calls that still breaks. TB32_PROP_SEEDS runs other lists
+// (tests/property/README.md).
 //
 // A 4 KiB kernel plays the 16 KiB one: the arena takes the host page size as a
 // parameter, and the calls it makes inside the arena go through the wrappers
@@ -15,10 +18,14 @@
 // Exit status 0 when every check held for both sizes.
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <csetjmp>
+#include <csignal>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -30,8 +37,10 @@
 #include <utility>
 #include <vector>
 
+#include "../property/property.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_memory.h"
+#include "armbat/log.h"
 
 namespace {
 
@@ -49,6 +58,7 @@ constexpr int kAnonymous = 0x20;
 
 // The arena under test, for the wrappers.
 std::uintptr_t g_base = 0;
+std::uintptr_t g_size = 0;
 std::uintptr_t g_host = 4096;
 
 int g_failures = 0;
@@ -56,7 +66,7 @@ std::uint64_t g_checks = 0;
 
 bool InArena(const void* address) {
     const auto at = reinterpret_cast<std::uintptr_t>(address);
-    return g_base != 0 && at >= g_base && at < g_base + kArenaSize;
+    return g_base != 0 && at >= g_base && at < g_base + g_size;
 }
 bool OnHostPage(const void* address) { return ((reinterpret_cast<std::uintptr_t>(address) - g_base) & (g_host - 1)) == 0; }
 std::size_t HostLength(std::size_t length) { return (length + g_host - 1) & ~(g_host - 1); }
@@ -166,9 +176,9 @@ std::size_t Resident(void* address, std::size_t length) {
 
 // The kernel counts a page it is moving as resident, so one look can be wrong;
 // memory that was not given back stays.
-bool NoneResident(void* address, std::size_t length) {
+bool NoneResident(void* address, std::size_t length, int looks = 100) {
     std::size_t count = 0;
-    for (int look = 0; look < 100; ++look) {
+    for (int look = 0; look < looks; ++look) {
         count = Resident(address, length);
         if (count == 0) {
             return true;
@@ -212,9 +222,11 @@ int FileByte(int fd, off_t offset) {
 }
 
 struct World {
-    explicit World(std::uint64_t host)
-        : arena(kArenaSize, host), memory(arena, kWindow, kWindowEnd, kBrk, kBrkEnd) {
+    explicit World(std::uint64_t host, std::uint32_t window_end = kWindowEnd, std::uint32_t brk_end = kBrkEnd,
+                   std::uint64_t size = kArenaSize)
+        : arena(size, host), memory(arena, kWindow, window_end, kBrk, brk_end) {
         g_base = reinterpret_cast<std::uintptr_t>(arena.Base());
+        g_size = static_cast<std::uintptr_t>(size);
         g_host = host;
     }
     ~World() { g_base = 0; }
@@ -584,142 +596,957 @@ void Together(std::uint64_t host, int rounds) {
     CHECK(bad.load() == 0);
 }
 
-// Random calls against a page table kept beside them. A shared view is written
-// only to see that it is the file, and put back: the file must never change.
-void Model(std::uint64_t host, int rounds, unsigned seed) {
-    World w(host);
-    constexpr std::uint32_t kFilePages = 48;
-    const int file = TemporaryFile(kFilePages * kPage, 0x99);
-    constexpr std::uint32_t kPages = (kWindowEnd - kWindow) / kPage;
-    struct Page {
-        bool mapped = false;
-        bool file = false;
-        bool open = true;
-        unsigned char byte = 0;
+// ---- random calls against a page table -------------------------------------
+
+// One random call; what the numbers mean is up to Pages::Run.
+struct Call {
+    int kind;
+    std::uint32_t a, b, c, d;
+};
+enum Kind {
+    kMap, kMapFile, kUnmap, kProtect, kAdvise, kRemap, kBreak, kWrite, kFileWrite, kStray, kContainer, kSync, kKeep,
+    kWrongFile, kHeldCode, kMapsText
+};
+
+// Rules that are asked for on their own, so that one that is broken does not
+// hide the others.
+struct Rules {
+    bool brk = false;     // brk beside other mappings, and pages it gave back
+    bool hint = false;    // shared memory with an address that is only a wish
+    bool failed = false;  // an mmap of a file that cannot be mapped, MAP_FIXED too
+};
+
+constexpr std::uint32_t kFilePages = 24;
+constexpr std::uint32_t kFileTail = 1000;  // bytes of the file in its last page
+constexpr std::uint32_t kFileSize = (kFilePages - 1) * kPage + kFileTail;
+
+std::string Hex(std::uint64_t value) {
+    char text[24];
+    std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(value));
+    return text;
+}
+
+// The guest's pages as a device has them: what is mapped where, with which
+// protection and bytes, and whether it is the file itself. Three pieces of the
+// address space: the mmap window, the container's own memory (heap, images,
+// stacks), which the guest may close and open but not take, and brk.
+class Pages {
+public:
+    Pages(std::uint64_t host, const Rules& rules, int file, unsigned char* view, std::string* story)
+        : host_(static_cast<std::uint32_t>(host / kPage)), rules_(rules), fd_(file), view_(view), story_(story),
+          world_(host, kWindow + kAreas[0].count * kPage, kBrk + kAreas[2].count * kPage, 0x05000000),
+          pages_(kAll), file_(kFilePages) {
+        for (std::uint32_t page = 0; page < kFilePages; ++page) {
+            FileWrite(page, static_cast<unsigned char>(100 + page));
+        }
+    }
+
+    // What broke, or "".
+    std::string Run(const std::vector<Call>& calls) {
+        for (const Call& call : calls) {
+            std::string broke = One(call);
+            if (broke.empty()) {
+                broke = CheckPages();
+            }
+            if (!broke.empty()) {
+                return broke;
+            }
+            Tell("\n");
+        }
+        Tell("    (the end)");
+        std::string broke = CheckKernel();
+        return broke.empty() ? CheckMaps() : broke;
+    }
+
+private:
+    enum What : unsigned char {
+        kFree,
+        kPlain,  // anonymous
+        kCopy,   // of a file: a private mapping, or a shared one that could not be the file
+        kFile,   // the file's own page
+        kOwn,    // the container's
+        kHeap,   // brk
+        kGone    // given back by brk; still open today, and asked about only with Rules::brk
     };
-    std::vector<Page> model(kPages);
-    std::mt19937 random(seed);
-    const auto pick = [&](std::uint32_t below) { return static_cast<std::uint32_t>(random() % below); };
-    unsigned char next = 1;
-    for (int round = 0; round < rounds && g_failures < 20; ++round) {
-        // Mostly small, now and then many host pages at once.
-        const std::uint32_t count = pick(4) != 0 ? 1 + pick(12) : 16 + pick(32);
-        const std::uint32_t first = pick(kPages - count + 1);
-        const std::uint32_t at = kWindow + first * kPage;
-        const auto fill = [&](std::uint32_t address) {
-            next = static_cast<unsigned char>(next == 0x98 ? 1 : next + 1);
-            bool fresh = true;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const unsigned char* const page = w.At(address + i * kPage);
-                fresh = fresh && page[0] == 0 && page[kPage - 1] == 0;
+    struct Page {
+        What what = kFree;
+        int prot = 3;
+        unsigned char byte = 0;       // every byte of it, but for the tail of the file's last page
+        std::uint32_t file_page = 0;  // kCopy and kFile
+        int map = 0;                  // which mmap made it
+        bool ran = false;             // executable since it is at this address
+        bool may_have_run = false;    // or before it moved here
+    };
+    struct Area {
+        std::uint32_t start;
+        std::uint32_t first;
+        std::uint32_t count;
+    };
+    struct Span {
+        std::uint32_t first;
+        std::uint32_t count;
+        std::uint32_t End() const { return first + count; }
+    };
+    static constexpr std::uint32_t kAll = 160 + 40 + 48;
+    static constexpr Area kAreas[3] = {{kWindow, 0, 160}, {0x02001000, 160, 40}, {kBrk, 200, 48}};
+
+    static const Area& AreaOf(std::uint32_t index) {
+        return index < kAreas[1].first ? kAreas[0] : index < kAreas[2].first ? kAreas[1] : kAreas[2];
+    }
+    static std::uint32_t At(std::uint32_t index) {
+        const Area& area = AreaOf(index);
+        return area.start + (index - area.first) * kPage;
+    }
+    static std::string Name(const Span& span) { return Hex(At(span.first)) + ", " + std::to_string(span.count) + " pages"; }
+
+    static bool Live(const Page& page) { return page.what == kPlain || page.what == kCopy || page.what == kFile; }
+    static bool Foreign(const Page& page) { return page.what == kOwn || page.what == kHeap || page.what == kGone; }
+    static bool Open(const Page& page) { return page.what != kFree && page.what != kGone && page.prot != 0; }
+    template <typename Test>
+    bool Any(const Span& span, Test&& test) const {
+        for (std::uint32_t i = span.first; i < span.End(); ++i) {
+            if (test(pages_[i])) {
+                return true;
             }
-            CHECK(fresh);
-            std::memset(w.At(address), next, count * kPage);
-            for (std::uint32_t i = 0; i < count; ++i) {
-                model[(address - kWindow) / kPage + i] = Page{true, false, true, next};
-            }
-        };
-        // Maps without an address fill the window in the end; then it starts over.
-        const auto full = [&] {
-            std::uint32_t used = 0;
-            for (const Page& page : model) {
-                used += page.mapped ? 1 : 0;
-            }
-            CHECK(used > kPages / 4);
-            CHECK(w.memory.Unmap(kWindow, kWindowEnd - kWindow));
-            model.assign(kPages, Page{});
-        };
-        switch (pick(7)) {
-        case 0:
-        case 1: {
-            const std::uint32_t got = w.Map(pick(2) != 0 ? at : 0, count * kPage);
-            if (got == 0) {
-                full();
-                break;
-            }
-            for (std::uint32_t i = 0; i < count; ++i) {
-                CHECK(!model[(got - kWindow) / kPage + i].mapped);
-            }
-            fill(got);
-            break;
         }
-        case 2: {
-            const std::uint32_t got = w.Map(at, count * kPage, kPrivate | kAnonymous | kFixed);
-            CHECK(got == at);
-            fill(at);
-            break;
+        return false;
+    }
+    bool AnyLive(const Span& span) const { return Any(span, Live); }
+    bool AnyForeign(const Span& span) const { return Any(span, Foreign); }
+    bool AnyGone(const Span& span) const {
+        return Any(span, [](const Page& page) { return page.what == kGone; });
+    }
+    bool AllFree(const Span& span) const {
+        return !Any(span, [](const Page& page) { return page.what != kFree; });
+    }
+
+    // The other guest pages of the host pages that `span` reaches into: true
+    // when `test` holds for one of them.
+    template <typename Test>
+    bool Beside(const Span& span, bool before, bool after, Test&& test) const {
+        const Area& area = AreaOf(span.first);
+        const std::uint32_t skew = (area.start / kPage) % host_;
+        const std::uint32_t low = (span.first - area.first + skew) / host_ * host_;
+        const std::uint32_t high = (span.End() - area.first + skew + host_ - 1) / host_ * host_;
+        for (std::uint32_t at = std::max(low, skew); at < std::min(high, area.count + skew); ++at) {
+            const std::uint32_t index = area.first + at - skew;
+            if (((before && index < span.first) || (after && index >= span.End())) && test(pages_[index])) {
+                return true;
+            }
         }
-        case 3: {
-            const std::uint32_t offset = pick(kFilePages - count + 1);
-            const int flags = kShared | (pick(2) != 0 ? kFixed : 0);
-            const std::uint32_t got = w.Map((flags & kFixed) != 0 ? at : 0, count * kPage, flags, file, offset * kPage);
-            if (got == 0) {
-                full();
-                break;
+        return false;
+    }
+    bool BesideFile(const Span& span) const {
+        return Beside(span, true, true, [](const Page& page) { return page.what == kFile; });
+    }
+    bool TailFree(const Span& span) const {
+        return !Beside(span, false, true, [](const Page& page) { return page.what != kFree; });
+    }
+    bool OnHostPage(std::uint32_t index) const { return (At(index) / kPage) % host_ == 0; }
+
+    // Whether the window has room for `count` pages in host pages of their own.
+    bool Room(std::uint32_t count) const {
+        const std::uint32_t need = (count + host_ - 1) / host_ * host_;
+        for (std::uint32_t first = 0; first + need <= kAreas[0].count; first += host_) {
+            if (AllFree({first, need})) {
+                return true;
             }
-            if (host == kPage || (flags & kFixed) == 0) {
-                // Never a copy here, whatever its neighbours are.
-                w.At(got)[0] = 0x98;
-                CHECK(FileByte(file, offset * kPage) == 0x98 || offset % (host / kPage) != 0);
-                w.At(got)[0] = 0x99;
-            }
-            for (std::uint32_t i = 0; i < count; ++i) {
-                model[(got - kWindow) / kPage + i] = Page{true, true, true, 0x99};
-            }
-            break;
         }
-        case 4:
-            CHECK(w.memory.Unmap(at, count * kPage));
-            for (std::uint32_t i = 0; i < count; ++i) {
-                model[first + i] = Page{};
-            }
-            break;
-        case 5: {
-            const int prot = pick(2) != 0 ? 3 : 0;
-            bool whole = true;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                whole = whole && model[first + i].mapped;
-            }
-            CHECK((w.memory.Protect(at, count * kPage, prot) == 0) == whole);
-            for (std::uint32_t i = 0; whole && i < count; ++i) {
-                model[first + i].open = prot != 0;
-            }
-            break;
+        return false;
+    }
+
+    static std::uint32_t Length(const Page& page) {
+        return (page.what == kCopy || page.what == kFile) && page.file_page == kFilePages - 1 ? kFileTail : kPage;
+    }
+    unsigned char Byte(const Page& page) const { return page.what == kFile ? file_[page.file_page] : page.byte; }
+    unsigned char NextByte() { return next_ = static_cast<unsigned char>(next_ % 99 + 1); }
+
+    void Tell(const std::string& text) {
+        if (story_ != nullptr) {
+            *story_ += text;
         }
-        case 6:
-            (void)w.memory.Advise(at, count * kPage, 4);
-            for (std::uint32_t i = 0; i < count; ++i) {
-                if (model[first + i].mapped && !model[first + i].file) {
-                    model[first + i].byte = 0;
+    }
+    void FileWrite(std::uint32_t page, unsigned char byte) {
+        file_[page] = byte;
+        std::memset(view_ + page * kPage, byte, page == kFilePages - 1 ? kFileTail : kPage);
+    }
+
+    // A place for a call: mostly short, half of them on a border of four.
+    Span Pick(std::uint32_t a, std::uint32_t b, bool window = false) const {
+        const std::uint32_t area = window ? 0 : (a % 16) < 11 ? 0 : (a % 16) < 14 ? 1 : 2;
+        const std::uint32_t size = kAreas[area].count;
+        std::uint32_t first = (a >> 5) % size;
+        first = (a & 16) != 0 ? first / 4 * 4 : first;
+        const std::uint32_t count = (b & 3) != 0 ? 1 + (b >> 2) % 8 : 4 + 4 * ((b >> 2) % 6);
+        return {kAreas[area].first + first, std::min(count, size - first)};
+    }
+    // A length that rounds up to `count` pages.
+    static std::uint32_t Bytes(std::uint32_t count, std::uint32_t random) {
+        return count * kPage - ((random & 7) == 0 ? (random >> 3) % kPage : 0);
+    }
+
+    void Free(const Span& span) {
+        for (std::uint32_t i = span.first; i < span.End(); ++i) {
+            pages_[i] = Page{};
+        }
+    }
+    // Something new in part of a host page that shows a file: the rest of that
+    // host page is a copy from here on.
+    void Unshare(const Span& span) {
+        for (std::uint32_t i = 0; i < kAll; ++i) {
+            if ((i < span.first || i >= span.End()) && pages_[i].what == kFile && &AreaOf(i) == &AreaOf(span.first)) {
+                const std::uint32_t host = At(i) / kPage / host_;
+                if (host == At(span.first) / kPage / host_ || host == At(span.End() - 1) / kPage / host_) {
+                    pages_[i].byte = file_[pages_[i].file_page];
+                    pages_[i].what = kCopy;
                 }
-            }
-            break;
-        }
-        for (std::uint32_t i = 0; i < 1024; ++i) {
-            const std::uint32_t address = kWindow + i * kPage;
-            const Page& page = model[i];
-            const bool open = page.mapped && page.open;
-            if (w.arena.IsMapped(address, kPage) != open) {
-                CHECK(!"IsMapped differs from the model");
-            } else if (open && (w.At(address)[0] != page.byte || w.At(address)[kPage - 1] != page.byte)) {
-                CHECK(!"a page lost its bytes");
-            }
-        }
-        if (round % 64 == 0) {
-            for (std::uint32_t i = 0; i < kFilePages; ++i) {
-                CHECK(FileByte(file, i * kPage) == 0x99 && FileByte(file, i * kPage + kPage - 1) == 0x99);
-            }
-            // Closed host pages fault, on either size.
-            for (std::uint32_t i = 0; i < 1024; i += static_cast<std::uint32_t>(host / kPage)) {
-                bool any = false;
-                for (std::uint32_t j = 0; j < host / kPage; ++j) {
-                    any = any || (model[i + j].mapped && model[i + j].open);
-                }
-                CHECK(Faults(w.At(kWindow + i * kPage)) == !any);
             }
         }
     }
-    ::close(file);
+    void Fill(std::uint32_t index, unsigned char byte) {
+        Page& page = pages_[index];
+        std::memset(world_.At(At(index)), byte, Length(page));
+        if (page.what == kFile) {
+            file_[page.file_page] = byte;
+        } else {
+            page.byte = byte;
+        }
+    }
+
+    std::string One(const Call& call) {
+        switch (call.kind) {
+        case kMap: return Map(call, false, false);
+        case kMapFile: return Map(call, true, false);
+        case kWrongFile: return Map(call, true, true);
+        case kUnmap: return Unmap(call);
+        case kProtect: return Protect(call);
+        case kAdvise: return Advise(call);
+        case kRemap: return Remap(call);
+        case kBreak: return Break(call);
+        case kSync: return Sync(call);
+        case kHeldCode: return HeldCode(call);
+        case kMapsText: Tell("    maps"); return CheckMaps();
+        case kWrite: {
+            const Span span = Pick(call.a, call.b);
+            Tell("    write " + Name(span));
+            const unsigned char byte = NextByte();
+            for (std::uint32_t i = span.first; i < span.End(); ++i) {
+                if (Open(pages_[i])) {
+                    Fill(i, byte);
+                }
+            }
+            return "";
+        }
+        case kFileWrite: {
+            const std::uint32_t page = call.a % kFilePages;
+            Tell("    write page " + std::to_string(page) + " of the file");
+            FileWrite(page, NextByte());
+            return "";
+        }
+        case kStray: {
+            // Guest code reaches a page that is not mapped when another page of
+            // its host page is.
+            const Span span{Pick(call.a, 1).first, 1};
+            if (pages_[span.first].what == kFree && Beside(span, true, true, Open) && !BesideFile(span)) {
+                Tell("    stray write at " + Hex(At(span.first)));
+                std::memset(world_.At(At(span.first)), NextByte(), kPage);
+            }
+            return "";
+        }
+        case kContainer: {
+            Span span = Pick(call.a / 16 * 16 + 11, call.b);
+            const auto open = [](const Page& page) { return page.what == kOwn && page.prot != 0; };
+            if (AllFree(span) && !BesideFile(span)) {
+                Tell("    the container maps " + Name(span));
+                if (!world_.arena.Map(At(span.first), span.count * kPage)) {
+                    return "the container cannot map its memory";
+                }
+                for (std::uint32_t i = span.first; i < span.End(); ++i) {
+                    pages_[i].what = kOwn;
+                    Fill(i, NextByte());
+                }
+            } else if ((call.c & 3) == 0 && !Any(span, [&](const Page& page) { return !open(page); })) {
+                Tell("    the container unmaps " + Name(span));
+                (void)world_.arena.Unmap(At(span.first), span.count * kPage);
+                Free(span);
+            }
+            return "";
+        }
+        case kKeep: {
+            const Span span = Pick(call.a, call.b, true);
+            Tell("    keep on unmap " + Name(span));
+            world_.memory.KeepOnUnmap(At(span.first), span.count * kPage);
+            kept_.push_back(span);
+            return "";
+        }
+        }
+        return "";
+    }
+
+    std::string Map(const Call& call, bool file, bool wrong) {
+        static constexpr int kProts[8] = {3, 3, 3, 3, 0, 1, 5, 7};
+        const int prot = kProts[call.d % 8];
+        std::uint32_t mode = (call.c >> 1) % 4;  // no address, a wish, MAP_FIXED, MAP_FIXED_NOREPLACE
+        if (wrong && !rules_.failed) {
+            if (host_ != 1) {
+                return "";  // pages cleared for it stay in memory
+            }
+            mode = 0;
+        }
+        const bool fixed = mode >= 2;
+        const bool shared = (call.c & 1) != 0;
+        Span span = Pick(call.a, call.b, !fixed);
+        std::uint32_t offset = 0;
+        if (file) {
+            offset = (call.c >> 8) % kFilePages;
+            offset = (call.c & 0x80) != 0 ? offset / 4 * 4 : offset;
+            // A private mapping may reach past the file, where it is zero.
+            span.count = shared ? std::min(span.count, kFilePages - offset) : span.count;
+        }
+        if (fixed && AnyGone(span)) {
+            return "";
+        }
+        constexpr int kNoReplace = 0x100000;
+        const bool no_replace = mode == 3;
+        const int flags = (shared ? kShared : kPrivate) | (file ? 0 : kAnonymous) |
+                          (mode == 2 ? kFixed : no_replace ? kNoReplace | ((call.d & 8) != 0 ? kFixed : 0) : 0);
+        const std::uint32_t address = mode == 0 ? 0 : At(span.first);
+        const int fd = !file ? -1 : wrong ? WrongFile(call.d) : fd_;
+        Tell("    mmap(" + Hex(address) + ", " + std::to_string(span.count) + " pages, prot " + std::to_string(prot) +
+             (shared ? ", SHARED" : ", PRIVATE") + (mode == 2 ? "|FIXED" : no_replace ? "|FIXED_NOREPLACE" : "") +
+             (wrong ? ", a file that cannot be mapped" : file ? ", file page " + std::to_string(offset) : "") + ")");
+        const std::uint32_t got =
+            world_.Map(address, Bytes(span.count, call.d >> 8), flags, fd, offset * kPage, prot);
+        Tell(got != 0 ? " = " + Hex(got) : " = " + std::to_string(world_.error));
+        if (wrong) {
+            return got == 0 ? "" : "a file that cannot be mapped was mapped";
+        }
+
+        if (fixed) {
+            const int refused = AnyForeign(span) ? (no_replace ? EEXIST : ENOMEM)
+                                : no_replace && AnyLive(span) ? EEXIST
+                                                              : 0;
+            if (refused != 0) {
+                return got == 0 && world_.error == -refused
+                           ? ""
+                           : "a fixed mmap over what must stay gave " + Hex(got) + ", error " +
+                                 std::to_string(world_.error) + ", not " + std::to_string(-refused);
+            }
+            if (got != address) {
+                return "a fixed mmap is not at its address";
+            }
+            Free(span);
+            Unshare(span);
+        } else {
+            const bool wish = mode == 1 && AllFree(span) && !BesideFile(span) &&
+                              (!shared || (!file && rules_.hint) || (OnHostPage(span.first) && TailFree(span)));
+            if (got == 0) {
+                return world_.error == -ENOMEM && !wish && !Room(span.count) ? "" : "mmap found no room, but there is";
+            }
+            if (wish && got != address) {
+                return "mmap did not take the free address it was given";
+            }
+            if (got < kWindow || got + span.count * kPage > At(kAreas[0].count - 1) + kPage || got % kPage != 0 ||
+                (got % (host_ * kPage) != 0 && got != address)) {
+                return "mmap gave an address outside the window or inside a host page";
+            }
+            span.first = (got - kWindow) / kPage;
+            if (!AllFree(span)) {
+                return "mmap gave memory that is in use";
+            }
+        }
+
+        // Whether the view is the file has to be asked: where a 16 KiB host
+        // page cannot be the file's, it may be a copy.
+        bool is_file = false;
+        if (file && shared) {
+            if (prot == 0 && world_.memory.Protect(got, span.count * kPage, 3) != 0) {
+                return "mprotect of a new view failed";
+            }
+            unsigned char* const seen = view_ + offset * kPage;
+            const unsigned char old = *seen;
+            *world_.At(got) = static_cast<unsigned char>(~old);
+            is_file = *seen == static_cast<unsigned char>(~old);
+            *world_.At(got) = old;
+            if (prot == 0) {
+                (void)world_.memory.Protect(got, span.count * kPage, 0);
+            }
+            if (!is_file && offset % host_ == 0 && OnHostPage(span.first) && (mode != 1 || rules_.hint) &&
+                (!fixed || TailFree(span))) {
+                return "a shared view is a copy: what the guest writes never reaches the file";
+            }
+        }
+        ++maps_;
+        for (std::uint32_t i = 0; i < span.count; ++i) {
+            Page& page = pages_[span.first + i];
+            page.what = !file ? kPlain : is_file ? kFile : kCopy;
+            page.prot = prot;
+            page.map = maps_;
+            page.file_page = file ? offset + i : 0;
+            page.byte = file && offset + i < kFilePages ? file_[offset + i] : 0;
+            // Code is asked for as the guest's mprotect of a new view was.
+            page.ran = page.may_have_run = (prot & 4) != 0;
+        }
+        const std::string broke = CheckPages();
+        if (broke.empty() && !is_file && prot != 0 && (call.d & 0x30) != 0) {
+            const unsigned char byte = NextByte();
+            for (std::uint32_t i = span.first; i < span.End(); ++i) {
+                Fill(i, byte);
+            }
+        }
+        return broke;
+    }
+
+    // Descriptors no mapping can be made of.
+    int WrongFile(std::uint32_t which) const {
+        static const int write_only = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+        static const int folder = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        return which % 3 == 0 ? 987654 : which % 3 == 1 ? write_only : folder;
+    }
+
+    std::string Unmap(const Call& call) {
+        const Span span = Pick(call.a, call.b);
+        Tell("    munmap(" + Name(span) + ")");
+        if (world_.memory.Unmap(At(span.first) + 8, kPage)) {
+            return "munmap took an address that is not on a page";
+        }
+        std::vector<bool> kept(kAll);
+        for (auto keep = kept_.begin(); keep != kept_.end();) {
+            if (keep->first < span.End() && span.first < keep->End()) {
+                std::fill_n(kept.begin() + keep->first, keep->count, true);
+                keep = kept_.erase(keep);
+            } else {
+                ++keep;
+            }
+        }
+        if (!world_.memory.Unmap(At(span.first), Bytes(span.count, call.c))) {
+            return "munmap failed";
+        }
+        for (std::uint32_t i = span.first; i < span.End(); ++i) {
+            if (Live(pages_[i]) && !kept[i]) {
+                pages_[i] = Page{};
+            }
+        }
+        return CheckGivenBack();
+    }
+
+    std::string Protect(const Call& call) {
+        static constexpr int kProts[8] = {0, 0, 0, 3, 3, 3, 1, 5};
+        const Span span = Pick(call.a, call.b);
+        const int prot = kProts[call.c % 8];
+        if (AnyGone(span)) {
+            return "";
+        }
+        Tell("    mprotect(" + Name(span) + ", " + std::to_string(prot) + ")");
+        const int want = Any(span, [](const Page& page) { return page.what == kFree; }) ? -ENOMEM : 0;
+        const int got = world_.memory.Protect(At(span.first), Bytes(span.count, call.d), prot);
+        if (got != want) {
+            return "mprotect gave " + std::to_string(got) + ", not " + std::to_string(want);
+        }
+        for (std::uint32_t i = span.first; want == 0 && i < span.End(); ++i) {
+            pages_[i].prot = prot;
+            pages_[i].ran = pages_[i].ran || (prot & 4) != 0;
+            pages_[i].may_have_run = pages_[i].may_have_run || (prot & 4) != 0;
+        }
+        return "";
+    }
+
+    std::string Advise(const Call& call) {
+        // DONTNEED most of the time, then every other advice, a few that a 3.18
+        // kernel does not know (8 is MADV_FREE) and REMOVE, for shared memory.
+        const int advice = (call.c & 3) != 0 ? 4 : static_cast<int>((call.c >> 2) % 20);
+        const bool known = advice <= 4 || (advice >= 10 && advice <= 17);
+        const Span span = Pick(call.a, call.b);
+        Tell("    madvise(" + Name(span) + ", " + std::to_string(advice) + ")");
+        const int want = !known ? -EINVAL : Any(span, [](const Page& page) { return !Live(page); }) ? -ENOMEM : 0;
+        const int got = world_.memory.Advise(At(span.first), Bytes(span.count, call.d), advice);
+        if (got != want) {
+            return "madvise gave " + std::to_string(got) + ", not " + std::to_string(want);
+        }
+        for (std::uint32_t i = span.first; advice == 4 && i < span.End(); ++i) {
+            if (pages_[i].what == kPlain) {
+                pages_[i].byte = 0;
+            }
+        }
+        return "";
+    }
+
+    std::string Sync(const Call& call) {
+        const Span span = Pick(call.a, call.b);
+        const int flags = static_cast<int>(call.c % 10);
+        Tell("    msync(" + Name(span) + ", " + std::to_string(flags) + ")");
+        const int want = flags > 7 || (flags & 5) == 5                                        ? -EINVAL
+                         : Any(span, [](const Page& page) { return !Live(page); }) ? -ENOMEM
+                                                                                    : 0;
+        const int got = world_.memory.Sync(At(span.first), Bytes(span.count, call.d), flags);
+        return got == want ? "" : "msync gave " + std::to_string(got) + ", not " + std::to_string(want);
+    }
+
+    std::string HeldCode(const Call& call) {
+        const Span span = Pick(call.a, call.b);
+        Tell("    held code " + Name(span));
+        const bool held = world_.memory.HeldCode(At(span.first), Bytes(span.count, call.c));
+        if (!held && Any(span, [](const Page& page) { return Live(page) && page.ran; })) {
+            return "pages that were executable count as never executable: their translations stay";
+        }
+        if (held && !Any(span, [](const Page& page) { return Live(page) && page.may_have_run; })) {
+            return "pages that were never executable count as code";
+        }
+        return "";
+    }
+
+    // mremap. The old range is one mapping as a device sees it, or EFAULT.
+    std::string Remap(const Call& call) {
+        constexpr std::uint32_t kMayMove = 1;
+        constexpr std::uint32_t kFixedTo = 2;
+        const std::uint32_t flags = (call.d & 7) == 7 ? (call.d >> 3) % 8 : (call.d & 3) == 0 ? 3 : (call.d & 3) == 1 ? 0 : 1;
+        const bool fixed = (flags & kFixedTo) != 0;
+        Span from = Pick(call.a, call.b);
+        // Often a whole mapping, as an allocator moves one.
+        if ((call.b & 0x100) != 0 && Live(pages_[from.first])) {
+            const int map = pages_[from.first].map;
+            const Area& area = AreaOf(from.first);
+            std::uint32_t end = from.first;
+            while (end < area.first + area.count && Live(pages_[end]) && pages_[end].map == map) {
+                ++end;
+            }
+            from.count = end - from.first;
+        }
+        const Page head = pages_[from.first];
+        const bool one = [&] {
+            return !Any(from, [&](const Page& page) {
+                const std::uint32_t at = static_cast<std::uint32_t>(&page - &pages_[from.first]);
+                return !Live(page) || (page.what == kPlain) != (head.what == kPlain) || page.prot != head.prot ||
+                       (head.what != kPlain && page.file_page != head.file_page + at);
+            });
+        }();
+        // The same file by two mmaps, or half of it a copy: a device joins
+        // some of these, so either answer is right.
+        const bool pieces = one && head.what != kPlain && Any(from, [&](const Page& page) {
+            return page.map != head.map || page.what != head.what;
+        });
+        const std::uint32_t old_count = (call.b & 0xe00) == 0 ? 0 : from.count;
+        const Area& area = AreaOf(from.first);
+        std::uint32_t new_count = (call.c & 1) != 0 ? 1 + (call.c >> 1) % 24 : from.count;
+        new_count = std::min(new_count, area.first + area.count - from.first);
+        if (head.what == kFile) {
+            new_count = std::min(new_count, kFilePages - head.file_page);
+        }
+        Span to = Pick(call.c >> 6, 1);
+        to.count = new_count;
+        to.first = std::min(to.first, AreaOf(to.first).first + AreaOf(to.first).count - new_count);
+        if (fixed && AnyGone(to)) {
+            return "";
+        }
+        Tell("    mremap(" + Hex(At(from.first)) + ", " + std::to_string(old_count) + " pages, " +
+             std::to_string(new_count) + " pages, flags " + std::to_string(flags) +
+             (fixed ? ", " + Hex(At(to.first)) : "") + ")");
+        const auto result = world_.memory.Remap(At(from.first), old_count == 0 ? 0 : Bytes(old_count, call.d >> 8),
+                                                new_count * kPage, static_cast<int>(flags), At(to.first));
+        Tell(result.address != 0 ? " = " + Hex(result.address) : " = " + std::to_string(result.error));
+        const auto expect = [&](int error) -> std::string {
+            return result.address == 0 && result.error == -error
+                       ? ""
+                       : "mremap gave " + Hex(result.address) + ", error " + std::to_string(result.error) +
+                             ", not error " + std::to_string(-error);
+        };
+        const std::uint32_t old_end = At(from.first) + old_count * kPage;
+        const std::uint32_t new_end = At(to.first) + new_count * kPage;
+        if (flags > 3 || flags == kFixedTo || (fixed && old_end > At(to.first) && new_end > At(from.first))) {
+            return expect(EINVAL);
+        }
+        if (!Live(head) || (old_count != 0 && !one)) {
+            return expect(EFAULT);
+        }
+        if (old_count == 0 && head.what != kFile) {
+            return expect(EINVAL);
+        }
+        if (result.address == 0 && result.error == -EFAULT && pieces && old_count != 0) {
+            return "";
+        }
+        const bool split = pieces && old_count != 0;
+        if (!fixed && old_count != 0 && new_count <= old_count) {
+            if (result.address != At(from.first)) {
+                return "mremap to fewer pages did not stay in place";
+            }
+            Free({from.first + new_count, old_count - new_count});
+            return CheckGivenBack();
+        }
+        if (new_count > old_count && head.what == kCopy) {
+            return split && result.error == -EFAULT ? "" : expect(ENOMEM);  // the file is no longer at hand
+        }
+
+        const Span grown{from.first + old_count, new_count - std::min(old_count, new_count)};
+        const bool in_place = !fixed && head.what == kPlain && AllFree(grown) &&
+                              !Beside(grown, true, true, [](const Page& page) { return page.what == kFile; });
+        const Span moved{from.first, std::min(old_count, new_count)};
+        if (fixed && new_count < old_count) {
+            // The tail goes first, and stays gone when the move fails.
+            Free({from.first + new_count, old_count - new_count});
+        }
+        if (result.address == 0) {
+            bool must = in_place;
+            if ((flags & kMayMove) != 0 && !split) {
+                const bool aligned = head.what != kFile || host_ == 1 ||
+                                     (OnHostPage(from.first) && (!fixed || (OnHostPage(to.first) && TailFree(to))));
+                must = must || (aligned && (fixed ? !AnyForeign(to) : Room(new_count)));
+            }
+            return result.error == -ENOMEM && !must ? ""
+                                                    : "mremap failed with " + std::to_string(result.error) +
+                                                          ", but there is room";
+        }
+        if (in_place != (result.address == At(from.first))) {
+            return in_place ? "mremap moved a range that had room to grow" : "mremap grew over what is there";
+        }
+        if (in_place) {
+            for (std::uint32_t i = grown.first; i < grown.End(); ++i) {
+                pages_[i] = Page{};
+                pages_[i].what = kPlain;
+                pages_[i].prot = head.prot;
+                pages_[i].map = head.map;
+                pages_[i].may_have_run = Any(moved, [](const Page& page) { return page.may_have_run; });
+                pages_[i].ran = (head.prot & 4) != 0;
+            }
+            return "";
+        }
+        if ((flags & kMayMove) == 0) {
+            return "mremap moved a range that may not move";
+        }
+        if (fixed ? result.address != At(to.first) || AnyForeign(to) : result.address < kWindow) {
+            return "mremap moved to the wrong place";
+        }
+        if (!fixed) {
+            to.first = (result.address - kWindow) / kPage;
+            if (result.address % (host_ * kPage) != 0 || to.End() > kAreas[0].count || !AllFree(to)) {
+                return "mremap moved onto something else";
+            }
+        }
+        std::vector<Page> carried(pages_.begin() + from.first, pages_.begin() + moved.End());
+        Free(to);
+        if (fixed) {
+            Unshare(to);
+        }
+        const bool may_have_run = Any(moved, [](const Page& page) { return page.may_have_run; }) || head.may_have_run;
+        Free(moved);
+        for (std::uint32_t i = 0; i < new_count; ++i) {
+            Page& page = pages_[to.first + i];
+            if (i < carried.size()) {
+                page = carried[i];
+            } else {
+                page = head;
+                page.byte = 0;
+                page.file_page = head.file_page + i;
+            }
+            page.may_have_run = may_have_run;
+            page.ran = (head.prot & 4) != 0;
+        }
+        return CheckGivenBack();
+    }
+
+    std::string Break(const Call& call) {
+        const Area& area = kAreas[2];
+        const std::uint32_t size = area.count * kPage;
+        std::uint32_t wanted = call.a % 16 == 0 ? 0 : kBrk - kPage + call.b % (size + 2 * kPage);
+        wanted = (call.a & 0x100) != 0 ? wanted / kPage * kPage : wanted;
+        const std::uint32_t now = (brk_ + kPage - 1) / kPage;  // pages of the heap
+        const bool valid = wanted >= kBrk && wanted <= kBrk + size;
+        const std::uint32_t then = valid ? (wanted - kBrk + kPage - 1) / kPage : now;
+        const Span more{area.first + now, then > now ? then - now : 0};
+        const Span less{area.first + then, then < now ? now - then : 0};
+        if (!rules_.brk && (AnyLive(more) || Any(less, [](const Page& page) { return page.prot == 0; }))) {
+            return "";
+        }
+        Tell("    brk(" + Hex(wanted) + ")");
+        const std::uint32_t got = world_.memory.Break(wanted);
+        Tell(" = " + Hex(got));
+        // Linux keeps a page between the heap and the next mapping; either
+        // answer is right there.
+        const bool close = more.count != 0 && more.End() < area.first + area.count && Live(pages_[more.End()]);
+        if (!valid || AnyLive(more) || (close && got != wanted)) {
+            return got == kBrk + brk_ ? "" : "brk moved to " + Hex(got) + " over what is there";
+        }
+        if (got != wanted) {
+            return "brk did not move";
+        }
+        brk_ = wanted - kBrk;
+        for (std::uint32_t i = more.first; i < more.End(); ++i) {
+            pages_[i] = Page{};
+            pages_[i].what = kHeap;
+        }
+        for (std::uint32_t i = less.first; i < less.End(); ++i) {
+            pages_[i] = Page{};
+            pages_[i].what = rules_.brk ? kFree : kGone;
+        }
+        return "";
+    }
+
+    // After every call: what is mapped, and every byte of it.
+    std::string CheckPages() {
+        for (std::uint32_t i = 0; i < kAll; ++i) {
+            const Page& page = pages_[i];
+            if (page.what == kGone) {
+                continue;
+            }
+            if (world_.arena.IsMapped(At(i), kPage) != Open(page)) {
+                return "page " + Hex(At(i)) + (Open(page) ? " is not open, but must be" : " is open, but must not be");
+            }
+            if (Open(page)) {
+                const unsigned char* const at = world_.At(At(i));
+                const std::uint32_t length = Length(page);
+                const unsigned char byte = Byte(page);
+                if (at[0] != byte || std::memcmp(at, at + 1, length - 1) != 0 ||
+                    (length != kPage && !AllAre(at + length, kPage - length, 0))) {
+                    return "page " + Hex(At(i)) + " holds " + std::to_string(at[0]) + ", not " + std::to_string(byte) +
+                           " in every byte";
+                }
+            }
+        }
+        for (std::uint32_t page = 0; page < kFilePages; ++page) {
+            const unsigned char* const at = view_ + page * kPage;
+            const std::uint32_t length = page == kFilePages - 1 ? kFileTail : kPage;
+            if (at[0] != file_[page] || std::memcmp(at, at + 1, length - 1) != 0) {
+                return "page " + std::to_string(page) + " of the file holds " + std::to_string(at[0]) + ", not " +
+                       std::to_string(file_[page]) + ": a write that was not to the file reached it";
+            }
+        }
+        return "";
+    }
+
+    // Host pages of the window without a guest page hold no memory.
+    std::string CheckGivenBack() {
+        std::uint32_t run = 0;
+        for (std::uint32_t first = 0; first <= kAreas[0].count; first += host_) {
+            if (first < kAreas[0].count && AllFree({first, host_})) {
+                ++run;
+                continue;
+            }
+            const std::uint32_t start = first - run * host_;
+            if (run != 0 && !NoneResident(world_.At(At(start)), std::size_t{run} * host_ * kPage, 10)) {
+                return "freed memory at " + Hex(At(start)) + " did not go back to the kernel";
+            }
+            run = 0;
+        }
+        return "";
+    }
+
+    // The kernel's side: an open page can be read, a host page without one
+    // faults; and the arena's list of ranges says the same as its pages.
+    std::string CheckKernel() {
+        std::string broke = CheckGivenBack();
+        std::vector<bool> listed(kAll);
+        for (const auto& [start, length] : world_.arena.MappedRanges()) {
+            for (std::uint32_t i = 0; i < kAll; ++i) {
+                listed[i] = listed[i] || (At(i) >= start && At(i) < start + length);
+            }
+        }
+        for (std::uint32_t i = 0; broke.empty() && i < kAll; ++i) {
+            const Page& page = pages_[i];
+            if (page.what == kGone || Beside({i, 1}, true, true, [](const Page& other) { return other.what == kGone; })) {
+                continue;
+            }
+            const bool open = Open(page) || Beside({i, 1}, true, true, Open);
+            if (Faults(world_.At(At(i))) == open) {
+                broke = "page " + Hex(At(i)) + (open ? " faults" : " does not fault");
+            } else if (listed[i] != Open(page)) {
+                broke = "MappedRanges is wrong about page " + Hex(At(i));
+            }
+        }
+        return broke;
+    }
+
+    // /proc/self/maps as the guest reads it: one line for each page, with its
+    // protection, its sharing and its place in the file, the name where the
+    // kernel puts it.
+    std::string CheckMaps() {
+        static const std::size_t column = [] {
+            std::size_t at = 0;
+            if (std::FILE* const maps = std::fopen("/proc/self/maps", "re"); maps != nullptr) {
+                char line[1024];
+                while (at == 0 && std::fgets(line, sizeof(line), maps) != nullptr) {
+                    const char* const slash = std::strchr(line, '/');
+                    at = slash != nullptr ? static_cast<std::size_t>(slash - line) : 0;
+                }
+                std::fclose(maps);
+            }
+            return at;
+        }();
+        std::vector<int> seen(kAll);
+        const std::string text = world_.memory.MapsText();
+        for (std::size_t at = 0; at < text.size();) {
+            const std::size_t end = text.find('\n', at);
+            const std::string line = text.substr(at, end - at);
+            at = end + 1;
+            unsigned start = 0;
+            unsigned stop = 0;
+            char mode[5] = {};
+            unsigned long long offset = 0;
+            if (std::sscanf(line.c_str(), "%x-%x %4s %llx", &start, &stop, mode, &offset) != 4 || start >= stop) {
+                return "maps has the line '" + line + "'";
+            }
+            const std::size_t slash = line.find('/');
+            for (std::uint32_t i = 0; i < kAll; ++i) {
+                if (At(i) < start || At(i) >= stop) {
+                    continue;
+                }
+                const Page& page = pages_[i];
+                ++seen[i];
+                if (page.what == kGone) {
+                    continue;
+                }
+                const bool of_file = page.what == kCopy || page.what == kFile;
+                const std::string want = std::string((page.prot & 1) != 0 ? "r" : "-") +
+                                         ((page.prot & 2) != 0 ? "w" : "-") + ((page.prot & 4) != 0 ? "x" : "-") +
+                                         (page.what == kFile ? "s" : "p");
+                const bool container = page.what == kOwn || page.what == kHeap;
+                const std::string place = container ? (page.prot != 0 ? "rw-p" : "---p") : want;
+                if (page.what == kFree || place != mode || (slash != std::string::npos) != of_file ||
+                    (of_file && (slash != column || offset + At(i) - start != std::uint64_t{page.file_page} * kPage))) {
+                    return "maps says '" + line + "' of page " + Hex(At(i)) + ", not " + place +
+                           (of_file ? " file page " + std::to_string(page.file_page) : "");
+                }
+            }
+        }
+        for (std::uint32_t i = 0; i < kAll; ++i) {
+            if (pages_[i].what != kGone && seen[i] != (pages_[i].what != kFree ? 1 : 0)) {
+                return "maps names page " + Hex(At(i)) + " " + std::to_string(seen[i]) + " times";
+            }
+        }
+        return "";
+    }
+
+    const std::uint32_t host_;  // guest pages of a host page
+    const Rules rules_;
+    const int fd_;
+    unsigned char* const view_;  // the file, as another process sees it
+    std::string* const story_;
+    World world_;
+    std::vector<Page> pages_;
+    std::vector<unsigned char> file_;  // the byte each page of the file is full of
+    std::vector<Span> kept_;
+    std::uint32_t brk_ = 0;  // the break, from kBrk
+    int maps_ = 0;
+    unsigned char next_ = 0;
+};
+
+// A fault, or the runtime ending the guest, inside a replayed list is what
+// broke, not the end of the test.
+sigjmp_buf g_jump;
+volatile std::sig_atomic_t g_replaying = 0;
+
+void OnFault(int signal) {
+    if (g_replaying != 0) {
+        siglongjmp(g_jump, signal);
+    }
+    std::signal(signal, SIG_DFL);
+}
+
+std::string g_broke;
+
+std::string Replay(std::uint64_t host, const Rules& rules, const std::vector<Call>& calls, std::string* story) {
+    static const int file = TemporaryFile(kFileSize, 0);
+    static auto* const view = static_cast<unsigned char*>(
+        __real_mmap(nullptr, kFilePages * kPage, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
+    Pages* const pages = new Pages(host, rules, file, view, story);
+    g_broke.clear();
+    g_replaying = 1;
+    if (const int code = sigsetjmp(g_jump, 1); code == 0) {
+        g_broke = pages->Run(calls);
+        g_replaying = 0;
+        delete pages;
+    } else {
+        // Its lock may be held, so the world is left as it is.
+        g_replaying = 0;
+        g_base = 0;
+        g_broke = code < 1000 ? "a page that must be open faults (signal " + std::to_string(code) + ")"
+                              : "the runtime ended the guest with exit code " + std::to_string(code - 1000);
+    }
+    return g_broke;
+}
+
+std::string RandomCalls(prop::Random& random, std::uint64_t host, const Rules& rules) {
+    // What a list has more of when a rule is asked for on its own.
+    std::vector<int> kinds = {kMap, kMap, kMap, kMap, kMapFile, kMapFile, kMapFile, kMapFile, kUnmap, kUnmap, kUnmap,
+                              kProtect, kProtect, kProtect, kAdvise, kAdvise, kRemap, kRemap, kRemap, kBreak, kBreak,
+                              kWrite, kWrite, kWrite, kFileWrite, kStray, kStray, kContainer, kContainer, kSync, kKeep,
+                              kWrongFile, kHeldCode, kMapsText};
+    if (rules.brk) {
+        kinds.insert(kinds.end(), {kBreak, kBreak, kBreak, kBreak, kBreak, kBreak});
+    }
+    if (rules.failed) {
+        kinds.insert(kinds.end(), {kWrongFile, kWrongFile, kWrongFile});
+    }
+    const std::uint32_t length = 20 + random.Below(60);
+    std::vector<Call> calls;
+    for (std::uint32_t i = 0; i < length; ++i) {
+        Call call{};
+        call.kind = random.Pick(kinds);
+        call.a = static_cast<std::uint32_t>(random.Next());
+        call.b = static_cast<std::uint32_t>(random.Next());
+        call.c = static_cast<std::uint32_t>(random.Next());
+        call.d = static_cast<std::uint32_t>(random.Next());
+        calls.push_back(call);
+    }
+    if (Replay(host, rules, calls, nullptr).empty()) {
+        return "";
+    }
+    calls = prop::Shrink(calls, [&](const std::vector<Call>& fewer) { return !Replay(host, rules, fewer, nullptr).empty(); });
+    std::string story;
+    const std::string broke = Replay(host, rules, calls, &story);
+    return broke + "\n" + story + "   <- here\n";
+}
+
+void RandomLists(std::uint64_t host, int cases) {
+    const std::string size = host == kPage ? "4 KiB host pages" : "16 KiB host pages";
+    const auto check = [&](const std::string& name, int count, const Rules& rules) {
+        prop::Check((name + ", " + size).c_str(), static_cast<std::uint64_t>(count),
+                    [&](prop::Random& random) { return RandomCalls(random, host, rules); });
+    };
+    check("memory calls against a page table", cases, Rules{});
+    Rules brk;
+    brk.brk = true;
+    check("brk takes no page of another mapping and gives open pages", cases / 4, brk);
+    Rules hint;
+    hint.hint = true;
+    check("shared memory at a wished address is shared, and there", cases / 4, hint);
+    Rules failed;
+    failed.failed = true;
+    check("an mmap that fails changes nothing", cases / 4, failed);
+}
+
+// A 32-bit process on an arm64 kernel never owns the last page of its address
+// space: whatever ends there is refused, whatever ends before it is not.
+std::string TopPages(prop::Random& random, std::uint64_t host) {
+    static World* worlds[2] = {};
+    World*& world = worlds[host == kPage ? 0 : 1];
+    if (world == nullptr) {
+        world = new World(host, kWindowEnd, kBrkEnd, armbat::GuestArena::kDefaultSize);
+    }
+    g_base = reinterpret_cast<std::uintptr_t>(world->arena.Base());
+    g_size = static_cast<std::uintptr_t>(world->arena.Size());
+    g_host = host;
+    const std::uint32_t count = 1 + random.Below(8);
+    const std::uint32_t at = 0u - (1 + random.Below(10)) * kPage;
+    const std::uint32_t how = random.Below(3);
+    const bool fits = std::uint64_t{at} + count * kPage <= 0xfffff000ull;
+    std::uint32_t got = 0;
+    int error = 0;
+    if (how < 2) {
+        got = world->Map(at, count * kPage, kPrivate | kAnonymous | (how == 0 ? kFixed : 0x100000));
+        error = world->error;
+    } else {
+        const std::uint32_t from = world->Map(0, count * kPage);
+        const auto moved = world->memory.Remap(from, count * kPage, count * kPage, 3, at);
+        got = moved.address;
+        error = moved.error;
+        (void)world->memory.Unmap(from, count * kPage);
+    }
+    const bool right = fits ? got == at && world->arena.IsMapped(at, count * kPage)
+                            : got == 0 && error == (how == 2 ? -EINVAL : -ENOMEM) && !world->arena.IsMapped(0xfffff000u);
+    (void)world->memory.Unmap(at, count * kPage);
+    g_base = 0;
+    return right ? "" : Hex(at) + ", " + std::to_string(count) + " pages, " +
+                            (how == 0 ? "MAP_FIXED" : how == 1 ? "MAP_FIXED_NOREPLACE" : "mremap") + " gave " +
+                            Hex(got) + ", error " + std::to_string(error);
 }
 
 // Four threads, each with its own guest page of one host page: nobody's
@@ -758,6 +1585,10 @@ void Neighbours(std::uint64_t host) {
 
 int main(int argc, char** argv) {
     const int rounds = argc > 1 ? std::atoi(argv[1]) : 4000;
+    std::signal(SIGSEGV, OnFault);
+    std::signal(SIGBUS, OnFault);
+    // A line for each view that is a copy, thousands of them.
+    armbat::LogSetLevels(armbat::LogLevel::Error, armbat::LogLevel::Error);
     const auto real = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
     for (const std::uint64_t host : {std::uint64_t{4096}, std::uint64_t{16384}}) {
         if (host % real != 0) {
@@ -767,16 +1598,29 @@ int main(int argc, char** argv) {
         }
         const int before = g_failures;
         const std::uint64_t checks = g_checks;
+        const int broken = prop::g_failures;
+        RandomLists(host, rounds / 10);
+        prop::Check(host == kPage ? "nothing is mapped at the last page, 4 KiB host pages"
+                                  : "nothing is mapped at the last page, 16 KiB host pages",
+                    200, [&](prop::Random& random) { return TopPages(random, host); });
         SmallPages(host);
         SharedFiles(host);
         GivenBack(host);
-        Together(host, rounds / 8);
-        for (unsigned seed = 1; seed <= 4; ++seed) {
-            Model(host, rounds, seed);
-        }
+        Together(host, rounds / 16);
         Neighbours(host);
         std::printf("host page %llu: %s, %llu checks\n", static_cast<unsigned long long>(host),
-                    g_failures == before ? "ok" : "FAILED", static_cast<unsigned long long>(g_checks - checks));
+                    g_failures == before && prop::g_failures == broken ? "ok" : "FAILED",
+                    static_cast<unsigned long long>(g_checks - checks));
     }
-    return g_failures == 0 ? 0 : 1;
+    return g_failures == 0 ? prop::Finish() : 1;
+}
+
+// The runtime ends the guest with _exit when it cannot keep a file safe.
+extern "C" void _exit(int code) {
+    if (g_replaying != 0) {
+        siglongjmp(g_jump, 1000 + code);
+    }
+    for (;;) {
+        ::syscall(SYS_exit_group, code);
+    }
 }

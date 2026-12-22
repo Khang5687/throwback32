@@ -22,3 +22,4 @@ third_party/guest-sysroot/img24/
 third_party/guest-sysroot/extracted/
 # Local test runs, builds and phone logs; never part of the repository.
 /scratch/
+__pycache__/

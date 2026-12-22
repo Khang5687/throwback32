@@ -33,6 +33,12 @@ sequences (LDREX/STREX/CLREX of every size), `--set wide` all three:
 
   python3 difftest.py hist top50/apks --each --out /tmp/hist.json
   python3 difftest.py run --set wide --hist /tmp/hist.json --count 200000 --out /tmp/w
+
+`--set core` needs no histogram: it draws from every row of the five decoder
+tables alike (integer, Thumb16 and Thumb32 too, which patterns and space leave
+out), and exits with 1 when ours is at fault. --only takes one instruction:
+
+  python3 difftest.py run --set core --only 'CMP_reg_t2|CRC32' --count 400 --out /tmp/c
 The harness takes --ship to run Advanced SIMD float ops under the guest FPSCR
 (the shipping A32Machine default). That mode trades exact denormal and NaN
 results for speed by design, so its runs pin FPSCR to the standard value
@@ -321,11 +327,46 @@ def classify_any(isa, w):
 # ones always do), exception and wait instructions stop it on one CPU only,
 # SETEND switches data to big-endian, and coprocessors other than cp10/11
 # depend on the harness (cp15 is not installed there; `--set coproc` covers the
-# rest). IT has its own generator (`--set it`). CPS, RFE and SRS stay in: User
-# mode makes them a NOP or a trap (Dynarmic patch 0018).
+# rest). YIELD is an exception to Unicorn. IT has its own generator (`--set it`).
+# CPS, RFE and SRS stay in: User mode makes them a NOP or a trap (Dynarmic patch
+# 0018).
 EXCLUDE_RE = re.compile(r"^(?:missing:)?(?:arm|thumb16|thumb32)_(?:B|BL|B_t1|B_t2|B_cond|BL_imm|BLX_imm|BLX_reg|BX|BXJ|"
                         r"CBZ_CBNZ|TBB|TBH|SVC|BKPT|UDF|IT|WFE|WFI|SETEND|CDP|LDC|STC|MCR|MCRR|MRC|"
-                        r"MRRC)(?:#\d+)?$")
+                        r"MRRC|YIELD)(?:#\d+)?$")
+
+
+# ARMv8 instructions the guest is told it has (HWCAP2: aes pmull sha1 sha2
+# crc32), so a v7 core that refuses them excuses nothing.
+ADVERTISED_V8_RE = re.compile(r"CRC32|AESE|AESD|AESMC|AESIMC|SHA1|SHA256|asimd_VMULL$")
+
+
+def core_classes(isa, only):
+    """Every row of the five tables in each ISA that has it, all with one weight."""
+    tables, _ = load_tables()
+    isas = {"arm": ("A32",), "thumb16": ("T16",), "thumb32": ("T32",), "asimd": ("A32", "T32"), "vfp": ("A32", "T32")}
+    rows = []
+    for table in TABLE_NAMES:
+        for row in tables[table]:
+            if EXCLUDE_RE.match(row["id"]) or only and not re.search(only, row["id"]):
+                continue
+            for cls_isa in isas[table]:
+                if isa == "a32" and cls_isa != "A32" or isa == "t32" and cls_isa == "A32":
+                    continue
+                rows.append({"key": "%s:%s" % (cls_isa, row["id"]), "isa": cls_isa, "row": row,
+                             "weight": 1, "samples": []})
+    if not rows:
+        sys.exit("--only %s names no instruction" % only)
+    return rows
+
+
+def core_word(cls, rng):
+    """A random word that the decoder gives to this very row: free operand bits
+    can also spell a special case with a row of its own (NOP and WFE)."""
+    for _ in range(20):
+        w = corpus_word(cls, rng)
+        if classify_any(cls["isa"], w) is cls["row"]:
+            break
+    return w
 
 
 def hist_worker(args):
@@ -566,8 +607,9 @@ def excl_case(rng, thumb, ship):
 
 
 def make_wide_cases(args):
-    """Cases for --set corpus, it, excl or wide (all three mixed)."""
-    classes = load_hist(args.hist, args.isa, args.weight_power)
+    """Cases for --set core, corpus, it, excl or wide (the last three mixed)."""
+    core = args.set == "core"
+    classes = core_classes(args.isa, args.only) if core else load_hist(args.hist, args.isa, args.weight_power)
     cum = list(itertools.accumulate(c["weight"] for c in classes))
     thumb_classes = [c for c in classes if c["isa"] != "A32"]
     thumb_cum = list(itertools.accumulate(c["weight"] for c in thumb_classes))
@@ -580,9 +622,9 @@ def make_wide_cases(args):
             kind = rng.choices(["corpus", "it", "excl"], weights=[75, 15, 10])[0]
         if kind == "it" and args.isa == "a32":
             kind = "corpus"
-        if kind == "corpus":
+        if kind in ("core", "corpus"):
             cls = rng.choices(classes, cum_weights=cum)[0]
-            w = corpus_word(cls, rng)
+            w = core_word(cls, rng) if core else corpus_word(cls, rng)
             case = rand_case(rng, w, cls["isa"] != "A32", cls["row"]["memory"], ship)
             case["code"] = word_bytes(cls["isa"], w)
             name = cls["key"]
@@ -963,6 +1005,23 @@ def condition_passed(cond, cpsr):
     return bool(base) != bool(cond & 1 and cond != 0xF)
 
 
+def odd_pair(case):
+    """LDREXD or LDAEXD of an odd register: UNPREDICTABLE, but ours runs it."""
+    return not case["thumb"] and case.get("word", 0) & 0x0FF010F0 == 0x01B01090
+
+
+def must_run(case):
+    """UNPREDICTABLE in the manual, but compilers emit it and every CPU runs it:
+    the Thumb CMP of two low registers in its second encoding (patch 0016)."""
+    return case["thumb"] and case.get("word", 0) & 0xFFFFFFC0 == 0x4500
+
+
+def store_at_pc(case):
+    """A Thumb STR, STRB or STRH with the PC as its base: UNDEFINED in the manual,
+    but Unicorn runs it."""
+    return case["thumb"] and case.get("word", 0) & 0xFF1F0000 == 0xF80F0000
+
+
 # What a mismatch means for a guest, most serious first. Only "abort", "value",
 # "status" and "flags" are faults of ours; the rest are allowed differences.
 CATEGORY_NOTES = {
@@ -971,6 +1030,7 @@ CATEGORY_NOTES = {
     "status": "one CPU ran it and the other refused or faulted",
     "flags": "only FPSCR cumulative exception flags (IOC..IDC) differ",
     "unpredictable": "ours stops on an UNPREDICTABLE encoding; a CPU runs it or faults its own way",
+    "reference": "the reference runs an encoding the manual makes UNDEFINED",
     "cond-fail-undef": "an undefined encoding whose condition fails: trap or NOP is IMPLEMENTATION DEFINED",
     "alignment": "the reference takes an alignment fault (LDRD, LDM, LDREX, VLDR...); ours does the access",
     "impdef": "an exclusive-monitor sequence the architecture leaves IMPLEMENTATION DEFINED",
@@ -997,8 +1057,10 @@ def category(case, ref, ours, diffs, v8):
         if (not case["thumb"] and ref["status"] == ST_END and ours["status"] in SIGILL_STATUSES
                 and cond < 0xE and not condition_passed(cond, case["cpsr"])):
             return "cond-fail-undef"
-        if ours["status"] == ST_UNPRED:
+        if ours["status"] == ST_UNPRED and not must_run(case) or odd_pair(case):
             return "unpredictable"
+        if ours["status"] == ST_UNDEF and store_at_pc(case):
+            return "reference"
         return "status"
     if diffs == ["fpscr.cum"]:
         return "flags"
@@ -1064,10 +1126,22 @@ def execute(blob, count, args, flags):
 # One line per fixed mismatch class: (patch, what, A32 word[, options]). Each
 # word also runs as T32 unless options say "a32"; with "t32" the word is a T32
 # word (first halfword high) and runs only as T32. "memory" points the base
-# registers into the data window. --states random states per ISA. Legal
+# registers into the data window; with "x64-flags" the x64 backend, which no phone
+# runs, may get the cumulative flags wrong. --states random states per ISA. Legal
 # neighbours sit beside the words a fix made UNDEF, so a fix that refuses too
 # much fails here as well.
 REGRESS = [
+    ("0003", "CRC32B r2, r0, r1", 0xFAC1F082, "t32"),
+    ("0003", "CRC32W r2, r0, r1", 0xFAC1F0A2, "t32"),
+    ("0003", "CRC32CH r2, r0, r1", 0xFAD1F092, "t32"),
+    ("0004", "VQADD.S64 d0, d1, d2", 0xF2310012),
+    ("0004", "VQSUB.U64 q0, q1, q2", 0xF3320254),
+    ("0005", "VADDHN.I16 d0, q1, q2", 0xF2820404),
+    ("0005", "VRSUBHN.I32 d1, q2, q3", 0xF3941606),
+    ("0016", "CMP r0, r1 (T2, both low)", 0xBF004508, "t32"),
+    ("0025", "SHA1C q0, q1, q2", 0xF2020C44),
+    ("0025", "SHA1H q0, q1", 0xF3B902C2),
+    ("0025", "SHA1SU1 q0, q1", 0xF3BA0382),
     ("0006", "MCRR p10 outside the VMOV space: UNDEF, no abort", 0xEC410A00),
     ("0006", "MRRC p11 outside the VMOV space: UNDEF, no abort", 0xEC510B00),
     ("0006", "VMOV d0, r0, r1 (legal neighbour)", 0xEC410B10),
@@ -1094,10 +1168,10 @@ REGRESS = [
     ("0012", "VSUBHN.I32 d1, q2, q3 (legal neighbour)", 0xF2941606),
     ("0012", "VRADDHN.I64 d3, q4, q5 (legal neighbour)", 0xF3A8340A),
     ("0012", "VRSUBHN.I16 d4, q6, q7 (legal neighbour)", 0xF38C460E),
-    ("0013", "VRECPS.F32 q2, q0, q1 (rounded twice, not fused)", 0xF2004F52),
-    ("0013", "VRSQRTS.F32 q2, q0, q1 (rounded twice, not fused)", 0xF2204F52),
+    ("0013", "VRECPS.F32 q2, q0, q1 (rounded twice, not fused)", 0xF2004F52, "x64-flags"),
+    ("0013", "VRSQRTS.F32 q2, q0, q1 (rounded twice, not fused)", 0xF2204F52, "x64-flags"),
     ("0014", "VRECPE.F32 d2, d4 (no DZC from unused lanes)", 0xF3BB2504),
-    ("0014", "VRSQRTE.F32 d2, d4 (no DZC from unused lanes)", 0xF3BB2584),
+    ("0014", "VRSQRTE.F32 d2, d4 (no DZC from unused lanes)", 0xF3BB2584, "x64-flags"),
     ("0015", "CDP p3 (no coprocessor 3): UNDEF, no abort", 0xEE123304),
     ("0015", "MCR p7 (no coprocessor 7): UNDEF, no abort", 0xEE010772),
     ("0015", "MRC p0 (no coprocessor 0): UNDEF, no abort", 0xEE321093),
@@ -1121,6 +1195,10 @@ REGRESS = [
     ("0018", "LDMIA r0, {r1}^ (user registers): trap, no abort", 0xE8D00002, "a32 memory"),
     ("0018", "LDMIA r0, {r1, pc}^ (exception return): trap, no abort", 0xE8D08002, "a32 memory"),
     ("0018", "CPS #0x13: no effect in User mode, no abort", 0xF1020013, "a32"),
+    ("hint", "CSDB: a hint this CPU does not know is a NOP", 0xF3AF8014, "t32"),
+    ("hint", "DBG #3: a NOP", 0xF3AF80F3, "t32"),
+    ("hint", "CPSID.W i: no effect in User mode", 0xF3AF8640, "t32"),
+    ("hint", "CSDB (A32)", 0xE320F014, "a32"),
     ("0018", "RFEIA r0: trap, no abort", 0xF8900A00, "a32 memory"),
     ("0018", "SRSDB sp!, #0x13: trap, no abort", 0xF96D0513, "a32"),
     ("0018", "LDMIA r0, {r1} (legal neighbour)", 0xE8900002, "a32 memory"),
@@ -1132,11 +1210,19 @@ REGRESS = [
     ("0019", "VQADD.U8 d0, d1, d2 (still sets QC, neighbour)", 0xF3010012),
     ("0020", "MRS r6, APSR: execution state bits read as zero", 0xE10F6000, "a32"),
     ("0020", "MRS r6, APSR: T bit reads as zero", 0xF3EF8600, "t32"),
-    ("0021", "VCVT.S16.F32 s14, s14, #0 (no IXC beside IOC)", 0xEEBE7A48),
-    ("0021", "VCVT.U16.F32 s11, s11, #1 (no IOC for (-1, 0))", 0xEEFF5A67),
-    ("0021", "VCVT.S16.F64 d28, d28, #15 (no IXC beside IOC)", 0xEEFECB60),
+    ("0021", "VCVT.S16.F32 s14, s14, #0 (no IXC beside IOC)", 0xEEBE7A48, "x64-flags"),
+    ("0021", "VCVT.U16.F32 s11, s11, #1 (no IOC for (-1, 0))", 0xEEFF5A67, "x64-flags"),
+    ("0021", "VCVT.S16.F64 d28, d28, #15 (no IXC beside IOC)", 0xEEFECB60, "x64-flags"),
 ]
+X64_FLAGS = {what for _, what, _, *options in REGRESS if options and "x64-flags" in options[0].split()}
+
 FAULT_CATEGORIES = ("abort", "value", "status", "flags")
+
+
+def fault_categories(args):
+    """The x64 backend, which no phone runs, is not exact in the cumulative flags."""
+    arm = args.qemu or platform.machine() == "aarch64"
+    return FAULT_CATEGORIES if arm else tuple(c for c in FAULT_CATEGORIES if c != "flags")
 
 
 def cmd_regress(args):
@@ -1151,14 +1237,18 @@ def cmd_regress(args):
                 rows.append((patch, what, word, thumb))
     blob = b"".join(pack_case(c) for c in cases)
     flags = (["--ship"] if args.config == "ship" else []) + (["--no-fastmem"] if args.no_fastmem else [])
-    refs, v7_status, ours = execute(blob, len(cases), args, flags)
+    refs, _, ours = execute(blob, len(cases), args, flags)
     result = collections.OrderedDict()
-    for case, row, ref, our, v7 in zip(cases, rows, refs, ours, v7_status):
+    for case, row, ref, our in zip(cases, rows, refs, ours):
         diffs = compare(case, ref, our)
-        cat = category(case, ref, our, diffs, v7 == ST_UNDEF and ref["status"] != ST_UNDEF) if diffs else ""
+        # No excuse for a row the reference runs and ours does not: each one is an
+        # instruction that guests use.
+        cat = category(case, ref, our, diffs, False) if diffs else ""
+        if ref["status"] == ST_END and our["status"] in SIGILL_STATUSES:
+            cat = "status"
         r = result.setdefault(row, {"ref": collections.Counter(), "bad": collections.Counter()})
         r["ref"][STATUS_NAMES[ref["status"]]] += 1
-        if cat in FAULT_CATEGORIES:
+        if cat in (fault_categories(args) if row[1] in X64_FLAGS else FAULT_CATEGORIES):
             r["bad"][cat + ":" + " ".join(diffs)] += 1
     failed = 0
     for (patch, what, word, thumb), r in result.items():
@@ -1171,8 +1261,8 @@ def cmd_regress(args):
 
 
 def cmd_run(args):
-    if args.set in ("corpus", "it", "excl", "wide"):
-        if not args.hist:
+    if args.set in ("core", "corpus", "it", "excl", "wide"):
+        if not args.hist and args.set != "core":
             sys.exit("--set %s needs --hist (from the hist command)" % args.set)
         cases, sources = make_wide_cases(args)
     else:
@@ -1198,7 +1288,8 @@ def cmd_run(args):
         if not diffs:
             continue
         source = sources[i]
-        v8 = v7_status[i] == ST_UNDEF and refs[i]["status"] != ST_UNDEF
+        v8 = (v7_status[i] == ST_UNDEF and refs[i]["status"] != ST_UNDEF
+              and not ADVERTISED_V8_RE.search(sources[i]))
         if v8:
             source = "v8:" + source  # a v7 core would refuse it: not an armeabi-v7a instruction
         cat = category(case, ref, our, diffs, v8)
@@ -1245,6 +1336,8 @@ def cmd_run(args):
         shown += 1
         print("%6d  %-18s %-30s %s  %-30s e.g. #%d %s" % (c["count"], c["category"], c["source"], c["isa"],
                                                        c["diff"], c["examples"][0], c["words"][0]))
+    if args.set == "core":
+        sys.exit(1 if any(totals[c] for c in fault_categories(args)) else 0)
 
 
 def fmt_ext_diff(ref, ours):
@@ -1578,7 +1671,7 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--count", type=int, default=20000)
     run.add_argument("--seed", type=int, default=1)
-    run.add_argument("--set", choices=["patterns", "space", "both", "coproc", "corpus", "it", "excl", "wide"],
+    run.add_argument("--set", choices=["patterns", "space", "both", "coproc", "core", "corpus", "it", "excl", "wide"],
                      default="both", help="corpus/it/excl/wide draw from --hist: real instructions, IT blocks, "
                                           "exclusive-monitor sequences, or all three (75/15/10)")
     run.add_argument("--hist", help="class counts from the hist command")

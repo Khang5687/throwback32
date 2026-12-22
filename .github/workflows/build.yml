@@ -260,6 +260,9 @@ jobs:
           bwrap --version; busybox | head -1; uname -r
           sh module/tools/fakeenv-test.sh
 
+      - name: Property tests of the module and the phone tools
+        run: tests/property/run-module.sh
+
       - name: Release for update.json has its zip
         # update.json goes to main last (module/README.md, Updates), after the module-v<version> tag has made the
         # release (module-release below). Before that tag the release does not exist yet and a main push is
