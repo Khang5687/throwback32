@@ -70,7 +70,8 @@ static void check(const char* name, int ok, long result) {
 static void timers(void) {
     const int fd = (int)syscall(NR_timerfd_create, CLOCK_MONOTONIC, 0);
     check("timerfd_create", fd >= 0, fd);
-    struct itimerspec set = {{0, 0}, {0, 20 * 1000 * 1000}};
+    // Long enough that some is left at the next call, also under a sanitizer.
+    struct itimerspec set = {{0, 0}, {0, 500 * 1000 * 1000}};
     struct itimerspec left = {{0, 0}, {0, 0}};
     long rc = syscall(NR_timerfd_settime, fd, 0, &set, NULL);
     check("timerfd_settime", rc == 0, rc);

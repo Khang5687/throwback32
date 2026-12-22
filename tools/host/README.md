@@ -80,7 +80,7 @@ path. It changes the machine it runs on; do not use it on your own.
 | --- | --- |
 | `selftest` | `armbat-selftest`: the JIT and loader suites |
 | `t32hard` | `throwback32-run bench/tb32-t32hard.apk` |
-| `thread-churn` | `tb32-thread-churn bench/tb32-threadchurn.apk` (2000 threads; `ARMBAT_HOST_THREADS`) |
+| `thread-churn` | `tb32-thread-churn bench/tb32-threadchurn.apk` (2000 threads, 10000 in `plain`; `ARMBAT_HOST_THREADS`) |
 | `guest-file` | `tb32-guest-file` on `bench/sysload` |
 | `late-library` | `tb32-late-library bench/tb32-sysload-late.apk` on `bench/sysload` |
 | `icu` | `throwback32-run bench/tb32-icu.apk` |
@@ -102,8 +102,9 @@ path. It changes the machine it runs on; do not use it on your own.
 
 Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine
 of freed memory otherwise fills over the 2000 threads and reads as RSS growth
-to the test's `rss_flat` check. Under TSan that check always passes, because
-the RSS holds TSan's own shadow. Expect about 10 minutes for it under ASan and
+to the test's `rss_flat` check. Under TSan, and under ASan on aarch64, that
+check always passes, because the RSS holds the sanitizer's own memory; the
+`plain` run is the one that measures. Expect about 10 minutes for it under ASan and
 5 under TSan (30 s plain).
 
 ## Teardown

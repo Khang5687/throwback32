@@ -154,9 +154,10 @@ int main(int argc, char** argv) {
           "key buffers never freed: " + std::to_string(left) + " of " + std::to_string(threads));
     check("guest_heap_flat", end_heap - base_heap <= kHeapSlackKib,
           "heap_kib " + std::to_string(base_heap) + " -> " + std::to_string(end_heap));
-    // TSan's shadow memory is in the RSS, and TSan drops and refills it when it
-    // likes: the same build read 306 -> 310 MiB and 259 -> 304 MiB.
-#if defined(__SANITIZE_THREAD__)
+    // The RSS holds the sanitizer's own memory. TSan drops and refills its shadow
+    // when it likes: the same build read 306 -> 310 MiB and 259 -> 304 MiB. ASan
+    // on aarch64 read 839 -> 872 MiB where the plain build stays at 49 MiB.
+#if defined(__SANITIZE_THREAD__) || (defined(__SANITIZE_ADDRESS__) && defined(__aarch64__))
     constexpr bool kRssIsOurs = false;
 #else
     constexpr bool kRssIsOurs = true;

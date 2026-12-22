@@ -172,7 +172,13 @@ for f in "${flavours[@]}"; do
         case "$test" in
         selftest) cmd=("$build/tests/armbat-selftest") ;;
         t32hard) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-t32hard.apk" "$cache") ;;
-        thread-churn) cmd=("$build/tests/tb32-thread-churn" "$build/bench/tb32-threadchurn.apk" "$cache" "$threads") ;;
+        thread-churn)
+            # Plain is fast, and the one that measures memory without a sanitizer's own.
+            count=$threads
+            if [[ $f == plain ]]; then
+                count=${ARMBAT_HOST_THREADS:-10000}
+            fi
+            cmd=("$build/tests/tb32-thread-churn" "$build/bench/tb32-threadchurn.apk" "$cache" "$count") ;;
         guest-file) cmd=("$build/tests/tb32-guest-file" "$build/bench/tb32-t32hard.apk" "$cache" "$build/bench/sysload") ;;
         late-library) cmd=("$build/tests/tb32-late-library" "$build/bench/tb32-sysload-late.apk" "$cache" "$build/bench/sysload") ;;
         icu) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-icu.apk" "$cache") ;;
