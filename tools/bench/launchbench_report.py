@@ -145,12 +145,20 @@ def log_lines(run):
                     m = re.match(r"(\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) ", line)
                     if not m:
                         continue
-                    yield dt.datetime.strptime(f"{RUN_YEAR}-{m.group(1)}", STAMP), line[19:]
+                    ts = dt.datetime.strptime(f"{RUN_START.year}-{m.group(1)}", STAMP)
+                    if RUN_START - ts > dt.timedelta(days=180):  # the run went over New Year
+                        ts = dt.datetime.strptime(f"{RUN_START.year + 1}-{m.group(1)}", STAMP)
+                    yield ts, line[19:]
                 elif re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ", line):
                     yield parse_ts(line), line[24:]
 
 
-RUN_YEAR = dt.date.today().year
+RUN_START = dt.datetime.now()
+
+
+# What metrics() reads from every "bench:" sample.
+BENCH_KEYS = {"translate_ir_ms", "translate_emit_ms", "translate_blocks", "translate_code_kb", "cache_clears",
+              "compile_ms", "link_ms", "binary_ms", "link_n", "frames_gt100"}
 
 
 def kv(text):
@@ -240,9 +248,8 @@ def resume(path):
 
 def metrics(run):
     meta = json.load(open(os.path.join(run, "run.json")))
-    global RUN_YEAR
-    t0 = dt.datetime.strptime(meta["t0"], STAMP)
-    RUN_YEAR = t0.year
+    global RUN_START
+    t0 = RUN_START = dt.datetime.strptime(meta["t0"], STAMP)
     rows = []
     first = f600 = None
     missing = False
@@ -267,7 +274,10 @@ def metrics(run):
                 benches[-1][1].update(sample)
             else:
                 benches.append((ts, sample))
-            at_end = benches[-1][1]
+    # Half a sample (the log was pulled or lost lines between its two) counts for nothing.
+    benches = [b for b in benches if not BENCH_KEYS - b[1].keys()]
+    if benches:
+        at_end = benches[-1][1]
     m = {"mode": meta["mode"], "package": meta["package"], "seconds": meta["seconds"], "first_frame_ms": first,
          "frame600_ms": f600, "activity_window_ms": meta.get("am_start_total_ms"),
          "front_at_end": meta.get("front_at_end")}

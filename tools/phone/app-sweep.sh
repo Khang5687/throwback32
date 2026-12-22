@@ -590,7 +590,7 @@ run_one() {
     A logcat -d -T "$t0" > "$OUT/logcat.txt"
     # Every process of ours that started in this run (guest services run in
     # processes of their own).
-    pids="$pids $(sed -nE 's/.*Start proc ([0-9]+):dev\.armbat\.debug[:/ ].*/\1/p' "$OUT/logcat.txt" | tr '\n' ' ')"
+    pids="$pids $(sed -nE "s/.*Start proc ([0-9]+):$PKG[:/ ].*/\1/p" "$OUT/logcat.txt" | tr '\n' ' ')"
     mkdir -p "$OUT/app-logs"
     local f
     for f in $(A shell "ls $LOGS" 2>/dev/null | tr -d '\r'); do
@@ -609,12 +609,12 @@ run_one() {
     same=no; [ -n "$pid0" ] && [ "$pid" = "$pid0" ] && same=yes
     # logcat -v threadtime: date time pid tid level tag: message. The
     # container's "signals: SIGSEGV handler at" startup line is not a crash.
-    awk -v pids=" $pids " '
+    awk -v pids=" $pids " -v pkg="$PKG" '
         { ours = index(pids, " " $3 " ") > 0 }
-        / F DEBUG / && /dev\.armbat\.debug/ { tomb = 1 }
+        / F DEBUG / && index($0, pkg) { tomb = 1 }
         /signals: SIG[A-Z]+ handler at/ { next }
         /FATAL|SIGSEGV|SIGABRT|Abort message| backtrace:|ANR in/ {
-            if (ours || /dev\.armbat\.debug/) print
+            if (ours || index($0, pkg)) print
             else if ($5 == "F" && $6 ~ /^DEBUG/) d[++nd] = $0
         }
         END { if (tomb) for (i = 1; i <= nd; i++) print d[i] }' "$OUT/logcat.txt" > "$OUT/crash.txt"
@@ -635,7 +635,7 @@ run_one() {
               grep -oE 'library "[^"]+" not found|cannot locate symbol "[^"]+"' |
               sed -E 's/library "([^"]+)" not found/\1/; s/cannot locate symbol "([^"]+)"/sym:\1/' |
               sort -u | tr '\n' ' ' | sed 's/ $//')
-    anr=no; grep -qE 'ANR in dev\.armbat\.debug|am_anr.*dev\.armbat\.debug' "$OUT/logcat.txt" && anr=yes
+    anr=no; grep -qE "ANR in $PKG|am_anr.*$PKG" "$OUT/logcat.txt" && anr=yes
     # The guest's own E/Guest lines start with linker notes (unsupported
     # DT_FLAGS_1 bits, split over several lines), so another tag's error wins
     # and an E/Guest line is only the fallback.

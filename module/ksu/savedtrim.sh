@@ -26,7 +26,9 @@ trap 'rmdir "$GUARD" 2>/dev/null' EXIT
 # "<time> <KB> <path>" per file, oldest first. Package names and user ids hold no spaces.
 list=$(
   for f in "$ROOT"/*/*/code_cache/translations/*.tb32code; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    # The game owns these folders: no links, and no name that breaks the list's lines (a newline).
+    [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] && [ ! -L "${f%/*/*}" ] || continue
+    case ${f##*/} in *[!A-Za-z0-9._-]*) continue ;; esac
     set -- $(stat -c '%Y %s' "$f" 2>/dev/null)
     [ -n "$2" ] || continue
     echo "$1 $((($2 + 1023) / 1024)) $f"

@@ -55,9 +55,13 @@ def main():
     try:
         upd = json.load(open(os.path.join(MODULE, "update.json")))
     except (OSError, ValueError) as e:
-        upd = {}
+        upd = None
         bad.append(f"update.json: unreadable ({e})")
-    if upd:
+    else:
+        if not isinstance(upd, dict):
+            upd = None
+            bad.append("update.json: not an object")
+    if upd is not None:
         if upd.get("version") != version:
             bad.append(f"update.json: version {upd.get('version')!r} != module.prop {version!r}")
         if str(upd.get("versionCode")) != code:
@@ -83,9 +87,9 @@ def main():
             with zipfile.ZipFile(args.zip) as z:
                 inner = props(z.read("module.prop").decode())
         except (OSError, KeyError, zipfile.BadZipFile) as e:
-            inner = {}
+            inner = None
             bad.append(f"zip: cannot read module.prop ({e})")
-        if inner and (inner.get("version"), inner.get("versionCode")) != (version, code):
+        if inner is not None and (inner.get("version"), inner.get("versionCode")) != (version, code):
             bad.append(f"zip: module.prop {inner.get('version')} ({inner.get('versionCode')}) != {version} ({code})")
         want_name = f"throwback32-{version}.zip"
         if os.path.basename(args.zip) != want_name:

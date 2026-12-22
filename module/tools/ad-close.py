@@ -14,6 +14,10 @@ NAMED = re.compile(r"close|skip|dismiss|关闭|跳过|^[x×✕╳ⓧ]$", re.IGNO
 NOT_CLOSE = re.compile(r"report|feedback|privacy|adchoice|info|mute|sound|volume", re.IGNORECASE)
 
 
+def words_of(node):
+    return " ".join(node.get(k, "") for k in ("text", "content-desc", "resource-id")).strip()
+
+
 def bounds(node):
     m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
     return tuple(int(v) for v in m.groups()) if m else None
@@ -33,7 +37,7 @@ def main():
     width = max(bounds(n)[2] for n in nodes)
     height = max(bounds(n)[3] for n in nodes)
     for node in nodes:
-        words = " ".join(node.get(k, "") for k in ("text", "content-desc", "resource-id")).strip()
+        words = words_of(node)
         b = bounds(node)
         if b[2] > b[0] and b[3] > b[1] and any(NAMED.search(w) for w in (words, node.get("text", "").strip())):
             print((b[0] + b[2]) // 2, (b[1] + b[3]) // 2, "named: " + words[:60].replace(" ", "_"))
@@ -43,7 +47,7 @@ def main():
         b = bounds(node)
         w, h = b[2] - b[0], b[3] - b[1]
         x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
-        words = " ".join(node.get(k, "") for k in ("text", "content-desc", "resource-id"))
+        words = " ".join(words_of(n) for n in node.iter("node"))  # a frame's name can be on its child
         if node.get("clickable") == "true" and 0 < w <= width // 5 and 0 < h <= width // 5 \
                 and y < height * 0.15 and (x < width * 0.2 or x > width * 0.8) and not NOT_CLOSE.search(words):
             corner.append((x < width * 0.2, x, y, node.get("class", "?").rsplit(".", 1)[-1]))
@@ -52,8 +56,10 @@ def main():
         print(x, y, "corner: " + cls)
         return
     if blind is not None:
-        x = width - width // 14 if blind % 2 == 0 else width // 14
-        print(x, int(height * 0.065), "blind corner")
+        x, y = width - width // 14 if blind % 2 == 0 else width // 14, int(height * 0.065)
+        under = [n for n in nodes if bounds(n)[0] <= x <= bounds(n)[2] and bounds(n)[1] <= y <= bounds(n)[3]]
+        if not any(NOT_CLOSE.search(words_of(n)) for n in under):
+            print(x, y, "blind corner")
 
 
 if __name__ == "__main__":

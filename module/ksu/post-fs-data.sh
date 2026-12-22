@@ -30,6 +30,8 @@ if [ "$fails" -ge 2 ]; then
   exit 0
 fi
 : > "$TB32_STATE/boot_pending"
+# A panic seconds from now must not take the mark with it.
+sync
 
 # --- guard test (README.md): a number N in test_fail_boots cuts the next N boots short (service.sh reboots
 # before sys.boot_completed), the way a real boot loop looks to the guard. Counted down before each cut.

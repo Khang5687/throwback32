@@ -115,7 +115,10 @@ find_text() {
             p = index(rec, " " name "=\"")
             if (p == 0) return ""
             rest = substr(rec, p + length(name) + 3)
-            return substr(rest, 1, index(rest, "\"") - 1)
+            rest = substr(rest, 1, index(rest, "\"") - 1)
+            gsub(/&lt;/, "<", rest); gsub(/&gt;/, ">", rest); gsub(/&quot;/, "\"", rest)
+            gsub(/&#39;|&apos;/, "\047", rest); gsub(/&amp;/, "\\&", rest)
+            return rest
         }
         BEGIN { RS = "<node "; want = tolower(want) }
         NR > 1 && attr($0, "package") == pkg {

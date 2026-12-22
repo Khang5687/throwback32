@@ -563,13 +563,15 @@ static int selinux_allows(const char* source, const char* target, const char* cl
     snprintf(path, sizeof(path), "/sys/fs/selinux/class/%s/perms/%s", class, permission);
     unsigned long bit = selinux_number(path);
     int fd = open("/sys/fs/selinux/access", O_RDWR | O_CLOEXEC);
-    if (fd < 0 || index == 0 || bit == 0) {
+    if (fd < 0 || index == 0 || bit == 0 || bit > 32) {
         if (fd >= 0) close(fd);
         return -1;
     }
     char text[512];
     int size = snprintf(text, sizeof(text), "%s %s %lu ffffffff", source, target, index);
-    ssize_t n = write(fd, text, (size_t)size) == size ? read(fd, text, sizeof(text) - 1) : -1;
+    // A context can be up to a page long; one cut short would be another context.
+    ssize_t n = -1;
+    if (size < (int)sizeof(text) && write(fd, text, (size_t)size) == size) n = read(fd, text, sizeof(text) - 1);
     close(fd);
     if (n <= 0) return -1;
     text[n] = 0;

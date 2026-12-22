@@ -476,8 +476,7 @@ crash_scan() {
     # process on the phone: its "pid: N, ... >>> name <<<" line says whose it
     # is, and only ours count (H8: Brave's JNI abort was read as a container
     # crash). A tombstone whose header was in an earlier chunk still counts.
-    awk -v pids=" $PIDSEEN " -v pkg="$PKG" '
-        BEGIN { tomb = -1 }
+    awk -v pids=" $PIDSEEN " -v pkg="$PKG" -v tomb="${TOMB:--1}" -v state="$OUT/.tomb" '
         { ours = index(pids, " " $3 " ") > 0 }
         $5 == "F" && $6 ~ /^DEBUG/ && / pid: [0-9]+, tid: / {
             owner = $0; sub(/.* pid: /, "", owner); sub(/,.*/, "", owner)
@@ -485,10 +484,12 @@ crash_scan() {
             tomb = (index(pids, " " owner " ") > 0 || index(name, pkg) == 1) ? 1 : 0
         }
         /signals: SIG[A-Z]+ handler at/ { next }
-        /FATAL|SIGSEGV|SIGABRT|Abort message|backtrace|ANR in|guest killed|guest exited/ {
+        /FATAL|SIGSEGV|SIGABRT|Abort message| backtrace:|ANR in|guest killed|guest exited/ {
             if (ours || index($0, pkg)) print
             else if ($5 == "F" && $6 ~ /^DEBUG/ && tomb != 0) print
-        }' "$OUT/.chunk" > "$OUT/.crash"
+        }
+        END { print tomb > state }' "$OUT/.chunk" > "$OUT/.crash"
+    TOMB=$(cat "$OUT/.tomb") # whose tombstone the last line was in: the next look can start in its middle
     CR_NEW=$(wc -l < "$OUT/.crash")
     cat "$OUT/.crash" >> "$OUT/crash.txt"
     CR_FAULTS=$(grep -c 'taken by the guest' "$OUT/.chunk")

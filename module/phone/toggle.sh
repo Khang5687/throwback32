@@ -12,9 +12,9 @@ if [ -z "$tool" ]; then
 fi
 case "$1" in
   on)
-    # Without OnePlus' service (ksu/own.sh): the marks of a boot that hung. The pass goes with them: trial first.
+    # Without OnePlus' service (ksu/own.sh): the marks of a bad boot or trial. The pass goes with them: trial first.
     if [ -f /data/adb/modules/throwback32/own_slot ] && [ -e /data/adb/modules/throwback32/disable ]; then
-      (cd /data/adb/throwback32 && rm -f slot_ok && sync && rm -f live_pending live_short)
+      (cd /data/adb/throwback32 && rm -f slot_ok && sync && rm -f live_pending live_short trial_pending boot_pending fail_count)
     fi
     if [ -d /data/adb/modules/tango32 ] && [ ! -e /data/adb/modules/tango32/disable ]; then
       echo "tango32 is on: turn it off first (ksud module disable tango32)"

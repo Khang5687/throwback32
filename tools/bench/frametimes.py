@@ -95,8 +95,8 @@ def intervals(stamps, windows):
     wi = 0
     for a, b in zip(stamps, stamps[1:]):
         # windows are in poll order, so lo and hi grow: advance past windows
-        # that end before a, then test the next few.
-        while wi < len(windows) and windows[wi][1] < a:
+        # that end at a or before (b is later), then test the next few.
+        while wi < len(windows) and windows[wi][1] <= a:
             wi += 1
         seen = False
         for lo, hi in windows[wi:wi + 4]:
