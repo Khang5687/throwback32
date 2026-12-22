@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner, which name the root tool (KernelSU, Magisk or APatch); the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row. -->
+<!-- Modified for Throwback32: the app is named Throwback32; sentence case for the Material 3 shell; home, search, back and About credit strings; the crash report screens, notification and setting; the root mode home (status card, 32-bit apps, waiting reports) and its "allow root" banner, which name the root tool (KernelSU, Magisk or APatch); the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row; importing: progress, and why a file was refused. -->
 <resources>
     <string name="app_name">Throwback32</string>
     <!-- The home top bar's title: the product name, without the debug build's " Debug". -->
@@ -10,7 +10,7 @@
     <string name="close_search">Close search</string>
     <string name="search_empty">No game matches.</string>
     <string name="empty_title">No games yet</string>
-    <string name="empty_hint">Tap Add game and pick an APK.</string>
+    <string name="empty_hint">Tap Add game and pick an APK, .apks or .xapk file. Pick split APKs and .obb files together with the game.</string>
     <string name="add_game">Add game</string>
     <string name="back">Back</string>
 
@@ -55,7 +55,23 @@
     <string name="arm32_none_arm64">None (ARM64 only)</string>
     <string name="arm32_none_java">None (Java only)</string>
 
-    <string name="error_read_apk">Could not read APK</string>
+    <string name="import_title">Adding game</string>
+    <string name="import_reading">Reading the file…</string>
+    <string name="import_copying">Copying… %1$d%%</string>
+    <string name="import_refused">Could not add %1$s</string>
+    <string name="import_several">Not everything was added</string>
+    <string name="import_files_added">Game files added</string>
+    <string name="import_files_added_detail">The extra files for %1$s are in place.</string>
+    <string name="import_files_need_game">The files for %1$s are in place. Now add its APK.</string>
+    <string name="import_unreadable">The file is damaged, or there is no game in it.</string>
+    <string name="import_encrypted">This file is encrypted. Get the game as a plain APK, .apks or .xapk file.</string>
+    <string name="import_incomplete">A part of the game is missing. Pick the base APK and all its split APKs together.</string>
+    <string name="import_unnamed_files">This file does not say which game it belongs to. Its name must look like main.1.com.example.game.obb.</string>
+    <string name="import_64bit">This game is already 64-bit. Install it on the phone the normal way.</string>
+    <string name="import_other_processor">This game is for another kind of processor (%1$s). Get its ARM 32-bit version (armeabi-v7a).</string>
+    <string name="import_newer_android">This game needs Android %1$s or newer.</string>
+    <string name="import_no_room">Not enough free space: it needs %1$s and %2$s is free.</string>
+    <string name="import_not_saved">The phone could not save the files. Check the storage and try again.</string>
     <string name="error_already_added">Already added</string>
     <string name="error_already_added_detail">%1$s is already in the library.</string>
     <string name="ok">OK</string>

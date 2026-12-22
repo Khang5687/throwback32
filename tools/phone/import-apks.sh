@@ -3,11 +3,13 @@
 #
 # Throwback32: add a split install (a base APK plus its splits: the ABI config
 # split, density or language splits, asset packs) to the debug app's library
-# through its own `-e import` dev hook. Runs on the computer the phone is
-# plugged into; talks to the phone only through adb.
+# through its own `-e import` dev hook. A plain APK, an archive (.apks, .xapk,
+# .apkm, .zip) and expansion files (.obb) go the same way, as the Add game
+# button takes them. Runs on the computer the phone is plugged into; talks to
+# the phone only through adb.
 #
 #   import-apks.sh <package> <folder with the APKs>     every *.apk in it
-#   import-apks.sh <package> <base.apk> <split.apk>...  these files
+#   import-apks.sh <package> <file>...                  these files
 #   import-apks.sh <package> --undo                     remove the staged copies
 #
 # Env: SERIAL (default: the one attached phone), TIMEOUT seconds to wait for the app's
@@ -15,9 +17,8 @@
 # container build to import into (default dev.armbat.debug; a tagged build is
 # dev.armbat.debug.<tag>, the release build dev.throwback32).
 #
-# The app finds the base itself (the one APK the platform parses as a
-# package) and keeps the splits next to it in its library as <stem>.splits/.
-# One file works too and is a plain import.
+# The app finds the base itself (the one APK whose manifest names no split) and
+# keeps the splits next to it in its library as <stem>.splits/.
 #
 # What it changes on the phone:
 #   - pushes the files to /data/local/tmp/open-tango32/apps/<package>/ and
@@ -48,7 +49,7 @@ LOG=/sdcard/Android/data/$PKG/files/logs/current.log
 A() { adb -s "$SERIAL" "$@"; }
 die() { echo "import-apks: $*" >&2; exit 1; }
 
-[ $# -ge 2 ] || die "usage: $0 <package> <folder> | <package> <base.apk> <split.apk>... | <package> --undo"
+[ $# -ge 2 ] || die "usage: $0 <package> <folder> | <package> <file>... | <package> --undo"
 GPKG=$1
 shift
 case "$GPKG" in
@@ -72,12 +73,12 @@ if [ $# -eq 1 ] && [ -d "$1" ]; then
 else
     files=("$@")
 fi
-[ ${#files[@]} -ge 1 ] || die "no .apk files given"
+[ ${#files[@]} -ge 1 ] || die "no files given"
 for f in "${files[@]}"; do
     [ -f "$f" ] || die "no $f"
     case "$f" in
-        *.apk) ;;
-        *) die "$f: not an .apk" ;;
+        *.apk|*.apks|*.xapk|*.apkm|*.zip|*.obb) ;;
+        *) die "$f: not an .apk, .apks, .xapk, .apkm, .zip or .obb" ;;
     esac
 done
 
@@ -87,8 +88,8 @@ A shell mkdir -p "$STAGE" || die "mkdir $STAGE failed"
 for f in "${files[@]}"; do
     A push "$f" "$STAGE/$(basename "$f")" >/dev/null || die "push $f failed"
 done
-A shell chmod 644 "$STAGE/*.apk"
-A shell "run-as $PKG sh -c 'rm -rf $INTERNAL && mkdir -p $INTERNAL && cp $STAGE/*.apk $INTERNAL/'" \
+A shell chmod 644 "$STAGE/*"
+A shell "run-as $PKG sh -c 'rm -rf $INTERNAL && mkdir -p $INTERNAL && cp $STAGE/* $INTERNAL/'" \
     || die "run-as copy failed"
 A shell rm -rf "$STAGE"
 
@@ -115,6 +116,6 @@ A shell am force-stop "$PKG"
 [ -n "$result" ] || die "timeout: no 'dev import' line in $LOG"
 printf '%s\n' "$result" | sed 's/^.*\(dev import \|import set\)/\1/'
 case "$result" in
-    *": added "*|*": replaced same-version file "*|*": already there: "*) echo "import-apks: done" ;;
+    *": added "*|*": replaced same-version file "*|*": already there: "*|*": expansion files in place for "*) echo "import-apks: done" ;;
     *) die "import did not add $GPKG (see above)" ;;
 esac

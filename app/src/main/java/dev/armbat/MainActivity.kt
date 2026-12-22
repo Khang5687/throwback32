@@ -1,5 +1,5 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
-// Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner); a game's page and each root mode app row open the "Does this game work?" sheet (WorksSheet); a game's page clears the game's saved translations (SavedTranslations, after ending leftover slot processes), and deleting a game deletes them too.
+// Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner); a game's page and each root mode app row open the "Does this game work?" sheet (WorksSheet); a game's page clears the game's saved translations (SavedTranslations, after ending leftover slot processes), and deleting a game deletes them too. Imports run in ImportModel, take several files at once in every shape GameImport reads, show progress with a cancel button, and say why a file was refused; the `import` extra takes archives too. The bar icons follow a dark-mode switch without a restart.
 package dev.armbat
 
 import android.app.Activity
@@ -20,6 +20,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var guest: GuestLauncher
     private lateinit var library: Library
+    private val importer: ImportModel by viewModels()
 
     /** A back key of the guest's that this activity took and must finish. */
     private var backKeyDelivered = false
@@ -171,13 +173,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         storageReady = GuestStorage.isAvailable()
-        // The bar colours follow the shell's light or dark theme; a running
-        // guest hides both bars itself (GuestLauncher) and onResume keeps them
-        // hidden while it runs.
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-        )
+        styleBars()
         // A close request that reaches a process with no guest is the remains of
         // an earlier one: the shell simply comes up, and the archive the activity
         // was started for is dropped with the request.
@@ -194,6 +190,18 @@ class MainActivity : ComponentActivity() {
             pendingImport = viewArchive(intent)
         }
         setContent { Shell() }
+    }
+
+    /**
+     * The bar colours follow the shell's light or dark theme; a running guest
+     * hides both bars itself (GuestLauncher) and onResume keeps them hidden
+     * while it runs.
+     */
+    private fun styleBars() {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -302,13 +310,16 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * The window was rotated. The guest's canvas is the shape of the window it
-     * draws into, so it has to follow; the shell's own layout follows on its
-     * own.
+     * The window was rotated, or the phone turned dark or light. The guest's
+     * canvas is the shape of the window it draws into, so it has to follow; the
+     * shell's own layout and colours follow on their own, its bar icons do not.
      */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         guest.onConfigurationChanged(newConfig)
+        if (!guest.isRunning()) {
+            styleBars()
+        }
     }
 
     /**
@@ -857,30 +868,28 @@ class MainActivity : ComponentActivity() {
             }
             devImport?.let { path ->
                 devImport = null
-                val result = withContext(Dispatchers.IO) {
+                val results = withContext(Dispatchers.IO) {
                     // A rebuilt test archive keeps its version: replace it
                     // when the bytes differ, or the old build keeps running.
                     // A split install is several ':'-separated files or a
                     // folder that holds them.
-                    runCatching {
-                        val named = path.split(':').filter { it.isNotEmpty() }.map { java.io.File(it) }
-                        val files = named.singleOrNull()?.takeIf { it.isDirectory }
-                            ?.listFiles { file -> file.isFile && file.extension.equals("apk", true) }
-                            ?.sortedBy { it.name }
-                            ?: named
-                        library.importSet(files, replaceChanged = true)
-                    }.getOrElse { error ->
-                        ArmbatLog.e("Armbat", "dev import $path failed", error)
-                        Library.Import.Unreadable
+                    val named = path.split(':').filter { it.isNotEmpty() }.map { java.io.File(it) }
+                    val files = named.singleOrNull()?.takeIf { it.isDirectory }
+                        ?.listFiles { file -> file.isFile && file.extension.lowercase() in GameImport.EXTENSIONS }
+                        ?.sortedBy { it.name }
+                        ?: named
+                    library.import(files.map(PickedFile::of), replaceChanged = true)
+                }
+                for (result in results) {
+                    val outcome = when (result) {
+                        is ImportResult.Added -> (if (result.replaced) "replaced same-version file" else "added") +
+                            " ${result.app.packageName} ${result.app.version} at ${result.app.path}"
+                        is ImportResult.Duplicate -> "already there: ${result.app.packageName} ${result.app.version}"
+                        is ImportResult.Expansions -> "expansion files in place for ${result.packageName}"
+                        is ImportResult.Refused -> "refused: ${result.name}: ${result.problem}"
                     }
+                    ArmbatLog.i("Armbat", "dev import $path: $outcome (library ${GuestStorage.root()})")
                 }
-                val outcome = when (result) {
-                    is Library.Import.Added -> (if (result.replaced) "replaced same-version file" else "added") +
-                        " ${result.app.packageName} ${result.app.version} at ${result.app.path}"
-                    is Library.Import.Duplicate -> "already there: ${result.app.packageName} ${result.app.version}"
-                    Library.Import.Unreadable -> "unreadable"
-                }
-                ArmbatLog.i("Armbat", "dev import $path: $outcome (library ${GuestStorage.root()})")
             }
             devImportObb?.let { paths ->
                 devImportObb = null
@@ -942,51 +951,41 @@ class MainActivity : ComponentActivity() {
             onDispose { onResumed = null }
         }
 
-        // One import path for both the file picker and an APK opened from
-        // outside the container, so a tap on an archive behaves the same way
-        // wherever it happens.
-        suspend fun importArchive(uri: android.net.Uri) {
-            if (!requireStorage()) {
-                return
-            }
-            busy = true
-            val result = withContext(Dispatchers.IO) { library.import(uri) }
-            busy = false
-            when (result) {
-                is Library.Import.Added -> {
-                    screen = Screen.Home
-                    refresh()
-                }
-
-                is Library.Import.Duplicate -> notice = Notice(
-                    title = context.getString(R.string.error_already_added),
-                    text = context.getString(
-                        R.string.error_already_added_detail,
-                        result.app.label,
-                    ),
-                )
-
-                Library.Import.Unreadable -> notice = Notice(
-                    title = context.getString(R.string.error_read_apk),
-                )
+        // One import path for both the file picker and an archive opened from
+        // outside the container, so a tap on one behaves the same way wherever
+        // it happens. Several files are one pick: a base with its splits, a
+        // game with its expansion files.
+        fun importFiles(uris: List<Uri>) {
+            if (requireStorage()) {
+                importer.start(uris)
             }
         }
 
-        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri == null) return@rememberLauncherForActivityResult
-            scope.launch { importArchive(uri) }
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            importFiles(uris)
+        }
+
+        // Cleared last: clearing changes this effect's key and would cancel
+        // the refresh.
+        LaunchedEffect(importer.results) {
+            val results = importer.results ?: return@LaunchedEffect
+            notice = importNotice(context, results)?.let { (title, text) -> Notice(title, text) }
+            if (results.any { it is ImportResult.Added }) {
+                screen = Screen.Home
+                refresh()
+            }
+            importer.taken()
         }
 
         // An archive opened from a file manager arrives as a VIEW intent with a
-        // read grant for its content URI; the activity hands it over once and
-        // clears it so a recreation does not import the same file again. The
-        // handover is cleared only after the import finishes: clearing it first
-        // would change this effect's key and cancel the copy in flight.
+        // read grant for its content URI; it waits for an import that still
+        // runs, and is cleared so a recreation does not import it again.
         val incoming = pendingImport
-        LaunchedEffect(incoming) {
-            val uri = incoming ?: return@LaunchedEffect
-            importArchive(uri)
-            pendingImport = null
+        LaunchedEffect(incoming, importer.running) {
+            if (incoming != null && !importer.running) {
+                importFiles(listOf(incoming))
+                pendingImport = null
+            }
         }
 
         val visible = remember(apps, query) {
@@ -1056,7 +1055,7 @@ class MainActivity : ComponentActivity() {
                                 query = query,
                                 onQueryChange = { query = it },
                                 running = running,
-                                busy = busy,
+                                busy = busy || importer.running,
                                 message = launchError,
                                 onLaunch = { run(it) },
                                 onDetails = { screen = Screen.Details(it) },
@@ -1179,6 +1178,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                     )
+                }
+
+                if (importer.running) {
+                    ImportDialog(importer.percent, onCancel = importer::cancel)
                 }
 
                 // An alert of the updater (a failed download, a missing

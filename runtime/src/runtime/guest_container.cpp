@@ -238,21 +238,41 @@ bool InstallKernelHelpers(GuestArena& arena) {
     // `__kernel_cmpxchg(oldval, newval, ptr)`, so a helper that reads through r0
     // dereferences the old value as a pointer -- address zero for every
     // compare-against-null, which is exactly how a 2012 game touches this page.
+    // The carry flag is part of the contract: it is set on success, and callers
+    // branch on it (`bcc` back to the reload) without looking at r0. A store
+    // that lost its reservation is retried here, never reported.
     put(0xffff0fc0, {
+        0xF57FF05B,  // dmb   ish
         0xE1923F9F,  // ldrex r3, [r2]
-        0xE1530000,  // cmp   r3, r0
-        0x1A000002,  // bne   0xffff0fd8
-        0xE1823F91,  // strex r3, r1, [r2]
-        0xE3530000,  // cmp   r3, #0
-        0x03A00000,  // moveq r0, #0
-        0x13A00001,  // movne r0, #1
+        0xE0533000,  // subs  r3, r3, r0
+        0x01823F91,  // strexeq r3, r1, [r2]
+        0x03330001,  // teqeq r3, #1
+        0x0AFFFFFA,  // beq   0xffff0fc4
+        0xE2730000,  // rsbs  r0, r3, #0
+        0xEAFFFFEF,  // b     0xffff0fa0 (the barrier, then the return)
+    });
+    // __kuser_cmpxchg64(const int64_t* oldval, const int64_t* newval, ptr).
+    put(0xffff0f60, {
+        0xE92D00F0,  // push  {r4-r7}
+        0xE1C040D0,  // ldrd  r4, r5, [r0]
+        0xE1C160D0,  // ldrd  r6, r7, [r1]
+        0xF57FF05B,  // dmb   ish
+        0xE1B20F9F,  // ldrexd r0, r1, [r2]
+        0xE0303004,  // eors  r3, r0, r4
+        0x00313005,  // eorseq r3, r1, r5
+        0x01A23F96,  // strexdeq r3, r6, r7, [r2]
+        0x03330001,  // teqeq r3, #1
+        0x0AFFFFF9,  // beq   0xffff0f70
+        0xF57FF05B,  // dmb   ish
+        0xE2730000,  // rsbs  r0, r3, #0
+        0xE8BD00F0,  // pop   {r4-r7}
         0xE12FFF1E,  // bx    lr
     });
     // __kuser_get_tls: the thread pointer, the register bionic's own __get_tls
     // reads.
     put(0xffff0fe0, {0xEE1D0F70 /* mrc p15, 0, r0, c13, c0, 3 */, 0xE12FFF1E /* bx lr */});
     // __kuser_helper_version: the highest helper this page implements.
-    put(0xffff0ff0, {5});
+    put(0xffff0ffc, {5});
     std::memcpy(arena.Ptr(kKuserPageAddr), page.data(), page.size() * sizeof(std::uint32_t));
     ARMBAT_LOG_INFO("Armbat",
                         "kernel helpers: barrier, cmpxchg and tls at 0x%08x",

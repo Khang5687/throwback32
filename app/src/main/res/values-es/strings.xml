@@ -39,7 +39,6 @@
     <string name="arm32_none_arm64">NINGUNA (SOLO ARM64)</string>
     <string name="arm32_none_java">NINGUNA (SOLO JAVA)</string>
 
-    <string name="error_read_apk">No se pudo leer el APK</string>
     <string name="error_already_added">Ya está en la lista</string>
     <string name="error_already_added_detail">%1$s ya está en la biblioteca.</string>
     <string name="ok">ACEPTAR</string>

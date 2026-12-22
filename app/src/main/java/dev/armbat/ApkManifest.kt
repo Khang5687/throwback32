@@ -1,3 +1,4 @@
+// Modified for Throwback32: header() reads what an import decides on (package, split name, version, lowest Android); attributes are known by their resource id when an archive's attribute names were stripped.
 package dev.armbat
 
 /**
@@ -18,10 +19,13 @@ package dev.armbat
 internal object ApkManifest {
     private const val CHUNK_STRING_POOL = 0x0001
     private const val CHUNK_XML = 0x0003
+    private const val CHUNK_RESOURCE_MAP = 0x0180
     private const val CHUNK_START_ELEMENT = 0x0102
     private const val CHUNK_END_ELEMENT = 0x0103
 
     private const val TYPE_STRING = 0x03
+    private const val TYPE_INT_DECIMAL = 0x10
+    private const val TYPE_INT_HEX = 0x11
     private const val TYPE_INT_BOOLEAN = 0x12
 
     private const val ACTION_MAIN = "android.intent.action.MAIN"
@@ -31,20 +35,78 @@ internal object ApkManifest {
     /** The compiled manifest, at the archive's root. */
     const val FILE = "AndroidManifest.xml"
 
+    /**
+     * What an import decides on before the archive is in the library.
+     *
+     * [split] is the name of a split APK, null for a base. [versionName] is
+     * null when the manifest names a resource instead of a text. [minSdk] is
+     * null when undeclared, or a preview's code name. [splitsRequired]: the
+     * base says it does not run without its splits.
+     */
+    data class Header(
+        val packageName: String,
+        val split: String?,
+        val versionCode: Int?,
+        val versionName: String?,
+        val minSdk: Int?,
+        val splitsRequired: Boolean,
+    )
+
+    /** The header of [manifest], or null when it is malformed or names no package. */
+    fun header(manifest: ByteArray): Header? =
+        runCatching { parseHeader(Bin(manifest)) }.getOrNull()
+
+    private fun parseHeader(bin: Bin): Header? {
+        var root: Map<String, Attribute>? = null
+        var minSdk: Int? = null
+        var splitsRequired = false
+        elements(
+            bin,
+            onStart = { name, attributes ->
+                when (name) {
+                    "manifest" -> if (root == null) {
+                        root = attributes
+                        splitsRequired = attributes["isSplitRequired"]?.flag == true ||
+                            !attributes["requiredSplitTypes"]?.text.isNullOrEmpty()
+                    }
+
+                    "uses-sdk" -> minSdk = attributes["minSdkVersion"]?.number ?: minSdk
+
+                    "meta-data" -> if (attributes["name"]?.text == SPLITS_REQUIRED_META &&
+                        attributes["value"]?.let { it.flag == true || it.text == "true" } == true
+                    ) {
+                        splitsRequired = true
+                    }
+                }
+            },
+            onEnd = {},
+        )
+        val manifest = root ?: return null
+        return Header(
+            packageName = manifest["package"]?.text ?: return null,
+            split = manifest["split"]?.text?.takeIf { it.isNotEmpty() },
+            versionCode = manifest["versionCode"]?.number,
+            versionName = manifest["versionName"]?.text,
+            minSdk = minSdk,
+            splitsRequired = splitsRequired,
+        )
+    }
+
     /** The entry point declared by [manifest], or null when it declares none. */
     fun launcherActivity(manifest: ByteArray): String? =
         runCatching { parse(Bin(manifest)) }.getOrNull()
 
-    private fun parse(bin: Bin): String? {
+    /** Walks the document: every element's name and attributes, and every end. */
+    private inline fun elements(
+        bin: Bin,
+        onStart: (String, Map<String, Attribute>) -> Unit,
+        onEnd: (String) -> Unit,
+    ) {
         require(bin.u16(0) == CHUNK_XML)
         val end = minOf(bin.size, bin.u32(4))
-        var strings: List<String>? = null
+        var strings: List<String> = emptyList()
+        var resources = IntArray(0)
         var offset = 8
-        var packageName: String? = null
-        val candidates = ArrayList<Candidate>()
-        var current: Candidate? = null
-        var filter: Filter? = null
-
         while (offset + 8 <= end) {
             val type = bin.u16(offset)
             val header = bin.u16(offset + 2)
@@ -53,49 +115,66 @@ internal object ApkManifest {
             when (type) {
                 CHUNK_STRING_POOL -> strings = readStrings(bin, offset)
 
-                CHUNK_START_ELEMENT -> {
-                    val pool = strings ?: return null
-                    val name = pool[bin.u32(offset + header + 4)]
-                    val attributes = readAttributes(bin, offset, header, pool)
-                    when (name) {
-                        "manifest" -> packageName = attributes["package"]?.text
-
-                        "activity", "activity-alias" -> if (current == null) {
-                            current = Candidate(
-                                name = resolve(
-                                    attributes["name"]?.text ?: return null,
-                                    packageName,
-                                ),
-                                alias = name == "activity-alias",
-                                target = attributes["targetActivity"]?.text?.let {
-                                    resolve(it, packageName)
-                                },
-                                enabled = attributes["enabled"]?.flag ?: true,
-                            )
-                        }
-
-                        "intent-filter" -> current?.let {
-                            filter = Filter().also(it.filters::add)
-                        }
-
-                        "action" -> attributes["name"]?.text?.let { filter?.actions?.add(it) }
-                        "category" -> attributes["name"]?.text?.let { filter?.categories?.add(it) }
-                    }
+                CHUNK_RESOURCE_MAP -> {
+                    val at = offset + header
+                    resources = IntArray((size - header) / 4) { bin.u32(at + it * 4) }
                 }
 
-                CHUNK_END_ELEMENT -> {
-                    val pool = strings ?: return null
-                    when (pool[bin.u32(offset + header + 4)]) {
-                        "intent-filter" -> filter = null
-                        "activity", "activity-alias" -> {
-                            current?.let(candidates::add)
-                            current = null
-                        }
-                    }
-                }
+                CHUNK_START_ELEMENT -> onStart(
+                    strings[bin.u32(offset + header + 4)],
+                    readAttributes(bin, offset, header, strings, resources),
+                )
+
+                CHUNK_END_ELEMENT -> onEnd(strings[bin.u32(offset + header + 4)])
             }
             offset += size
         }
+    }
+
+    private fun parse(bin: Bin): String? {
+        var packageName: String? = null
+        val candidates = ArrayList<Candidate>()
+        var current: Candidate? = null
+        var filter: Filter? = null
+
+        elements(
+            bin,
+            onStart = { name, attributes ->
+                when (name) {
+                    "manifest" -> packageName = attributes["package"]?.text
+
+                    "activity", "activity-alias" -> if (current == null) {
+                        current = Candidate(
+                            name = resolve(
+                                attributes["name"]?.text ?: return null,
+                                packageName,
+                            ),
+                            alias = name == "activity-alias",
+                            target = attributes["targetActivity"]?.text?.let {
+                                resolve(it, packageName)
+                            },
+                            enabled = attributes["enabled"]?.flag ?: true,
+                        )
+                    }
+
+                    "intent-filter" -> current?.let {
+                        filter = Filter().also(it.filters::add)
+                    }
+
+                    "action" -> attributes["name"]?.text?.let { filter?.actions?.add(it) }
+                    "category" -> attributes["name"]?.text?.let { filter?.categories?.add(it) }
+                }
+            },
+            onEnd = { name ->
+                when (name) {
+                    "intent-filter" -> filter = null
+                    "activity", "activity-alias" -> {
+                        current?.let(candidates::add)
+                        current = null
+                    }
+                }
+            },
+        )
 
         var chosen: Candidate? = null
         var chosenRank = Int.MAX_VALUE
@@ -200,6 +279,7 @@ internal object ApkManifest {
         chunk: Int,
         header: Int,
         strings: List<String>,
+        resources: IntArray,
     ): Map<String, Attribute> {
         val attributeStart = bin.u16(chunk + header + 8)
         val attributeSize = bin.u16(chunk + header + 10)
@@ -208,17 +288,22 @@ internal object ApkManifest {
         val attributes = HashMap<String, Attribute>(count)
         for (index in 0 until count) {
             val at = chunk + header + attributeStart + index * attributeSize
-            val name = strings[bin.u32(at + 4)]
+            // The platform knows an attribute by its resource id; an
+            // obfuscator may have emptied the name next to it.
+            val nameIndex = bin.u32(at + 4)
+            val name = resources.getOrNull(nameIndex)?.let(ATTRIBUTE_IDS::get) ?: strings[nameIndex]
             val raw = bin.u32(at + 8)
             val valueType = bin.u8(at + 15)
             val data = bin.u32(at + 16)
             attributes[name] = when {
                 // A string attribute keeps its text in the pool, named either
                 // by the raw value or by the typed value.
-                raw != -1 -> Attribute(strings[raw], null)
-                valueType == TYPE_STRING -> Attribute(strings[data], null)
-                valueType == TYPE_INT_BOOLEAN -> Attribute(null, data != 0)
-                else -> Attribute(null, null)
+                valueType == TYPE_INT_BOOLEAN -> Attribute(strings.getOrNull(raw), flag = data != 0)
+                valueType == TYPE_INT_DECIMAL || valueType == TYPE_INT_HEX ->
+                    Attribute(strings.getOrNull(raw), number = data)
+                raw != -1 -> Attribute(strings[raw])
+                valueType == TYPE_STRING -> Attribute(strings[data])
+                else -> Attribute()
             }
         }
         return attributes
@@ -226,7 +311,23 @@ internal object ApkManifest {
 
     private const val UTF8_FLAG = 0x100
 
-    private class Attribute(val text: String?, val flag: Boolean?)
+    /** What a bundle tool writes into a base that needs its splits, for stores older than Android 11. */
+    private const val SPLITS_REQUIRED_META = "com.android.vending.splits.required"
+
+    /** android.R.attr, for the attributes read here. */
+    private val ATTRIBUTE_IDS = mapOf(
+        0x01010003 to "name",
+        0x0101000e to "enabled",
+        0x01010024 to "value",
+        0x01010202 to "targetActivity",
+        0x0101020c to "minSdkVersion",
+        0x0101021b to "versionCode",
+        0x0101021c to "versionName",
+        0x01010591 to "isSplitRequired",
+        0x0101064e to "requiredSplitTypes",
+    )
+
+    private class Attribute(val text: String? = null, val flag: Boolean? = null, val number: Int? = null)
 
     private class Filter {
         val actions = HashSet<String>()

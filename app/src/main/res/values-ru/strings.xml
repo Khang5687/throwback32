@@ -39,7 +39,6 @@
     <string name="arm32_none_arm64">НЕТ (В APK ТОЛЬКО ARM64)</string>
     <string name="arm32_none_java">НЕТ (ТОЛЬКО JAVA)</string>
 
-    <string name="error_read_apk">Не удалось прочитать APK</string>
     <string name="error_already_added">Уже добавлено</string>
     <string name="error_already_added_detail">%1$s уже есть в библиотеке.</string>
     <string name="ok">ОК</string>

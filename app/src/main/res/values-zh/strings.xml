@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row. -->
+<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row; importing: progress, and why a file was refused; the library screen's search, add and back. -->
 <resources>
     <string name="app_name">Throwback32</string>
 
     <string name="search_hint">搜索</string>
+    <string name="clear_search">清除搜索内容</string>
+    <string name="close_search">关闭搜索</string>
+    <string name="search_empty">没有匹配的游戏。</string>
     <string name="empty_title">没有应用</string>
-    <string name="empty_hint">添加 APK 以开始。</string>
+    <string name="empty_hint">点按“添加游戏”，选择 APK、.apks 或 .xapk 文件。拆分 APK 和 .obb 文件请与游戏一起选择。</string>
+    <string name="add_game">添加游戏</string>
+    <string name="back">返回</string>
 
     <string name="settings">设置</string>
     <string name="language">语言</string>
@@ -41,7 +46,23 @@
     <string name="arm32_none_arm64">无（仅 ARM64）</string>
     <string name="arm32_none_java">无（仅 JAVA）</string>
 
-    <string name="error_read_apk">无法读取 APK</string>
+    <string name="import_title">正在添加游戏</string>
+    <string name="import_reading">正在读取文件…</string>
+    <string name="import_copying">正在复制… %1$d%%</string>
+    <string name="import_refused">无法添加 %1$s</string>
+    <string name="import_several">部分内容未添加</string>
+    <string name="import_files_added">已添加游戏文件</string>
+    <string name="import_files_added_detail">%1$s 的附加文件已就位。</string>
+    <string name="import_files_need_game">%1$s 的文件已就位。现在请添加它的 APK。</string>
+    <string name="import_unreadable">文件已损坏，或其中没有游戏。</string>
+    <string name="import_encrypted">此文件已加密。请获取该游戏的普通 APK、.apks 或 .xapk 文件。</string>
+    <string name="import_incomplete">游戏缺少一部分。请同时选择基础 APK 和所有拆分 APK。</string>
+    <string name="import_unnamed_files">无法判断此文件属于哪个游戏。文件名应类似 main.1.com.example.game.obb。</string>
+    <string name="import_64bit">此游戏已是 64 位，请直接在手机上正常安装。</string>
+    <string name="import_other_processor">此游戏适用于其他类型的处理器（%1$s）。请获取它的 32 位 ARM 版本（armeabi-v7a）。</string>
+    <string name="import_newer_android">此游戏需要 Android %1$s 或更高版本。</string>
+    <string name="import_no_room">可用空间不足：需要 %1$s，仅剩 %2$s。</string>
+    <string name="import_not_saved">手机无法保存文件。请检查存储空间后重试。</string>
     <string name="error_already_added">已添加</string>
     <string name="error_already_added_detail">%1$s 已在应用库中。</string>
     <string name="ok">确定</string>
