@@ -2,6 +2,7 @@
 // Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 // Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id; it first drops other games' files, least recently played first, to keep the folder under 1 GB.
+// Also: GuestCode gives dynarmic a block's guest code in one piece, for the hash a saved or shared block is checked with; the switches inside dynarmic that change its code (CodeFlags) are part of the store's settings and of the file's key.
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_modules.h"
@@ -378,6 +379,12 @@ public:
         std::uint32_t value;
         std::memcpy(&value, arena_.Ptr(addr), sizeof(value));
         return ApplyGuestProbes(addr, value);
+    }
+
+    // The guest code a saved block was made from is hashed straight from the
+    // arena. Unmapped code has no hash; it is not a guest fault.
+    const std::uint8_t* GuestCode(VAddr start, std::size_t size) override {
+        return arena_.IsMapped(start, size) ? reinterpret_cast<const std::uint8_t*>(arena_.Ptr(start)) : nullptr;
     }
 
     void InterpreterFallback(VAddr pc, size_t num_instructions) override {
@@ -759,10 +766,22 @@ namespace {
 std::mutex g_machines_mutex;
 std::vector<A32Machine*> g_machines;
 
+// What a Jit's code depends on: the fastmem arena, block linking, the FPCR for
+// NEON, cycle counting, and CodeFlags().
+using JitSettings = std::tuple<std::uintptr_t, bool, bool, bool, std::uint64_t>;
+
+// The switches inside dynarmic that change the code it makes, among them which
+// guest registers stay in host registers. A block made with others does not
+// run slower, it runs wrong.
+std::uint64_t CodeFlags(const Dynarmic::A32::UserConfig& config) {
+    return static_cast<std::uint32_t>(config.optimizations) |
+           (config.unsafe_optimizations ? 1ull << 32 : 0) |
+           (config.very_verbose_debugging_output ? 1ull << 33 : 0);
+}
+
 // The shared block stores (SharedCodeFor), one per Jit settings.
 std::mutex g_stores_mutex;
-std::map<std::tuple<std::uintptr_t, bool, bool, bool>, std::shared_ptr<Dynarmic::A32::SharedCode>>
-    g_stores;  // under g_stores_mutex
+std::map<JitSettings, std::shared_ptr<Dynarmic::A32::SharedCode>> g_stores;  // under g_stores_mutex
 
 // SaveTranslations: where the files go once the container names the game, and
 // the Jit settings that already have a file (one store per file).
@@ -889,8 +908,7 @@ std::uint64_t RuntimeBuildKey() {
 
 // Gives `store` the saved-translations file for its settings. Called with
 // g_stores_mutex held, once the game is known.
-void AttachSavedCode(const std::tuple<std::uintptr_t, bool, bool, bool>& settings,
-                     Dynarmic::A32::SharedCode& store) {
+void AttachSavedCode(const JitSettings& settings, Dynarmic::A32::SharedCode& store) {
     static const int mode = [] {
         const std::string value = LogSwitch("debug.armbat.savedcode");
         const int chosen = value == "0" ? 0 : value == "verify" ? 2 : 1;
@@ -909,7 +927,7 @@ void AttachSavedCode(const std::tuple<std::uintptr_t, bool, bool, bool>& setting
         }
         return;
     }
-    const auto& [fastmem_pointer, block_linking, neon_guest_fpcr, cycle_counting] = settings;
+    const auto& [fastmem_pointer, block_linking, neon_guest_fpcr, cycle_counting, code_flags] = settings;
     // Two stores that differ only in the fastmem arena would write one file.
     if (!g_saved_settings.insert({fastmem_pointer != 0, block_linking, neon_guest_fpcr, cycle_counting}).second) {
         return;
@@ -918,8 +936,10 @@ void AttachSavedCode(const std::tuple<std::uintptr_t, bool, bool, bool>& setting
     std::snprintf(name, sizeof(name), "-f%dl%dn%dc%d.tb32code", fastmem_pointer != 0 ? 1 : 0,
                   block_linking ? 1 : 0, neon_guest_fpcr ? 1 : 0, cycle_counting ? 1 : 0);
     const std::string path = g_saved_directory + "/" + g_saved_game + name;
-    // The settings are in the name; the key adds the build that made the code.
-    if (!store.SaveTo(path, build, kSavedCap, mode == 2)) {
+    // Most settings are in the name; the key adds the build that made the code
+    // and the code flags, so a file made with others is started over.
+    const std::uint64_t key = (build ^ code_flags) * 0x9e3779b97f4a7c15ull;
+    if (!store.SaveTo(path, key, kSavedCap, mode == 2)) {
         ARMBAT_LOG_WARN("Armbat", "jit: saved translations: can't use %s", path.c_str());
         return;
     }
@@ -936,8 +956,8 @@ void AttachSavedCode(const std::tuple<std::uintptr_t, bool, bool, bool>& setting
 // The switch debug.armbat.sharedcode: "0" turns it off, "verify" copies
 // nothing and compares every repeat translation with the shared one instead,
 // describing the first mismatches in the log.
-std::shared_ptr<Dynarmic::A32::SharedCode> SharedCodeFor(std::uintptr_t fastmem_pointer,
-                                                          const A32Machine::Config& config) {
+std::shared_ptr<Dynarmic::A32::SharedCode> SharedCodeFor(const Dynarmic::A32::UserConfig& user_config,
+                                                         const A32Machine::Config& config) {
     static const int mode = [] {
         const std::string value = LogSwitch("debug.armbat.sharedcode");
         const int chosen = value == "0" ? 0 : value == "verify" ? 2 : 1;
@@ -949,8 +969,8 @@ std::shared_ptr<Dynarmic::A32::SharedCode> SharedCodeFor(std::uintptr_t fastmem_
         return nullptr;
     }
     const std::lock_guard lock(g_stores_mutex);
-    const std::tuple settings{fastmem_pointer, config.block_linking, config.neon_guest_fpcr,
-                              config.cycle_counting};
+    const JitSettings settings{user_config.fastmem_pointer.value_or(0), config.block_linking,
+                               config.neon_guest_fpcr, config.cycle_counting, CodeFlags(user_config)};
     auto& store = g_stores[settings];
     if (store == nullptr) {
         store = std::make_shared<Dynarmic::A32::SharedCode>(mode == 2, [](const std::string& text) {
@@ -1026,7 +1046,7 @@ struct A32Machine::Impl {
         // cp15 must be installed before the Jit is built: the coprocessor table is
         // read when blocks are compiled, and `mrc p15` appears in ordinary code.
         user_config.coprocessors[15] = std::make_shared<Cp15>(&tls_base);
-        user_config.shared_code = SharedCodeFor(user_config.fastmem_pointer.value_or(0), config);
+        user_config.shared_code = SharedCodeFor(user_config, config);
         auto jit = std::make_unique<Dynarmic::A32::Jit>(user_config);
         jit->SetCpsr(kUserModeCpsr);
         callbacks->Attach(jit.get());
