@@ -7,6 +7,10 @@
 // against the platform's own function, looked up in libc.so / libm.so with
 // dlsym, so a shim that changes a single bit shows up as diff=N > 0.
 //
+// A static program (TB32_STATIC) has no libc.so to look in: the
+// platform's own function is then the linked one, and only the times mean
+// something. It is the native 32-bit baseline (tools/bench/calls_bench.py).
+//
 // Output: "<name words> <seconds>s (<check>)", the format tools/phone/bench.sh
 // parses. The check is "diff=N" (and a checksum for the timed loops).
 
@@ -15,7 +19,31 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
+
+#ifdef TB32_STATIC
+static void* static_symbol(const char* name) {
+    static const struct {
+        const char* name;
+        void* function;
+    } kLinked[] = {
+        {"memcpy", (void*)memcpy}, {"memmove", (void*)memmove}, {"memset", (void*)memset},
+        {"memcmp", (void*)memcmp}, {"strlen", (void*)strlen},   {"sinf", (void*)sinf},
+        {"cosf", (void*)cosf},     {"sqrtf", (void*)sqrtf},     {"powf", (void*)powf},
+        {"atan2f", (void*)atan2f}, {"sin", (void*)sin},         {"cos", (void*)cos},
+        {"sqrt", (void*)sqrt},     {"pow", (void*)pow},         {"atan2", (void*)atan2},
+    };
+    for (unsigned i = 0; i < sizeof(kLinked) / sizeof(kLinked[0]); ++i) {
+        if (strcmp(kLinked[i].name, name) == 0) return kLinked[i].function;
+    }
+    return NULL;
+}
+#define dlopen(name, flags) ((void*)(name))
+#define dlsym(library, name) ((void)(library), static_symbol(name))
+#define dlerror() "static"
+#endif
 
 #define BUFFER_BYTES (1u << 21)
 
@@ -133,7 +161,7 @@ static void check_memory(void) {
         for (unsigned i = 0; i < sizeof(check_a); ++i) {
             check_a[i] = check_b[i] = (unsigned char)next_random();
         }
-        const size_t length = next_random() % 6000u;
+        const size_t length = next_random() % (round % 3 ? 300u : 6000u);
         const size_t from = next_random() % 64u;
         const size_t to = next_random() % 2048u;
         switch (round % 5) {
@@ -180,6 +208,45 @@ static void check_memory(void) {
         }
     }
     printf("check memory %.6fs (diff=%u)\n", now() - start, diff);
+}
+
+// The same functions on ranges that end where the memory ends: a byte read or
+// written too far stops the program.
+static void check_edges(void) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char* const pages = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED || mprotect(pages + page, page, PROT_NONE) != 0 ||
+        mprotect(pages + 3 * page, page, PROT_NONE) != 0) {
+        printf("check edges 0.000000s (missing)\n");
+        return;
+    }
+    unsigned char* const end = pages + page;
+    unsigned char* const other_end = pages + 3 * page;
+    unsigned diff = 0;
+    const double start = now();
+    for (size_t length = 0; length <= 1100; ++length) {
+        unsigned char* const a = end - length;
+        unsigned char* const b = other_end - length;
+        const int value = (int)(length % 255u) + 1;
+        f_memset(a, value, length);
+        f_memcpy(b, a, length);
+        diff += f_memcmp(a, b, length) != 0;
+        for (size_t i = 0; i < length; ++i) diff += b[i] != value;
+        if (length == 0) continue;
+        const size_t at = next_random() % length;
+        b[at] = 0;
+        diff += f_memcmp(a, b, length) <= 0;
+        diff += f_memcmp(b, a, length) >= 0;
+        diff += f_strlen((const char*)b) != at;
+        b[at] = (unsigned char)value;
+        b[length - 1] = 0;
+        diff += f_strlen((const char*)b) != length - 1;
+        const size_t step = next_random() % length;
+        f_memmove(b, b + step, length - step);
+        diff += b[length - step - 1] != 0;
+    }
+    munmap(pages, 4 * page);
+    printf("check edges %.6fs (diff=%u)\n", now() - start, diff);
 }
 
 typedef float (*float1)(float);
@@ -407,6 +474,7 @@ int main(int argc, char** argv) {
 
     time_memory();
     check_memory();
+    check_edges();
 
     run_float("sinf", (void*)sinf, libm, 1, 100.0f, 0.0f);
     run_float("cosf", (void*)cosf, libm, 1, 100.0f, 0.0f);
