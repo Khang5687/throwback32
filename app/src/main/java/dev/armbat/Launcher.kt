@@ -1,6 +1,7 @@
 // Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it; the details screen offers the game's frame rate.
 // Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet) and a "Clear saved translations" row with their size (SavedTranslations), greyed out while the game starts or when nothing is saved.
-@file:OptIn(ExperimentalMaterial3Api::class)
+// Also: a game that is alive is marked in the list with Resume and Close, a tap on its row resumes it (a long press opens its details), and its details offer Close instead of Delete.
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package dev.armbat
 
@@ -11,9 +12,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -174,6 +177,9 @@ fun HomeScreen(
     query: String,
     onQueryChange: (String) -> Unit,
     running: String?,
+    /** The game that is alive behind the library, by its path: its row offers [onLaunch] as Resume, and [onClose]. */
+    alive: String?,
+    onClose: () -> Unit,
     busy: Boolean,
     message: String,
     onLaunch: (ApkInfo) -> Unit,
@@ -323,9 +329,11 @@ fun HomeScreen(
                         GameRow(
                             app = app,
                             starting = running == app.path,
+                            alive = alive == app.path,
                             showPackage = app.label.trim().lowercase(Locale.ROOT) in sharedLabels,
                             onLaunch = { onLaunch(app) },
                             onDetails = { onDetails(app) },
+                            onClose = onClose,
                         )
                     }
                 }
@@ -335,13 +343,28 @@ fun HomeScreen(
 }
 
 @Composable
-private fun GameRow(app: ApkInfo, starting: Boolean, showPackage: Boolean, onLaunch: () -> Unit, onDetails: () -> Unit) {
+private fun GameRow(
+    app: ApkInfo,
+    starting: Boolean,
+    alive: Boolean,
+    showPackage: Boolean,
+    onLaunch: () -> Unit,
+    onDetails: () -> Unit,
+    onClose: () -> Unit,
+) {
     ListItem(
-        modifier = Modifier.clickable(onClick = onDetails),
+        modifier = if (alive) {
+            Modifier.combinedClickable(onLongClick = onDetails, onClick = onLaunch)
+        } else {
+            Modifier.clickable(onClick = onDetails)
+        },
         leadingContent = { AppIcon(app, Modifier.size(48.dp).alpha(if (starting) 0.4f else 1f)) },
         headlineContent = { Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
             Column {
+                if (alive) {
+                    Text(stringResource(R.string.game_running), color = MaterialTheme.colorScheme.primary)
+                }
                 if (app.version.isNotBlank()) {
                     Text(app.version, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -356,6 +379,15 @@ private fun GameRow(app: ApkInfo, starting: Boolean, showPackage: Boolean, onLau
         trailingContent = {
             if (starting) {
                 CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+            } else if (alive) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close_game))
+                    }
+                    Button(onClick = onLaunch) {
+                        Text(stringResource(R.string.resume_game))
+                    }
+                }
             } else {
                 FilledTonalButton(onClick = onLaunch) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -388,13 +420,14 @@ private fun InfoLine(label: String, value: String) {
 /**
  * "Clear saved translations": the size of the blocks the runtime saved for
  * this game's next start ([savedBytes], -1 while it is read); a tap deletes
- * them. Greyed out while the game starts and when nothing is saved.
+ * them. Greyed out while the game starts or is alive, and when nothing is saved.
  */
 @Composable
-private fun SavedTranslationsRow(savedBytes: Long, enabled: Boolean, onClear: () -> Unit) {
+private fun SavedTranslationsRow(savedBytes: Long, enabled: Boolean, alive: Boolean, onClear: () -> Unit) {
     val supporting = when {
         savedBytes < 0 -> null
         savedBytes == 0L -> stringResource(R.string.saved_code_none)
+        alive -> stringResource(R.string.game_close_first)
         !enabled -> stringResource(R.string.saved_code_running)
         else -> stringResource(R.string.saved_code_size, sizeLabel(savedBytes))
     }
@@ -455,6 +488,8 @@ private fun FrameRateRow(app: ApkInfo) {
 fun DetailsScreen(
     app: ApkInfo,
     launching: Boolean,
+    alive: Boolean,
+    onClose: () -> Unit,
     launchError: String,
     onLaunch: () -> Unit,
     onDelete: () -> Unit,
@@ -488,7 +523,7 @@ fun DetailsScreen(
                 InfoLine(stringResource(R.string.version), app.version)
                 InfoLine("ARMv7", arm32Label(app))
                 InfoLine("ARM64", arm64Label(app))
-                SavedTranslationsRow(savedBytes, enabled = !launching && savedBytes > 0, onClear = onClearSaved)
+                SavedTranslationsRow(savedBytes, enabled = !launching && !alive && savedBytes > 0, alive = alive, onClear = onClearSaved)
                 FrameRateRow(app)
                 SectionTitle(stringResource(R.string.libraries))
                 val libraries = app.arm32 + app.arm64
@@ -518,13 +553,14 @@ fun DetailsScreen(
                 )
             }
             Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(onClick = onDelete, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.delete))
+                // A live game still uses its files: it is closed first.
+                OutlinedButton(onClick = if (alive) onClose else onDelete, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(if (alive) R.string.close_game else R.string.delete))
                 }
                 Button(onClick = onLaunch, enabled = !launching, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.launch))
+                    Text(stringResource(if (alive) R.string.resume_game else R.string.launch))
                 }
             }
         }

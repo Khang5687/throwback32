@@ -329,6 +329,21 @@
         </activity>
 
         <!--
+            Ends the main process, which holds one game for its whole life,
+            and starts it again: another game, or the library after Close. In
+            the crash watcher's process, which runs while a game does. A
+            rotation must not build it twice.
+        -->
+        <activity
+            android:name=".RestartActivity"
+            android:exported="false"
+            android:process=":report"
+            android:taskAffinity="${applicationId}.restart"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|colorMode|keyboard|keyboardHidden|navigation"
+            android:theme="@style/Theme.Armbat" />
+
+        <!--
             Holds the process in the foreground while a guest runs. The guest
             itself never sees this: it keeps its own threads and its own window,
             and the service only carries the process importance that a running

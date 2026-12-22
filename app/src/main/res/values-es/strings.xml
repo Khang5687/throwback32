@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row. -->
+<!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row; a game that is alive (Resume, Close). -->
 <resources>
     <string name="search_hint">Buscar</string>
     <string name="empty_title">SIN APLICACIONES</string>
@@ -18,6 +18,10 @@
     <string name="cancel">CANCELAR</string>
 
     <string name="launch">INICIAR</string>
+    <string name="resume_game">CONTINUAR</string>
+    <string name="close_game">CERRAR JUEGO</string>
+    <string name="game_running">En ejecución</string>
+    <string name="game_close_first">Cierra primero el juego</string>
     <string name="launching">INICIANDO…</string>
     <string name="launch_preparing">Preparando…</string>
     <string name="launch_loading">Cargando…</string>

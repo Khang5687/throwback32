@@ -70,10 +70,16 @@ limit, cores and memory tagging.
   a late `#extension` are repaired (`gles: shader N repaired`); the start value
   is set after the link. A guest that asks for an ES 3.1 or 3.2 context is
   refused, because the container reports 3.0.
+- **A live game behind the library.** One process holds one game. The
+  Throwback32 icon shows the library over a game that is alive; the game gets
+  `onPause` and `onStop`, its views stay in the window but are told they are
+  hidden, and a tap on its tile resumes it (`GuestPresence`, log line
+  `launch: resumed <package> in N ms`). Another game ends the first one and
+  starts in a new process through `RestartActivity`.
 - **Background.** An app whose last screen closes ends after half a second,
-  unless one of its services is in the foreground. Then Throwback32 goes to the
-  back and the app runs on, until 60 seconds after its last foreground service
-  stops. The log lines start with `guest background:`.
+  unless one of its services is in the foreground. Then the library shows and
+  the app runs on, until 60 seconds after its last foreground service stops.
+  The log lines start with `guest background:`.
 - **Unpacked libraries.** `code_cache/armbat/app-libs` keeps the last game's
   libraries and `app-libs.stamps` says what each was made from. Delete the
   stamps to force a fresh unpack.

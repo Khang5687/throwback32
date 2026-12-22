@@ -86,8 +86,8 @@ class GuestService : Service() {
      * A guest has no window of its own that the platform could put a button on,
      * and its process cannot outlive the guest world inside it, so the request
      * is handed to the launcher's activity: the task comes forward, the session
-     * is torn down there, and the shell is reopened in a fresh process (see
-     * [MainActivity.closeGuest]). The action carries no icon: current system UI
+     * is torn down there, and a player who was in the library gets it back in a
+     * fresh process (see [MainActivity.closeGuest]). The action carries no icon: current system UI
      * does not draw one and the label is all a player sees.
      */
     private fun closeAction(): Notification.Action {

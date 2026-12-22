@@ -118,8 +118,8 @@ internal class GuestForeground(
  * plays on; the container ended the process half a second after that activity
  * (VLC opening a sound file: StartActivity finishes, its services start, and
  * "guest world ends with the process"). While a service of the archive is in
- * the foreground the session is kept and the container's task goes to the
- * back, which is what the player sees on a phone.
+ * the foreground the session is kept, and the container shows its library,
+ * where the player can open the archive again or close it.
  *
  * Once no service is in the foreground the platform leaves an application in
  * the background a minute before it stops its services
@@ -133,8 +133,6 @@ internal class GuestBackground(
     private val foreground: GuestForeground,
     /** Whether the archive still has no activity. */
     private val screenless: () -> Boolean,
-    /** Puts the container's task behind the others; false when it cannot. */
-    private val hide: () -> Boolean,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var end: (() -> Unit)? = null
@@ -162,7 +160,7 @@ internal class GuestBackground(
      * without one; [finish] then runs once it no longer does.
      */
     fun keep(finish: () -> Unit): Boolean {
-        if (!foreground.any() || !hide()) {
+        if (!foreground.any()) {
             return false
         }
         ArmbatLog.i(TAG, "guest background: a foreground service runs on, the archive keeps its session")
@@ -171,20 +169,7 @@ internal class GuestBackground(
         return true
     }
 
-    /**
-     * The player came back to the container. True when the archive ran on
-     * without a screen and has to be given one: its launcher activity, as a
-     * tap on its icon does on a phone.
-     */
-    fun returned(): Boolean {
-        if (end == null) {
-            return false
-        }
-        forget()
-        return screenless()
-    }
-
-    /** The session ended some other way: nothing is left to end or to open. */
+    /** The session ended some other way, or the archive gets an activity again: nothing is left to end. */
     fun forget() {
         end = null
         main.removeCallbacks(ending)

@@ -33,9 +33,8 @@ class GuestForegroundTest {
     private val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val foreground = GuestForeground { manager }
     private var screenless = true
-    private var hides = true
     private var ended = 0
-    private val background = GuestBackground(foreground, { screenless }, { hides })
+    private val background = GuestBackground(foreground) { screenless }
 
     private fun play() = foreground.set(
         PLAYER,
@@ -100,12 +99,11 @@ class GuestForegroundTest {
     }
 
     @Test
-    fun comingBackAsksForAScreenOnce() {
+    fun anArchiveThatIsOpenedAgainIsNotEnded() {
         play()
         assertTrue(keep())
 
-        assertTrue(background.returned())
-        assertFalse(background.returned())
+        background.forget()
         foreground.ended(PLAYER)
         pass(600)
         assertEquals(0, ended)
@@ -119,14 +117,6 @@ class GuestForegroundTest {
         foreground.ended(PLAYER)
         pass(600)
         assertEquals(0, ended)
-        assertFalse(background.returned())
-    }
-
-    @Test
-    fun aTaskThatCannotBeHiddenEnds() {
-        hides = false
-        play()
-        assertFalse(keep())
     }
 
     @Test

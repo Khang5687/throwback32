@@ -1,5 +1,6 @@
 // Modified for Throwback32: the `launch` dev hook forwards its other extras to the guest and asks no permissions, and its data URI too; debug `import` and `import-obb` extras (`import` replaces a same-version archive whose bytes differ, and takes a split install as ':'-separated files or a folder; `import-obb` leaves a same-size file in place); launch steps logged; a debug build without all files access starts in its private tree instead of opening the grant screen; answers to the guest's permission requests go back to the guest; the guest's starts of other applications for a result (activities and IntentSenders) are answered back to it, across a recreated process too; the shell's test tags show as view ids in a uiautomator dump; getTheme answers a guest activity's theme application with that activity's own theme (GuestLauncher.childTheme).
 // Also: the shell is Material 3 inside AppTheme (light or dark as the system is, or as Settings > Theme picks: AppNightMode) with the platform's own navigation bar; the system bars are hidden only while a guest runs; a game's start and its normal end tell the crash watcher (CrashWatch), and Settings holds the crash-report choice; the notification permission is asked when a crash report needs it, never at start; with the root module installed and root allowed, home is the root mode home (RootHomeScreen: status card and switch, installed 32-bit apps, waiting reports), the module's kept crashes are imported on every resume, and the shared storage is not asked for; with the module there and root not allowed, the shell's home carries a banner that says how to allow it (RootAccessBanner); a game's page and each root mode app row open the "Does this game work?" sheet (WorksSheet); a game's page clears the game's saved translations (SavedTranslations, after ending leftover slot processes), and deleting a game deletes them too. Imports run in ImportModel, take several files at once in every shape GameImport reads, show progress with a cancel button, and say why a file was refused; the `import` extra takes archives too. The bar icons follow a dark-mode switch without a restart.
+// Also: a game that is alive stays so behind the library: a plain start of the container (its icon) shows the library over it, its tile offers Resume and Close, and `launch` for it brings it back; another game, or Close, starts the container in a new process (RestartActivity).
 package dev.armbat
 
 import android.app.Activity
@@ -12,6 +13,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.view.KeyEvent
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -35,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
@@ -116,6 +120,21 @@ class MainActivity : ComponentActivity() {
      */
     private var restoreApk: String? = null
 
+    /** The archive the player tapped while another one held the last process ([EXTRA_PLAY]). */
+    private var playApk: String? = null
+
+    /** Counts `launch` requests that reach the shell after its start. */
+    private var launchRequests by mutableStateOf(0)
+
+    /** The shell while it lies over an archive that is alive. */
+    private var overlay: ComposeView? = null
+
+    /** The archive behind the shell that can be resumed, by its path. */
+    private var alive by mutableStateOf<String?>(null)
+
+    /** This process ends with its archive once it is covered, and [RestartActivity] starts the next one. */
+    private var leaving = false
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
     }
@@ -133,6 +152,11 @@ class MainActivity : ComponentActivity() {
             CrashWatch.end(applicationContext)
             showLibrary()
         }
+        guest.onHeld = ::showLibrary
+        // Only for the start it was sent with: a process Android ended comes
+        // back to the library.
+        playApk = intent?.getStringExtra(EXTRA_PLAY)?.takeIf { savedInstanceState == null }
+        intent?.removeExtra(EXTRA_PLAY)
         // A guest activity waited for another application's answer when the
         // platform ended this process; it is brought back once the shell has
         // the library (see the storage effect in Shell).
@@ -151,6 +175,12 @@ class MainActivity : ComponentActivity() {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     if (guest.pressBack()) {
+                        return
+                    }
+                    if (guest.isRunning()) {
+                        // The library over a live archive: finishing this
+                        // activity would end the archive.
+                        moveTaskToBack(true)
                         return
                     }
                     // No archive on screen: behave exactly as before, with the
@@ -212,8 +242,58 @@ class MainActivity : ComponentActivity() {
             closeGuest()
             return
         }
-        pendingImport = viewArchive(intent)
+        val target = intent.getStringExtra("launch")
+        when {
+            target == null -> {
+                pendingImport = viewArchive(intent)
+                // The container's own icon, or a file for its library: the
+                // library, whatever runs. Recents brings no intent and goes
+                // back to what was there.
+                if (guest.isRunning()) {
+                    showLibrary()
+                }
+            }
+            target == guest.alivePackage -> resumeGame()
+            guest.isRunning() -> restartWith(Intent(intent))
+            else -> launchRequests++
+        }
     }
+
+    /** Back to the archive that is alive. Posted: the tap that asks for it comes from the view this removes. */
+    private fun resumeGame() {
+        guest.ask()
+        window.decorView.post {
+            if (leaving || !guest.isRunning()) {
+                return@post
+            }
+            overlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
+            overlay = null
+            alive = null
+            guest.bringBack()
+            keepScreenOn()
+        }
+    }
+
+    /**
+     * Ends the archive and this process, and has [next] started in a new one:
+     * a process holds one guest world and can not build a second. The archive
+     * ends in [onStop], after its own onPause and onStop.
+     */
+    private fun restartWith(next: Intent) {
+        if (leaving) {
+            return
+        }
+        leaving = true
+        ArmbatLog.i("Armbat", "launch: ${guest.alivePackage} ends, a new process takes over")
+        ArmbatLog.flush()
+        // An end the player asked for is no crash.
+        CrashWatch.end(applicationContext)
+        startActivity(RestartActivity.intent(this, next))
+    }
+
+    /** A start of this activity as from its icon: Android then leaves it in memory on back. */
+    private fun ownStart(): Intent =
+        Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
 
     /**
      * Debug only: copies one expansion file into the guest's obb folder under
@@ -268,12 +348,17 @@ class MainActivity : ComponentActivity() {
         return intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM)
     }
 
+    override fun onStart() {
+        super.onStart()
+        guest.hostStarted()
+    }
+
     override fun onResume() {
         super.onResume()
         storageReady = GuestStorage.isAvailable()
         guest.resume()
         keepScreenOn()
-        if (guest.isRunning()) {
+        if (guest.isShown()) {
             hideSystemNav()
         }
         onResumed?.invoke()
@@ -288,7 +373,7 @@ class MainActivity : ComponentActivity() {
      * for as long as a guest is running here.
      */
     private fun keepScreenOn() {
-        if (guest.isRunning()) {
+        if (guest.isShown()) {
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
@@ -310,6 +395,16 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        if (leaving) {
+            // The process ends here once a world was loaded.
+            guest.destroy()
+        } else {
+            guest.stop(busy = importer.running)
+        }
+        super.onStop()
+    }
+
     /**
      * The window was rotated, or the phone turned dark or light. The guest's
      * canvas is the shape of the window it draws into, so it has to follow; the
@@ -318,7 +413,7 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         guest.onConfigurationChanged(newConfig)
-        if (!guest.isRunning()) {
+        if (!guest.isShown()) {
             styleBars()
         }
     }
@@ -452,7 +547,10 @@ class MainActivity : ComponentActivity() {
             // saved with the guest (saveExternalRequests).
             outState.remove("android:viewHierarchyState")
         }
-        guest.saveExternalRequests(outState)
+        // A player who went to the library starts there again.
+        if (guest.isShown()) {
+            guest.saveExternalRequests(outState)
+        }
     }
 
     /**
@@ -478,12 +576,29 @@ class MainActivity : ComponentActivity() {
      * comes back instead of leaving the last frame of a finished game on
      * screen. The dev hook's extra is dropped first, or the shell would start
      * the same archive again the moment it is composed.
+     *
+     * An archive that is alive stays under it, paused and stopped; its tile
+     * brings it back.
      */
     private fun showLibrary() {
         intent?.removeExtra("launch")
+        guest.cover()
+        alive = guest.alivePath
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        styleBars()
         // The guest hid the system bars; the shell lays itself out around them.
         WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
-        setContent { Shell() }
+        if (alive == null) {
+            overlay = null
+            setContent { Shell() }
+        } else if (overlay == null) {
+            // Added, not set: setContentView would take the archive's views
+            // out of the window, and a GLSurfaceView loses its context then.
+            overlay = ComposeView(this).also { view ->
+                view.setContent { Shell() }
+                addContentView(view, ViewGroup.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            }
+        }
     }
 
     /**
@@ -494,7 +609,8 @@ class MainActivity : ComponentActivity() {
      * libraries into a second one, so [GuestLauncher.destroy] ends the process
      * with the world.
      *
-     * The shell is not brought back afterwards. The platform only allows an
+     * A player who is in the library stays there: the shell comes back in a new
+     * process (see [restartWith]). From anywhere else it is not brought back. The platform only allows an
      * activity start from a PendingIntent if its creator or its sender is
      * currently entitled to start activities from the background, and neither
      * is: the container is gone by the time the request is delivered, and the
@@ -511,7 +627,11 @@ class MainActivity : ComponentActivity() {
             showLibrary()
             return
         }
-        ArmbatLog.i("Armbat", "guest closed from the notification")
+        ArmbatLog.i("Armbat", "guest closed by the player")
+        if (guest.isBehindLibrary()) {
+            restartWith(ownStart())
+            return
+        }
         ArmbatLog.flush()
         // A close the player asked for is no crash.
         CrashWatch.end(applicationContext)
@@ -726,6 +846,11 @@ class MainActivity : ComponentActivity() {
             return false
         }
 
+        /** Close, from the library: the process ends with the game, and an import with it, so that goes first. */
+        fun close() {
+            if (importer.running) launchError = getString(R.string.import_title) else closeGuest()
+        }
+
         /**
          * [ask] is false for the adb dev hook: a permission dialog waits for a
          * tap nobody makes (turn 4 on the OnePlus 13 stopped on the
@@ -737,6 +862,24 @@ class MainActivity : ComponentActivity() {
         fun run(app: ApkInfo, ask: Boolean = true) {
             if (!requireStorage()) {
                 return
+            }
+            if (running == null) {
+                when (guest.choose(app.path)) {
+                    GuestPresence.Choice.RESUME -> {
+                        resumeGame()
+                        return
+                    }
+                    GuestPresence.Choice.SWITCH -> {
+                        // The copy lives in this process.
+                        if (importer.running) {
+                            launchError = getString(R.string.import_title)
+                            return
+                        }
+                        restartWith(ownStart().putExtra(EXTRA_PLAY, app.path))
+                        return
+                    }
+                    GuestPresence.Choice.START -> Unit
+                }
             }
             val missing = missingPermissions(app.path)
             if (missing.isEmpty()) {
@@ -853,7 +996,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        LaunchedEffect(storageReady, rootChecked) {
+        LaunchedEffect(storageReady, rootChecked, launchRequests) {
             if (!rootChecked) {
                 return@LaunchedEffect
             }
@@ -911,6 +1054,13 @@ class MainActivity : ComponentActivity() {
                 }
                 ArmbatLog.w("Armbat", "launch: $path to restore is not in the library")
                 guest.dropRestore()
+            }
+            playApk?.let { path ->
+                playApk = null
+                apps.firstOrNull { it.path == path }?.let { app ->
+                    run(app)
+                    return@LaunchedEffect
+                }
             }
             askForPendingReport()
             // Dev hook: `am start -e launch <package>` starts an application
@@ -1027,7 +1177,8 @@ class MainActivity : ComponentActivity() {
                     Screen.Home -> {
                         val rootState = root
                         when {
-                            rootState != null -> RootHomeScreen(
+                            // A live game is resumed or closed from the shell's own home.
+                            rootState != null && alive == null -> RootHomeScreen(
                                 state = rootState,
                                 apps = rootApps,
                                 waiting = waitingReports,
@@ -1060,6 +1211,8 @@ class MainActivity : ComponentActivity() {
                                 query = query,
                                 onQueryChange = { query = it },
                                 running = running,
+                                alive = alive,
+                                onClose = ::close,
                                 busy = busy || importer.running,
                                 message = launchError,
                                 onLaunch = { run(it) },
@@ -1092,6 +1245,8 @@ class MainActivity : ComponentActivity() {
                         DetailsScreen(
                             app = current.app,
                             launching = running == current.app.path,
+                            alive = alive == current.app.path,
+                            onClose = ::close,
                             launchError = launchError,
                             onLaunch = { run(current.app) },
                             onDelete = {
@@ -1112,7 +1267,10 @@ class MainActivity : ComponentActivity() {
                             onClearSaved = {
                                 scope.launch {
                                     savedBytes = withContext(Dispatchers.IO) {
-                                        SavedTranslations.stopGameProcesses(this@MainActivity)
+                                        // Slot processes that run now belong to the live game.
+                                        if (alive == null) {
+                                            SavedTranslations.stopGameProcesses(this@MainActivity)
+                                        }
                                         val directory = SavedTranslations.directory(this@MainActivity)
                                         SavedTranslations.clear(directory, game)
                                         SavedTranslations.size(directory, game)
@@ -1213,6 +1371,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** What the notification's close button asks this activity to do. */
         const val ACTION_CLOSE = "dev.armbat.CLOSE"
+
+        /** The archive (its path) a new process starts for the player, who tapped it in the last one. */
+        private const val EXTRA_PLAY = "dev.armbat.play"
 
         /** The platform's expansion file name; group 1 is the package. */
         private val OBB_NAME = Regex("""(?:main|patch)\.\d+\.([A-Za-z0-9_.]+)\.obb""")

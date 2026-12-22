@@ -9,6 +9,7 @@
 // Also: while a guest runs, the window asks for the panel's 60 Hz mode and not only for the rate, and the log follows the panel (GuestFrameRate); a rate chosen for the game replaces 60, for the window and for the virtual screen the guest reads.
 // Also: the flags of the API 34 bindService forms are read from their field (GuestReflection); the platform blocks the getter.
 // Also: an exception the archive's own activity callback throws ends the process as on a phone (crash dialog, then our crash report), instead of being logged as a failed launch.
+// Also: a game stays alive behind the library (cover, bringBack; GuestPresence): it gets onPause and onStop, there and when the player leaves the container, and its surfaces go as on a phone; a second start of it only resumes it. Preferences the archive still had to write are written before the process ends (flushPreferences).
 package dev.armbat
 
 import android.app.Activity
@@ -1213,7 +1214,7 @@ class GuestLauncher(private val host: Activity) {
      * window and never reaches the guest; a gesture the view tree did not take is
      * offered to the activity itself (see dispatchTouchEvent).
      */
-    private class GuestFrame(
+    internal class GuestFrame(
         context: Context,
         private var virtualWidth: Int,
         private var virtualHeight: Int,
@@ -1222,6 +1223,39 @@ class GuestLauncher(private val host: Activity) {
         private var factor = 1f
         private var shiftX = 0f
         private var shiftY = 0f
+
+        private var covered = false
+        private var focused: View? = null
+
+        /**
+         * Another screen lies over this one. The guest's views are told what
+         * the platform tells a window that is covered, so its surfaces go;
+         * they stay attached, because a GLSurfaceView that is detached ends
+         * its render thread and loses its context.
+         */
+        fun cover() {
+            focused = findFocus()
+            covered = true
+            dispatchWindowVisibilityChanged(View.GONE)
+            visibility = View.INVISIBLE
+        }
+
+        fun uncover() {
+            if (!covered) {
+                return
+            }
+            covered = false
+            visibility = View.VISIBLE
+            dispatchWindowVisibilityChanged(windowVisibility)
+            focused?.requestFocus()
+            focused = null
+        }
+
+        // The container's window comes and goes under the library too; that
+        // must not give a covered guest its surfaces back.
+        override fun dispatchWindowVisibilityChanged(visibility: Int) {
+            super.dispatchWindowVisibilityChanged(if (covered) View.GONE else visibility)
+        }
 
         /**
          * Gives the guest the canvas of a new shape, after the window rotated.
@@ -1326,6 +1360,9 @@ class GuestLauncher(private val host: Activity) {
         var started = false
         var resumed = false
 
+        /** It had its onStop: the next onStart follows an onRestart. */
+        var stopped = false
+
         /** The archive called finish(); the result still has to be handed back. */
         var finished = false
         var destroyed = false
@@ -1429,6 +1466,19 @@ class GuestLauncher(private val host: Activity) {
      * host should show its own screen again.
      */
     var onFinished: (() -> Unit)? = null
+
+    /** Called when the archive has no activity left but runs on in a foreground service (see [GuestBackground]). */
+    var onHeld: (() -> Unit)? = null
+
+    private val presence = GuestPresence()
+
+    // The archive ended while the player was in the library: the process, and
+    // the library with it, ends once the player has left (see stop).
+    private var over = false
+
+    // What the archive asked the window for, and its dialogs, while the library lies over it.
+    private var guestOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var hiddenWindows: List<View> = emptyList()
 
     /** Called on the UI thread for every step of the boot sequence. */
     var onStage: ((LaunchStage) -> Unit)? = null
@@ -1910,7 +1960,10 @@ class GuestLauncher(private val host: Activity) {
         if (pending.isNotEmpty()) {
             return
         }
-        startHosted(created)
+        // A state to restore is wanted now, also when the player has just left.
+        if (presence.visible || start.savedState != null) {
+            startHosted(created)
+        }
         start.savedState?.let { state ->
             // The platform restores the view hierarchy after onStart, and a
             // result that waited for the activity arrives before onResume.
@@ -1918,14 +1971,44 @@ class GuestLauncher(private val host: Activity) {
                 .onFailure { ArmbatLog.w(TAG, "guest restore: onRestoreInstanceState failed", it) }
             deliverRestoredResults(created)
         }
-        if (pending.isNotEmpty()) {
-            return
-        }
-        resumeHosted(created)
-        if (pending.isNotEmpty()) {
+        if (pending.isNotEmpty() || !raise(created)) {
             return
         }
         settle(created)
+        if (!presence.visible) {
+            quiet(created, stop = true)
+        }
+        returned()
+    }
+
+    /**
+     * Starts and resumes an activity as far as the container's own state lets
+     * it: a game whose loading ends after the player left stays silent until
+     * the player is back. False when the archive moved on meanwhile.
+     */
+    private fun raise(hosted: Hosted): Boolean {
+        if (presence.visible && !hosted.started) {
+            startHosted(hosted)
+            if (pending.isNotEmpty()) {
+                return false
+            }
+        }
+        if (presence.front && !hosted.resumed) {
+            resumeHosted(hosted)
+            if (pending.isNotEmpty()) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** One line per way back to a live archive: the time from the player's tap to its onResume. */
+    private fun returned() {
+        if (!presence.front) {
+            return
+        }
+        val ms = presence.returned() ?: return
+        ArmbatLog.i(TAG, "launch: resumed ${session?.prepared?.packageName} in $ms ms")
     }
 
     /**
@@ -1951,17 +2034,8 @@ class GuestLauncher(private val host: Activity) {
             if (top.finished || top.destroyed) {
                 return
             }
-            if (!top.started) {
-                startHosted(top)
-                if (pending.isNotEmpty()) {
-                    return
-                }
-            }
-            if (!top.resumed) {
-                resumeHosted(top)
-                if (pending.isNotEmpty()) {
-                    return
-                }
+            if (!raise(top)) {
+                return
             }
             if (this.hosted !== top) {
                 settle(top)
@@ -1976,17 +2050,8 @@ class GuestLauncher(private val host: Activity) {
             return
         }
         deliverResult(caller, hosted)
-        if (!caller.started) {
-            startHosted(caller)
-            if (pending.isNotEmpty()) {
-                return
-            }
-        }
-        if (!caller.resumed) {
-            resumeHosted(caller)
-            if (pending.isNotEmpty()) {
-                return
-            }
+        if (!raise(caller)) {
+            return
         }
         settle(caller)
     }
@@ -2007,7 +2072,9 @@ class GuestLauncher(private val host: Activity) {
         }
         host.window.decorView.postDelayed({
             if (this.session === session && session.stack.isEmpty() && pending.none { it is Action.Start }) {
-                if (host.callingActivity != null || !background.keep { guestFinished(last) }) {
+                if (host.callingActivity == null && background.keep { guestFinished(last) }) {
+                    onHeld?.invoke()
+                } else {
                     guestFinished(last)
                 }
             }
@@ -2025,6 +2092,12 @@ class GuestLauncher(private val host: Activity) {
      * application sees from an installed one.
      */
     private fun guestFinished(last: Hosted) {
+        if (presence.libraryInFront && host.callingActivity == null) {
+            // Its process is the library's too, which the player is using.
+            ArmbatLog.i(TAG, "guest finished behind the library: its process ends when the player leaves")
+            over = true
+            return
+        }
         ArmbatLog.i(TAG, "guest finished: the archive has no activity left")
         if (host.callingActivity != null) {
             val (code, data) = last.finishedResult ?: (resultCode(last.activity) to resultData(last.activity))
@@ -2306,7 +2379,12 @@ class GuestLauncher(private val host: Activity) {
         return hosted
     }
 
-    private fun startHosted(hosted: Hosted) {        lifecycle(hosted.activity, "onStart")
+    private fun startHosted(hosted: Hosted) {
+        if (hosted.stopped) {
+            lifecycle(hosted.activity, "onRestart")
+            hosted.stopped = false
+        }
+        lifecycle(hosted.activity, "onStart")
         hosted.started = true
         ArmbatLog.i(TAG, "lifecycle: onStart returned")
     }
@@ -2332,20 +2410,39 @@ class GuestLauncher(private val host: Activity) {
         // the virtual area while the guest still hit-tests from 0.
         frame.setOnApplyWindowInsetsListener { _, _ -> android.view.WindowInsets.CONSUMED }
         stage(LaunchStage.READY)
-        host.setContentView(frame)
+        if (presence.covered) {
+            // Under the library, in the place of the activity before it.
+            val content = host.findViewById<ViewGroup>(android.R.id.content)
+            for (index in content.childCount - 1 downTo 0) {
+                if (content.getChildAt(index) is GuestFrame) {
+                    content.removeViewAt(index)
+                }
+            }
+            content.addView(frame, 0)
+            frame.cover()
+        } else {
+            frame.uncover()
+            host.setContentView(frame)
+        }
         // With the window on screen the activity gets the queue its window
         // reads touches from, which is the moment the platform reports it: the
         // queue belongs to the window and arrives once the window exists, not
         // when the archive happens to create a surface of its own.
         GuestNatives.inputQueue()
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(host.window, false)
+        if (!presence.covered) {
+            hideBars(frame)
+        }
+        this.hosted = hosted
+        ArmbatLog.i(TAG, "guest activity shown: ${hosted.info.name}")
+        GuestSurfaces.watch(hosted.window.decorView)
+    }
+
+    private fun hideBars(frame: View) {
         val bars = androidx.core.view.WindowCompat.getInsetsController(host.window, frame)
         bars.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         bars.systemBarsBehavior =
             androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        this.hosted = hosted
-        ArmbatLog.i(TAG, "guest activity shown: ${hosted.info.name}")
-        GuestSurfaces.watch(hosted.window.decorView)
     }
 
     /**
@@ -2357,17 +2454,24 @@ class GuestLauncher(private val host: Activity) {
      * resumed again.
      */
     private fun suspendHosted(hosted: Hosted) {
-        if (hosted.resumed) {
-            windowFocus(hosted.activity, false)
-            lifecycle(hosted.activity, "onPause")
-            hosted.resumed = false
-        }
-        if (hosted.started) {
-            lifecycle(hosted.activity, "onStop")
-            hosted.started = false
-        }
+        quiet(hosted, stop = true)
         if (this.hosted === hosted) {
             this.hosted = null
+        }
+    }
+
+    /** Takes an activity from where it is to paused, and to stopped with [stop]. */
+    private fun quiet(hosted: Hosted, stop: Boolean) {
+        if (hosted.resumed) {
+            hosted.resumed = false
+            windowFocus(hosted.activity, false)
+            lifecycle(hosted.activity, "onPause")
+        }
+        if (stop && hosted.started) {
+            hosted.started = false
+            hosted.stopped = true
+            lifecycle(hosted.activity, "onStop")
+            ArmbatLog.i(TAG, "lifecycle: onStop returned")
         }
     }
 
@@ -2520,7 +2624,6 @@ class GuestLauncher(private val host: Activity) {
             screenless = {
                 session?.let { current -> current.stack.isEmpty() && pending.none { it is Action.Start } } == true
             },
-            hide = { host.moveTaskToBack(true) },
         )
     }
 
@@ -3053,17 +3156,129 @@ class GuestLauncher(private val host: Activity) {
         }
     }
 
+    /** The container is on its way to the screen; [resume] follows and brings the archive along. */
+    fun hostStarted() = presence.hostStarted(alive = session != null)
+
     fun pause() {
-        val hosted = hosted ?: return
-        runCatching {
-            windowFocus(hosted.activity, false)
-            lifecycle(hosted.activity, "onPause")
-        }
-        hosted.resumed = false
+        presence.hostPaused()
+        hosted?.let { settleDown(it, stop = false) }
     }
 
-    /** Whether an archive is loaded and holding this process's window. */
+    /**
+     * The container left the screen. An archive that ended behind the library
+     * takes the process with it now, unless the library is still at work
+     * ([busy]).
+     */
+    fun stop(busy: Boolean) {
+        presence.hostStopped()
+        hosted?.let { settleDown(it, stop = true) }
+        if (over && !busy) {
+            destroy()
+            onFinished?.invoke()
+        }
+    }
+
+    // Outside the pump there is nobody to take what an archive's callback
+    // throws; it is logged, and the archive stays where it was put.
+    private fun settleDown(hosted: Hosted, stop: Boolean) {
+        runCatching { quiet(hosted, stop) }
+            .onFailure { ArmbatLog.w(TAG, "guest ${hosted.info.name} on its way out: ${it.cause ?: it}") }
+    }
+
+    /** Whether an archive is loaded in this process, on screen or behind the library. */
     fun isRunning(): Boolean = session != null
+
+    /** Whether an archive holds the window. */
+    fun isShown(): Boolean = session != null && !presence.covered
+
+    /** The player is in the library, and an archive is alive behind it. */
+    fun isBehindLibrary(): Boolean = session != null && presence.libraryInFront
+
+    /** The archive that is alive, or null. */
+    val alivePath: String? get() = session?.prepared?.apkPath
+    val alivePackage: String? get() = session?.prepared?.packageName
+
+    /** What a tap on [apkPath] does (see [GuestPresence.choose]). */
+    internal fun choose(apkPath: String): GuestPresence.Choice = GuestPresence.choose(alivePath, worldLoaded, apkPath)
+
+    /**
+     * The library goes over the archive, which is paused and stopped as if
+     * another application had come to the front, and stays in memory.
+     */
+    fun cover() {
+        if (session == null || !presence.cover()) {
+            return
+        }
+        hosted?.let {
+            settleDown(it, stop = false)
+            it.frame.cover()
+            settleDown(it, stop = true)
+        }
+        // Its dialogs are windows of their own, above the library.
+        hiddenWindows = android.view.inspector.WindowInspector.getGlobalWindowViews()
+            .filter { it !== host.window.decorView && it.visibility == View.VISIBLE }
+        hiddenWindows.forEach { it.visibility = View.INVISIBLE }
+        guestOrientation = host.requestedOrientation
+        host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        frameRate.clear()
+        ArmbatLog.i(TAG, "guest behind the library: $alivePackage")
+    }
+
+    /** The player asked for the archive again; the time to its onResume counts from here. */
+    fun ask() = presence.ask()
+
+    /**
+     * Back to the archive that is alive. One without an activity gets its
+     * launcher activity, as a tap on its icon does on a phone. The host has
+     * taken the library away.
+     */
+    fun bringBack() {
+        val prepared = session?.prepared ?: return
+        over = false
+        background.forget()
+        val uncovered = presence.uncover()
+        if (uncovered) {
+            host.requestedOrientation = guestOrientation
+            hiddenWindows.forEach { it.visibility = View.VISIBLE }
+            hiddenWindows = emptyList()
+        }
+        val hosted = hosted
+        if (hosted == null) {
+            if (session?.stack?.isEmpty() != true || pending.any { it is Action.Start }) {
+                return
+            }
+            ArmbatLog.i(TAG, "guest background: opens ${prepared.name} again")
+            request(
+                Action.Start(
+                    prepared.name,
+                    Intent(Intent.ACTION_MAIN).setClassName(prepared.packageName, prepared.name),
+                    -1,
+                ),
+            )
+            return
+        }
+        if (uncovered) {
+            hideBars(hosted.frame)
+            // Turned while the library was there; an archive that asked for a
+            // shape has it already.
+            if (landscapeAsked(guestOrientation) == null) {
+                onConfigurationChanged(host.resources.configuration)
+            }
+        }
+        // As on a phone: onResume first, the window and its surfaces after it.
+        lift(hosted)
+        hosted.frame.uncover()
+        returned()
+    }
+
+    private fun lift(hosted: Hosted) {
+        if (!presence.front) {
+            return
+        }
+        frameRate.ask("resume")
+        runCatching { raise(hosted) }
+            .onFailure { ArmbatLog.w(TAG, "guest ${hosted.info.name} on its way back: ${it.cause ?: it}") }
+    }
 
     /**
      * The platform's back action, delivered where the archive actually reads it.
@@ -3089,7 +3304,7 @@ class GuestLauncher(private val host: Activity) {
      * own back behaviour.
      */
     fun pressBack(): Boolean {
-        val hosted = hosted ?: return false
+        val hosted = hosted?.takeUnless { presence.covered } ?: return false
         val time = android.os.SystemClock.uptimeMillis()
         val down = backKey(time, KeyEvent.ACTION_DOWN)
         val up = backKey(time, KeyEvent.ACTION_UP)
@@ -3126,20 +3341,9 @@ class GuestLauncher(private val host: Activity) {
     )
 
     fun resume() {
-        if (background.returned()) {
-            session?.prepared?.let {
-                ArmbatLog.i(TAG, "guest background: back on screen, opens ${it.name}")
-                request(Action.Start(it.name, Intent(Intent.ACTION_MAIN).setClassName(it.packageName, it.name), -1))
-            }
-            return
-        }
-        val hosted = hosted ?: return
-        frameRate.ask("resume")
-        runCatching {
-            lifecycle(hosted.activity, "onResume")
-            windowFocus(hosted.activity, true)
-        }
-        hosted.resumed = true
+        presence.hostResumed()
+        hosted?.let(::lift)
+        returned()
     }
 
     /**
@@ -3154,6 +3358,10 @@ class GuestLauncher(private val host: Activity) {
      */
     fun onConfigurationChanged(config: Configuration) {
         val session = session ?: return
+        if (presence.covered) {
+            // The library turned, not the archive.
+            return
+        }
         frameRate.ask("configuration")
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (landscape == session.virtualWidth > session.virtualHeight) {
@@ -3182,21 +3390,7 @@ class GuestLauncher(private val host: Activity) {
      */
     private fun followRequestedOrientation(session: Session, fresh: Hosted) {
         val requested = runCatching { host.requestedOrientation }.getOrNull() ?: return
-        val landscape = when (requested) {
-            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
-            ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-            ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE,
-            -> true
-
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
-            ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT,
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
-            ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT,
-            -> false
-
-            else -> return
-        }
+        val landscape = landscapeAsked(requested) ?: return
         if (landscape == session.virtualWidth > session.virtualHeight) {
             return
         }
@@ -3266,6 +3460,7 @@ class GuestLauncher(private val host: Activity) {
         // display.
         pending.clear()
         background.forget()
+        over = false
         session?.stack?.let { stack ->
             while (stack.isNotEmpty()) {
                 destroyHosted(stack.removeLast())
@@ -3277,6 +3472,8 @@ class GuestLauncher(private val host: Activity) {
         runCatching { session?.screen?.surface?.release() }
         runCatching { session?.screen?.texture?.release() }
         this.session = null
+        presence.uncover()
+        hiddenWindows = emptyList()
         // The library is a list, and a list belongs to whatever way the user
         // holds the phone; the archive's orientation only applies while it runs.
         runCatching { host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
@@ -3301,6 +3498,7 @@ class GuestLauncher(private val host: Activity) {
         if (!worldLoaded) {
             return
         }
+        flushPreferences()
         ArmbatLog.i(TAG, "guest world ends with the process")
         ArmbatLog.flush()
         android.os.Process.killProcess(android.os.Process.myPid())
@@ -3431,7 +3629,11 @@ class GuestLauncher(private val host: Activity) {
      * configuration, which still describes the window the previous archive left
      * behind while the platform turns it back.
      */
-    private fun wantsLandscape(screenOrientation: Int): Boolean = when (screenOrientation) {
+    private fun wantsLandscape(screenOrientation: Int): Boolean =
+        landscapeAsked(screenOrientation) ?: heldLandscape()
+
+    /** The shape an orientation names; null for one that follows the phone. */
+    private fun landscapeAsked(orientation: Int): Boolean? = when (orientation) {
         ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
         ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
@@ -3444,7 +3646,7 @@ class GuestLauncher(private val host: Activity) {
         ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT,
         -> false
 
-        else -> heldLandscape()
+        else -> null
     }
 
     /** Whether the phone itself is held sideways, whatever the window still says. */
@@ -3601,6 +3803,30 @@ class GuestLauncher(private val host: Activity) {
 
     internal companion object {
         const val TAG = "Armbat"
+
+        // QueuedWork's one message, and how long its writes may take.
+        private const val QUEUED_WORK_RUN = 1
+        private const val PREFERENCES_WAIT_MS = 2_000L
+
+        /**
+         * Writes what SharedPreferences.apply() still has in memory. The
+         * platform holds an apply() back for 100 ms and writes it when an
+         * activity stops; a process that is ended right after the archive's
+         * onPause would lose what the archive saved there.
+         */
+        internal fun flushPreferences() {
+            runCatching {
+                val handler = Class.forName("android.app.QueuedWork").getDeclaredMethod("getHandler")
+                    .apply { isAccessible = true }
+                    .invoke(null) as android.os.Handler
+                val written = java.util.concurrent.CountDownLatch(1)
+                handler.sendEmptyMessage(QUEUED_WORK_RUN)
+                handler.post { written.countDown() }
+                if (!written.await(PREFERENCES_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    ArmbatLog.w(TAG, "preferences: not all written after $PREFERENCES_WAIT_MS ms")
+                }
+            }.onFailure { ArmbatLog.w(TAG, "preferences: not flushed: $it") }
+        }
 
         /**
          * The archive's activity (class name) that an implicit activity
