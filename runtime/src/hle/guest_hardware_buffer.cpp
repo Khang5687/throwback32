@@ -229,6 +229,11 @@ int LockHost(HleCall& call, Buffer& buffer, LockKind kind, std::uint64_t usage, 
              std::uint32_t rect_address) {
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(buffer.host, &desc);
+    // Others may lock the buffer for reading meanwhile and name other rows, so
+    // a lock for reading brings every row.
+    if ((usage & kCpuWriteMask) == 0) {
+        rect_address = 0;
+    }
     ARect rect{};
     const ARect* host_rect = nullptr;
     if (rect_address != 0) {

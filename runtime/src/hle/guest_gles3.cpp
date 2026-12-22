@@ -267,23 +267,6 @@ void RegisterGlesCoreForwarders(HleRegistry& registry) {
     Forwarder<decltype(glGetBufferParameteri64v)>::Add(registry, "glGetBufferParameteri64v");
     Forwarder<decltype(glGetFragDataLocation)>::Add(registry, "glGetFragDataLocation");
     Forwarder<decltype(glGetInteger64i_v)>::Add(registry, "glGetInteger64i_v");
-    // The version and extension count glGetIntegerv answers (GlesOverrideValue
-    // in guest_gles.cpp), then the driver for the rest.
-    registry.Add("glGetInteger64v", [&registry](HleCall& call) {
-        static const auto function =
-            reinterpret_cast<void (*)(GLenum, GLint64*)>(CoreSymbol("glGetInteger64v"));
-        std::int64_t value = 0;
-        if (GlesOverrideValue(registry, call.Arg(0), &value)) {
-            call.CopyOut(call.Arg(1), &value, sizeof(value));
-            return;
-        }
-        auto* out = reinterpret_cast<GLint64*>(call.Mapped(call.Arg(1), sizeof(GLint64)));
-        if (function == nullptr || out == nullptr) {
-            ReportOnce("glGetInteger64v", "got an unmapped guest pointer; call skipped", call);
-            return;
-        }
-        function(call.Arg(0), out);
-    });
     Forwarder<decltype(glGetIntegeri_v)>::Add(registry, "glGetIntegeri_v");
     Forwarder<decltype(glGetProgramBinary)>::Add(registry, "glGetProgramBinary");
     Forwarder<decltype(glGetQueryiv)>::Add(registry, "glGetQueryiv");

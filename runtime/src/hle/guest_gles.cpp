@@ -288,7 +288,8 @@ std::size_t ImageSize(unsigned width, unsigned height, unsigned format, unsigned
     const int align = alignment > 0 ? alignment : 1;
     const std::size_t row = (static_cast<std::size_t>(width) * pixel + align - 1) /
                             static_cast<std::size_t>(align) * static_cast<std::size_t>(align);
-    return row * height;
+    // GL stops at the last pixel: the last row has no padding.
+    return row * (height - 1) + static_cast<std::size_t>(width) * pixel;
 }
 
 std::size_t AddedTextureFormatCount();
@@ -304,7 +305,7 @@ std::size_t ValueCount(unsigned pname) {
         if (get != nullptr) {
             get(count_pname, &count);
         }
-        return count > 0 ? static_cast<std::size_t>(count) : 1;
+        return count > 0 ? static_cast<std::size_t>(count) : 0;
     };
     switch (pname) {
         case 0x0ba6:  // GL_MODELVIEW_MATRIX (ES 1)
@@ -338,11 +339,13 @@ std::size_t ValueCount(unsigned pname) {
             return 2;
         case 0x86a3:  // GL_COMPRESSED_TEXTURE_FORMATS
             // GL_NUM_COMPRESSED_TEXTURE_FORMATS, and room for AppendTextureFormats.
-            return driver_count(0x86a2) + AddedTextureFormatCount();
+            return std::max<std::size_t>(driver_count(0x86a2) + AddedTextureFormatCount(), 1);
         case 0x8df8:  // GL_SHADER_BINARY_FORMATS
-            return driver_count(0x8df9);  // GL_NUM_SHADER_BINARY_FORMATS
+            // GL_NUM_SHADER_BINARY_FORMATS
+            return std::max<std::size_t>(driver_count(0x8df9), 1);
         case 0x87ff:  // GL_PROGRAM_BINARY_FORMATS
-            return driver_count(0x87fe);  // GL_NUM_PROGRAM_BINARY_FORMATS
+            // GL_NUM_PROGRAM_BINARY_FORMATS
+            return std::max<std::size_t>(driver_count(0x87fe), 1);
         default:
             return 1;
     }
@@ -481,10 +484,14 @@ std::uint32_t ShadowMapping(HleCall& call, GlesState& state, unsigned int target
 constexpr unsigned int kPixelPackBuffer = 0x88EB;
 constexpr unsigned int kPixelUnpackBuffer = 0x88EC;
 
-// ES 1 has no pixel buffers, and asking for the binding there is an error the
-// guest would then read from glGetError.
+// Only an ES 3 context has pixel buffers. Asking for the binding in another is
+// an error the guest would then read from glGetError.
 unsigned int BoundPixelBuffer(unsigned int target) {
-    return CurrentClientVersion() == 1 ? 0 : BoundBuffer(target);
+    static const auto get = Gl<const unsigned char* (*)(unsigned int)>("glGetString");
+    const unsigned char* version = get != nullptr ? get(0x1f02) : nullptr;
+    const bool es3 = version != nullptr &&
+                     std::strncmp(reinterpret_cast<const char*>(version), "OpenGL ES 3", 11) == 0;
+    return es3 ? BoundBuffer(target) : 0;
 }
 
 Buffer PixelBuffer(HleCall& call, unsigned int target, std::uint32_t address,
@@ -1457,6 +1464,26 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         std::int64_t value = 0;
         if (GlesOverrideValue(registry, call.Arg(0), &value)) {
             *out = static_cast<int>(value);
+            return;
+        }
+        function(call.Arg(0), out);
+        AppendTextureFormats(call.Arg(0), out);
+    });
+    registry.Add("glGetInteger64v", [&registry](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, std::int64_t*)>("glGetInteger64v");
+        if (function == nullptr) {
+            return;
+        }
+        const std::size_t length = ValueCount(call.Arg(0)) * sizeof(std::int64_t);
+        auto* out = reinterpret_cast<std::int64_t*>(call.Mapped(call.Arg(1), length));
+        if (out == nullptr) {
+            RejectBuffer("glGetInteger64v", call.Arg(1), length);
+            return;
+        }
+        std::int64_t value = 0;
+        if (GlesOverrideValue(registry, call.Arg(0), &value)) {
+            *out = value;
             return;
         }
         function(call.Arg(0), out);
@@ -3677,9 +3704,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             const std::lock_guard lock(state->mutex);
             alignment = state->unpack_alignment;
         }
-        const std::size_t slice = ImageSize(call.Arg(3), call.Arg(4), call.Arg(7),
-                                            call.Arg(8), alignment);
-        const std::size_t length = slice * static_cast<std::size_t>(call.Arg(5));
+        const std::size_t length = ImageSize(call.Arg(3), call.Arg(4) * call.Arg(5), call.Arg(7),
+                                             call.Arg(8), alignment);
         const Buffer pixels = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(9), length != 0 ? length : 1);
         if (!CheckBuffer("glTexImage3D", call.Arg(9), pixels, length != 0 ? length : 1)) {
             return;
@@ -3699,9 +3725,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             const std::lock_guard lock(state->mutex);
             alignment = state->unpack_alignment;
         }
-        const std::size_t slice = ImageSize(call.Arg(5), call.Arg(6), call.Arg(8),
-                                            call.Arg(9), alignment);
-        const std::size_t length = slice * static_cast<std::size_t>(call.Arg(7));
+        const std::size_t length = ImageSize(call.Arg(5), call.Arg(6) * call.Arg(7), call.Arg(8),
+                                             call.Arg(9), alignment);
         const Buffer pixels = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(10), length != 0 ? length : 1);
         if (!CheckBuffer("glTexSubImage3D", call.Arg(10), pixels,
                          length != 0 ? length : 1)) {
@@ -3989,11 +4014,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glCopyTexImage2D", [](HleCall& call) {
         static const auto function =
-            Gl<void (*)(unsigned int, int, unsigned int, int, int, int, int)>("glCopyTexImage2D");
+            Gl<void (*)(unsigned int, int, unsigned int, int, int, int, int, int)>(
+                "glCopyTexImage2D");
         if (function != nullptr) {
             function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
                      static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
-                     static_cast<int>(call.Arg(5)), static_cast<int>(call.Arg(6)));
+                     static_cast<int>(call.Arg(5)), static_cast<int>(call.Arg(6)),
+                     static_cast<int>(call.Arg(7)));
         }
     });
     registry.Add("glCopyTexSubImage2D", [](HleCall& call) {

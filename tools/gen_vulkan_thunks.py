@@ -152,6 +152,7 @@ BEFORE_QUEUE = {"vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR", "vkQueue
                 "vkQueueBindSparse"}
 AFTER_WAIT = {"vkWaitForFences", "vkQueueWaitIdle", "vkDeviceWaitIdle", "vkWaitSemaphores",
               "vkWaitSemaphoresKHR", "vkGetFenceStatus", "vkGetQueryPoolResults",
+              "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR", "vkGetEventStatus",
               "vkWaitForPresentKHR"}
 
 SCALAR = {

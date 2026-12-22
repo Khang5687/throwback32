@@ -1501,6 +1501,7 @@ void C_vkCreateDevice(HleCall& call) {
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed{};
     bool chain_placed = false;
     std::string why;
+    const std::size_t asked = extensions.size();
     ChooseTier(dev, host_ext, &extensions, &placed, &chain_placed, &why);
     if (chain_placed) {
         placed.pNext = const_cast<void*>(info->pNext);
@@ -1520,12 +1521,7 @@ void C_vkCreateDevice(HleCall& call) {
         // them cost the guest its device.
         ARMBAT_LOG_WARN(kTag, "vulkan: vkCreateDevice with the %s memory path failed (%d); retrying "
                               "with shadow maps", TierName(dev->tier), static_cast<int>(result));
-        extensions.resize(info->enabledExtensionCount);
-        extensions.erase(std::remove_if(extensions.begin(), extensions.end(),
-                                        [](const char* n) {
-                                            return !ExtensionBridged(n, 2);
-                                        }),
-                         extensions.end());
+        extensions.resize(asked);
         if (chain_placed) {
             info->pNext = placed.pNext;
         }
@@ -2671,6 +2667,12 @@ void FlushOrInvalidate(HleCall& call, bool flush) {
         auto it = dev->memories.find(Key(ranges[i].memory));
         if (it != dev->memories.end() && it->second->reserve != 0 &&
             it->second->tier != MapTier::kHost && it->second->tier != MapTier::kFd) {
+            // The driver's memory may be larger than the guest asked for: a
+            // range up to the guest's end goes up to the driver's.
+            if (ranges[i].size != VK_WHOLE_SIZE &&
+                ranges[i].offset + ranges[i].size == it->second->size) {
+                ranges[i].size = VK_WHOLE_SIZE;
+            }
             mapped.push_back(ranges[i]);
         }
     }
@@ -2678,8 +2680,12 @@ void FlushOrInvalidate(HleCall& call, bool flush) {
     VkResult result = VK_SUCCESS;
     if (flush) {
         each_shadow([dev](Mem* mem, std::uint64_t offset, std::uint64_t length) {
-            dev->shadow_stats.pushed +=
-                mem->track >= 0 ? shadow_pages::Push(mem->track) : Push(mem, offset, length);
+            if (mem->coherent) {
+                // Only what the guest wrote: the rest may be the GPU's.
+                SyncShadow(mem, false, &dev->shadow_stats);
+            } else {
+                dev->shadow_stats.pushed += Push(mem, offset, length);
+            }
         });
         if (mapped_count != 0) {
             result = dev->dt.vkFlushMappedMemoryRanges(dev->host, mapped_count, mapped.data());
@@ -2689,8 +2695,9 @@ void FlushOrInvalidate(HleCall& call, bool flush) {
             result = dev->dt.vkInvalidateMappedMemoryRanges(dev->host, mapped_count, mapped.data());
         }
         each_shadow([dev](Mem* mem, std::uint64_t offset, std::uint64_t length) {
-            if (mem->track >= 0) {
-                shadow_pages::Expire(mem->track);
+            if (mem->coherent) {
+                // What the guest wrote since the last submit has to stay.
+                SyncShadow(mem, true, &dev->shadow_stats);
             } else {
                 dev->shadow_stats.pulled += Pull(mem, offset, length);
             }

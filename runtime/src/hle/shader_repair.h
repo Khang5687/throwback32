@@ -164,7 +164,9 @@ inline ShaderRepair RepairShaderSource(std::string& source) {
                 if (Word(line, line.find("version") + 7) != "100") {
                     return repair;  // ES 3 compilers never took either
                 }
-                top = end < code.size() ? end + 1 : end;
+                // Right behind the directive: a comment there may go on past
+                // this line.
+                top = hash + line.find_last_not_of(" \t\r\n") + 1;
             } else if (name == "if" || name == "ifdef" || name == "ifndef") {
                 ++depth;
             } else if (name == "endif") {
@@ -174,7 +176,12 @@ inline ShaderRepair RepairShaderSource(std::string& source) {
                 // Unguarded by its #if at the top: enabling an extension the
                 // driver lacks is only a warning there, requiring it is not.
                 moved += line.substr(0, line.find_last_not_of(" \t\r") + 1) + "\n";
-                Blank(source, hash, end);
+                // Its comments stay: one may go on past this line.
+                for (std::size_t i = hash; i < end; ++i) {
+                    if (code[i] != ' ') {
+                        Blank(source, i, i + 1);
+                    }
+                }
                 repair.changed = true;
             }
             Blank(code, hash, end);
@@ -239,7 +246,8 @@ inline ShaderRepair RepairShaderSource(std::string& source) {
         repair.initialisers = ReadDeclarators(declarators);
     }
     if (!moved.empty()) {
-        if (top > 0 && source[top - 1] != '\n') {
+        if (top > 0) {
+            moved.pop_back();
             moved.insert(0, "\n");
         }
         source.insert(top, moved);
