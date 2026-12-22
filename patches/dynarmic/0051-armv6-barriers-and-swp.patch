@@ -1,0 +1,98 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index 4a553705..07d9761e 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -384,6 +384,7 @@ struct TranslatorVisitor final {
+ 
+     // Synchronization Primitive instructions
+     bool arm_CLREX();
++    bool FinishSwap(Reg t, const IR::U32& data, const IR::U32& failed);
+     bool arm_SWP(Cond cond, Reg n, Reg t, Reg t2);
+     bool arm_SWPB(Cond cond, Reg n, Reg t, Reg t2);
+     bool arm_STL(Cond cond, Reg n, Reg t);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+index e6569c6b..b0a74b62 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+@@ -74,6 +74,19 @@ bool TranslatorVisitor::arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        // Throwback32: the ARMv6 barriers (CP15 c7) are real barriers. Libraries
++        // built for ARMv5/ARMv6 order their locks with these, not with DMB. ISB
++        // (the flush of the prefetch buffer) is taken as the stronger DSB.
++        if (!two && coproc_no == 15 && opc1 == 0 && CRn == CoprocReg::C7) {
++            if (CRm == CoprocReg::C10 && opc2 == 5) {
++                ir.DataMemoryBarrier();
++                return true;
++            }
++            if ((CRm == CoprocReg::C10 && opc2 == 4) || (CRm == CoprocReg::C5 && opc2 == 4)) {
++                ir.DataSynchronizationBarrier();
++                return true;
++            }
++        }
+         ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
+     }
+     return true;
+diff --git a/src/dynarmic/frontend/A32/translate/impl/synchronization.cpp b/src/dynarmic/frontend/A32/translate/impl/synchronization.cpp
+index e9f04b70..98bf5a34 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/synchronization.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/synchronization.cpp
+@@ -13,6 +13,23 @@ bool TranslatorVisitor::arm_CLREX() {
+     return true;
+ }
+ 
++// Throwback32: SWP and SWPB are one atomic step on hardware, and code older than
++// ARMv6 builds its locks on that. A plain load and a plain store let two threads
++// both take such a lock. So: an exclusive load and an exclusive store, and the
++// instruction runs again from its start when the store lost its reservation.
++// `data` reaches Rt only when the store succeeded. The retry can't livelock: a
++// reservation is lost only to a store of another thread that went through.
++bool TranslatorVisitor::FinishSwap(Reg t, const IR::U32& data, const IR::U32& failed) {
++    const IR::U32 keep = ir.Sub(ir.Imm32(0), failed);
++    ir.SetRegister(t, ir.Or(ir.AndNot(data, keep), ir.And(ir.GetRegister(t), keep)));
++    ir.SetCheckBit(ir.IsZero(failed));
++    ir.SetTerm(IR::Term::CheckBit{
++        IR::Term::LinkBlock{ir.current_location.AdvancePC(4)},
++        IR::Term::LinkBlock{ir.current_location},
++    });
++    return false;
++}
++
+ // SWP<c> <Rt>, <Rt2>, [<Rn>]
+ // TODO: UNDEFINED if current mode is Hypervisor
+ bool TranslatorVisitor::arm_SWP(Cond cond, Reg n, Reg t, Reg t2) {
+@@ -24,12 +41,11 @@ bool TranslatorVisitor::arm_SWP(Cond cond, Reg n, Reg t, Reg t2) {
+         return true;
+     }
+ 
+-    // TODO (HACK): Implement bus locking here
+-    const auto data = ir.ReadMemory32(ir.GetRegister(n), IR::AccType::SWAP);
+-    ir.WriteMemory32(ir.GetRegister(n), ir.GetRegister(t2), IR::AccType::SWAP);
+     // TODO: Alignment check
+-    ir.SetRegister(t, data);
+-    return true;
++    const auto address = ir.GetRegister(n);
++    const auto data = ir.ExclusiveReadMemory32(address, IR::AccType::SWAP);
++    const auto failed = ir.ExclusiveWriteMemory32(address, ir.GetRegister(t2), IR::AccType::SWAP);
++    return FinishSwap(t, data, failed);
+ }
+ 
+ // SWPB<c> <Rt>, <Rt2>, [<Rn>]
+@@ -43,12 +59,10 @@ bool TranslatorVisitor::arm_SWPB(Cond cond, Reg n, Reg t, Reg t2) {
+         return true;
+     }
+ 
+-    // TODO (HACK): Implement bus locking here
+-    const auto data = ir.ReadMemory8(ir.GetRegister(n), IR::AccType::SWAP);
+-    ir.WriteMemory8(ir.GetRegister(n), ir.LeastSignificantByte(ir.GetRegister(t2)), IR::AccType::SWAP);
+-    // TODO: Alignment check
+-    ir.SetRegister(t, ir.ZeroExtendByteToWord(data));
+-    return true;
++    const auto address = ir.GetRegister(n);
++    const auto data = ir.ExclusiveReadMemory8(address, IR::AccType::SWAP);
++    const auto failed = ir.ExclusiveWriteMemory8(address, ir.LeastSignificantByte(ir.GetRegister(t2)), IR::AccType::SWAP);
++    return FinishSwap(t, ir.ZeroExtendByteToWord(data), failed);
+ }
+ 
+ // LDA<c> <Rt>, [<Rn>]

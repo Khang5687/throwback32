@@ -1,3 +1,4 @@
+// Modified for Throwback32: wrap() overrides the language alone, so dark mode and window size still follow the phone.
 package dev.armbat
 
 import android.app.Activity
@@ -46,7 +47,9 @@ object AppLocale {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return base
         val tag = base.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "") ?: ""
         if (tag.isEmpty()) return base
-        val configuration = Configuration(base.resources.configuration)
+        // Only the language: a full copy would pin dark mode and window size too.
+        val configuration = Configuration()
+        configuration.fontScale = 0f
         configuration.setLocale(Locale.forLanguageTag(tag))
         return base.createConfigurationContext(configuration)
     }
