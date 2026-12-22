@@ -2102,6 +2102,12 @@ void GuestKernel::ForwardLogRecord(const void* data, std::size_t size) {
     }
 }
 
+void GuestKernel::DropCode(std::uint32_t address, std::uint32_t length) {
+    if (memory_.HeldCode(address, length)) {
+        CallingMachine(machine_).InvalidateCacheRange(address, length);
+    }
+}
+
 std::int32_t GuestKernel::DispatchPrivate(std::uint32_t number, const std::uint32_t* args) {
     switch (number) {
     case kArmNrSetTls: {
@@ -3006,6 +3012,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 zone_hint = t_zone_next;
             }
         }
+        if ((args[3] & 0x10u /*MAP_FIXED*/) != 0) {
+            DropCode(args[0], args[1]);
+        }
         const std::uint32_t mapped = memory_.Map(zone_hint != 0 ? zone_hint : args[0], args[1],
                                                  static_cast<int>(args[3]), static_cast<int>(args[4]),
                                                  args[5], &error, static_cast<int>(args[2]));
@@ -3066,12 +3075,17 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     }
 
     case kSysMunmap:
+        DropCode(args[0], args[1]);
         if (memory_.Unmap(args[0], args[1])) {
             armbat::UnregisterGuestMappings(args[0], args[1]);
             return 0;
         }        return -EINVAL;
 
     case kSysMremap: {
+        DropCode(args[0], args[1]);
+        if ((args[3] & 2u /*MREMAP_FIXED*/) != 0) {
+            DropCode(args[4], args[2]);
+        }
         const GuestMemory::RemapResult remapped =
             memory_.Remap(args[0], args[1], args[2], static_cast<int>(args[3]), args[4]);
         if (remapped.address == 0) {

@@ -171,6 +171,10 @@ private:
     bool Handle(std::uint32_t svc, A32Machine& machine);
     std::int32_t Dispatch(std::uint32_t number, const std::uint32_t* args);
     std::int32_t DispatchPrivate(std::uint32_t number, const std::uint32_t* args);
+    // Drops the JIT's blocks of [address, address + length) when guest code was
+    // there. Called before those pages are unmapped or replaced: once they are
+    // free, another thread may map and run a library at the same address.
+    void DropCode(std::uint32_t address, std::uint32_t length);
     bool ReadString(std::uint32_t address, std::string& out) const;
     std::string MapPath(const std::string& guest_path) const;
     // Turns a name relative to the guest's working directory into the absolute

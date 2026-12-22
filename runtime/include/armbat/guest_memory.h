@@ -75,6 +75,12 @@ public:
     // like Linux.
     bool Unmap(std::uint32_t address, std::uint32_t length);
 
+    // Whether [address, address + length) holds pages the guest could run code
+    // from at any time since they were mapped. Blocks the JIT made of them have
+    // to be dropped before the pages go: the next code there is other code, and
+    // a guest flushes only what it writes itself.
+    bool HeldCode(std::uint32_t address, std::uint32_t length) const;
+
     // The next munmap that covers [address, address + length) leaves those
     // pages mapped; it unmaps the rest of its range. For memory the guest
     // frees that an app still points into (see the context lender's dlerror
@@ -124,6 +130,8 @@ private:
         // File offset of the segment's first byte; a split keeps it exact.
         std::uint64_t offset = 0;
         std::shared_ptr<const FileName> file;
+        // PROT_EXEC now or earlier (HeldCode).
+        bool code = false;
     };
     struct Range {
         std::uint64_t start;

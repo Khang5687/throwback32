@@ -544,7 +544,7 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
 
     live_.emplace(start, Segment{start + size, anonymous, shared, prot,
                                  anonymous ? 0 : static_cast<std::uint64_t>(page_offset) * kPageSize,
-                                 std::move(file)});
+                                 std::move(file), (prot & 4) != 0});
     if (prot == 0) {
         SyncAccess(start, start + size);
     }
@@ -672,6 +672,7 @@ std::int32_t GuestMemory::Protect(std::uint32_t address, std::uint32_t length, i
     SplitAt(end);
     for (auto it = live_.lower_bound(start); it != live_.end() && it->first < end; ++it) {
         it->second.prot = prot;
+        it->second.code |= (prot & 4) != 0;
     }
     container_pages([&](std::uint64_t page) {
         if (prot == 0) {
@@ -835,6 +836,21 @@ bool GuestMemory::Unmap(std::uint32_t address, std::uint32_t length) {
     // heap or an image by mistake removes nothing of theirs.
     Release(removed);
     return true;
+}
+
+bool GuestMemory::HeldCode(std::uint32_t address, std::uint32_t length) const {
+    const std::uint64_t end = PageUp(std::uint64_t{address} + length);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = live_.upper_bound(address);
+    if (it != live_.begin() && std::prev(it)->second.end > address) {
+        --it;
+    }
+    for (; it != live_.end() && it->first < end; ++it) {
+        if (it->second.code) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void GuestMemory::KeepOnUnmap(std::uint32_t address, std::uint32_t length) {
@@ -1067,7 +1083,7 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
         (used = arena_.UsedPages(old_end, grown_end),
          arena_.Map(static_cast<std::uint32_t>(old_end), grown_end - old_end))) {
         PurgeToZero(used.first, used.second - used.first);
-        live_.emplace(old_end, Segment{grown_end, true, false, model.prot, 0, nullptr});
+        live_.emplace(old_end, Segment{grown_end, true, false, model.prot, 0, nullptr, model.code});
         if (model.prot == 0) {
             SyncAccess(old_end, grown_end);
         }
@@ -1126,7 +1142,8 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
         std::memcpy(arena_.Ptr(static_cast<std::uint32_t>(target)),
                     arena_.Ptr(static_cast<std::uint32_t>(old_start)), static_cast<std::size_t>(old_size));
     }
-    live_.emplace(target, Segment{target + new_size, model.anonymous, model.shared, model.prot, offset, model.file});
+    live_.emplace(target, Segment{target + new_size, model.anonymous, model.shared, model.prot, offset, model.file,
+                                  model.code});
     if (old_size != 0) {
         std::vector<Range> removed;
         Carve(old_start, old_end, &removed);
