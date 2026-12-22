@@ -25,6 +25,8 @@ if [[ ${#packages[@]} -gt 0 ]]; then
     sudo apt-get install -y -q "${packages[@]}"
 fi
 
+# The difftest's reference CPU dies on some words; a dump of it takes seconds.
+sudo sysctl -q -w kernel.core_pattern=core
 # 32-bit bionic keeps a mutex owner's thread id in 16 bits
 # (tools/host/README.md, "Thread ids above 65535").
 if (($(cat /proc/sys/kernel/pid_max) > 65535)); then

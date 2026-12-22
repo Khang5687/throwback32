@@ -58,6 +58,7 @@ import os
 import platform
 import random
 import re
+import resource
 import struct
 import subprocess
 import sys
@@ -839,6 +840,7 @@ def reference_worker(args):
     """End states on the reference CPU, each with the status a v7 core
     (Cortex-A15) gives, which marks the ARMv8-only encodings."""
     blob, model, v7_model = args
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     uc = reference_cpu(model)
     v7 = reference_cpu(v7_model)
     cases = [unpack_in(blob[i:i + IN_SIZE]) for i in range(0, len(blob), IN_SIZE)]
