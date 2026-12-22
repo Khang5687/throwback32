@@ -2,6 +2,7 @@
 // Also: a SIGABRT a thread sends itself (abort) is logged with the guest frames above the call.
 // Also: rt_sigtimedwait; POSIX timers (timer_create and friends) on host timers, whose signals carry SI_TIMER siginfo and count overruns while queued (a fatal one names the timer as its sender); a process signal every thread blocks goes to a thread waiting for it in rt_sigtimedwait, or to any thread when no guest thread sent it.
 // Also: with SetGuestFatalAbort, a guest crash ends in abort() with the guest report as the abort message.
+// Also: a guest crash leaves the app's crash record (WriteGuestCrash), with the registers and address of the fault behind it even when the game's own handler ran first.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -34,6 +35,7 @@
 #include "armbat/log.h"
 
 #include "armbat/a32_machine.h"
+#include "armbat/crash_handler.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_modules.h"
 #include "armbat/guest_pthread.h"
@@ -315,9 +317,39 @@ bool CrashSignal(int signal) {
     }
 }
 
+// The fault this thread's handler was last given. A crash reporter (bionic's
+// linker installs one, games add their own) sees the fault first and then lets
+// the default action end the process, by a signal it sends itself: by then the
+// address is gone, and the registers are often the reporter's.
+struct TakenFault {
+    const A32Machine* machine = nullptr;  // null: none, or the handler recovered from it
+    GuestCrash crash;
+    bool in_handler = false;
+};
+thread_local TakenFault t_fault;
+
+void RecordGuestCrash(const A32Machine& machine, int signal) {
+    const A32Machine::GuestContext context = machine.SaveContext();
+    GuestCrash crash;
+    if (t_fault.machine == &machine &&
+        (t_fault.in_handler || t_fault.crash.regs[15] == context.regs[15])) {
+        crash = t_fault.crash;
+    } else {
+        crash.regs = context.regs;
+        crash.cpsr = context.cpsr;
+    }
+    crash.signal = signal;
+    WriteGuestCrash(machine, crash);
+}
+
 // Ends the container's process the way an unhandled fatal signal ends one on a
 // device. The frames of the thread that took it are the only record of why.
 [[noreturn]] void KillGuestProcess(A32Machine& machine, int signal, std::uint32_t origin) {
+    // First: what follows takes locks and allocates, and a signal like SIGKILL
+    // or SIGTERM is how some games quit.
+    if (CrashSignal(signal)) {
+        RecordGuestCrash(machine, signal);
+    }
     const std::uint32_t sp = machine.Reg(13);
     std::string frames;
     for (std::uint32_t address : machine.GuestReturnAddresses(sp, 0x800)) {
@@ -1200,6 +1232,11 @@ bool DeliverSynchronous(A32Machine& machine, int signal, std::uint32_t code,
 
     if ((machine.BlockedSignals() & Bit(signal)) != 0 || depth >= kMaxFaultNesting ||
         !g_ready.load(std::memory_order_acquire) || g_arena == nullptr) {
+        ARMBAT_LOG_WARN("Armbat",
+                        "fault: signal %d at 0x%08x is not offered to the guest: blocked mask "
+                        "0x%llx, %d handler(s) deep",
+                        signal, address,
+                        static_cast<unsigned long long>(machine.BlockedSignals()), depth);
         return false;
     }
     const GuestSigaction action = GetGuestSignalAction(signal);
@@ -1226,9 +1263,24 @@ bool DeliverSynchronous(A32Machine& machine, int signal, std::uint32_t code,
                         machine.Reg(1), machine.Reg(2), machine.Reg(3));
     }
 
+    const TakenFault outer = t_fault;
+    {
+        const A32Machine::GuestContext context = machine.SaveContext();
+        t_fault.machine = &machine;
+        t_fault.crash.regs = context.regs;
+        t_fault.crash.cpsr = context.cpsr;
+        t_fault.crash.fault_signal = signal;
+        t_fault.crash.fault_code = static_cast<int>(code);
+        t_fault.crash.fault_address = address;
+        t_fault.in_handler = true;
+    }
     ++depth;
     const Outcome outcome = RunHandler(machine, signal, action, info, detail);
     --depth;
+    t_fault.in_handler = false;
+    if (outcome == Outcome::kResumed) {
+        t_fault = outer;
+    }
 
     switch (outcome) {
     case Outcome::kFailed:
@@ -1298,6 +1350,11 @@ int GuestSigprocmask(A32Machine& machine, std::uint32_t how, const std::uint64_t
             return -EINVAL;
         }
         machine.SetBlockedSignals(next);
+        // siglongjmp out of the handler: RunHandler notices that later, and
+        // what the thread dies of until then is not this fault.
+        if (t_fault.in_handler && (next & Bit(t_fault.crash.fault_signal)) == 0) {
+            t_fault = TakenFault{};
+        }
     }
     if (old_set != nullptr) {
         *old_set = current;

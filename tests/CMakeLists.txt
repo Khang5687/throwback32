@@ -88,6 +88,14 @@ add_executable(tb32-log-ring runtime/log_ring.cpp)
 target_link_libraries(tb32-log-ring PRIVATE armbat_core armbat_warnings)
 target_compile_features(tb32-log-ring PRIVATE cxx_std_20)
 
+# Throwback32: `tb32-crash-record <tb32-crash.apk> <directory>`: a guest (and
+# the host) dies in each way the app reports, and the record it leaves
+# (SetCrashRecord) names the signal, the address and the frames; one that
+# recovers leaves none.
+add_executable(tb32-crash-record runtime/crash_record.cpp)
+target_link_libraries(tb32-crash-record PRIVATE armbat_core armbat_warnings)
+target_compile_features(tb32-crash-record PRIVATE cxx_std_20)
+
 # Throwback32: the software texture decoders (runtime/src/hle/texture_decode.h)
 # and the ES 1.00 shader repairs (shader_repair.h) on known inputs. Header-only,
 # so neither needs the runtime.

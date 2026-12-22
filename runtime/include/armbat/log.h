@@ -1,4 +1,4 @@
-// Modified for Throwback32: LogSwitch reads developer switches from <log directory>/switches; LogStart takes the file's stem.
+// Modified for Throwback32: LogSwitch reads developer switches from <log directory>/switches; LogStart takes the file's stem; LogLastLines hands a fatal signal handler the newest records.
 #pragma once
 
 #include <cstdarg>
@@ -67,6 +67,13 @@ void LogFlush();
 // Last-resort path for a fatal signal handler: async-signal-safe, no
 // allocation, may be called from any thread.
 void LogPanic(const char* text);
+
+// Gives `sink` the newest records still in memory, oldest first, at most
+// `lines` of them and as the file has them (newline included). Written records
+// stay in the ring until a new one needs the slot, so this is the end of the
+// log whether or not the writer thread got to it. Async-signal-safe as long as
+// `sink` is.
+void LogLastLines(std::uint32_t lines, void (*sink)(const char* line, std::size_t length));
 
 // Android priorities, for the shims that receive them from the guest.
 LogLevel LogLevelFromAndroid(int priority);

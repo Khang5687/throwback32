@@ -96,6 +96,53 @@ class CrashReportTest {
         assertNull(build(quiet, null))
     }
 
+    /** The line of phone run S_native (2026-11-19), which gave no report then: no frame, so it ends in "frames:". */
+    @Test
+    fun emptyFrameListIsStillANativeCrash() {
+        val log = listOf(
+            prefix + "signal: guest killed by signal 11 (Segmentation fault, SIG_DFL) on tid 3070, sender tid 3070, " +
+                "pc libt32selftest.so+0x30e0 (Java_club_tango32_selftest_Native_crashNative+0x20), frames:",
+        )
+        val report = build(log, CrashReportBuilder.Exit("signaled", 9, ""))!!
+        assertEquals(CrashKind.NATIVE, report.crash.kind)
+        assertEquals("libt32selftest.so+0x30e0 (Java_club_tango32_selftest_Native_crashNative+0x20)", report.crash.point)
+        assertTrue(report.frames.isEmpty())
+    }
+
+    /** Symbols are demangled C++ names, with spaces and parentheses of their own. */
+    @Test
+    fun cppSymbolsAreReadWhole() {
+        val log = listOf(
+            prefix + "signal: guest killed by signal 11 (Segmentation fault, SIG_DFL) on tid 1, sender tid 1, " +
+                "pc libgame.so+0x10 (Scene::draw(int, (anonymous namespace)::Mode) const+0x4), frames: " +
+                "libgame.so+0x20 (operator new(unsigned int)+0x1c) memfd:heap (deleted)+0x30 0x0a03ac58",
+        )
+        val report = build(log, null)!!
+        assertEquals("libgame.so+0x10 (Scene::draw(int, (anonymous namespace)::Mode) const+0x4)", report.crash.point)
+        assertEquals(
+            listOf("libgame.so+0x20 (operator new(unsigned int)+0x1c)", "memfd:heap (deleted)+0x30", "0x0a03ac58"),
+            report.frames,
+        )
+    }
+
+    /** A game may close itself with kill(getpid(), SIGKILL). */
+    @Test
+    fun aGameThatKillsItselfDidNotCrash() {
+        val log = listOf(
+            prefix + "signal: guest killed by signal 9 (Killed, SIG_DFL) on tid 2856, sender tid 2856 (kill), pc libc.so+0x635ce0c, frames:",
+        )
+        assertNull(build(log, CrashReportBuilder.Exit("signaled", 9, "")))
+    }
+
+    @Test
+    fun aKillForMemoryIsReportedOnlyOnScreen() {
+        val report = build(emptyList(), CrashReportBuilder.Exit("low-memory", 0, "", onScreen = true, memoryKb = 2_150_400))!!
+        assertEquals(CrashKind.MEMORY, report.crash.kind)
+        assertEquals("closed by Android to free memory; the game held 2100 MB", report.crash.point)
+        assertNull(report.crash.signal)
+        assertNull(build(emptyList(), CrashReportBuilder.Exit("low-memory", 0, "", onScreen = false, memoryKb = 2_150_400)))
+    }
+
     @Test
     fun logKeepsTheLastLines() {
         val many = (1..900).map { "line $it" } + nativeLog
@@ -138,6 +185,7 @@ class CrashReportTest {
         }
         assertTrue(items.first { it.key == "log" }.value.contains("${report.log.size}"))
         assertTrue(items.first { it.key == "frames" }.value.contains("${report.frames.size}"))
+        assertFalse(items.first { it.key == "frames" }.value.contains("registers"))
         assertEquals("opened the door", items.first { it.key == "note" }.value)
     }
 

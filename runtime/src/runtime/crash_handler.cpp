@@ -1,12 +1,21 @@
 // Modified for Throwback32: a SIGBUS on an address inside the guest arena (a shared file mapping whose file shrank under it) is reported as the guest's fault, in the "guest killed by signal" form, instead of as a container crash. The fatal report names the crashing thread's own guest machine (the one running on it, cloned and attached threads included) with its tid, registers and stack words.
+// Also: a fatal end leaves a crash record for the app (SetCrashRecord): signal, fault address, guest registers, guest frames as library and offset, and the last log lines; the host's own SIGABRT and SIGTRAP are recorded too and then go to the platform's handler as before.
 #include "armbat/crash_handler.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <fcntl.h>
+#include <jni.h>
+#include <link.h>
+#include <time.h>
 #include <unistd.h>
 #include <ucontext.h>
 #include <unwind.h>
@@ -74,21 +83,458 @@ char* AppendDec(char* out, std::uintptr_t value) {
     return out;
 }
 
-void Handler(int signal, siginfo_t* info, void* context) {
+std::uintptr_t HostPc(const void* context) {
     const auto* uc = static_cast<const ucontext_t*>(context);
-    std::uintptr_t pc = 0;
 #if defined(__aarch64__)
-    pc = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
+    return static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
+#elif defined(__x86_64__)
+    return static_cast<std::uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
 #endif
+}
+
+// --- the crash record (SetCrashRecord) ---------------------------------------
+//
+// Written while the process is dying, from a signal handler or from the guest
+// thread that ends it: no allocation, no lock, and every buffer below is static.
+
+char g_record_path[512];
+std::atomic<bool> g_record_armed{false};
+
+// The one thread that writes the record; 0 until there is one.
+std::atomic<int> g_record_writer{0};
+std::atomic<bool> g_record_done{false};
+
+int g_record_fd = -1;
+char g_record_buffer[8192];
+std::size_t g_record_used = 0;
+
+// The image this code is in, so a host pc says more than an address that is
+// different in every process.
+std::uintptr_t g_image_start = 0;
+std::uintptr_t g_image_end = 0;
+
+void RecordFlush() {
+    std::size_t offset = 0;
+    while (offset < g_record_used) {
+        const ssize_t written =
+            ::write(g_record_fd, g_record_buffer + offset, g_record_used - offset);
+        if (written > 0) {
+            offset += static_cast<std::size_t>(written);
+        } else if (written == 0 || errno != EINTR) {
+            break;  // a full disk: the report is made from what is there
+        }
+    }
+    g_record_used = 0;
+}
+
+void RecordBytes(const char* data, std::size_t length) {
+    while (length > 0) {
+        const std::size_t part = std::min(length, sizeof(g_record_buffer) - g_record_used);
+        std::memcpy(g_record_buffer + g_record_used, data, part);
+        g_record_used += part;
+        data += part;
+        length -= part;
+        if (g_record_used == sizeof(g_record_buffer)) {
+            RecordFlush();
+        }
+    }
+}
+
+void RecordText(const char* text) { RecordBytes(text, std::strlen(text)); }
+
+void RecordDec(std::uint64_t value) {
+    char digits[20];
+    RecordBytes(digits, static_cast<std::size_t>(AppendDec(digits, value) - digits));
+}
+
+void RecordHex(std::uint64_t value) {
+    char digits[18];
+    RecordBytes(digits, static_cast<std::size_t>(AppendHex(digits, value) - digits));
+}
+
+// Eight digits, as guest registers and addresses are written everywhere else.
+void RecordWord(std::uint32_t value) {
+    static const char kDigits[] = "0123456789abcdef";
+    char digits[8];
+    for (int index = 0; index < 8; ++index) {
+        digits[index] = kDigits[(value >> (28 - index * 4)) & 0xF];
+    }
+    RecordBytes(digits, sizeof(digits));
+}
+
+// A name from the guest or the platform as one word: it can hold anything.
+void RecordName(const char* name) {
+    for (; *name != '\0'; ++name) {
+        const char c = *name;
+        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || std::strchr("._+-#:", c) != nullptr;
+        RecordBytes(plain ? &c : "_", 1);
+    }
+}
+
+// A library in guest memory, found by its own ELF header. The module list
+// (guest_modules.h) names it by file, but reading that takes a lock and
+// allocates, and the thread that crashed may be the one holding the lock.
+struct GuestImage {
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+    char name[64] = {};
+};
+GuestImage g_images[24];
+int g_image_count = 0;
+
+constexpr std::uint32_t kGuestPage = 0x1000;
+// How far below an address its library's header is looked for: twice the
+// largest library seen (libxul.so, 100 MB).
+constexpr std::uint32_t kImageSearchPages = 200u * 1024 * 1024 / kGuestPage;
+
+std::uint32_t GuestWord(const A32Machine& machine, std::uint32_t address) {
+    std::uint32_t value = 0;
+    (void)machine.ReadGuestWord(address, &value);
+    return value;
+}
+
+// Fills `image` from the ELF header at `start`; false when no segment of it
+// covers `address`.
+bool ReadGuestImage(const A32Machine& machine, std::uint32_t start, std::uint32_t address,
+                    GuestImage& image) {
+    constexpr std::uint32_t kPtLoad = 1;
+    constexpr std::uint32_t kPtDynamic = 2;
+    constexpr std::uint32_t kDtStrtab = 5;
+    constexpr std::uint32_t kDtSoname = 14;
+    const std::uint32_t headers = start + GuestWord(machine, start + 28);  // e_phoff
+    const std::uint32_t count = GuestWord(machine, start + 44) & 0xffff;   // e_phnum
+    std::uint32_t low = UINT32_MAX;
+    std::uint32_t high = 0;
+    std::uint32_t dynamic = 0;
+    for (std::uint32_t index = 0; index < std::min(count, 32u); ++index) {
+        const std::uint32_t header = headers + index * 32;
+        const std::uint32_t type = GuestWord(machine, header);
+        const std::uint32_t vaddr = GuestWord(machine, header + 8);
+        if (type == kPtLoad) {
+            low = std::min(low, vaddr & ~(kGuestPage - 1));
+            high = std::max(high, vaddr + GuestWord(machine, header + 20));  // p_memsz
+        } else if (type == kPtDynamic) {
+            dynamic = vaddr;
+        }
+    }
+    if (low >= high || address - start >= high - low) {
+        return false;
+    }
+    image.start = start;
+    image.end = start + (high - low);
+    const std::uint32_t bias = start - low;
+    std::uint32_t strings = 0;
+    std::uint32_t soname = 0;
+    for (std::uint32_t entry = 0; dynamic != 0 && entry < 128; ++entry) {
+        const std::uint32_t tag = GuestWord(machine, bias + dynamic + entry * 8);
+        const std::uint32_t value = GuestWord(machine, bias + dynamic + entry * 8 + 4);
+        if (tag == 0) {
+            break;
+        }
+        if (tag == kDtStrtab) {
+            strings = value;
+        } else if (tag == kDtSoname) {
+            soname = value;
+        }
+    }
+    image.name[0] = '\0';
+    if (strings != 0 && soname != 0) {
+        for (std::uint32_t at = 0; at + 4 < sizeof(image.name); at += 4) {
+            const std::uint32_t word = GuestWord(machine, bias + strings + soname + at);
+            std::memcpy(image.name + at, &word, sizeof(word));
+            image.name[at + 4] = '\0';
+        }
+    }
+    if (image.name[0] == '\0') {
+        *AppendHex(AppendText(image.name, "library-at-"), start) = '\0';
+    }
+    return true;
+}
+
+const GuestImage* ImageOf(const A32Machine& machine, std::uint32_t address) {
+    for (int index = 0; index < g_image_count; ++index) {
+        if (address >= g_images[index].start && address < g_images[index].end) {
+            return &g_images[index];
+        }
+    }
+    if (g_image_count == static_cast<int>(std::size(g_images))) {
+        return nullptr;
+    }
+    std::uint32_t page = address & ~(kGuestPage - 1);
+    for (std::uint32_t step = 0; step < kImageSearchPages && page != 0;
+         ++step, page -= kGuestPage) {
+        constexpr std::uint32_t kElfMagic = 0x464c457f;
+        if (GuestWord(machine, page) == kElfMagic &&
+            ReadGuestImage(machine, page, address, g_images[g_image_count])) {
+            return &g_images[g_image_count++];
+        }
+    }
+    return nullptr;
+}
+
+// Whether the instruction in front of a return address is a call: what tells a
+// frame's return address from any other pointer it holds.
+bool FollowsCall(const A32Machine& machine, std::uint32_t address) {
+    std::uint32_t before = 0;
+    if ((address & 1) != 0) {
+        if (!machine.ReadGuestWord((address & ~1u) - 4, &before)) {
+            return false;
+        }
+        const std::uint32_t first = before & 0xffff;
+        const std::uint32_t second = before >> 16;
+        return ((first & 0xf800) == 0xf000 && (second & 0xc000) == 0xc000) ||  // bl, blx label
+               (second & 0xff87) == 0x4780;                                    // blx register
+    }
+    if ((address & 3) != 0 || !machine.ReadGuestWord(address - 4, &before)) {
+        return false;
+    }
+    return (before & 0x0f000000) == 0x0b000000 ||  // bl
+           (before & 0xfe000000) == 0xfa000000 ||  // blx label
+           (before & 0x0ffffff0) == 0x012fff30;    // blx register
+}
+
+void RecordFrame(const GuestImage* image, std::uint32_t address) {
+    RecordText("frame ");
+    if (image != nullptr) {
+        RecordName(image->name);
+        RecordText("+");
+        RecordHex(address - image->start);
+    } else {
+        RecordText("0x");
+        RecordWord(address);
+    }
+    RecordText("\n");
+}
+
+// The pc, the caller in lr, and then every return address on the stack.
+void RecordFrames(const A32Machine& machine, const std::array<std::uint32_t, 16>& regs) {
+    constexpr int kFrames = 32;
+    constexpr std::uint32_t kStackBytes = 0x2000;
+    // A thread that ran out of stack has its sp in the guard below it.
+    constexpr std::uint32_t kGuardBytes = 0x20000;
+    RecordFrame(ImageOf(machine, regs[15]), regs[15]);
+    int frames = 1;
+    std::uint32_t previous = 0;
+    const auto take = [&](std::uint32_t address) {
+        if (address == previous || !FollowsCall(machine, address)) {
+            return;
+        }
+        if (const GuestImage* const image = ImageOf(machine, address & ~1u); image != nullptr) {
+            // With its Thumb bit, as the log's "guest killed" line has it:
+            // the app takes the symbol from there.
+            RecordFrame(image, address);
+            previous = address;
+            ++frames;
+        }
+    };
+    take(regs[14]);
+    std::uint32_t address = regs[13] & ~3u;
+    std::uint32_t skipped = 0;
+    for (std::uint32_t read = 0; read < kStackBytes && frames < kFrames;) {
+        std::uint32_t word = 0;
+        if (machine.ReadGuestWord(address, &word)) {
+            take(word);
+            address += 4;
+            read += 4;
+        } else if (read == 0 && skipped < kGuardBytes) {
+            const std::uint32_t next = (address | (kGuestPage - 1)) + 1;
+            skipped += next - address;
+            address = next;
+        } else {
+            break;
+        }
+    }
+}
+
+// The guard below a thread's stack: the fault is just below the stack pointer,
+// or the stack pointer itself has left the stack (a large frame).
+bool StackOverflow(const A32Machine& machine, const GuestCrash& crash) {
+    const std::uint32_t sp = crash.regs[13];
+    std::uint32_t word = 0;
+    return crash.fault_signal == SIGSEGV && sp != 0 &&
+           !machine.ReadGuestWord(crash.fault_address & ~3u, &word) &&
+           (crash.fault_address - (sp - kGuestPage) <= kGuestPage ||
+            (!machine.ReadGuestWord(sp & ~3u, &word) &&
+             crash.fault_address - (sp - 0x20000) <= 0x40000));
+}
+
+// Opens the record for this thread; false when there is none to write, or
+// another thread has it. That one is then given the time to finish: the caller
+// ends the process.
+bool RecordBegin() {
+    if (!g_record_armed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const int self = static_cast<int>(::syscall(SYS_gettid));
+    int writer = 0;
+    if (!g_record_writer.compare_exchange_strong(writer, self)) {
+        for (int tries = 0; writer != self && !g_record_done.load() && tries < 200; ++tries) {
+            const timespec wait{0, 10'000'000};
+            ::nanosleep(&wait, nullptr);
+        }
+        return false;
+    }
+    constexpr int kFlags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+    g_record_fd = ::open(g_record_path, kFlags, 0600);
+    if (g_record_fd < 0 && errno == EMFILE) {
+        // Out of descriptors, which may well be the crash: a dying process has
+        // no more use for its stdin.
+        ::close(0);
+        g_record_fd = ::open(g_record_path, kFlags, 0600);
+    }
+    if (g_record_fd < 0) {
+        g_record_done.store(true);
+        return false;
+    }
+    return true;
+}
+
+// Everything up to the frames; `kind` is "guest" or "host".
+void RecordHead(const char* kind, int signal) {
+    timespec now{};
+    ::clock_gettime(CLOCK_REALTIME, &now);
+    char thread[17] = {};
+    ::prctl(PR_GET_NAME, thread, 0, 0, 0);
+    RecordText("throwback32-crash 1\npid ");
+    RecordDec(static_cast<std::uint64_t>(::getpid()));
+    RecordText("\ntid ");
+    RecordDec(static_cast<std::uint64_t>(::syscall(SYS_gettid)));
+    RecordText("\ntime ");
+    RecordDec(static_cast<std::uint64_t>(now.tv_sec) * 1000 +
+              static_cast<std::uint64_t>(now.tv_nsec) / 1'000'000);
+    RecordText("\nthread ");
+    RecordName(thread);
+    RecordText("\nkind ");
+    RecordText(kind);
+    RecordText("\nsignal ");
+    RecordDec(static_cast<std::uint64_t>(signal));
+    RecordText("\n");
+}
+
+void RecordRegisters(const std::array<std::uint32_t, 16>& regs) {
+    RecordText("regs");
+    for (const std::uint32_t value : regs) {
+        RecordText(" ");
+        RecordWord(value);
+    }
+}
+
+// The log and the end. What came before is in the file by then: reading the
+// log's ring is the least certain part.
+void RecordLogAndEnd() {
+    constexpr std::uint32_t kLines = 300;
+    RecordText("log\n");
+    RecordFlush();
+    LogLastLines(kLines, &RecordBytes);
+    RecordText("end\n");
+    RecordFlush();
+    ::close(g_record_fd);
+    g_record_done.store(true);
+}
+
+// A crash of the container's own code: the guest is where its last block began.
+void WriteHostCrash(int signal, std::uintptr_t pc, std::uintptr_t address) {
+    if (!RecordBegin()) {
+        return;
+    }
+    RecordHead("host", signal);
+    RecordText("host ");
+    if (pc >= g_image_start && pc < g_image_end) {
+        RecordText("libarmbat_jni.so+");
+        RecordHex(pc - g_image_start);
+    } else {
+        RecordHex(pc);
+    }
+    RecordText(" ");
+    RecordHex(address);
+    RecordText("\n");
+    if (const A32Machine* const machine = CurrentMachine(); machine != nullptr) {
+        std::array<std::uint32_t, 16> regs{};
+        for (std::size_t index = 0; index < regs.size(); ++index) {
+            regs[index] = machine->Reg(index);
+        }
+        RecordRegisters(regs);
+        RecordText("\n");
+        RecordFlush();
+        RecordFrames(*machine, regs);
+    }
+    RecordLogAndEnd();
+}
+
+// The host signals the platform keeps handling itself: abort() in ART, libc or
+// a driver, and a trap instruction. The record is written, then the action that
+// was there before runs, so the tombstone and the exit record are what they
+// always were.
+struct ChainedSignal {
+    int signal;
+    struct sigaction previous;
+};
+ChainedSignal g_chained[] = {{SIGABRT, {}}, {SIGTRAP, {}}};
+
+void ChainedHandler(int signal, siginfo_t* info, void* context) {
+    WriteHostCrash(signal, HostPc(context), 0);
+    for (const ChainedSignal& chained : g_chained) {
+        if (chained.signal != signal || chained.previous.sa_handler == SIG_IGN) {
+            continue;
+        }
+        if (chained.previous.sa_handler == SIG_DFL) {
+            ::signal(signal, SIG_DFL);
+            ::raise(signal);
+        } else if ((chained.previous.sa_flags & SA_SIGINFO) != 0) {
+            chained.previous.sa_sigaction(signal, info, context);
+        } else {
+            chained.previous.sa_handler(signal);
+        }
+    }
+}
+
+int FindOwnImage(dl_phdr_info* info, std::size_t, void* argument) {
+    const auto self = reinterpret_cast<std::uintptr_t>(argument);
+    std::uintptr_t end = 0;
+    bool found = false;
+    for (int index = 0; index < info->dlpi_phnum; ++index) {
+        const auto& header = info->dlpi_phdr[index];
+        if (header.p_type == PT_LOAD) {
+            const std::uintptr_t start = info->dlpi_addr + header.p_vaddr;
+            end = std::max<std::uintptr_t>(end, start + header.p_memsz);
+            found = found || (self >= start && self < start + header.p_memsz);
+        }
+    }
+    if (found) {
+        g_image_start = info->dlpi_addr;
+        g_image_end = end;
+    }
+    return found ? 1 : 0;
+}
+
+void Handler(int signal, siginfo_t* info, void* context) {
+    const std::uintptr_t pc = HostPc(context);
     const std::uintptr_t address =
         reinterpret_cast<std::uintptr_t>(info != nullptr ? info->si_addr : nullptr);
     const std::uintptr_t arena_base = g_arena_base.load(std::memory_order_relaxed);
     const std::uint64_t arena_size = g_arena_size.load(std::memory_order_relaxed);
 
+    A32Machine* const machine = CurrentMachine();
+    const bool guest_bus = signal == SIGBUS && arena_base != 0 && address >= arena_base &&
+                           address - arena_base < arena_size;
+    if (guest_bus && machine != nullptr) {
+        GuestCrash crash;
+        crash.signal = signal;
+        for (std::size_t index = 0; index < crash.regs.size(); ++index) {
+            crash.regs[index] = machine->Reg(index);
+        }
+        crash.fault_signal = signal;
+        crash.fault_code = info->si_code;
+        crash.fault_address = static_cast<std::uint32_t>(address - arena_base);
+        WriteGuestCrash(*machine, crash);
+    } else {
+        WriteHostCrash(signal, pc, address);
+    }
+
     char buffer[3072];
     char* end = buffer;
-    if (signal == SIGBUS && arena_base != 0 && address >= arena_base &&
-        address - arena_base < arena_size) {
+    if (guest_bus) {
         // Every page of the arena is either anonymous memory or a guest's
         // MAP_SHARED file; only the second can raise SIGBUS, when the guest
         // shrank the file under its own mapping. A device kills the guest for
@@ -107,7 +553,7 @@ void Handler(int signal, siginfo_t* info, void* context) {
         end = AppendText(end, " addr=");
         end = AppendHex(end, address);
     }
-    if (A32Machine* machine = CurrentMachine(); machine != nullptr) {
+    if (machine != nullptr) {
         end = AppendText(end, "\nguest thread tid=");
         end = AppendDec(end, static_cast<std::uintptr_t>(::syscall(SYS_gettid)));
         end = AppendText(end, "\nRegs:");
@@ -278,6 +724,47 @@ void InstallCrashHandler(A32Machine* machine) {
     for (int signal : {SIGILL, SIGSEGV, SIGBUS, SIGFPE}) {
         ::sigaction(signal, &action, nullptr);
     }
+    static std::atomic<bool> chained{false};
+    if (!chained.exchange(true)) {
+        ::dl_iterate_phdr(&FindOwnImage, reinterpret_cast<void*>(&Handler));
+        action.sa_sigaction = &ChainedHandler;
+        for (ChainedSignal& entry : g_chained) {
+            ::sigaction(entry.signal, &action, &entry.previous);
+        }
+    }
+}
+
+void SetCrashRecord(const char* path) {
+    g_record_armed.store(false);
+    if (path != nullptr && *path != '\0' && std::strlen(path) < sizeof(g_record_path)) {
+        std::strcpy(g_record_path, path);
+        g_record_armed.store(true, std::memory_order_release);
+    }
+}
+
+void WriteGuestCrash(const A32Machine& machine, const GuestCrash& crash) {
+    if (!RecordBegin()) {
+        return;
+    }
+    RecordHead("guest", crash.signal);
+    if (crash.fault_signal != 0) {
+        RecordText("fault ");
+        RecordDec(static_cast<std::uint64_t>(crash.fault_signal));
+        RecordText(" ");
+        RecordDec(static_cast<std::uint64_t>(std::max(crash.fault_code, 0)));
+        RecordText(" 0x");
+        RecordWord(crash.fault_address);
+        RecordText(StackOverflow(machine, crash) ? "\nstack-overflow\n" : "\n");
+    }
+    RecordRegisters(crash.regs);
+    if (crash.cpsr != 0) {
+        RecordText(" ");
+        RecordWord(crash.cpsr);
+    }
+    RecordText("\n");
+    RecordFlush();
+    RecordFrames(machine, crash.regs);
+    RecordLogAndEnd();
 }
 
 void SetCrashArena(const void* base, std::uint64_t size) {
@@ -286,3 +773,14 @@ void SetCrashArena(const void* base, std::uint64_t size) {
 }
 
 }  // namespace armbat
+
+// CrashWatch.nativeRecord(path): where this process's crash goes while a game
+// runs, null when it ends.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_CrashWatch_nativeRecord(JNIEnv* env, jobject /*self*/, jstring path) {
+    const char* const text = path != nullptr ? env->GetStringUTFChars(path, nullptr) : nullptr;
+    armbat::SetCrashRecord(text);
+    if (text != nullptr) {
+        env->ReleaseStringUTFChars(path, text);
+    }
+}

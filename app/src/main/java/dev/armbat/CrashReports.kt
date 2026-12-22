@@ -42,6 +42,7 @@ object CrashReports {
     private const val LOG_TAIL_BYTES = 512 * 1024
 
     private const val SESSION_PREFIX = "session-"
+    private const val RECORD_PREFIX = "record-"
     private const val MODE = "mode"
     private const val PENDING = "pending"
 
@@ -80,12 +81,19 @@ object CrashReports {
         val startTime: Long,
         val logPath: String,
         val process: String = "",
-    )
+    ) {
+        /** Names the session's files: a new launch never writes over the ones of a run that just crashed. */
+        val id: String get() = "$key-$pid"
+    }
 
-    private fun sessionFile(context: Context, key: String) = File(dir(context), "$SESSION_PREFIX$key.json")
+    private fun sessionFile(context: Context, id: String) = File(dir(context), "$SESSION_PREFIX$id.json")
+
+    /** Where the session's process writes its own native crash ([CrashRecord]). */
+    fun recordFile(context: Context, id: String) = File(dir(context), "$RECORD_PREFIX$id.crash")
 
     fun writeSession(context: Context, session: Session) {
         val json = JSONObject()
+            .put("key", session.key)
             .put("pid", session.pid)
             .put("package", session.game.packageName)
             .put("label", session.game.label)
@@ -94,13 +102,19 @@ object CrashReports {
             .put("start", session.startTime)
             .put("log", session.logPath)
             .put("process", session.process)
-        sessionFile(context, session.key).writeText(json.toString())
+        sessionFile(context, session.id).writeText(json.toString())
     }
 
-    fun readSession(context: Context, key: String): Session? = runCatching {
-        val json = JSONObject(sessionFile(context, key).readText())
+    fun readSession(context: Context, id: String): Session? = sessionOf(sessionFile(context, id))
+
+    /** Every session that has not ended: the processes that run now, and any whose death nobody saw. */
+    fun sessions(context: Context): List<Session> =
+        dir(context).listFiles { file -> file.name.startsWith(SESSION_PREFIX) }.orEmpty().mapNotNull(::sessionOf)
+
+    private fun sessionOf(file: File): Session? = runCatching {
+        val json = JSONObject(file.readText())
         Session(
-            key = key,
+            key = json.getString("key"),
             pid = json.getInt("pid"),
             game = CrashReport.Game(json.getString("package"), json.getString("label"), json.getString("version")),
             iconPath = json.optString("icon").ifEmpty { null },
@@ -110,9 +124,17 @@ object CrashReports {
         )
     }.getOrNull()
 
-    fun clearSession(context: Context, key: String) {
-        sessionFile(context, key).delete()
+    fun clearSession(context: Context, id: String) {
+        sessionFile(context, id).delete()
+        recordFile(context, id).delete()
     }
+
+    /**
+     * Whether the session's process is gone. The platform keeps an exit record
+     * of it even when another process got its pid since.
+     */
+    fun ended(context: Context, session: Session): Boolean =
+        !File("/proc/${session.pid}").exists() || exitOf(context, session) != null
 
     // ---- a report the user could not be told about -----------------------
 
@@ -141,19 +163,29 @@ object CrashReports {
     // ---- making a report --------------------------------------------------
 
     /**
-     * The report for the session's process, which has just died, or null
-     * when it did not crash. [exit] is the platform's record of that death.
+     * The report for the session's process, which has died, or null when it
+     * did not crash. [exit] is the platform's record of that death.
      */
     fun build(context: Context, session: Session, exit: ApplicationExitInfo?): CrashReport? {
-        val time = exit?.timestamp?.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val record = runCatching { CrashRecord.parse(recordFile(context, session.id).readText()) }.getOrNull()
+        val time = exit?.timestamp?.takeIf { it > 0 } ?: record?.time?.takeIf { it > 0 } ?: System.currentTimeMillis()
         return CrashReportBuilder.build(
             id = newId(),
             time = time,
             session = CrashReportBuilder.Session(session.game, session.startTime, session.process),
-            exit = exit?.let { CrashReportBuilder.Exit(reasonName(it.reason), it.status, it.description.orEmpty()) },
-            logLines = logTail(session.logPath),
+            exit = exit?.let {
+                CrashReportBuilder.Exit(
+                    reasonName(it.reason),
+                    it.status,
+                    it.description.orEmpty(),
+                    onScreen = it.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE,
+                    memoryKb = it.rss,
+                )
+            },
+            logLines = logTail(logOf(session.logPath, session.pid)),
             app = appBuild(),
             phone = phone(),
+            record = record,
         )?.copy(iconPath = session.iconPath)
     }
 
@@ -173,10 +205,11 @@ object CrashReports {
         notify(context, shown)
     }
 
-    /** The platform's exit record of a process of this app, once it exists. */
-    fun exitOf(context: Context, pid: Int): ApplicationExitInfo? {
+    /** The platform's exit record of the session's process, once it exists; one from before is another process's. */
+    fun exitOf(context: Context, session: Session): ApplicationExitInfo? {
         val manager = context.getSystemService(ActivityManager::class.java) ?: return null
-        return runCatching { manager.getHistoricalProcessExitReasons(null, pid, 1).firstOrNull() }.getOrNull()
+        return runCatching { manager.getHistoricalProcessExitReasons(null, session.pid, 1).firstOrNull() }.getOrNull()
+            ?.takeIf { it.timestamp >= session.startTime }
     }
 
     /** ApplicationExitInfo's reason as the report names it. */
@@ -195,6 +228,22 @@ object CrashReports {
         ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "dependency-died"
         ApplicationExitInfo.REASON_OTHER -> "other"
         else -> "unknown-$reason"
+    }
+
+    private val LOG_OWNER = Regex("""^=+ armbat \S+ pid=(\d+) """)
+
+    /**
+     * The newest log file process [pid] wrote to. A launch since then has moved
+     * its log from <stem>.log to <stem>.1.log and so on (log.cpp), and a file
+     * says on its first line whose it is; one that continues a full file does
+     * not, and belongs to the run that is being looked for.
+     */
+    fun logOf(path: String, pid: Int): String {
+        val stem = path.removeSuffix(".log")
+        return (listOf(path) + (1..4).map { "$stem.$it.log" }).firstOrNull { candidate ->
+            val first = runCatching { File(candidate).bufferedReader().use { it.readLine() } }.getOrNull()
+            first != null && (LOG_OWNER.find(first)?.let { it.groupValues[1] == pid.toString() } ?: true)
+        }.orEmpty()
     }
 
     /** The last lines of the run's log file; a reader starts at a line break. */

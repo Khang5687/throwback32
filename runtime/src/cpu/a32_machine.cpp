@@ -394,6 +394,9 @@ public:
 
     void CallSVC(std::uint32_t svc) override {
         if (svc == kHaltSvc) {
+            if (machine != nullptr) {
+                machine->LeaveHandlerAtReturnTrap();
+            }
             if (jit_ != nullptr) {
                 jit_->HaltExecution(Dynarmic::HaltReason::UserDefined1);
             }
@@ -2148,6 +2151,22 @@ A32Machine::AltStack A32Machine::SignalAltStack() const {
 
 void A32Machine::SetSignalAltStack(const AltStack& stack) {
     impl_->alt_stack = stack;
+}
+
+void A32Machine::LeaveHandlerAtReturnTrap() {
+    if (impl_->contexts.empty()) {
+        return;
+    }
+    Impl::ContextRun& run = impl_->contexts.back();
+    if (run.depth + 1 != impl_->stack.size() || run.returned) {
+        return;
+    }
+    // A handler returns through sigreturn, never here: a longjmp took the
+    // thread back into the interrupted code, and that has now returned to the
+    // host. The level below it adopts the registers and runs the trap itself,
+    // so pc goes back onto it (an ARM svc).
+    run.abandoned = true;
+    impl_->Current().Regs()[15] -= 4;
 }
 
 bool A32Machine::SvcEntrySafePoint() {

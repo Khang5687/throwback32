@@ -944,6 +944,7 @@ set(_tb32_bench_list
     "unixsock=${PROJECT_SOURCE_DIR}/tests/hard/unixsock.c"
     "fifo=${PROJECT_SOURCE_DIR}/tests/hard/fifo.c"
     "tmpfile=${PROJECT_SOURCE_DIR}/tests/hard/tmpfile.c"
+    "crash=${PROJECT_SOURCE_DIR}/tests/hard/crash.c"
     "syscalls=${PROJECT_SOURCE_DIR}/tests/hard/syscalls.c"
     "names=${PROJECT_SOURCE_DIR}/tests/hard/names.c"
     "oldlocks=${PROJECT_SOURCE_DIR}/tests/hard/oldlocks.c")

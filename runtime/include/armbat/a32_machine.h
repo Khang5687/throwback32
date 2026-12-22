@@ -316,6 +316,10 @@ public:
     bool SvcEntrySafePoint();
     void SvcExitSafePoint(std::uint32_t svc, std::uint32_t entry_r0);
 
+    // Called at the return trap: on a running handler's level it means the
+    // handler was left by a longjmp and the interrupted code has returned.
+    void LeaveHandlerAtReturnTrap();
+
     // Runs a clone()d guest thread: the register file is the parent's exactly as
     // the kernel left it, while the stack, the TLS base and the entry point are
     // the new thread's own. Called once per thread, on that thread's host

@@ -56,6 +56,9 @@ class CrashRedactionTest {
     fun rawStackMemoryIsDropped() {
         val lines = listOf(
             "2026-11-17 16:12:09.232 W/Armbat     tid=5117  CombinedTP2 signal stack +000: 257478bc 257478f4 00000000",
+            "guest stack +0x20: 257478bc 257478f4",
+            "2026-11-17 16:12:09.232 E/Armbat     tid=5117  CombinedTP2 fault words: 257478bc: e5901000 e5812000",
+            "2026-11-17 16:12:09.232 E/Armbat     tid=5117  CombinedTP2 fault data: 257478bc: 41 42 43",
             "kept",
         )
         assertEquals(listOf("kept"), CrashRedaction.lines(lines))

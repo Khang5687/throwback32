@@ -14,6 +14,7 @@ enum class CrashKind(val wire: String, val label: String) {
     NATIVE("native-crash", "Native crash"),
     ABORT("abort", "Abort"),
     ANR("not-responding", "Not responding"),
+    MEMORY("low-memory", "Closed for memory"),
     ;
 
     companion object {
@@ -44,6 +45,7 @@ data class CrashReport(
     val app: AppBuild,
     val phone: Phone,
     val crash: Crash,
+    /** Where the guest was: for a native crash with a [CrashRecord], its [CrashRecord.summary] and then `#00 lib+offset`. */
     val frames: List<String>,
     val log: List<String>,
     /** "What were you doing?", as the user typed it (redacted on the way in). */
@@ -124,7 +126,7 @@ data class CrashReport(
         ),
         Item("point", "crash", "Crash point", crash.point),
         Item("when", "crash", "When", whenText()),
-        Item("frames", "frames", "Guest frames", "${frames.size} lines"),
+        Item("frames", "frames", "Guest frames", "${frames.size} lines" + if (frames.any { it.startsWith("r0 ") }) ", with CPU registers" else ""),
         Item("log", "log", "Throwback32 log", "Last ${log.size} lines"),
         Item("note", "note", "Your note", note.ifEmpty { "None" }),
     )
@@ -319,11 +321,12 @@ object CrashRedaction {
     private val CONTENT = Regex("""content://([^/\s'"]+)/[^\s'",;)\]}]+""")
 
     /**
-     * Raw guest stack memory around a fatal signal (`signal stack +000: ...`):
-     * words that can hold anything the game had in memory, so the report
-     * leaves them out entirely.
+     * Raw guest memory around a fatal signal (`signal stack +000: ...`, a host
+     * crash's `guest stack +0x20: ...`, a fault's `fault words:` and `fault
+     * data:`): words that can hold anything the game had in memory, so the
+     * report leaves them out entirely.
      */
-    private val RAW_MEMORY = Regex("""\bsignal stack \+[0-9a-f]+:""")
+    private val RAW_MEMORY = Regex("""\b(?:(?:signal|guest) stack \+(?:0x)?[0-9a-f]+:|fault (?:words|data): )""")
 
     fun line(text: String): String {
         var out = text
@@ -363,10 +366,11 @@ object CrashRedaction {
 
 /**
  * Turns how the game's process ended into a report, or into nothing when it
- * did not crash: the container's log says what happened (it writes a line for
- * every fatal guest signal, JNI FatalError and uncaught exception), and the
- * platform's exit record covers what the log cannot see, a "not responding"
- * kill and a crash in the container itself before anything was logged.
+ * did not crash: a native crash leaves a [CrashRecord]; the container's log
+ * says what else happened (it writes a line for every fatal guest signal, JNI
+ * FatalError and uncaught exception), and the platform's exit record covers
+ * what neither can see: a "not responding" kill, a kill for memory, and a crash
+ * in the container itself before anything was logged.
  */
 object CrashReportBuilder {
     /** How many log lines a report keeps, from the end of the run. */
@@ -384,7 +388,15 @@ object CrashReportBuilder {
     private const val JAVA_FRAMES = 40
 
     /** The platform's exit record, reduced to what the report uses. */
-    data class Exit(val reason: String, val status: Int, val description: String)
+    data class Exit(
+        val reason: String,
+        val status: Int,
+        val description: String,
+        /** Whether the process was on screen: a game in the background is closed for memory every day. */
+        val onScreen: Boolean = false,
+        /** The memory it held at the platform's last look, in KB; 0 when unknown. */
+        val memoryKb: Long = 0,
+    )
 
     data class Session(
         val game: CrashReport.Game,
@@ -396,10 +408,11 @@ object CrashReportBuilder {
     // logcat trims the line, so an empty frame list ends in ", frames:". The
     // root module (0.2.1) also ends a guest crash with abort() and this text as
     // the abort message, which its tombstone quotes: "Abort message: '...'".
+    // The symbol after an address is a demangled C++ name, so it can hold
+    // spaces, commas and parentheses of its own: "(Shape::draw(int, char)+0x4)".
     private val NATIVE = Regex(
-        """guest killed by signal (\d+) \(([^,)]*)[^)]*\) on tid \d+, sender (?:tid|timer) \d+(?: \(kill\))?, pc (\S+(?: \([^)]*\))?)(?:, frames:\s*(.*?))?'?\s*$""",
+        """guest killed by signal (\d+) \(([^,)]*)[^)]*\) on tid \d+, sender (?:tid|timer) \d+(?: \(kill\))?, pc (.+?)(?:, frames:\s*(.*?))?'?\s*$""",
     )
-    private val FRAME = Regex("""(?:\S+\+0x[0-9a-fA-F]+|0x[0-9a-fA-F]+)(?: \([^)]*\))?""")
     private val JNI_FATAL = Regex("""jni: FatalError called by the guest at (0x[0-9a-fA-F]+): (.*)$""")
     private val UNCAUGHT = Regex("""uncaught in (.+)$""")
 
@@ -415,12 +428,13 @@ object CrashReportBuilder {
     /** How many frames of a tombstone's backtrace a report keeps. */
     private const val NATIVE_FRAMES = 40
 
-    /** Signals whose default action ends the process with a core dump. */
-    private val FATAL_SIGNALS = setOf(4, 5, 6, 7, 8, 11, 31)
+    /** The signals of a crash; a game that ends itself with SIGKILL or SIGTERM did not crash. */
+    private val FATAL_SIGNALS = setOf(4, 5, 6, 7, 8, 11, 16, 31)
 
     /**
      * The report for a process that ended, or null when it did not crash
-     * (a normal close, a swipe from recents, a low-memory kill).
+     * (a normal close, a swipe from recents, a low-memory kill in the
+     * background). [record] is what the process wrote of a native crash.
      */
     fun build(
         id: String,
@@ -430,8 +444,10 @@ object CrashReportBuilder {
         logLines: List<String>,
         app: CrashReport.AppBuild,
         phone: CrashReport.Phone,
+        record: CrashRecord? = null,
     ): CrashReport? {
-        val crash = fromLog(logLines) ?: fromExit(exit) ?: return null
+        val logged = fromLog(logLines)
+        val crash = record?.let { fromRecord(it, logged, logLines) } ?: logged ?: fromExit(exit) ?: return null
         return CrashReport(
             id = id,
             time = time,
@@ -441,8 +457,73 @@ object CrashReportBuilder {
             phone = phone,
             crash = crash.first.copy(exitReason = exit?.reason ?: "unknown", process = session.process),
             frames = CrashRedaction.lines(crash.second),
-            log = tail(CrashRedaction.lines(logLines).takeLast(LOG_LINES), LOG_BYTES),
+            log = tail(CrashRedaction.lines(allLines(logLines, record)).takeLast(LOG_LINES), LOG_BYTES),
         )
+    }
+
+    /**
+     * The log file's lines and the newest ones only the record has: the thread
+     * that writes the file dies with the process, usually with lines to go.
+     */
+    private fun allLines(file: List<String>, record: CrashRecord?): List<String> {
+        val newest = record?.log.orEmpty()
+        val written = file.toHashSet()
+        return file + newest.drop(newest.indexOfLast { it in written } + 1)
+    }
+
+    /**
+     * A native crash as the process recorded it. The record names a frame by
+     * library and offset only; the log line of the same crash, when it was
+     * still written, has the symbols.
+     */
+    private fun fromRecord(
+        record: CrashRecord,
+        logged: Pair<CrashReport.Crash, List<String>>?,
+        logLines: List<String>,
+    ): Pair<CrashReport.Crash, List<String>> {
+        val symbols = logLines.lastOrNull { NATIVE.containsMatchIn(it) }?.let(NATIVE::find)
+            ?.let { frames(it.groupValues[3]) + frames(it.groupValues[4]) }.orEmpty()
+            .filter { " (" in it }.associateBy { it.substringBefore(" (") }
+        val frames = record.frames.map { symbols[it] ?: it }
+        // Every abort ends in libc: the code that gave up is above it.
+        val guest = frames.firstOrNull { record.cause != 6 || !it.startsWith("libc.so+") } ?: frames.firstOrNull()
+        val point = when {
+            !record.host -> guest ?: "unknown"
+            // JNI FatalError: the log has the guest's own message.
+            record.signal == 6 && logged?.first?.kind == CrashKind.ABORT -> logged.first.point
+            record.hostPc.startsWith("lib") -> record.hostPc
+            else -> "outside the guest's code" + guest?.let { ", last at $it" }.orEmpty()
+        }
+        val kind = if (record.cause == 6) CrashKind.ABORT else CrashKind.NATIVE
+        return CrashReport.Crash(kind, record.cause, CrashRedaction.line(point).take(300), "") to
+            record.summary() + frames.mapIndexed { index, frame -> "#%02d %s".format(Locale.US, index, frame) }
+    }
+
+    /**
+     * The addresses of a "guest killed" line, split at the spaces outside a
+     * symbol's parentheses. A part that starts with one belongs to the address
+     * before it: `libc.so+0x18 (strlen+0x8)`, `memfd:heap (deleted)+0x20`.
+     */
+    private fun frames(text: String): List<String> {
+        val out = ArrayList<String>()
+        var depth = 0
+        var start = 0
+        for (index in 0..text.length) {
+            when (text.getOrNull(index)) {
+                '(' -> depth++
+                ')' -> depth--
+                ' ', null -> if (depth <= 0 || index == text.length) {
+                    val part = text.substring(start, index)
+                    if (part.startsWith('(') && out.isNotEmpty()) {
+                        out[out.size - 1] += " $part"
+                    } else if (part.isNotEmpty()) {
+                        out += part
+                    }
+                    start = index + 1
+                }
+            }
+        }
+        return out
     }
 
     /** The newest lines whose JSON strings, with their separators, fit in `bytes`. */
@@ -470,9 +551,12 @@ object CrashReportBuilder {
             val line = lines[index]
             NATIVE.find(line)?.let { match ->
                 val signal = match.groupValues[1].toInt()
-                val frames = FRAME.findAll(match.groupValues[4]).map { it.value }.toList()
+                if (signal !in FATAL_SIGNALS) {
+                    return null
+                }
                 val kind = if (signal == 6) CrashKind.ABORT else CrashKind.NATIVE
-                return CrashReport.Crash(kind, signal, CrashRedaction.line(match.groupValues[3]), "") to frames
+                return CrashReport.Crash(kind, signal, CrashRedaction.line(match.groupValues[3]), "") to
+                    frames(match.groupValues[4])
             }
             JNI_FATAL.find(line)?.let { match ->
                 val point = CrashRedaction.line("JNI FatalError at ${match.groupValues[1]}: ${match.groupValues[2]}")
@@ -521,7 +605,7 @@ object CrashReportBuilder {
             listOf(exception) + frames
     }
 
-    /** A crash only the platform saw: an ANR, or a death before the log had it. */
+    /** A crash only the platform saw: an ANR, a kill for memory, or a death before the log had it. */
     private fun fromExit(exit: Exit?): Pair<CrashReport.Crash, List<String>>? {
         exit ?: return null
         val description = CrashRedaction.line(exit.description).take(300)
@@ -529,6 +613,12 @@ object CrashReportBuilder {
             "anr" -> CrashReport.Crash(CrashKind.ANR, null, description.ifEmpty { "input dispatch timed out" }, "")
             "crash" -> CrashReport.Crash(CrashKind.JAVA, null, description.ifEmpty { "uncaught exception" }, "")
             "crash-native" -> CrashReport.Crash(CrashKind.NATIVE, null, description.ifEmpty { "native crash" }, "")
+            "low-memory" -> if (exit.onScreen) {
+                val held = if (exit.memoryKb > 0) "; the game held ${exit.memoryKb / 1024} MB" else ""
+                CrashReport.Crash(CrashKind.MEMORY, null, "closed by Android to free memory$held", "")
+            } else {
+                null
+            }
             "signaled" -> if (exit.status in FATAL_SIGNALS) {
                 val kind = if (exit.status == 6) CrashKind.ABORT else CrashKind.NATIVE
                 CrashReport.Crash(kind, exit.status, description.ifEmpty { "signal ${exit.status}" }, "")

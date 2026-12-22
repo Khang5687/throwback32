@@ -127,6 +127,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashWatch.recover(applicationContext)
         guest = GuestLauncher(this)
         guest.onFinished = {
             CrashWatch.end(applicationContext)

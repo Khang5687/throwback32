@@ -1,5 +1,6 @@
 // Modified for Throwback32: each process (one guest launch) starts a fresh current.log; the previous run moves to current.1.log; developer switches (LogSwitch) are files in <log directory>/switches before system properties; a guest service slot process writes <stem>.log (slot0.log...) instead, so it never rotates the main process's file.
 // Also: a record the full ring drops no longer takes a ring position, so the writer never waits for a record that will not come (one drop used to stop the log for the rest of the process).
+// Also: LogLastLines renders the ring's newest records from a fatal signal handler, so a line is formatted without the C library (no snprintf, no localtime).
 #include "armbat/log.h"
 
 #include <android/log.h>
@@ -87,6 +88,9 @@ struct State {
     std::atomic<int> fd{-1};
     std::atomic<std::uint64_t> written{0};
     std::atomic<std::uint64_t> consumed{0};
+    // Local time minus UTC, taken when the log starts: localtime_r locks the
+    // zone data, which a fatal signal handler must not.
+    std::atomic<std::int64_t> utc_offset{0};
 
     std::mutex flush_mutex;
     std::condition_variable flush_cv;
@@ -249,25 +253,88 @@ void CommitRecord(const Claim& claim, std::size_t length) {
     SignalWake();
 }
 
-std::size_t RenderLine(const Record& record, char* out, std::size_t capacity) {
-    const time_t seconds = static_cast<time_t>(record.wall_us / 1000000);
-    const int millis = static_cast<int>((record.wall_us / 1000) % 1000);
-    tm broken{};
-    ::localtime_r(&seconds, &broken);
-    const int prefix = std::snprintf(
-        out, capacity, "%04d-%02d-%02d %02d:%02d:%02d.%03d %c/%-10s tid=%-5u %-10s ", 
-        broken.tm_year + 1900, broken.tm_mon + 1, broken.tm_mday, broken.tm_hour, broken.tm_min,
-        broken.tm_sec, millis, LevelChar(record.level), record.tag, record.tid, record.thread);
-    if (prefix < 0) {
-        return 0;
+// `value` in decimal: zero-filled on the left to `zeros` digits, then padded
+// with spaces on the right to `width` characters.
+char* PutNumber(char* out, std::uint32_t value, int zeros, int width) {
+    char digits[10];
+    int count = 0;
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    while (count < zeros) {
+        digits[count++] = '0';
     }
-    std::size_t used = std::min<std::size_t>(static_cast<std::size_t>(prefix), capacity);
-    const std::size_t room = capacity > used ? capacity - used - 1 : 0;
-    const std::size_t text = std::min<std::size_t>(record.length, room);
-    std::memcpy(out + used, record.text, text);
-    used += text;
-    out[used++] = '\n';
-    return used;
+    for (int index = count; index > 0; --index) {
+        *out++ = digits[index - 1];
+    }
+    for (; count < width; ++count) {
+        *out++ = ' ';
+    }
+    return out;
+}
+
+// At most `limit` characters of `text`, padded with spaces to `width`.
+char* PutPadded(char* out, const char* text, int limit, int width) {
+    int count = 0;
+    for (; count < limit && text[count] != '\0'; ++count) {
+        *out++ = text[count];
+    }
+    for (; count < width; ++count) {
+        *out++ = ' ';
+    }
+    return out;
+}
+
+// What a line has besides the record's text: the prefix is at most 80
+// characters.
+constexpr std::size_t kLineExtra = 160;
+
+// "2026-11-19 09:09:35.123 E/Armbat     tid=10808 main       text". `out` holds
+// kRecordText + kLineExtra bytes. Async-signal-safe (LogLastLines).
+std::size_t RenderLine(const Record& record, char* out) {
+    const std::int64_t seconds =
+        record.wall_us / 1000000 + S().utc_offset.load(std::memory_order_relaxed);
+    const std::uint32_t clock = static_cast<std::uint32_t>(seconds % 86400);
+    // Days since 1970-01-01 to a civil date, counted in years that start in
+    // March (the leap day is then a year's last).
+    const std::uint32_t days = static_cast<std::uint32_t>(seconds / 86400) + 719468;
+    const std::uint32_t era = days / 146097;
+    const std::uint32_t day_of_era = days % 146097;
+    const std::uint32_t year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    const std::uint32_t day_of_year =
+        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    const std::uint32_t shifted = (5 * day_of_year + 2) / 153;
+    const std::uint32_t month = shifted < 10 ? shifted + 3 : shifted - 9;
+
+    char* end = PutNumber(out, era * 400 + year_of_era + (month <= 2 ? 1 : 0), 4, 0);
+    *end++ = '-';
+    end = PutNumber(end, month, 2, 0);
+    *end++ = '-';
+    end = PutNumber(end, day_of_year - (153 * shifted + 2) / 5 + 1, 2, 0);
+    *end++ = ' ';
+    end = PutNumber(end, clock / 3600, 2, 0);
+    *end++ = ':';
+    end = PutNumber(end, clock / 60 % 60, 2, 0);
+    *end++ = ':';
+    end = PutNumber(end, clock % 60, 2, 0);
+    *end++ = '.';
+    end = PutNumber(end, static_cast<std::uint32_t>(record.wall_us / 1000 % 1000), 3, 0);
+    *end++ = ' ';
+    *end++ = LevelChar(record.level);
+    *end++ = '/';
+    end = PutPadded(end, record.tag, sizeof(record.tag), 10);
+    end = PutPadded(end, " tid=", 5, 5);
+    end = PutNumber(end, record.tid, 1, 5);
+    *end++ = ' ';
+    end = PutPadded(end, record.thread, sizeof(record.thread), 10);
+    *end++ = ' ';
+    const std::size_t text = std::min<std::size_t>(record.length, kRecordText - 1);
+    std::memcpy(end, record.text, text);
+    end += text;
+    *end++ = '\n';
+    return static_cast<std::size_t>(end - out);
 }
 
 bool WriteFully(int fd, const char* data, std::size_t length) {
@@ -374,11 +441,8 @@ void WriterLoop() {
                 __android_log_write(AndroidPriority(record.level), record.tag, record.text);
             }
             if (state.fd.load(std::memory_order_relaxed) >= 0) {
-                char line[kRecordText + 160];
-                const std::size_t length = RenderLine(record, line, sizeof(line));
-                if (length != 0) {
-                    buffer.append(line, length);
-                }
+                char line[kRecordText + kLineExtra];
+                buffer.append(line, RenderLine(record, line));
             }
             record.seq.store(position + kQueueSize, std::memory_order_release);
             ++position;
@@ -553,6 +617,10 @@ bool LogStart(const std::string& directory, const std::string& stem) {
     }
     state.written.store(0, std::memory_order_release);
     state.fd.store(fd, std::memory_order_release);
+    const time_t now = ::time(nullptr);
+    tm local{};
+    ::localtime_r(&now, &local);
+    state.utc_offset.store(local.tm_gmtoff, std::memory_order_relaxed);
     ApplyProperties();
     WriteHeader(fd);
     Q().event.store(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), std::memory_order_release);
@@ -715,6 +783,33 @@ void LogPanic(const char* text) {
         (void)WriteFully(fd, newline, 1);
     }
     __android_log_write(ANDROID_LOG_FATAL, "Armbat", text);
+}
+
+void LogLastLines(std::uint32_t lines, void (*sink)(const char* line, std::size_t length)) {
+    // Nothing reaches the ring before LogStart (LogWriteV), and it must not be
+    // built here.
+    if (!S().started.load(std::memory_order_acquire)) {
+        return;
+    }
+    Queue& queue = Q();
+    const std::uint64_t head = queue.head.load(std::memory_order_acquire);
+    std::uint64_t position = head - std::min<std::uint64_t>({head, lines, kQueueSize});
+    for (; position < head; ++position) {
+        const Record& record = queue.records[position & (kQueueSize - 1)];
+        // Committed, or already written to the file; anything else is still
+        // being filled in by its thread.
+        const std::uint64_t seq = record.seq.load(std::memory_order_acquire);
+        if (seq != position + 1 && seq != position + kQueueSize) {
+            continue;
+        }
+        char line[kRecordText + kLineExtra];
+        const std::size_t length = RenderLine(record, line);
+        // The other threads log on: a slot claimed for a newer record
+        // meanwhile may have changed under the line just made.
+        if (queue.head.load(std::memory_order_acquire) <= position + kQueueSize) {
+            sink(line, length);
+        }
+    }
 }
 
 }  // namespace armbat
