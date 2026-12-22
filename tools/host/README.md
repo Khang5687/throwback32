@@ -93,6 +93,12 @@ path. It changes the machine it runs on; do not use it on your own.
 | `names` | `throwback32-run bench/tb32-names.apk`: `getaddrinfo()` and `gethostbyname()` keep bionic's rules (a name is not an address, service names, null host), with no network |
 | `oldlocks` | `throwback32-run bench/tb32-oldlocks.apk`: six threads each add through the kernel helpers `__kuser_cmpxchg` and `__kuser_cmpxchg64` (carry flag only) and under `SWP`/`SWPB` spin locks with CP15 barriers; the totals must be exact |
 | `log-ring` | `tb32-log-ring <cache dir>`: eight threads flood the log until it drops records; a record written after the writer caught up must reach `current.log` |
+| `crash-record` | `tb32-crash-record`: a guest and the host die in each way the app reports; checks the record each leaves. Turns core dumps off for itself |
+| `guest-pages` | `tb32-guest-pages [rounds]`: mmap, munmap, mprotect, mremap, brk and shared files with 4 KiB guest pages on 4 KiB and on emulated 16 KiB host pages |
+| `texture-decode` | `tb32-texture-decode-test`: PVRTC, ATC and S3TC blocks and images with known pixels |
+| `shader-repair` | `tb32-shader-repair-test`: the two ES 1.00 shader repairs, shaders that must stay as they are, and uniform start values: read, merged and set on a fake driver |
+| `library-stamps` | `tb32-library-stamps`: when an unpacked library may be used again and when it is unpacked fresh |
+| `crossing` | `tb32-crossing-bench <tb32-crossing.apk> <cache> [calls] [threads]`: what one guest call into host code costs (GLES draw, JNI, memcpy, mutex); fails on a wrong answer |
 
 Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine
 of freed memory otherwise fills over the 2000 threads and reads as RSS growth

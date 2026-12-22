@@ -47,6 +47,36 @@ synthetic suites under `tests/` are a development aid, not proof.
 - "All files access" granted to the app: the library, a game's data and its
   expansion files live under shared storage.
 - Only 32-bit ARMv7 (`armeabi-v7a`) archives are supported. For now.
+- 4 KB and 16 KB kernels. The guest always sees 4 KB pages. On a 16 KB kernel a
+  single 4 KB guard page beside used memory does not fault, and a shared file
+  map that starts on a 4 KB border is a private copy; both are logged
+  (`memory: ...`).
+
+The `device:` lines at the start of a log name the phone's page size, thread id
+limit, cores and memory tagging.
+
+## Behaviour worth knowing
+
+- **Newer Android calls.** A call newer than Android 7 that the container only
+  refuses is exported under a hidden name and reached by strong imports alone
+  (`src/kernel/refused_imports.cpp`). `dlsym`, `dlopen` and weak imports must
+  keep finding nothing: apps ask that way first and then take their path for an
+  older phone. `tools/check_api_coverage.py --strict` fails when a public name
+  has no answer.
+- **Textures and shaders.** PVRTC, ATC and S3TC textures are decoded to RGBA8
+  when the GPU lacks the format (`gles: <format> is not in this GPU, decoded
+  ...`). `debug.armbat.gltex` (`all`, or any of `pvrtc`, `atc`, `s3tc`) also
+  lists those formats to the game. ES 1.00 shaders with a uniform start value or
+  a late `#extension` are repaired (`gles: shader N repaired`); the start value
+  is set after the link. A guest that asks for an ES 3.1 or 3.2 context is
+  refused, because the container reports 3.0.
+- **Background.** An app whose last screen closes ends after half a second,
+  unless one of its services is in the foreground. Then Throwback32 goes to the
+  back and the app runs on, until 60 seconds after its last foreground service
+  stops. The log lines start with `guest background:`.
+- **Unpacked libraries.** `code_cache/armbat/app-libs` keeps the last game's
+  libraries and `app-libs.stamps` says what each was made from. Delete the
+  stamps to force a fresh unpack.
 
 ## Permissions
 
@@ -101,14 +131,20 @@ own `/sdcard`.
 ```
 
 An imported archive is stored as `<packageName>-<versionName>.apk`, for example
-`com.mojang.minecraftpe-1.2.0.81.apk`. Importing another version of the same
-package deletes the previous file, so the library keeps one copy per package. An
-APK copied into the folder by hand is picked up as well.
+`com.mojang.minecraftpe-1.2.0.81.apk`, and the splits of a split install next to
+it in `<packageName>-<versionName>.splits/`, each named after its split. An
+import takes plain APKs, a base with its splits, `.apks`, `.xapk` and `.apkm`
+archives, a zip with an APK and `Android/obb/<package>/`, and loose `.obb` files
+(`GameImport`). It is written to the hidden folder `.incoming-set/` first and
+renamed into place, and each rename is written down before it is made, so an
+import that fails, is cancelled or is cut off changes nothing. Importing another
+version of the same package replaces the previous one. An APK copied into the
+folder by hand is picked up as well.
 
 Data can be put in place before the first launch: these directories are created
 when the archive is imported, and again whenever the guest asks for one. An obb
-only has to be copied into `Android/obb/<package>/`, a save into `files/` or
-`external/files/`.
+only has to be copied into `Android/obb/<package>/` or picked with Add game, a
+save into `files/` or `external/files/`.
 
 Without "all files access" the folder cannot be read and the library stays empty
 until the grant is given.
@@ -133,29 +169,27 @@ loads a block from there instead of translating it again. The file is
 process that runs the game: `/data/user/0/<app>/code_cache/` for the container,
 the game's own `/data/user/0/<package>/code_cache/` under the root module. The
 four digits are the JIT settings the blocks were made with. Android empties
-`code_cache` when the app is updated. The file header holds the runtime
-library's GNU build id: a different build empties the file and starts over.
+`code_cache` when the app is updated. The file header holds a key made from the
+runtime library's GNU build id and Dynarmic's optimisation flags: another build
+or other flags start the file over.
 Each block carries a hash of the guest code it came from and is loaded only
 when the code at its address hashes the same, so the game's libraries are
 opened at the same guest address every launch (`SetGuestLibraryZone`).
 
-File format (version 2, `common/saved_code.cpp`): a 32-byte header (magic,
-format version, build id), then one record per block, appended. A record head
-is 16 bytes: the block's guest descriptor, a crc32 of the body and the body's
-length. The body is the block on its own, compressed with LZ4
-(`third_party/lz4`): the bookkeeping as varints (offsets as deltas,
-descriptors as the difference from the block's own), then the host code
-words. Words the loading JIT links again (branches to the dispatcher, the
-memory helpers and other blocks) are saved as 0: they point into the maker's
-code cache, so they differ in every block and would not compress. Blocks are
-small and alike, so each file has one dictionary: the first 64 KB of blocks a
-new file gets go into a record of their own, and every later block is
-compressed against it. Opening reads only the record heads; a block is
-decompressed when a JIT asks for it, so blocks load on demand and one bad
-record costs only that block. A file of another format version or build id
-is emptied and started over. zlib was the first choice (Android ships it),
-but inflating one small block cost about 9 µs on the build machine against
-0.1 µs for LZ4, and a second launch reads some 300,000 blocks.
+File format (version 3, `common/saved_code.cpp`): a 32-byte header (magic,
+format version, key), then regions, appended. A region holds about 64 KB of
+blocks, compressed as a whole with LZ4 (`third_party/lz4`). Before them stand a
+24-byte head and a table with 12 bytes per block: its descriptor, its place in
+the region and how much guest code it covers. One crc32 covers head and table
+and is checked when the file is opened; another covers the blocks and is
+checked when the region is unpacked. A damaged region costs its own blocks; a
+damaged head ends the file there. A block's bytes are the ones the shared store
+uses (`common/packed_block.h`), so a JIT copies it from the unpacked region
+straight into its code cache. Words the JIT links again are saved as 0. A
+thread (`tb32-saved`) unpacks the regions in file order, at most 16 MB ahead of
+the game; a JIT that needs one sooner unpacks it itself. A region that fills
+slowly is written after 1 s, a tiny one after 10 s, so a killed game loses only
+the last blocks. A file of another format version or key is started over.
 
 Limits: a file stops growing at 256 MB, and all games' files together stay
 under 1 GB, least recently played dropped first (a file's time is set when
@@ -183,8 +217,9 @@ of that name):
 with its saved copy (`saved_verify_mismatch` in the `bench:` line must stay 0;
 the first 12 mismatches are logged as `saved verify mismatch:` lines). The
 Dynarmic side is `patches/dynarmic/0029-arm64-saved-translations.patch`,
-`0030-saved-translations-one-process-per-file.patch` and
-`0031-saved-translations-smaller-records.patch`.
+`0030-saved-translations-one-process-per-file.patch`,
+`0031-saved-translations-smaller-records.patch` and
+`0040-saved-and-shared-blocks-as-one-piece-of-memory.patch`.
 
 ## Build requirements
 
@@ -222,6 +257,20 @@ cmake --build --preset arm64
 The binaries land in `build/arm64/tests/`. The suites and their fixtures (guest
 libraries, test APKs, libc++) are not part of the APK build. To get the in-app
 `Native.runSelfTest` entry point, configure with `-DARMBAT_SELFTEST_IN_APK=ON`.
+
+### Tests without a phone
+
+`tools/host/run-tests.sh` runs the headless tests on a Linux machine, under
+sanitizers or at full speed (`tools/host/README.md`). On GitHub,
+`.github/workflows/host-tests.yml` runs them on x86-64, and
+`.github/workflows/arm64.yml` runs them, the A32 difftest and the CPU speed
+tests on real 64-bit ARM machines.
+
+The root module has two ways to its second zygote: OnePlus's init service, or
+its own (`module/ksu/own.sh`, `module/design.md`, "Other phones").
+`module/tools/fakeenv-test.sh` covers both and needs `cc` with a static libc;
+`TB32_FAKE_ONLY='own-*'` runs only the second. Run it with `--ref <commit>`
+after any change to `module/ksu`: what happens on a OnePlus must stay the same.
 
 ## Repository layout
 
