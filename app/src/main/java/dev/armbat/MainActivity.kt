@@ -1005,7 +1005,10 @@ class MainActivity : ComponentActivity() {
                 CrashReports.all(context)
             }
             waitingReports = reports.filter { it.sent == null }
-            rootApps = withContext(Dispatchers.IO) { RootApps.installed(context, reports) }
+            rootApps = withContext(Dispatchers.IO) {
+                RootInstall.clean(context)
+                RootApps.installed(context, reports)
+            }
             // The module's update notice: asked at most once a day; its tap
             // opens the root manager, which installs modules.
             moduleUpdate = if (Updates.auto(context)) withContext(Dispatchers.IO) { ModuleUpdates.check(context, state) } else null
@@ -1147,7 +1150,9 @@ class MainActivity : ComponentActivity() {
         // it happens. Several files are one pick: a base with its splits, a
         // game with its expansion files.
         fun importFiles(uris: List<Uri>) {
-            if (requireStorage()) {
+            if (root != null) {
+                importer.start(uris, install = true)
+            } else if (requireStorage()) {
                 importer.start(uris)
             }
         }
@@ -1168,7 +1173,7 @@ class MainActivity : ComponentActivity() {
             }
             // A cancelled import does not say which games it had finished.
             if (added || results.isEmpty()) {
-                refresh()
+                if (root != null) refreshRoot() else refresh()
             }
             importer.taken()
         }
@@ -1177,8 +1182,9 @@ class MainActivity : ComponentActivity() {
         // read grant for its content URI; it waits for an import that still
         // runs, and is cleared so a recreation does not import it again.
         val incoming = pendingImport
-        LaunchedEffect(incoming, importer.running) {
-            if (incoming != null && !importer.running) {
+        LaunchedEffect(incoming, importer.running, rootChecked) {
+            // Which home it is decides where the game goes.
+            if (incoming != null && !importer.running && rootChecked) {
                 importFiles(listOf(incoming))
                 pendingImport = null
             }
@@ -1226,6 +1232,10 @@ class MainActivity : ComponentActivity() {
                                 switching = rootSwitching,
                                 message = rootMessage,
                                 onSwitch = { switchRoot(it) },
+                                onAddApk = {
+                                    picking = true
+                                    picker.launch(arrayOf("*/*"))
+                                },
                                 onOpenApp = { RootApps.open(context, it.info.packageName) },
                                 onFrameRate = if (rates.size > 1) {
                                     { app ->

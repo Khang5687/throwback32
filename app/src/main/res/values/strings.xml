@@ -199,7 +199,11 @@
     <string name="root_apps">32-bit apps</string>
     <string name="root_frame_rate_hint">Hold a game to pick its frame rate.</string>
     <string name="root_frame_rate_failed">Could not keep the frame rate. Is root still allowed for Throwback32?</string>
-    <string name="root_apps_empty">No 32-bit apps installed. Install one like any app; root mode runs it.</string>
+    <string name="root_apps_empty">No 32-bit apps installed. Add a game here, or install it like any app.</string>
+    <string name="root_install_no_game">These extra files need their game first. Add the game, then the files.</string>
+    <string name="root_install_other_version">Another version of this game is installed, and Android will not put this one over it. Uninstall that one first. That deletes its saved games.</string>
+    <string name="root_install_off">Root mode is off, so Android takes no 32-bit games. Turn it on, reboot, and try again.</string>
+    <string name="root_install_failed">Android did not install it: %1$s</string>
     <string name="root_app_ok">OK</string>
     <string name="root_app_last_crash">Last crash %1$s</string>
     <string name="root_reports">Reports waiting to send</string>

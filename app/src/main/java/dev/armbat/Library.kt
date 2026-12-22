@@ -153,7 +153,7 @@ class Library(private val context: Context) {
             .sortedByDescending { File(it.path).lastModified() }
     }
 
-    private fun inspect(path: String): ApkInfo? {
+    internal fun inspect(path: String): ApkInfo? {
         val manager = context.packageManager
         @Suppress("DEPRECATION")
         val archive = manager.getPackageArchiveInfo(path, 0) ?: return null

@@ -52,7 +52,8 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
     var results by mutableStateOf<List<ImportResult>?>(null)
         private set
 
-    fun start(uris: List<Uri>) {
+    /** Imports [uris] into the library, or with [install] into Android itself (root mode). */
+    fun start(uris: List<Uri>, install: Boolean = false) {
         if (running || uris.isEmpty()) {
             return
         }
@@ -62,11 +63,16 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
             try {
                 results = withContext(Dispatchers.IO) {
                     val library = Library(getApplication<Application>())
-                    library.import(
-                        uris.map(library::picked),
-                        check = { ensureActive() },
-                        progress = { done, total -> percent = if (total > 0) (done * 100 / total).toInt() else -1 },
-                    )
+                    val files = uris.map(library::picked)
+                    val check = { ensureActive() }
+                    val progress = { done: Long, total: Long ->
+                        percent = if (total > 0) (done * 100 / total).toInt() else -1
+                    }
+                    if (install) {
+                        RootInstall.import(getApplication(), files, check, progress)
+                    } else {
+                        library.import(files, check = check, progress = progress)
+                    }
                 }
             } catch (cancel: CancellationException) {
                 results = emptyList()
@@ -166,6 +172,13 @@ internal fun importProblemText(context: Context, problem: ImportProblem): String
         Formatter.formatFileSize(context, problem.free),
     )
     ImportProblem.NotSaved -> context.getString(R.string.import_not_saved)
+    is ImportProblem.NotInstalled -> when {
+        RootInstall.NO_GAME in problem.reason -> context.getString(R.string.root_install_no_game)
+        "UPDATE_INCOMPATIBLE" in problem.reason || "VERSION_DOWNGRADE" in problem.reason ->
+            context.getString(R.string.root_install_other_version)
+        "NO_MATCHING_ABIS" in problem.reason -> context.getString(R.string.root_install_off)
+        else -> context.getString(R.string.root_install_failed, problem.reason)
+    }
 }
 
 /** The version a phone's About page shows for an API level the app can meet (it needs 31 itself). */

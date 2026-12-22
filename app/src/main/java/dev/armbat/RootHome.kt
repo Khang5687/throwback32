@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -31,6 +32,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,7 +54,7 @@ import androidx.compose.ui.unit.dp
  * Home while the root module is installed (owner decision Q760), laid out
  * like the Magisk and KernelSU managers: the module's status card with its
  * switch, the installed 32-bit apps it runs, and the crash reports that wait
- * to be sent. No import: in root mode a game is installed like any app.
+ * to be sent. "Add game" installs into Android ([RootInstall]).
  * Without the module the shell keeps its own home ([HomeScreen]). [banner]
  * sits above the status card: the app's and the module's update notices.
  */
@@ -64,6 +66,7 @@ fun RootHomeScreen(
     switching: Boolean,
     message: String,
     onSwitch: (Boolean) -> Unit,
+    onAddApk: () -> Unit,
     onOpenApp: (RootApps.App) -> Unit,
     /** Holding a row; null when the panel has one rate only. */
     onFrameRate: ((RootApps.App) -> Unit)?,
@@ -84,8 +87,16 @@ fun RootHomeScreen(
                 },
             )
         },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = onAddApk,
+                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                text = { Text(stringResource(R.string.add_game)) },
+            )
+        },
     ) { padding ->
-        LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(bottom = 24.dp)) {
+        // The last row's buttons scroll clear of the Add button.
+        LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(bottom = 96.dp)) {
             item(key = "banner") { banner() }
             item(key = "status") { StatusCard(state, switching, message, onSwitch) }
             item(key = "apps-title") { SectionTitle(stringResource(R.string.root_apps)) }

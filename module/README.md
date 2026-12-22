@@ -52,6 +52,12 @@ What differs per tool, all in `ksu/common.sh` (`tb32_root_tool`) and `ksu/custom
   bridge slot our second zygote needs. Not settled (it needs a test on a Magisk device or emulator). The
   installer prints a warning when that Zygisk is on; NeoZygisk is the known-good alternative.
 
+## Old games Android refuses
+
+Android 14 and newer refuse to install an app built for Android 5 or older, and that is many old games. In the
+Throwback32 app, tap **Add game** and pick the file (`.apk`, `.apks`, `.xapk`): it installs it as root, with its
+data file, and the game gets its own icon as any other.
+
 ## On and off
 
 The module's switch in the KernelSU, Magisk or APatch manager (or `su -c 'sh phone/toggle.sh on|off'`), then

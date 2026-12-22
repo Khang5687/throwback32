@@ -11,6 +11,9 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - Games run at 60 frames a second on a faster screen, as they were made for; some ran too fast at 120. To pick
   90 or 120 for one game, hold it in the Throwback32 app's list. Apps that are not drawn by their own engine
   keep the phone's rate.
+- The Throwback32 app has "Add game" in root mode: a plain APK, split APKs, .apks, .xapk or .apkm, and .obb files,
+  installed into Android in one go. It also takes games made for Android 5.1 and older, which Android 14's own
+  installer refuses (Android 15 and newer: 6.0 and older).
 - A game that was not ready when Android handed it the screen gets the screen again, as in the app, instead of
   staying black (Spider-Man Unlimited; not yet seen on a phone under the module).
 - A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when

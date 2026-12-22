@@ -40,6 +40,9 @@ sealed interface ImportProblem {
     data class NewerAndroid(val sdk: Int) : ImportProblem
     data class NoRoom(val needed: Long, val free: Long) : ImportProblem
     data object NotSaved : ImportProblem
+
+    /** Root mode: Android refused the game; [reason] is what its installer said. */
+    data class NotInstalled(val reason: String) : ImportProblem
 }
 
 /** A file handed to an import; [open] is called once. */
