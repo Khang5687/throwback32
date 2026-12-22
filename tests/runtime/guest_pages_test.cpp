@@ -358,6 +358,24 @@ void SharedFiles(std::uint64_t host) {
     w.At(moved.address)[2 * kPage] = 0x47;
     CHECK(FileByte(file, 2 * kPage) == 0x47);
 
+    // A view that ends exactly where another mapping starts is still the file:
+    // a JIT's two views of one page, in the gaps a used address space has.
+    const std::uint32_t chunk = static_cast<std::uint32_t>(host);
+    const std::uint32_t row = w.Map(0, 5 * chunk);
+    std::memset(w.At(row), 0x66, 5 * chunk);
+    CHECK(w.memory.Unmap(row + chunk, chunk) && w.memory.Unmap(row + 3 * chunk, chunk));
+    const std::uint32_t rw = w.Map(row + chunk, chunk, kShared, file);
+    const std::uint32_t rx = w.Map(row + 3 * chunk, chunk, kShared | kFixed, file);
+    CHECK(rw == row + chunk && rx == row + 3 * chunk);
+    w.At(rw)[9] = 0x48;
+    CHECK(w.At(rx)[9] == 0x48 && FileByte(file, 9) == 0x48);
+    // Moved up against a neighbour as well.
+    CHECK(w.memory.Unmap(rx, chunk));
+    const auto beside = w.memory.Remap(rw, chunk, chunk, 3, rx);
+    CHECK(beside.address == rx);
+    w.At(rx)[9] = 0x49;
+    CHECK(FileByte(file, 9) == 0x49 && w.At(row + 4 * chunk)[0] == 0x66);
+
     // PROT_NONE on a view, then its pages again.
     CHECK(w.memory.Protect(moved.address, size, 0) == 0);
     CHECK(Faults(w.At(moved.address)));

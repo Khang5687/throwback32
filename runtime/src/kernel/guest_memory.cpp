@@ -68,7 +68,12 @@ GuestMemory::GuestMemory(GuestArena& arena, std::uint32_t map_start, std::uint32
 
 // ---- helpers (all expect mutex_ to be held) --------------------------------
 
+// An empty range overlaps nothing, also where it touches or sits in a mapping:
+// the rest of the last host page is empty whenever a range ends on one.
 bool GuestMemory::Overlaps(std::uint64_t start, std::uint64_t end) const {
+    if (start >= end) {
+        return false;
+    }
     auto it = live_.upper_bound(start);
     if (it != live_.begin() && std::prev(it)->second.end > start) {
         return true;
@@ -140,6 +145,9 @@ void GuestMemory::Carve(std::uint64_t start, std::uint64_t end, std::vector<Rang
 }
 
 bool GuestMemory::SharedLive(std::uint64_t start, std::uint64_t end) const {
+    if (start >= end) {
+        return false;
+    }
     auto it = live_.upper_bound(start);
     if (it != live_.begin() && std::prev(it)->second.end > start) {
         --it;
