@@ -75,6 +75,10 @@ std::string GuestStackFramesForTid(std::uint32_t tid, std::uint32_t sp, std::uin
 // clone() becomes a host thread here rather than through the guest pthread
 // runtime, and a thread missing from the table is invisible to every dump.
 void RegisterLiveGuestThread(A32Machine& machine);
+// The calling thread takes a registered machine over from the thread that
+// registered it (GuestContainer::Boot on a helper thread). The machine keeps
+// its place in the list: a signal for the process looks for a taker in order.
+void AdoptLiveGuestThread(A32Machine& machine);
 void UnregisterLiveGuestThread(A32Machine& machine);
 
 // Calls `visit` with each live thread's machine and the host tid that

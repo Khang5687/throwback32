@@ -51,6 +51,13 @@ add_executable(tb32-late-library runtime/late_library.cpp)
 target_link_libraries(tb32-late-library PRIVATE armbat_core armbat_warnings)
 target_compile_features(tb32-late-library PRIVATE cxx_std_20)
 
+# Throwback32: `tb32-native-state <apk with libtb32_native_state.so> <cache> [early]`:
+# a native activity's saved state, its answers to keys, and a guest booted by
+# another thread than the one that loads the archive.
+add_executable(tb32-native-state runtime/native_state.cpp)
+target_link_libraries(tb32-native-state PRIVATE armbat_core armbat_warnings)
+target_compile_features(tb32-native-state PRIVATE cxx_std_20)
+
 # Throwback32: `tb32-library-stamps <cache>`: a start keeps the libraries an
 # earlier one extracted, unless the archive or the file changed.
 add_executable(tb32-library-stamps runtime/library_stamps.cpp)

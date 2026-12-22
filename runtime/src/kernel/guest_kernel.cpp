@@ -2014,6 +2014,26 @@ void GuestKernel::FixCachedPid(std::uint32_t tid_address, std::int32_t tid) {
                     pid, tid);
 }
 
+void GuestKernel::AdoptMainThread() {
+    const auto tid = static_cast<std::int32_t>(::gettid());
+    if (!pid_fix_armed_.load(std::memory_order_acquire) || tid == pid_fix_tid_) {
+        return;
+    }
+    t_thread_clear_tid = pid_fix_address_;
+    std::int32_t recorded = 0;
+    if (arena_.IsMapped(pid_fix_address_, sizeof(recorded))) {
+        std::memcpy(&recorded, arena_.Ptr(pid_fix_address_), sizeof(recorded));
+    }
+    // Only a layout that holds the boot thread's tid there is rewritten.
+    if (recorded == pid_fix_tid_) {
+        std::memcpy(arena_.Ptr(pid_fix_address_), &tid, sizeof(tid));
+    } else {
+        ARMBAT_LOG_WARN("Armbat", "pid: main thread at 0x%08x holds tid=%d, not %d; it stays",
+                        pid_fix_address_, recorded, pid_fix_tid_);
+    }
+    pid_fix_tid_ = tid;
+}
+
 bool GuestKernel::IsGuestFd(int fd) const {
     const std::lock_guard lock(fds_mutex_);
     return guest_fds_.count(fd) != 0;

@@ -1,4 +1,4 @@
-// Modified for Throwback32: GuestInputQueue::HasEvents (AInputQueue_hasEvents).
+// Modified for Throwback32: GuestInputQueue::HasEvents (AInputQueue_hasEvents) and Answer (AInputQueue_finishEvent).
 #include "armbat/guest_input.h"
 
 #include <fcntl.h>
@@ -51,6 +51,13 @@ bool GuestInputQueue::HasEvents() {
     return !pending_.empty();
 }
 
+void GuestInputQueue::Answer(std::uint64_t ticket, bool handled) {
+    const AnswerHandler answer = answer_.load(std::memory_order_acquire);
+    if (ticket != 0 && answer != nullptr) {
+        answer(ticket, handled);
+    }
+}
+
 int GuestInputQueue::Attach() {
     const std::lock_guard lock(mutex_);
     if (read_fd_ >= 0) {
@@ -76,15 +83,21 @@ int GuestInputQueue::Attach() {
 }
 
 void GuestInputQueue::Detach(int read_fd) {
-    const std::lock_guard lock(mutex_);
-    if (read_fd_ < 0 || read_fd != read_fd_) {
-        return;
+    std::deque<InputEvent> dropped;
+    {
+        const std::lock_guard lock(mutex_);
+        if (read_fd_ < 0 || read_fd != read_fd_) {
+            return;
+        }
+        ::close(read_fd_);
+        ::close(write_fd_);
+        read_fd_ = -1;
+        write_fd_ = -1;
+        dropped.swap(pending_);
     }
-    ::close(read_fd_);
-    ::close(write_fd_);
-    read_fd_ = -1;
-    write_fd_ = -1;
-    pending_.clear();
+    for (const InputEvent& event : dropped) {
+        Answer(event.ticket, true);
+    }
 }
 
 int GuestInputQueue::ReadFd() {

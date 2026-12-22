@@ -22,6 +22,8 @@ import android.view.SurfaceView;
  */
 public class NativeActivity extends Activity {
     private static final String TAG = "Armbat";
+    /** The platform class's own key, for a state that crosses between them. */
+    private static final String KEY_NATIVE_SAVED_STATE = "android:native_state";
 
     private SurfaceView surface;
 
@@ -54,7 +56,22 @@ public class NativeActivity extends Activity {
         // surface before it draws anything. The activity object goes first:
         // ANativeActivity.clazz is part of the struct onCreate receives.
         call("activity", Object.class, this);
-        call("create", Surface.class, null);
+        call("create", byte[].class, savedInstanceState == null
+                ? null : savedInstanceState.getByteArray(KEY_NATIVE_SAVED_STATE));
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        try {
+            Object instance = natives();
+            byte[] state = (byte[]) instance.getClass().getMethod("saveState").invoke(instance);
+            if (state != null) {
+                outState.putByteArray(KEY_NATIVE_SAVED_STATE, state);
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "guest saveState failed", error);
+        }
     }
 
     @Override

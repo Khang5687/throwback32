@@ -2,6 +2,7 @@
 // Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread. GuestNatives.setReadOnlyDexEnforced turns the platform's read-only rule for dynamically loaded dex files off for an archive that targets below API 34, as a device has it.
 // Also: loadArchive gives the VM the archive's target SDK (not below 26) before any of its code runs, so the platform's non-SDK interface lists answer the archive as a device answers it.
 // Also: loadArchive turns off the platform's compat changes that close the max-target-p and max-target-q lists (and meta-reflection) for an archive that targets below them, as the zygote does for an application.
+// Also: GuestNatives.create takes the native activity's saved state and saveState answers the next one; a key the archive's native loop left alone comes back through GuestNatives.keyRefused.
 #include <jni.h>
 
 #include <android/log.h>
@@ -57,6 +58,28 @@ std::set<std::string> g_guest_files;
 // a lifecycle callback may be running guest code on another thread, and the
 // finger must not wait for it.
 std::atomic<bool> g_input_live{false};
+
+// GuestNatives.keyRefused(KeyEvent); the class is a global reference.
+jclass g_key_class = nullptr;
+jmethodID g_key_refused = nullptr;
+
+// The archive's answer to a key: the ticket is a global reference to its
+// KeyEvent, given back here. A key it left alone goes on to its activity.
+void KeyAnswered(std::uint64_t ticket, bool handled) {
+    armbat::JniBridge* bridge = armbat::CurrentJniBridge();
+    JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
+    if (env == nullptr) {
+        return;
+    }
+    auto* event = reinterpret_cast<jobject>(static_cast<std::uintptr_t>(ticket));
+    if (!handled && g_key_refused != nullptr && !env->ExceptionCheck()) {
+        env->CallStaticVoidMethod(g_key_class, g_key_refused, event);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+    env->DeleteGlobalRef(event);
+}
 
 // The first touch of a launch: a report then says whether the window received
 // one at all and in which pixels the archive sees it, which is the first thing
@@ -533,6 +556,14 @@ Java_dev_armbat_GuestNatives_activity(JNIEnv* env, jobject self, jobject activit
         if (flags != nullptr || format != nullptr) {
             armbat::SetWindowFlagsMethod(env->NewGlobalRef(natives), flags, format);
         }
+        g_key_refused = env->GetStaticMethodID(natives, "keyRefused", "(Landroid/view/KeyEvent;)V");
+        if (g_key_refused == nullptr) {
+            env->ExceptionClear();
+            ARMBAT_LOG_WARN("Armbat", "GuestNatives.keyRefused not found");
+        } else {
+            g_key_class = static_cast<jclass>(env->NewGlobalRef(natives));
+            armbat::GuestInputQueue::Instance().SetAnswerHandler(&KeyAnswered);
+        }
         env->DeleteLocalRef(natives);
     });
     const std::lock_guard lock(g_mutex);
@@ -544,19 +575,43 @@ Java_dev_armbat_GuestNatives_activity(JNIEnv* env, jobject self, jobject activit
 
 // Called by the container's stand-in for android.app.NativeActivity once the
 // guest's Java part has reached onCreate. This is where the archive's own
-// ANativeActivity_onCreate will run, under the JIT, with the surface and the
-// asset manager the container hands it.
+// ANativeActivity_onCreate will run, under the JIT, with the asset manager the
+// container hands it and the state it saved before, if any.
 extern "C" JNIEXPORT void JNICALL
-Java_dev_armbat_GuestNatives_create(JNIEnv* env, jobject /*self*/, jobject /*surface*/) {
+Java_dev_armbat_GuestNatives_create(JNIEnv* env, jobject /*self*/, jbyteArray saved_state) {
     const std::lock_guard lock(g_mutex);
     ARMBAT_LOG_INFO("Armbat", "guest native activity requested");
     if (g_container == nullptr || !g_container->Started()) {
         ARMBAT_LOG_ERROR("Armbat", "native activity: no container");
         return;
     }
-    const std::string report = g_container->StartNativeActivity(std::string());
+    std::vector<std::uint8_t> state;
+    if (saved_state != nullptr) {
+        state.resize(static_cast<std::size_t>(env->GetArrayLength(saved_state)));
+        env->GetByteArrayRegion(saved_state, 0, static_cast<jsize>(state.size()),
+                                reinterpret_cast<jbyte*>(state.data()));
+    }
+    const std::string report =
+        g_container->StartNativeActivity(std::string(), "ANativeActivity_onCreate", state);
     LogLines(report);
     g_input_live.store(true, std::memory_order_relaxed);
+}
+
+// The archive's onSaveInstanceState; null when it saves nothing.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_dev_armbat_GuestNatives_saveState(JNIEnv* env, jobject /*self*/) {
+    const std::lock_guard lock(g_mutex);
+    if (g_container == nullptr || !g_container->Started()) {
+        return nullptr;
+    }
+    const std::vector<std::uint8_t> state = g_container->SaveNativeState();
+    jbyteArray answer =
+        state.empty() ? nullptr : env->NewByteArray(static_cast<jsize>(state.size()));
+    if (answer != nullptr) {
+        env->SetByteArrayRegion(answer, 0, static_cast<jsize>(state.size()),
+                                reinterpret_cast<const jbyte*>(state.data()));
+    }
+    return answer;
 }
 
 // The host window behind the guest's surface. ANativeWindow_fromSurface is the
@@ -796,7 +851,8 @@ Java_dev_armbat_GuestNatives_touch(JNIEnv* env, jobject /*self*/, jobject event)
 //
 // Answers true when the event went to the queue. An archive without a native
 // input loop is an ordinary Java window, and the caller delivers the key to its
-// activity instead.
+// activity instead. A queued key the archive then leaves alone comes back
+// through GuestNatives.keyRefused (KeyAnswered).
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_armbat_GuestNatives_key(JNIEnv* env, jobject /*self*/, jobject event) {
     if (event == nullptr || !g_input_live.load(std::memory_order_relaxed)) {
@@ -826,7 +882,15 @@ Java_dev_armbat_GuestNatives_key(JNIEnv* env, jobject /*self*/, jobject event) {
         env->ExceptionClear();
         return JNI_FALSE;
     }
-    return armbat::GuestInputQueue::Instance().Push(std::move(input)) ? JNI_TRUE : JNI_FALSE;
+    jobject kept = g_key_refused != nullptr ? env->NewGlobalRef(event) : nullptr;
+    input.ticket = reinterpret_cast<std::uintptr_t>(kept);
+    if (armbat::GuestInputQueue::Instance().Push(std::move(input))) {
+        return JNI_TRUE;
+    }
+    if (kept != nullptr) {
+        env->DeleteGlobalRef(kept);
+    }
+    return JNI_FALSE;
 }
 
 // Android's activity lifecycle, forwarded to the archive's callbacks in the

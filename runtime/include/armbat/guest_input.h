@@ -1,5 +1,8 @@
 // Modified for Throwback32: InputEvent carries the MotionEvent button state; HasEvents answers AInputQueue_hasEvents.
+// Also: a ticket on an event tells the platform side what the archive answered for it (SetAnswerHandler).
 #pragma once
+
+#include <atomic>
 
 #include <cstdint>
 #include <deque>
@@ -50,6 +53,9 @@ struct InputEvent {
     std::int64_t down_time = 0;
     std::int64_t event_time = 0;
     std::vector<InputPointer> pointers;
+    // Not zero: the platform side waits for the archive's answer to this event
+    // (GuestInputQueue::SetAnswerHandler).
+    std::uint64_t ticket = 0;
 };
 
 // The queue between the host's input and the guest's native activity.
@@ -74,8 +80,20 @@ public:
     // Guest side: whether an event is waiting, without taking it.
     bool HasEvents();
 
+    // The archive's answer to an event pushed with a ticket: whether it took
+    // the event (AInputQueue_finishEvent's `handled`). On a device an event it
+    // left alone goes on to the activity, which is how Back closes a game that
+    // has no use for it. Called once per ticket, on the thread that answers.
+    using AnswerHandler = void (*)(std::uint64_t ticket, bool handled);
+    void SetAnswerHandler(AnswerHandler handler) {
+        answer_.store(handler, std::memory_order_release);
+    }
+    void Answer(std::uint64_t ticket, bool handled);
+
     // The guest's looper source. Attach returns the read end of the pipe, or
-    // -1 when descriptors are unavailable; Detach closes both ends.
+    // -1 when descriptors are unavailable; Detach closes both ends. An event
+    // Detach throws away counts as taken: the archive may close its queue at
+    // any moment, and a Back it never saw must not close the game.
     int Attach();
     void Detach(int read_fd);
 
@@ -90,6 +108,7 @@ private:
 
     std::mutex mutex_;
     std::deque<InputEvent> pending_;
+    std::atomic<AnswerHandler> answer_{nullptr};
     int read_fd_ = -1;
     int write_fd_ = -1;
 };

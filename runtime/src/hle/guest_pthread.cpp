@@ -1066,6 +1066,19 @@ void RegisterLiveGuestThread(A32Machine& machine) {
     UnblockGuestSignalWakeup();
 }
 
+void AdoptLiveGuestThread(A32Machine& machine) {
+    {
+        const std::lock_guard lock(g_live_mutex);
+        for (LiveGuestThread& entry : g_live) {
+            if (entry.machine == &machine) {
+                entry.tid = static_cast<std::int32_t>(::gettid());
+                break;
+            }
+        }
+    }
+    UnblockGuestSignalWakeup();
+}
+
 bool VisitLiveGuestThreads(const std::function<bool(A32Machine&, std::uint32_t tid)>& visit) {
     const std::lock_guard lock(g_live_mutex);
     for (const LiveGuestThread& entry : g_live) {

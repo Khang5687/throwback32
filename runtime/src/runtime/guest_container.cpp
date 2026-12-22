@@ -480,6 +480,7 @@ struct GuestContainer::Impl {
             return true;
         }
         g_context_owner.store(this, std::memory_order_release);
+        main_tid = ::gettid();
         if (!arena.Ok()) {
             *error = arena.Error() != nullptr ? arena.Error() : "cannot reserve the arena";
             return false;
@@ -1135,7 +1136,20 @@ struct GuestContainer::Impl {
         return true;
     }
 
-    bool StartBionic(const std::string& cache_dir, std::uint32_t target_sdk, std::string* error) {
+    // The thread that started the container is the guest's main thread; when
+    // another one goes on with it (GuestContainer::Boot), that one is.
+    void AdoptMainThread() {
+        if (main_tid == ::gettid()) {
+            return;
+        }
+        ARMBAT_LOG_INFO("Armbat", "startup: tid=%d takes the guest over from boot thread %d",
+                        ::gettid(), main_tid);
+        AdoptLiveGuestThread(*machine);
+        kernel->AdoptMainThread();
+        main_tid = ::gettid();
+    }
+
+    bool StartBionic(const std::string& cache_dir, std::string* error) {
         if (bionic) {
             // A previous attempt may have built the sysroot and mapped the linker
             // without reaching the handshake. Retrying the whole world from a
@@ -1384,14 +1398,6 @@ struct GuestContainer::Impl {
             return false;
         }
         stamp("boot");
-        // A real device tells the process's linker which SDK the application
-        // targets (the framework calls this on startup). Without it the linker
-        // assumes its own API level and switches off every legacy behaviour:
-        // it rejects ARMv5-era libraries with text relocations, and it stops
-        // repairing DT_NEEDED entries that name an absolute path instead of a
-        // soname. Both are the difference between "the archive's own library
-        // loads" and "has text relocations".
-        bionic->SetTargetSdk(target_sdk);
         // The platform libraries are not the device's: they are trampolines into
         // this table. Register the API implementations before the linker starts
         // resolving the application's imports through them.
@@ -1509,6 +1515,16 @@ struct GuestContainer::Impl {
     std::vector<int> free_contexts;
     std::vector<std::shared_ptr<A32Machine>> attached;
 
+    // The guest's main thread (AdoptMainThread).
+    pid_t main_tid = 0;
+
+    // Runs one ANativeActivity callback on the machine of the calling thread
+    // and answers its r0.
+    std::uint32_t CallActivity(int index, std::uint32_t callback,
+                               const std::vector<std::uint32_t>& args, std::string* note);
+    // The callback the archive put at `index` of its table, or 0.
+    std::uint32_t ActivityCallback(int index);
+
     std::uint32_t native_activity = 0;
     // The guest's reference to the activity object, once the stand-in activity
     // has named itself: ANativeActivity.clazz.
@@ -1568,6 +1584,39 @@ bool GuestContainer::Start(std::string* error) {
 
 bool GuestContainer::Started() const {
     return impl_->ready;
+}
+
+namespace {
+
+// The path mapper tells host paths from guest ones by their absolute prefix
+// and takes the app's data directory from the cache's parent. A relative cache
+// ("cache" from throwback32-run) has an empty parent, so every guest path,
+// /system/bin/armbat_boot included, went to the host unmapped and the linker
+// could not stat its own executable.
+std::string CacheDirectory(const std::string& cache_argument) {
+    std::error_code absolute_error;
+    std::filesystem::path cache_path =
+        std::filesystem::absolute(cache_argument, absolute_error).lexically_normal();
+    if (absolute_error) {
+        cache_path = cache_argument;
+    }
+    if (cache_path.filename().empty() && cache_path.has_parent_path()) {
+        cache_path = cache_path.parent_path();
+    }
+    return cache_path.string();
+}
+
+}  // namespace
+
+bool GuestContainer::Boot(const std::string& cache_argument, std::string* error) {
+    if (!impl_->Start(error)) {
+        return false;
+    }
+    const std::string cache_dir = CacheDirectory(cache_argument);
+    // Blocks an earlier run of this game translated, before the first guest
+    // code: bionic's boot and the lent contexts run a few thousand of them.
+    SaveTranslations(cache_dir + "/translations", impl_->package_name);
+    return impl_->StartBionic(cache_dir, error);
 }
 
 void GuestContainer::SetGuestStorage(const std::string& data_root, const std::string& obb_root,
@@ -1677,48 +1726,88 @@ std::uint32_t GuestContainer::FindExport(const std::string& name) {
     return 0;
 }
 
-std::string GuestContainer::NotifyNative(int index, std::uint32_t argument, bool has_argument) {
-    if (impl_->native_callbacks == 0) {
-        return std::string();
-    }
+std::uint32_t GuestContainer::Impl::ActivityCallback(int index) {
     std::uint32_t callback = 0;
-    std::memcpy(&callback, impl_->arena.Ptr(impl_->native_callbacks + index * 4),
-                sizeof(callback));
-    if (callback == 0) {
-        return std::string();
+    if (native_callbacks != 0) {
+        std::memcpy(&callback, arena.Ptr(native_callbacks + index * 4), sizeof(callback));
     }
+    return callback;
+}
+
+std::uint32_t GuestContainer::Impl::CallActivity(int index, std::uint32_t callback,
+                                                 const std::vector<std::uint32_t>& args,
+                                                 std::string* note) {
     ARMBAT_LOG_INFO("Armbat", "native activity: callback %d enter 0x%08x",
                         index, callback);
     // The platform may deliver a callback while guest code is still on this
     // thread (a Java method the guest called reaches the host activity
     // lifecycle again), and a running Jit cannot be re-entered. The callback
     // belongs to the machine of the calling thread.
-    A32Machine& target =
-        CurrentGuestMachine() != nullptr ? *CurrentGuestMachine() : *impl_->machine;
+    A32Machine& target = CurrentGuestMachine() != nullptr ? *CurrentGuestMachine() : *machine;
     const bool nested = target.Executing();
     ARMBAT_LOG_INFO("Armbat",
                         "native activity: callback %d %s tid=%d current=%p machine=%p busy=%d owner=%d",
                         index, nested ? "nested" : "top level", ::gettid(),
                         static_cast<const void*>(CurrentGuestMachine()), static_cast<void*>(&target),
-                        impl_->machine->Busy() ? 1 : 0,
-                        static_cast<int>(impl_->machine->BusyThread()));
-    if (has_argument) {
-        if (nested) {
-            target.CallNested(callback, {impl_->native_activity, argument});
-        } else {
-            target.CallFunction(callback, {impl_->native_activity, argument});
-        }
-    } else {
-        if (nested) {
-            target.CallNested(callback, {impl_->native_activity});
-        } else {
-            target.CallFunction(callback, {impl_->native_activity});
-        }
-    }
+                        machine->Busy() ? 1 : 0, static_cast<int>(machine->BusyThread()));
+    const std::uint32_t answer =
+        nested ? target.CallNested(callback, args) : target.CallFunction(callback, args);
     char line[160];
     std::snprintf(line, sizeof(line), "native activity: callback %d at 0x%08x%s\n", index,
                   callback, target.LastError().c_str());
-    return line;
+    *note = line;
+    return answer;
+}
+
+std::string GuestContainer::NotifyNative(int index, std::uint32_t argument, bool has_argument) {
+    const std::uint32_t callback = impl_->ActivityCallback(index);
+    if (callback == 0) {
+        return std::string();
+    }
+    std::vector<std::uint32_t> args{impl_->native_activity};
+    if (has_argument) {
+        args.push_back(argument);
+    }
+    std::string note;
+    impl_->CallActivity(index, callback, args, &note);
+    return note;
+}
+
+std::vector<std::uint8_t> GuestContainer::SaveNativeState() {
+    constexpr int kOnSaveInstanceState = 2;
+    // A state goes to the system in one Binder message, which cannot carry more.
+    constexpr std::uint32_t kStateLimit = 1024 * 1024;
+    std::vector<std::uint8_t> state;
+    const std::uint32_t callback = impl_->ActivityCallback(kOnSaveInstanceState);
+    const std::uint32_t size_at = callback != 0 ? impl_->heap->Allocate(sizeof(std::uint32_t)) : 0;
+    if (size_at == 0) {
+        return state;
+    }
+    std::uint32_t size = 0;
+    std::memcpy(impl_->arena.Ptr(size_at), &size, sizeof(size));
+    std::string note;
+    // void* onSaveInstanceState(ANativeActivity*, size_t* outSize): a buffer
+    // from the guest's malloc, which the platform frees once it is copied.
+    const std::uint32_t buffer = impl_->CallActivity(
+        kOnSaveInstanceState, callback, {impl_->native_activity, size_at}, &note);
+    std::memcpy(&size, impl_->arena.Ptr(size_at), sizeof(size));
+    impl_->heap->Release(size_at);
+    if (buffer == 0) {
+        return state;
+    }
+    if (size != 0 && size <= kStateLimit && impl_->arena.IsMapped(buffer, size)) {
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(impl_->arena.Ptr(buffer));
+        state.assign(bytes, bytes + size);
+    }
+    ARMBAT_LOG_INFO("Armbat", "native activity: %u bytes of state, %zu kept", size, state.size());
+    A32Machine& target =
+        CurrentGuestMachine() != nullptr ? *CurrentGuestMachine() : *impl_->machine;
+    if (impl_->bionic != nullptr) {
+        const std::uint32_t release = impl_->bionic->FreeEntry();
+        target.Executing() ? target.CallNested(release, {buffer})
+                           : target.CallFunction(release, {buffer});
+    }
+    return state;
 }
 
 std::string GuestContainer::SetNativeWindow(void* window) {
@@ -1761,7 +1850,8 @@ void GuestContainer::SetActivityObject(std::uint32_t handle) { impl_->activity_o
 
 std::uint32_t GuestContainer::NativeWindow() const { return impl_->native_window; }
 
-std::string GuestContainer::StartNativeActivity(const std::string& data_path, const std::string& entry_name) {
+std::string GuestContainer::StartNativeActivity(const std::string& data_path, const std::string& entry_name,
+                                                const std::vector<std::uint8_t>& saved_state) {
     std::string report;
 
     std::uint32_t entry = 0;
@@ -1851,7 +1941,16 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path, co
     impl_->native_activity = activity;
     impl_->native_callbacks = callbacks;
 
-    const std::uint32_t result = impl_->Invoke(entry, {activity, 0, 0});
+    // The archive copies a state it wants; the buffer lives for this call only.
+    const auto saved_size = static_cast<std::uint32_t>(saved_state.size());
+    const std::uint32_t saved = saved_size != 0 ? allocate(saved_size) : 0;
+    if (saved != 0) {
+        std::memcpy(impl_->arena.Ptr(saved), saved_state.data(), saved_size);
+    }
+    const std::uint32_t result = impl_->Invoke(entry, {activity, saved, saved != 0 ? saved_size : 0});
+    if (saved != 0) {
+        impl_->heap->Release(saved);
+    }
 
     {
         std::uint32_t vm = 0;
@@ -2189,21 +2288,7 @@ bool GuestContainer::OpenGuestFile(const std::string& requested, GuestFile* out,
 std::string GuestContainer::LoadApk(const std::string& apk_path, const std::string& cache_argument,
                                     std::uint32_t target_sdk, std::string* error,
                                     const std::vector<std::string>& split_paths) {
-    // The path mapper tells host paths from guest ones by their absolute
-    // prefix and takes the app's data directory from the cache's parent. A
-    // relative cache ("cache" from throwback32-run) has an empty parent, so
-    // every guest path, /system/bin/armbat_boot included, went to the host
-    // unmapped and the linker could not stat its own executable.
-    std::error_code absolute_error;
-    std::filesystem::path cache_path =
-        std::filesystem::absolute(cache_argument, absolute_error).lexically_normal();
-    if (absolute_error) {
-        cache_path = cache_argument;
-    }
-    if (cache_path.filename().empty() && cache_path.has_parent_path()) {
-        cache_path = cache_path.parent_path();
-    }
-    const std::string cache_dir = cache_path.string();
+    const std::string cache_dir = CacheDirectory(cache_argument);
     std::string report = "apk: " + apk_path + "\n";
 
     auto apk_holder = std::make_unique<GuestApk>();
@@ -2270,10 +2355,7 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     SetGuestApk(impl_->apk.get());
 
 #if ARMBAT_GUEST_RUNTIME_BIONIC
-    // Blocks an earlier run of this game translated, before the first guest
-    // code: bionic's boot and the lent contexts run a few thousand of them.
-    SaveTranslations(cache_dir + "/translations", impl_->package_name);
-    if (!impl_->StartBionic(cache_dir, target_sdk, error)) {
+    if (!Boot(cache_dir, error)) {
         char line[192];
         std::snprintf(line, sizeof(line), "bionic: syscalls=%llu last=0x%x unimplemented=0x%x\n",
                       static_cast<unsigned long long>(impl_->kernel->Calls()),
@@ -2281,6 +2363,15 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
                       impl_->kernel->LastUnimplemented());
         return report + line + "bionic: failed: " + *error + impl_->kernel->RecentPaths() + "\n";
     }
+    impl_->AdoptMainThread();
+    // A real device tells the process's linker which SDK the application
+    // targets (the framework calls this on startup). Without it the linker
+    // assumes its own API level and switches off every legacy behaviour: it
+    // rejects ARMv5-era libraries with text relocations, and it stops repairing
+    // DT_NEEDED entries that name an absolute path instead of a soname. Both
+    // are the difference between "the archive's own library loads" and "has
+    // text relocations".
+    impl_->bionic->SetTargetSdk(target_sdk);
     report += impl_->bionic->Describe() + "\n";
 
     // Startup cost is the container's own problem: a phone kills an activity

@@ -1,5 +1,6 @@
 // Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; FailedLibraryPath names an archive library that would not open at launch.
 // Also: SetNativeLibraryDir (an installed app's library folder maps to the container's copies); StartNativeActivity takes the entry point's name; NativeWindow.
+// Also: Boot starts the guest world before the archive is known; a native activity's saved state goes in with StartNativeActivity and comes out of SaveNativeState.
 #pragma once
 
 #include <cstdint>
@@ -36,6 +37,13 @@ public:
     // and the dynamic loader. Idempotent.
     bool Start(std::string* error);
     bool Started() const;
+
+    // Starts the container and boots the guest's libc and linker: the part of
+    // LoadApk that needs no archive, for a caller that has time for it before
+    // it knows one. LoadApk with the same `cache_dir` goes on from there. It may
+    // run on a thread of its own; LoadApk's caller, who waits for it, then
+    // becomes the guest's main thread. SetGuestStorage comes first.
+    bool Boot(const std::string& cache_dir, std::string* error);
 
     // Maps every ARMv7 library of the APK, runs its initializers and returns the
     // report. `target_sdk` is the archive's targetSdkVersion, which the guest's
@@ -129,8 +137,14 @@ public:
     // Builds the guest's ANativeActivity and calls the archive's entry point,
     // `entry_name` (the platform's android.app.func_name, ANativeActivity_onCreate
     // unless the manifest names another). The activity's paths point into `data_path`.
+    // `saved_state` is what SaveNativeState answered for the activity before it.
     std::string StartNativeActivity(const std::string& data_path,
-                                    const std::string& entry_name = "ANativeActivity_onCreate");
+                                    const std::string& entry_name = "ANativeActivity_onCreate",
+                                    const std::vector<std::uint8_t>& saved_state = {});
+
+    // The archive's onSaveInstanceState: the state it wants back when Android
+    // makes its activity again. Empty when it saves none.
+    std::vector<std::uint8_t> SaveNativeState();
 
     // The guest's own folders on the shared storage: the stand-ins for
     // /data/data/<package> and /sdcard/Android/obb/<package>, the package the

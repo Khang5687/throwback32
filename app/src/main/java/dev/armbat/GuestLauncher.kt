@@ -3291,7 +3291,8 @@ class GuestLauncher(private val host: Activity) {
      * through, so back is queued there first.
      *
      * An archive that never took the queue is an ordinary Java window, and the
-     * key goes through its own key handling instead: a game answering in
+     * key goes through its own key handling instead, and so does a queued key
+     * the archive's loop finishes as not handled: a game answering in
      * dispatchKeyEvent or onKeyDown gets it, and the default chain ends the
      * archive's activity -- the archive leaving the screen, not the container
      * closing under it.
@@ -3307,6 +3308,7 @@ class GuestLauncher(private val host: Activity) {
         val time = android.os.SystemClock.uptimeMillis()
         val down = backKey(time, KeyEvent.ACTION_DOWN)
         val up = backKey(time, KeyEvent.ACTION_UP)
+        GuestNatives.onKeyRefused = { event -> host.runOnUiThread { backRefused(hosted, event) } }
         if (GuestNatives.key(down)) {
             GuestNatives.key(up)
             ArmbatLog.i(TAG, "back: ${hosted.info.name} queued")
@@ -3319,6 +3321,16 @@ class GuestLauncher(private val host: Activity) {
         }.onFailure { ArmbatLog.w(TAG, "back: ${hosted.info.name}: $it") }.getOrDefault(false)
         ArmbatLog.i(TAG, "back: ${hosted.info.name} handled=$handled")
         return true
+    }
+
+    /** A queued half of a back press the archive left alone, as the platform's window hands it on. */
+    private fun backRefused(pressed: Hosted, event: KeyEvent) {
+        if (hosted !== pressed || presence.covered) {
+            return
+        }
+        val handled = runCatching { pressed.activity.dispatchKeyEvent(event) }
+            .onFailure { ArmbatLog.w(TAG, "back: ${pressed.info.name}: $it") }.getOrDefault(false)
+        ArmbatLog.i(TAG, "back: ${pressed.info.name} left it alone, activity handled=$handled")
     }
 
     /**

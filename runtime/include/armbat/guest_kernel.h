@@ -123,6 +123,10 @@ public:
     void PrepareThread(const CloneStart& start);
     void FinishThread();
 
+    // The calling thread goes on as the guest's main thread in place of the one
+    // that booted it: bionic's record of the main thread gets its tid.
+    void AdoptMainThread();
+
     // Reports every guest thread that has been parked in futex for a while.
     // Callers run this from a watchdog: a hang in a guest looks exactly like a
     // thread that never wakes, and the wait address says who owes the wakeup.

@@ -1,4 +1,5 @@
 // Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection); setReadOnlyDexEnforced() applies the platform's read-only rule for dynamically loaded dex files by the archive's target SDK.
+// Also: create() takes the native activity's saved state and saveState() answers the next one; keyRefused() brings back a key the archive's native loop left alone.
 package dev.armbat
 
 import android.app.Activity
@@ -77,9 +78,13 @@ internal object GuestNatives {
     /**
      * Starts the archive's native activity. Mirrors what android.app.NativeActivity
      * does once it has loaded the library: the archive's ANativeActivity_onCreate
-     * runs with the container's activity as its Java side.
+     * runs with the container's activity as its Java side. [savedState] is what
+     * [saveState] answered for the activity Android made before this one.
      */
-    external fun create(surface: Surface?)
+    external fun create(savedState: ByteArray?)
+
+    /** The archive's onSaveInstanceState; null when it saves nothing. */
+    external fun saveState(): ByteArray?
 
     /** The surface exists: the archive's ANativeActivity gets its window. */
     external fun windowCreated(surface: Surface?)
@@ -120,9 +125,24 @@ internal object GuestNatives {
      *
      * Answers true when the archive is reading that queue, exactly as [touch]
      * does. An archive without a native input loop is an ordinary Java window,
-     * and the caller dispatches the key to the activity itself.
+     * and the caller dispatches the key to the activity itself. A queued key
+     * the archive then leaves alone comes back through [onKeyRefused].
      */
     external fun key(event: KeyEvent): Boolean
+
+    /**
+     * Gets a key given to [key] that the archive's loop finished as not
+     * handled. On a device such a key goes on to the activity, which is how
+     * Back closes a game that has no use for it. Called on the guest's thread.
+     */
+    @Volatile
+    var onKeyRefused: ((KeyEvent) -> Unit)? = null
+
+    /** AInputQueue_finishEvent with handled = 0, called from native code. */
+    @JvmStatic
+    fun keyRefused(event: KeyEvent) {
+        onKeyRefused?.invoke(event)
+    }
 
     /**
      * The archive's own activity object, handed over before onCreate so the

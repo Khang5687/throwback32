@@ -500,6 +500,7 @@ constexpr std::uint32_t kInputEventSlots = 8;
 struct InputSlot {
     std::uint32_t address = 0;
     bool busy = false;
+    std::uint64_t ticket = 0;  // InputEvent::ticket of the event it holds
 };
 
 std::vector<InputSlot> g_input_slots;
@@ -803,20 +804,23 @@ std::uint32_t StoreInputEvent(HleRegistry& registry, const InputEvent& event) {
         std::memcpy(memory + sizeof(header) + index * sizeof(pointer), &pointer, sizeof(pointer));
     }
     slot->busy = true;
+    slot->ticket = event.ticket;
     return slot->address;
 }
 
-void ReleaseInputEvent(std::uint32_t address) {
+// Frees the event's slot and answers its ticket, 0 when it has none.
+std::uint64_t ReleaseInputEvent(std::uint32_t address) {
     if (address == 0) {
-        return;
+        return 0;
     }
     const std::lock_guard lock(g_input_mutex);
     for (InputSlot& slot : g_input_slots) {
         if (slot.address == address) {
             slot.busy = false;
-            return;
+            return std::exchange(slot.ticket, 0);
         }
     }
+    return 0;
 }
 
 const GuestInputEvent* InputEventAt(HleCall& call, std::uint32_t address) {
@@ -2895,6 +2899,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         const std::uint32_t address = StoreInputEvent(registry, event);
         if (address == 0 || !call.CopyOut(call.Arg(1), &address, sizeof(address))) {
             ReleaseInputEvent(address);
+            GuestInputQueue::Instance().Answer(event.ticket, true);  // lost, not refused
             call.Return(static_cast<std::uint32_t>(-1));
             return;
         }
@@ -2908,7 +2913,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         call.Return(GuestInputQueue::Instance().HasEvents() ? 1u : 0u);
     });
     registry.Add("AInputQueue_finishEvent", [](HleCall& call) {
-        ReleaseInputEvent(call.Arg(1));
+        GuestInputQueue::Instance().Answer(ReleaseInputEvent(call.Arg(1)), call.Arg(2) != 0);
     });
 
     registry.Add("AInputEvent_getType", [](HleCall& call) {
