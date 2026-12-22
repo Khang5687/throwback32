@@ -8,6 +8,7 @@
 // Also: a filesystem-named AF_UNIX socket the guest binds, connects or sends to lives in a short private host directory (SetSocketDirectory), named by a hash of the guest's name, and getsockname/getpeername/accept answer the guest's name again; a stale node there (nobody listening) is replaced on bind. The guest's own folders are on shared storage, whose paths pass the 108-byte sun_path limit and where an app cannot make socket nodes: Opera Mini's turboproxy bind failed and it tore its proxy down. getsockname/getpeername/accept copy at most the guest's buffer.
 // Also: a FIFO the guest makes with mknod/mkfifo lives in a private host directory (SetFifoDirectory), named by a hash of the guest's path, and every later path call on that guest path reaches it (MapPath). Shared storage refuses FIFOs (EACCES): Netflix's Realm database could not make its notification pipe and the app never started.
 // Also: utimensat (348) sets a file's times through the path mapping (bionic's utime, utimes, futimens and futimes all end in it).
+// Also: a private file mapping goes through RedirectRefusedImports (refused_imports.h).
 // Also: the timerfd calls answer under their ARM numbers (353/354; 351 is eventfd and 352 fallocate, which ran as timerfd calls) and their descriptors are the guest's to close; sched_getparam fills its answer; the rest of the 32-bit ARM table a program can reach (see "The rest of the 32-bit ARM table" in Dispatch), covered by tests/hard/syscalls.c; clock_gettime and clock_getres take the per-thread and per-process CPU clocks; clock_nanosleep writes the time left when it is interrupted, not when it is done; faccessat (334) has no flags argument, so a stray r3 is not one.
 #include "armbat/guest_kernel.h"
 
@@ -76,6 +77,7 @@
 #include "armbat/guest_itimer.h"
 #include "armbat/guest_signal.h"
 #include "armbat/guest_stdio.h"
+#include "armbat/refused_imports.h"
 
 namespace armbat {
 namespace {
@@ -3083,6 +3085,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (mapped != 0 && std::strcmp(origin, "-") != 0) {
             RegisterGuestModuleMapping(mapped, args[1], origin);
             armbat::NoteGuestFileMapping(mapped, args[1], args[5], origin);
+            // Not without any access: writing to those pages faults.
+            if ((args[3] & 0x02u /*MAP_PRIVATE*/) != 0 && (args[2] & 7u) != 0) {
+                armbat::RedirectRefusedImports(static_cast<int>(args[4]), origin,
+                                               std::uint64_t(args[5]) << 12, arena_.Ptr(mapped),
+                                               args[1]);
+            }
         }
         return mapped != 0 ? static_cast<std::int32_t>(mapped) : error;
     }

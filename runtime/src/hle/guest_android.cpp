@@ -1,5 +1,5 @@
 ﻿// Modified for Throwback32: eglGetProcAddress names that resolve to null are logged as warnings, and gl* ones get the GL error stub; registers AAudio and NdkMedia; NDK sensor API forwarded to the platform; EGL window surfaces counted; mmap-window memory lent to the GLES layer; eglGetConfigs forwarded; eglChooseConfig and eglGetConfigs leave num_config alone on failure, as EGL does; EGL_EXTENSIONS lists only extensions whose entry points the HLE table serves; ALooper_forThread answers the platform looper of a thread that has one (the UI thread), and sources added to it are called back on that thread; eglCreateContext passes the guest's version through; EGL calls are logged at Info; failed swaps are logged, and debug.armbat.glprobe samples the window before a swap; a sensor queue on a platform looper is polled by that looper; the "gles2" debug switch refuses contexts above ES 2; calls past API 24 the shims export (ASharedMemory, AHardwareBuffer, ASystemFontIterator/AFont, android_res_nquery, APerformanceHint, three AMediaDrm calls) answer as the platform does without the feature; shared descriptor maps in the mmap window and the Vulkan bridge registration; ANativeWindow_getFormat asks the platform; ANativeActivity_setWindowFlags posts Window.setFlags through GuestNatives.setWindowFlags; AConfiguration moved to guest_platform.cpp (the platform's own), which is registered here with the camera calls; AAssetDir_rewind; motion events carry their button state; a guest looper can be pumped on a platform looper (PumpThreadLooperOnHost), so platform callbacks such as choreographer frames run in its pollOnce/pollAll; EGL 1.5 and EGL extension calls (generated from egl.xml, platform display/window surface, EGLImage, native client buffer by hand), EGL extension list filtered by egl.xml, attribute lists read pair by pair, eglQueryString cells per display, eglReleaseThread/Wait*/BindAPI/QueryAPI forwarded, eglGetProcAddress null for an extension the driver lacks; a warning when two GL contexts are in use at once or one is made current again after another; the debug.armbat.perf switch logs once a second where the presenting thread's time went; EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are kept out of the guest's extension list.
-// Also: guest looper sources map ALOOPER_EVENT_* bits to poll bits and back; eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, eglDestroyImageKHR, glEGLImageTarget*OES and EGL_NV_system_time are forwarded; ANativeWindow_toSurface is forwarded; AHardwareBuffer is the platform's (guest_hardware_buffer.cpp), eglGetNativeClientBufferANDROID takes one, and EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are offered again; ANativeWindow_acquire/_release reach the platform window, so the reference ANativeWindow_fromSurface hands out is given back; ANativeActivity_finish/_setWindowFlags/_setWindowFormat reach the platform's activity when one is set (SetHostNativeActivity).
+// Also: guest looper sources map ALOOPER_EVENT_* bits to poll bits and back; eglQueryContext, eglBindTexImage/eglReleaseTexImage, eglCreatePixmapSurface, eglCopyBuffers, eglCreatePbufferFromClientBuffer, eglDestroyImageKHR, glEGLImageTarget*OES and EGL_NV_system_time are forwarded; ANativeWindow_toSurface is forwarded; AHardwareBuffer is the platform's (guest_hardware_buffer.cpp), eglGetNativeClientBufferANDROID takes one, and EGL_ANDROID_image_native_buffer and EGL_ANDROID_create_native_client_buffer are offered again; ANativeWindow_acquire/_release reach the platform window, so the reference ANativeWindow_fromSurface hands out is given back; ANativeActivity_finish/_setWindowFlags/_setWindowFormat reach the platform's activity when one is set (SetHostNativeActivity). Also: ANativeActivity_showSoftInput/_hideSoftInput, AMotionEvent_getHistoricalAxisValue/_getActionButton/_getClassification, and the newer calls of guest_newer_api.cpp.
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/sensor.h>
@@ -44,6 +44,7 @@
 #include "armbat/guest_input.h"
 #include "armbat/guest_kernel.h"
 #include "armbat/guest_memory.h"
+#include "armbat/guest_newer_api.h"
 #include "armbat/hardware_buffer.h"
 #include "armbat/handles.h"
 #include "armbat/hle.h"
@@ -1982,6 +1983,71 @@ Function HostActivityFunction(const char* name) {
     return library != nullptr ? reinterpret_cast<Function>(::dlsym(library, name)) : nullptr;
 }
 
+// Calls object.name(...) through JNI; null for a missing method or a throw.
+jobject CallObject(JNIEnv* env, jobject object, const char* name, const char* signature,
+                   jobject argument = nullptr) {
+    if (object == nullptr) {
+        return nullptr;
+    }
+    const jmethodID method = env->GetMethodID(env->GetObjectClass(object), name, signature);
+    jobject result = method != nullptr ? env->CallObjectMethod(object, method, argument) : nullptr;
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return result;
+}
+
+// ANativeActivity_showSoftInput and _hideSoftInput. The activity is
+// ANativeActivity.clazz (offset 12); the flags are InputMethodManager's.
+void SetSoftInput(HleCall& call, bool show, std::uint32_t flags) {
+    using Request = void (*)(void*, std::uint32_t);
+    static const auto platform_show = HostActivityFunction<Request>("ANativeActivity_showSoftInput");
+    static const auto platform_hide = HostActivityFunction<Request>("ANativeActivity_hideSoftInput");
+    const Request request = show ? platform_show : platform_hide;
+    if (void* host = g_host_native_activity.load(std::memory_order_acquire);
+        host != nullptr && request != nullptr) {
+        request(host, flags);
+        return;
+    }
+    JniBridge* bridge = CurrentJniBridge();
+    JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
+    std::uint32_t clazz = 0;
+    bool asked = false;
+    if (env != nullptr && call.CopyIn(call.Arg(0) + 12, &clazz, sizeof(clazz)) &&
+        env->PushLocalFrame(16) == JNI_OK) {
+        jobject activity = clazz != 0 ? bridge->ResolveGuestObject(clazz) : nullptr;
+        jobject manager = CallObject(env, activity, "getSystemService",
+                                     "(Ljava/lang/String;)Ljava/lang/Object;",
+                                     env->NewStringUTF("input_method"));
+        jobject view = CallObject(env,
+                                  CallObject(env, activity, "getWindow", "()Landroid/view/Window;"),
+                                  "getDecorView", "()Landroid/view/View;");
+        jobject target =
+            show ? view : CallObject(env, view, "getWindowToken", "()Landroid/os/IBinder;");
+        if (manager != nullptr && target != nullptr) {
+            const jmethodID method =
+                show ? env->GetMethodID(env->GetObjectClass(manager), "showSoftInput",
+                                        "(Landroid/view/View;I)Z")
+                     : env->GetMethodID(env->GetObjectClass(manager), "hideSoftInputFromWindow",
+                                        "(Landroid/os/IBinder;I)Z");
+            if (method != nullptr) {
+                env->CallBooleanMethod(manager, method, target, static_cast<jint>(flags));
+                asked = true;
+            }
+            if (env->ExceptionCheck() != JNI_FALSE) {
+                env->ExceptionClear();
+                asked = false;
+            }
+        }
+        env->PopLocalFrame(nullptr);
+    }
+    if (!asked) {
+        ARMBAT_LOG_WARN("Armbat", "ANativeActivity_%sSoftInput dropped: no activity or it threw",
+                        show ? "show" : "hide");
+    }
+}
+
 }  // namespace
 
 bool PumpThreadLooperOnHost() { return PumpCurrentLooper(); }
@@ -2039,6 +2105,7 @@ void SetGuestApk(GuestApk* apk) { g_apk = apk; }
 void SetGuestHeap(GuestHeap* heap) { g_heap = heap; }
 void SetGuestMemory(GuestMemory* memory) { g_memory = memory; }
 void SetGuestKernel(GuestKernel* kernel) { g_kernel = kernel; }
+GuestKernel* CurrentGuestKernel() { return g_kernel; }
 void SetWindowFlagsMethod(void* global_class, void* flags_method, void* format_method) {
     g_window_flags_method.store(static_cast<jmethodID>(flags_method), std::memory_order_relaxed);
     g_window_format_method.store(static_cast<jmethodID>(format_method), std::memory_order_relaxed);
@@ -2608,6 +2675,13 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         ARMBAT_LOG_INFO("Armbat", "ANativeActivity_setWindowFlags(add=0x%x, remove=0x%x) posted",
                         add, remove);
     });
+    // Throwback32: the soft keyboard. The platform's activity where there is
+    // one; otherwise the input method manager on the activity's own view, which
+    // is what android.app.NativeActivity asks.
+    registry.Add("ANativeActivity_showSoftInput",
+                 [](HleCall& call) { SetSoftInput(call, true, call.Arg(1)); });
+    registry.Add("ANativeActivity_hideSoftInput",
+                 [](HleCall& call) { SetSoftInput(call, false, call.Arg(1)); });
     // Throwback32: the same for the window's pixel format (PixelFormat values),
     // which NativeActivity applies as Window.setFormat on the UI thread.
     registry.Add("ANativeActivity_setWindowFormat", [](HleCall& call) {
@@ -2906,6 +2980,26 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // batch-less stream implies) must get the sample the event carries, not a
     // zero: a zero coordinate puts the touch in the corner of the screen and
     // every hit test misses.
+    const auto return_axis = [](HleCall& call) {
+        const GuestInputPointer* pointer = InputPointerAt(call, call.Arg(0), call.Arg(2));
+        if (pointer == nullptr) {
+            ReturnFloat(call, 0.0f);
+            return;
+        }
+        float value = 0.0f;
+        switch (static_cast<int>(call.Arg(1))) {
+            case 0: value = pointer->x; break;            // AMOTION_EVENT_AXIS_X
+            case 1: value = pointer->y; break;            // AMOTION_EVENT_AXIS_Y
+            case 2: value = pointer->pressure; break;     // AMOTION_EVENT_AXIS_PRESSURE
+            case 3: value = pointer->size; break;         // AMOTION_EVENT_AXIS_SIZE
+            case 4: value = pointer->touch_major; break;  // AMOTION_EVENT_AXIS_TOUCH_MAJOR
+            case 5: value = pointer->touch_minor; break;  // AMOTION_EVENT_AXIS_TOUCH_MINOR
+            case 6: value = pointer->touch_major; break;  // AMOTION_EVENT_AXIS_TOOL_MAJOR
+            case 7: value = pointer->touch_minor; break;  // AMOTION_EVENT_AXIS_TOOL_MINOR
+            default: break;
+        }
+        ReturnFloat(call, value);
+    };
     const auto add_historical_float = [&registry](const char* name,
                                                   float GuestInputPointer::*field) {
         registry.Add(name, [field](HleCall& call) {
@@ -2926,6 +3020,12 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     add_historical_float("AMotionEvent_getHistoricalToolMajor", &GuestInputPointer::touch_major);
     add_historical_float("AMotionEvent_getHistoricalToolMinor", &GuestInputPointer::touch_minor);
     registry.Add("AMotionEvent_getHistoricalOrientation", [](HleCall& call) { call.Return(0); });
+    // (event, axis, pointer, history): the current sample, as above.
+    registry.Add("AMotionEvent_getHistoricalAxisValue", return_axis);
+    // No event carries a button of its own or a gesture classification
+    // (AMOTION_EVENT_CLASSIFICATION_NONE).
+    registry.Add("AMotionEvent_getActionButton", [](HleCall& call) { call.Return(0); });
+    registry.Add("AMotionEvent_getClassification", [](HleCall& call) { call.Return(0); });
     registry.Add("AMotionEvent_getHistoricalEventTime",
                  add_motion_time(&GuestInputEvent::event_time));
     registry.Add("AMotionEvent_getMetaState", [](HleCall& call) {
@@ -2978,26 +3078,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // AMOTION_EVENT_ORIENTATION_0: the touch surface is upright, which is what
     // the guest's virtual screen is, whatever the device's rotation.
     registry.Add("AMotionEvent_getOrientation", [](HleCall& call) { call.Return(0); });
-    registry.Add("AMotionEvent_getAxisValue", [](HleCall& call) {
-        const GuestInputPointer* pointer = InputPointerAt(call, call.Arg(0), call.Arg(2));
-        if (pointer == nullptr) {
-            ReturnFloat(call, 0.0f);
-            return;
-        }
-        float value = 0.0f;
-        switch (static_cast<int>(call.Arg(1))) {
-            case 0: value = pointer->x; break;            // AMOTION_EVENT_AXIS_X
-            case 1: value = pointer->y; break;            // AMOTION_EVENT_AXIS_Y
-            case 2: value = pointer->pressure; break;     // AMOTION_EVENT_AXIS_PRESSURE
-            case 3: value = pointer->size; break;         // AMOTION_EVENT_AXIS_SIZE
-            case 4: value = pointer->touch_major; break;  // AMOTION_EVENT_AXIS_TOUCH_MAJOR
-            case 5: value = pointer->touch_minor; break;  // AMOTION_EVENT_AXIS_TOUCH_MINOR
-            case 6: value = pointer->touch_major; break;  // AMOTION_EVENT_AXIS_TOOL_MAJOR
-            case 7: value = pointer->touch_minor; break;  // AMOTION_EVENT_AXIS_TOOL_MINOR
-            default: break;
-        }
-        ReturnFloat(call, value);
-    });
+    registry.Add("AMotionEvent_getAxisValue", return_axis);
     registry.Add("AKeyEvent_getAction", [](HleCall& call) {
         const GuestInputEvent* event = KeyEventAt(call, call.Arg(0));
         call.Return(event != nullptr ? static_cast<std::uint32_t>(event->action) : 0u);
@@ -4026,6 +4107,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         registry.Add(name, [](HleCall& call) { call.Return(kMediaErrorInvalidObject); });
     }
 
+    RegisterNewerApiFunctions(registry);
     RegisterGlesFunctions(registry);
     RegisterVulkanFunctions(registry);
 }

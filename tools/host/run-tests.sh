@@ -9,7 +9,7 @@
 #
 # all: asan and tsan. plain: no sanitizer, full speed.
 #
-# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile syscalls names oldlocks
+# Tests: selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls names oldlocks
 # log-ring crash-record texture-decode shader-repair guest-pages library-stamps crossing (default: all). A test fails when it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-<x64|arm64>-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
@@ -49,7 +49,7 @@ case "$(uname -m)" in
 aarch64 | arm64) arch=arm64 ;;
 *) arch=x64 ;;
 esac
-all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile syscalls names oldlocks
+all_tests=(selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls names oldlocks
     log-ring crash-record texture-decode shader-repair guest-pages library-stamps crossing)
 if [[ $# -gt 0 ]]; then
     tests=("$@")
@@ -158,7 +158,7 @@ for f in "${flavours[@]}"; do
     if ! "${prefix[@]}" "$cmake" --build "$build" --target armbat-selftest throwback32-run \
         tb32-thread-churn tb32-guest-file tb32-late-library tb32-exclusive-aba tb32-log-ring tb32-crash-record tb32_bench_guests \
         tb32-texture-decode-test tb32-shader-repair-test tb32-guest-pages tb32-library-stamps tb32-crossing-bench \
-        tb32_sysload_guests tb32_icu_guest >"$build/host-build.log" 2>&1; then
+        tb32_sysload_guests tb32_icu_guest tb32_newer_guest >"$build/host-build.log" 2>&1; then
         echo "FAIL $preset build (see $build/host-build.log)"
         failed=1
         continue
@@ -176,6 +176,7 @@ for f in "${flavours[@]}"; do
         guest-file) cmd=("$build/tests/tb32-guest-file" "$build/bench/tb32-t32hard.apk" "$cache" "$build/bench/sysload") ;;
         late-library) cmd=("$build/tests/tb32-late-library" "$build/bench/tb32-sysload-late.apk" "$cache" "$build/bench/sysload") ;;
         icu) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-icu.apk" "$cache") ;;
+        newer) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-newer.apk" "$cache") ;;
         exclusive-aba) cmd=("$build/tests/tb32-exclusive-aba" 8 20000 8) ;;
         unix-socket) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-unixsock.apk" "$cache") ;;
         fifo) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-fifo.apk" "$cache") ;;

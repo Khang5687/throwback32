@@ -2,6 +2,7 @@
 # Modified for Throwback32: the libGLESv2 shim also exports the libGLESv3 stub's ES 3.x names; libGLESv3, libmediandk and libcamera2ndk shims; string-valued objects (AMEDIAFORMAT_KEY_*) hold their real strings; NEWER_FUNCTIONS adds named calls past API 24 that the HLE registry implements, and platform exports no NDK stub lists (libaaudio's MMAP policy). Every media key of the newest NDK (API 35), with its AOSP string, is exported (NEWER_OBJECTS): a guest that reads the phone's API level reads a newer key's pointer without a check.
 # Also: the AHardwareBuffer calls of API 29 and 31, AImage_getHardwareBuffer and eglGetNativeClientBufferANDROID join NEWER_FUNCTIONS; the build also makes a libnativewindow shim from the API-33 stub.
 # Also: with --gl, the libGLESv2 and libGLESv3 shims export every ES 2+ extension command gl.xml lists (GL_EXTENSION_EXPORTS), as the device's libGLESv2 does.
+# Also: NEWER_FUNCTIONS up to API 35, TRAP_NAMES, and --newer, which writes the inputs of runtime/guest/newer.c's library: a trampoline for every other call up to the newest NDK, and the export list. SHIM_NEEDED gives the GL and libandroid shims the dependencies the phone's libraries have.
 """Generates the guest platform shim libraries.
 
 A 32-bit game links against the Android platform libraries (libEGL, libGLESv2,
@@ -26,6 +27,13 @@ and logs itself once. The two additions are NEWER_FUNCTIONS, calls past API 24
 that the container implements, and NEWER_OBJECTS, the media keys up to the
 newest NDK: a guest reading the phone's API level uses both.
 
+Every other call past API 24 only refuses, so it must not be found by an
+application that asks first (dlsym, a weak import): that one has a path for
+older phones. A library that imports such a call strongly cannot load without
+it. The call is therefore exported under a hidden name (hide()) by the library
+runtime/guest/newer.c builds (--newer), and src/kernel/refused_imports.cpp
+points the strong imports there. HIDDEN_LIBRARIES are whole libraries like that.
+
 Exported objects (the SL_IID_* interface identifiers) become pointers to a
 unique descriptor: a magic word, a pointer to the symbol's own name, and two
 spare words. A non-null token whose identity is the only thing that matters on
@@ -35,6 +43,7 @@ values.
 
 Usage:
   gen_platform_shims.py --ndk <ndk> --out <dir> [--api 24] [library ...]
+  gen_platform_shims.py --ndk <ndk> --out <dir> --newer <sysroot lib dir> <file ...>
 """
 
 from __future__ import annotations
@@ -53,6 +62,19 @@ STT_OBJECT = 1
 STT_FUNC = 2
 STT_GNU_IFUNC = 10
 STT_TLS = 6
+
+# What the phone's own library depends on, as far as those are served. A lookup
+# goes through a library's dependencies, so a library that calls
+# eglGetProcAddress and names only libGLESv2.so (Kodi's screensavers) loads on
+# a phone. AOSP opengl/libs/Android.mk and native/android/Android.mk of 7.1.2;
+# the same in the Android.bp files of 14.
+SHIM_NEEDED = {
+    "libGLESv1_CM": ["libEGL", "liblog"],
+    "libGLESv2": ["libEGL", "liblog"],
+    "libGLESv3": ["libEGL", "liblog"],
+    "libEGL": ["liblog"],
+    "libandroid": ["liblog", "libEGL", "libGLESv2"],
+}
 
 # Libraries every Android 7 armeabi-v7a device exposes that games actually link
 # against. The list is deliberately the platform's, not any one game's.
@@ -274,6 +296,10 @@ NEWER_OBJECTS = {
 # would answer 0, which for most of these means success.
 NEWER_FUNCTIONS = {
     "libandroid": [
+        "AConfiguration_getScreenRound",
+        "ATrace_beginAsyncSection",
+        "ATrace_endAsyncSection",
+        "ATrace_setCounter",
         # API 26
         "ASensorManager_getInstanceForPackage",
         "ASharedMemory_create",
@@ -308,7 +334,40 @@ NEWER_FUNCTIONS = {
         # API 31
         "ANativeWindow_setFrameRateWithChangeStrategy",
         "AHardwareBuffer_getId",
+        "AHardwareBuffer_fromHardwareBuffer",
+        "AHardwareBuffer_toHardwareBuffer",
+        "ANativeWindow_fromSurfaceTexture",
+        "ASharedMemory_dupFromJava",
+        # API 28
+        "ASurfaceTexture_acquireANativeWindow",
+        "ASurfaceTexture_attachToGLContext",
+        "ASurfaceTexture_detachFromGLContext",
+        "ASurfaceTexture_fromSurfaceTexture",
+        "ASurfaceTexture_getTimestamp",
+        "ASurfaceTexture_getTransformMatrix",
+        "ASurfaceTexture_release",
+        "ASurfaceTexture_updateTexImage",
+        # API 29
+        "ASensor_getHandle",
+        "AMotionEvent_getClassification",
+        # API 30
+        "AThermal_acquireManager",
+        "AThermal_getCurrentThermalStatus",
+        "AThermal_registerThermalStatusListener",
+        "AThermal_releaseManager",
+        "AThermal_unregisterThermalStatusListener",
+        # API 31
+        "AThermal_getThermalHeadroom",
+        "APermissionManager_checkPermission",
+        "android_getprocdns",
+        "android_getprocnetwork",
+        "android_setprocdns",
         # API 33
+        "AMotionEvent_getActionButton",
+        "ASensorEventQueue_registerSensor",
+        "android_tag_socket",
+        "android_tag_socket_with_uid",
+        "android_untag_socket",
         "APerformanceHint_getManager",
         "APerformanceHint_createSession",
         "APerformanceHint_closeSession",
@@ -344,6 +403,34 @@ NEWER_FUNCTIONS = {
     "libEGL": [
         # API 26
         "eglGetNativeClientBufferANDROID",
+        # EGL 1.5, API 29
+        "eglClientWaitSync",
+        "eglCreateImage",
+        "eglCreatePlatformPixmapSurface",
+        "eglCreatePlatformWindowSurface",
+        "eglCreateSync",
+        "eglDestroyImage",
+        "eglDestroySync",
+        "eglGetPlatformDisplay",
+        "eglGetSyncAttrib",
+        "eglWaitSync",
+    ],
+    "liblog": [
+        # API 30
+        "__android_log_call_aborter",
+        "__android_log_default_aborter",
+        "__android_log_get_minimum_priority",
+        "__android_log_logd_logger",
+        "__android_log_set_aborter",
+        "__android_log_set_default_tag",
+        "__android_log_set_logger",
+        "__android_log_set_minimum_priority",
+        "__android_log_stderr_logger",
+        "__android_log_write_log_message",
+    ],
+    "libnativewindow": [
+        # API 34
+        "ANativeWindow_getBuffersDefaultDataSpace",
     ],
     # Platform exports since API 26 that no NDK stub lists before API 36 (AOSP
     # libaaudio.map.txt, android-8.0.0_r1): Qt looks them up by name.
@@ -351,6 +438,24 @@ NEWER_FUNCTIONS = {
         "AAudio_getMMapPolicy",
         "AAudio_setMMapPolicy",
     ],
+}
+
+
+# Libraries nothing stands behind: each is built as _ib<...>.so with every name
+# hidden, like the refusing calls in c.so. Only src/kernel/refused_imports.cpp
+# leads an application there, from a library that cannot load without it.
+HIDDEN_LIBRARIES = ("libOpenMAXAL", "libamidi", "libbinder_ndk", "libneuralnetworks")
+
+# libGLESv1_CM's array calls with an explicit byte count, which the driver only
+# checks: the call without it, under the name the container serves.
+TRAP_NAMES = {
+    "glColorPointerBounds": "glColorPointer",
+    "glNormalPointerBounds": "glNormalPointer",
+    "glTexCoordPointerBounds": "glTexCoordPointer",
+    "glVertexPointerBounds": "glVertexPointer",
+    "glMatrixIndexPointerOESBounds": "glMatrixIndexPointerOES",
+    "glPointSizePointerOESBounds": "glPointSizePointerOES",
+    "glWeightPointerOESBounds": "glWeightPointerOES",
 }
 
 
@@ -409,7 +514,12 @@ def read_dynsym(path: str) -> list[tuple[str, int]]:
     return symbols
 
 
-def emit_assembly(library: str, symbols: list[tuple[str, int]]) -> str:
+def hide(name: str) -> str:
+    """The name a call or a library that only refuses is exported under."""
+    return "_" + name[1:]
+
+
+def emit_assembly(library: str, symbols: list[tuple[str, int]], hidden: bool = False) -> str:
     lines = [
         f"@ Generated by tools/gen_platform_shims.py for {library}. Do not edit.",
         f"@ Every entry point traps into Armbat's HLE registry by name.",
@@ -419,17 +529,18 @@ def emit_assembly(library: str, symbols: list[tuple[str, int]]) -> str:
     ]
     objects = []
     for name, kind in symbols:
+        label = hide(name) if hidden else name
         if kind == STT_FUNC:
             lines += [
                 "\t.text",
-                f"\t.global {name}",
-                f"\t.type {name}, %function",
-                f"{name}:",
+                f"\t.global {label}",
+                f"\t.type {label}, %function",
+                f"{label}:",
                 "\tadr r12, 1f",
                 "\tsvc #0xFFFE",
                 "\tbx lr",
                 "1:",
-                f'\t.asciz "{name}"',
+                f'\t.asciz "{TRAP_NAMES.get(name, name)}"',
                 "\t.align 2",
                 "",
             ]
@@ -459,10 +570,10 @@ def emit_assembly(library: str, symbols: list[tuple[str, int]]) -> str:
             objects.append(name)
             lines += [
                 "\t.data",
-                f"\t.global {name}",
-                f"\t.type {name}, %object",
-                f"\t.size {name}, 4",
-                f"{name}:",
+                f"\t.global {label}",
+                f"\t.type {label}, %object",
+                f"\t.size {label}, 4",
+                f"{label}:",
                 f"\t.word {name}_armbat_body",
                 "\t.align 2",
                 f"{name}_armbat_body:",
@@ -479,16 +590,107 @@ def emit_assembly(library: str, symbols: list[tuple[str, int]]) -> str:
     return "\n".join(lines)
 
 
-def build(ndk: str, out_dir: str, api: int, libraries: list[str], gl_xml: str | None = None) -> int:
-    toolchain = os.path.join(ndk, "toolchains", "llvm", "prebuilt")
-    platforms = os.listdir(toolchain)
+def write_newer(ndk: str, out_dir: str, sysroot: str, others: list[str]) -> int:
+    """Writes <out>/newer.S and <out>/newer.map for runtime/guest/newer.c, and
+    <out>/refused_names.inc for src/kernel/refused_imports.cpp."""
+    stub_root = os.path.join(toolchain_dir(ndk), "sysroot", "usr", "lib", "arm-linux-androideabi")
+    levels = [os.path.join(stub_root, level) for level in os.listdir(stub_root)
+              if level.isdigit() and os.path.isfile(os.path.join(stub_root, level, "libc.so"))]
+    lib_dir = os.path.join(out_dir, "lib")
+
+    def missing(library: str, served: str) -> dict[str, int]:
+        have = {name for name, _ in read_dynsym(served)}
+        return {name: kind for level in levels
+                if os.path.isfile(os.path.join(level, library))
+                for name, kind in read_dynsym(os.path.join(level, library)) if name not in have}
+
+    trampolines: dict[str, int] = {}
+    for library in sorted(os.listdir(lib_dir)):
+        trampolines.update(missing(library, os.path.join(lib_dir, library)))
+    exports = set(trampolines)
+    for library in ("libc.so", "libm.so", "libz.so", "libdl.so"):
+        exports |= missing(library, os.path.join(sysroot, library)).keys()
+    # The linker's own names, which it answers itself, and the global libraries'.
+    for library in [os.path.join(sysroot, "libdl.so"), *others]:
+        exports -= {name for name, _ in read_dynsym(library)}
+
+    with open(os.path.join(out_dir, "newer.S"), "w", encoding="ascii", newline="\n") as handle:
+        handle.write(emit_assembly("runtime/guest/newer.c", sorted(trampolines.items()), True))
+    # What refused_imports.cpp looks for in an application's strong imports.
+    refused = set(trampolines) | {library + ".so" for library in HIDDEN_LIBRARIES}
+    for library in HIDDEN_LIBRARIES:
+        for level in levels:
+            stub = os.path.join(level, library + ".so")
+            if os.path.isfile(stub):
+                refused |= {name for name, _ in read_dynsym(stub)}
+    hidden = {hide(name) for name in refused}
+    if hidden & (refused | exports) or len(hidden) != len(refused):
+        raise SystemExit("a hidden name is a real one: change hide()")
+    with open(os.path.join(out_dir, "refused_names.inc"), "w", encoding="ascii", newline="\n") as handle:
+        handle.write("// Generated by tools/gen_platform_shims.py --newer. Do not edit.\n")
+        handle.write("".join(f'"{name}",\n' for name in sorted(refused)))
+    names = sorted((exports - set(trampolines)) | {hide(name) for name in trampolines})
+    with open(os.path.join(out_dir, "newer.map"), "w", encoding="ascii", newline="\n") as handle:
+        handle.write("/* Generated by tools/gen_platform_shims.py --newer. Do not edit. */\n")
+        handle.write("EXTERN(" + "\n".join(names) + ")\n")
+        handle.write("VERSION { {\nglobal:\n" + "".join(f"{name};\n" for name in names))
+        handle.write("local: *;\n}; }\n")
+    print(f"newer: {len(names)} exports, {len(trampolines)} trampolines -> {out_dir}")
+    return 0
+
+
+def build_icu(ndk: str, out_dir: str, icu_dir: str) -> int:
+    """Writes lib/libicu.so (API 31): the platform's C names without a version,
+    each a jump into the ICU the container builds."""
+    toolchain = toolchain_dir(ndk)
+    stub_root = os.path.join(toolchain, "sysroot", "usr", "lib", "arm-linux-androideabi")
+    names = sorted({name for level in os.listdir(stub_root)
+                    if level.isdigit() and os.path.isfile(os.path.join(stub_root, level, "libicu.so"))
+                    for name, _ in read_dynsym(os.path.join(stub_root, level, "libicu.so"))})
+    libraries = [os.path.join(icu_dir, name) for name in ("libicuuc.so", "libicui18n.so")]
+    versioned = {}
+    for library in libraries:
+        for name, _ in read_dynsym(library):
+            plain, _, suffix = name.rpartition("_")
+            if plain and suffix.isdigit():
+                versioned[plain] = max(versioned.get(plain, 0), int(suffix))
+    absent = [name for name in names if name not in versioned]
+    if absent:
+        raise SystemExit(f"libicu: {icu_dir} has no {' '.join(absent)}")
+    lines = ["@ Generated by tools/gen_platform_shims.py --icu. Do not edit.",
+             "\t.syntax unified", "\t.arm", "\t.text"]
+    for name in names:
+        lines += [f"\t.global {name}", f"\t.type {name}, %function", f"{name}:",
+                  f"\tb {name}_{versioned[name]}"]
+    lines += ['\t.section .note.GNU-stack,"",%progbits', ""]
+    for directory in ("asm", "lib"):
+        os.makedirs(os.path.join(out_dir, directory), exist_ok=True)
+    source = os.path.join(out_dir, "asm", "libicu.S")
+    with open(source, "w", encoding="ascii", newline="\n") as handle:
+        handle.write("\n".join(lines))
+    result = subprocess.run([
+        os.path.join(toolchain, "bin", "clang.exe" if os.name == "nt" else "clang"),
+        "--target=armv7a-linux-androideabi21", "-shared", "-nostdlib", "-Wl,-soname,libicu.so",
+        "-Wl,--build-id=none", "-Wl,--hash-style=both", "-Wl,-z,noexecstack", "-Wl,--no-undefined",
+        "-o", os.path.join(out_dir, "lib", "libicu.so"), source, *libraries])
+    print(f"libicu: {len(names)} functions")
+    return result.returncode
+
+
+def toolchain_dir(ndk: str) -> str:
+    prebuilt = os.path.join(ndk, "toolchains", "llvm", "prebuilt")
+    platforms = os.listdir(prebuilt)
     if not platforms:
-        raise SystemExit(f"{toolchain}: no prebuilt toolchain")
-    host = platforms[0]
-    bin_dir = os.path.join(toolchain, host, "bin")
+        raise SystemExit(f"{prebuilt}: no prebuilt toolchain")
+    return os.path.join(prebuilt, platforms[0])
+
+
+def build(ndk: str, out_dir: str, api: int, libraries: list[str], gl_xml: str | None = None) -> int:
+    toolchain = toolchain_dir(ndk)
+    bin_dir = os.path.join(toolchain, "bin")
     clang = os.path.join(bin_dir, "clang.exe" if os.name == "nt" else "clang")
     stub_root = os.path.join(
-        toolchain, host, "sysroot", "usr", "lib", "arm-linux-androideabi", str(api)
+        toolchain, "sysroot", "usr", "lib", "arm-linux-androideabi", str(api)
     )
     if not os.path.isdir(stub_root):
         raise SystemExit(f"{stub_root}: no API {api} stub libraries")
@@ -529,10 +731,12 @@ def build(ndk: str, out_dir: str, api: int, libraries: list[str], gl_xml: str | 
                     names.add(name)
                     symbols.append((name, STT_FUNC))
         funcs = sum(1 for _, kind in symbols if kind == STT_FUNC)
+        hidden = library in HIDDEN_LIBRARIES
+        file_name = hide(library) if hidden else library
         source = os.path.join(text_dir, library + ".S")
         with open(source, "w", encoding="ascii", newline="\n") as handle:
-            handle.write(emit_assembly(library, symbols))
-        target = os.path.join(lib_dir, library + ".so")
+            handle.write(emit_assembly(library, symbols, hidden))
+        target = os.path.join(lib_dir, file_name + ".so")
         command = [
             clang,
             "--target=armv7a-linux-androideabi" + str(api),
@@ -543,7 +747,7 @@ def build(ndk: str, out_dir: str, api: int, libraries: list[str], gl_xml: str | 
             "-fPIC",
             "-shared",
             "-nostdlib",
-            "-Wl,-soname," + library + ".so",
+            "-Wl,-soname," + file_name + ".so",
             "-Wl,--build-id=none",
             # Old guest loaders bundled inside games (Unity's proxy stubs, for
             # one) predate DT_GNU_HASH and walk the SysV bucket/chain table
@@ -555,6 +759,8 @@ def build(ndk: str, out_dir: str, api: int, libraries: list[str], gl_xml: str | 
             "-o",
             target,
             source,
+            "-Wl,--no-as-needed",
+            *(os.path.join(stub_root, needed + ".so") for needed in SHIM_NEEDED.get(library, [])),
         ]
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode != 0:
@@ -571,8 +777,17 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="output directory")
     parser.add_argument("--api", type=int, default=24)
     parser.add_argument("--gl", help="Khronos gl.xml: the GLES shims also export its ES 2+ extension commands")
-    parser.add_argument("libraries", nargs="*", default=DEFAULT_LIBRARIES)
+    parser.add_argument("--newer", metavar="SYSROOT_LIB",
+                        help="write newer.S and newer.map from the shims already in --out")
+    parser.add_argument("--icu", metavar="DIR",
+                        help="write libicu.so over the libicuuc.so and libicui18n.so of DIR")
+    parser.add_argument("libraries", nargs="*", default=DEFAULT_LIBRARIES,
+                        help="with --newer: files whose exports are served already")
     arguments = parser.parse_args()
+    if arguments.newer:
+        return write_newer(arguments.ndk, arguments.out, arguments.newer, arguments.libraries)
+    if arguments.icu:
+        return build_icu(arguments.ndk, arguments.out, arguments.icu)
     return build(arguments.ndk, arguments.out, arguments.api, arguments.libraries, arguments.gl)
 
 

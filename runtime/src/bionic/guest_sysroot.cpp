@@ -1,5 +1,6 @@
 // Modified for Throwback32: serves the fast-call shims, the system-property library, the newer-libc library (libthrowback32_compat.so), the AAudio shim and the libGLESv3, libmediandk and libcamera2ndk shims; serves the libvulkan shim only while the Vulkan bridge is on.
 // Also: serves the libnativewindow shim and ICU (libicuuc.so, libicui18n.so, built from third_party/icu).
+// Also: serves c.so (runtime/guest/newer.c), a dependency of the guest's libc.so, and the libOpenMAXAL, libamidi, libbinder_ndk, libneuralnetworks, libnativehelper, libsync and libicu shims.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -21,19 +22,27 @@
 #include "guest_fastmath.h"
 #include "guest_fastmem.h"
 #include "guest_net.h"
+#include "guest_newer.h"
 #include "guest_props.h"
 #include "shim_libaaudio.h"
+#include "shim_libamidi.h"
 #include "shim_libandroid.h"
+#include "shim_libbinder_ndk.h"
 #include "shim_libcamera2ndk.h"
 #include "shim_libegl.h"
 #include "shim_libglesv1.h"
 #include "shim_libglesv2.h"
 #include "shim_libglesv3.h"
+#include "shim_libicu.h"
 #include "shim_libjnigraphics.h"
 #include "shim_liblog.h"
 #include "shim_libmediandk.h"
+#include "shim_libnativehelper.h"
 #include "shim_libnativewindow.h"
+#include "shim_libneuralnetworks.h"
+#include "shim_libopenmaxal.h"
 #include "shim_libopensles.h"
+#include "shim_libsync.h"
 #include "shim_libvulkan.h"
 #include "sysroot_libc.h"
 #include "sysroot_libdl.h"
@@ -112,6 +121,24 @@ const Image kImages[] = {
     // libc (getentropy, fdsan, nl_langinfo, SysV IPC...), as bionic does them.
     {"libthrowback32_compat.so", "/system/lib/libthrowback32_compat.so",
      guest_compat::kCompatImage, guest_compat::kCompatSize},
+    // Throwback32: the calls newer than Android 7 that no library above has
+    // (runtime/guest/newer.c). libc.so depends on it, so the linker loads it
+    // with libc and searches it after the application's own libraries.
+    {"c.so", "/system/lib/c.so", guest_newer::kNewerImage, guest_newer::kNewerSize},
+    // Throwback32: platform libraries newer than API 24, and OpenMAX AL. The
+    // _ib ones only refuse, so dlopen does not find them by their real name
+    // (src/kernel/refused_imports.cpp).
+    {"_ibOpenMAXAL.so", "/system/lib/_ibOpenMAXAL.so", shims::kOpenmaxalImage,
+     shims::kOpenmaxalSize},
+    {"_ibamidi.so", "/system/lib/_ibamidi.so", shims::kAmidiImage, shims::kAmidiSize},
+    {"_ibbinder_ndk.so", "/system/lib/_ibbinder_ndk.so", shims::kBinderNdkImage,
+     shims::kBinderNdkSize},
+    {"_ibneuralnetworks.so", "/system/lib/_ibneuralnetworks.so", shims::kNeuralnetworksImage,
+     shims::kNeuralnetworksSize},
+    {"libnativehelper.so", "/system/lib/libnativehelper.so", shims::kNativehelperImage,
+     shims::kNativehelperSize},
+    {"libsync.so", "/system/lib/libsync.so", shims::kSyncImage, shims::kSyncSize},
+    {"libicu.so", "/system/lib/libicu.so", shims::kIcuImage, shims::kIcuSize},
 };
 
 bool FileSize(const std::string& path, std::uint32_t* size) {

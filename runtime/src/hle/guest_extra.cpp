@@ -1,4 +1,4 @@
-// Modified for Throwback32: raise, exit and _exit log who called them (raise also flushes, since it reaches the host process); getauxval(AT_HWCAP2) answers kGuestHwcap2; liblog's __android_log_buf_write, __android_log_buf_print, __android_log_assert (logs, then stops the calling thread) and __android_log_is_loggable(_len).
+// Modified for Throwback32: raise, exit and _exit log who called them (raise also flushes, since it reaches the host process); getauxval(AT_HWCAP2) answers kGuestHwcap2; liblog's __android_log_buf_write, __android_log_buf_print, __android_log_assert (logs, then stops the calling thread) and __android_log_is_loggable(_len), and its API 30 calls (logger, aborter, default tag, minimum priority); the error answers of guest_api_errors.cpp.
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -25,6 +25,7 @@
 #include <wchar.h>
 #include <wctype.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -42,6 +43,7 @@
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_cpu.h"
+#include "armbat/guest_newer_api.h"
 #include "armbat/hle.h"
 #include "armbat/guest_modules.h"
 
@@ -278,6 +280,102 @@ std::string FormatGuest(HleCall& call, const std::string& format, std::size_t fi
 // Arguments of a va_list that the guest built, read from its own block.
 std::string FormatVaList(HleCall& call, const std::string& format, std::uint32_t list) {
     return FormatArgs(call, format, GuestArgs(call, list, true));
+}
+
+// What the guest set through liblog's API 30 calls. The rest of the process
+// keeps the platform's own settings.
+struct GuestLogSettings {
+    std::atomic<int> minimum{ANDROID_LOG_DEFAULT};  // the default means not set
+    std::atomic<std::uint32_t> logger{0};
+    std::atomic<std::uint32_t> aborter{0};
+    std::mutex mutex;
+    std::string default_tag;
+};
+GuestLogSettings g_guest_log;
+
+// struct __android_log_message in a 32-bit guest.
+struct GuestLogMessage {
+    std::uint32_t struct_size;
+    std::int32_t buffer;
+    std::int32_t priority;
+    std::uint32_t tag;
+    std::uint32_t file;
+    std::uint32_t line;
+    std::uint32_t message;
+};
+static_assert(sizeof(GuestLogMessage) == 28);
+
+bool ReadGuestLogMessage(HleCall& call, GuestLogMessage* message, std::string* tag,
+                         std::string* text) {
+    if (!call.CopyIn(call.Arg(0), message, sizeof(*message))) {
+        return false;
+    }
+    if (message->tag != 0) {
+        call.ReadCString(message->tag, *tag, 256);
+    }
+    return message->message != 0 && call.ReadCString(message->message, *text, 8192);
+}
+
+// A guest line that is due: to the logger the guest set, or to the journal.
+void DeliverGuestLog(HleCall& call, HleRegistry& registry, int buffer, int priority,
+                     std::string tag, const std::string& text, std::uint32_t file = 0,
+                     std::uint32_t line = 0) {
+    if (tag.empty()) {
+        const std::lock_guard lock(g_guest_log.mutex);
+        tag = g_guest_log.default_tag.empty() ? "guest" : g_guest_log.default_tag;
+    }
+    const std::uint32_t logger = g_guest_log.logger.load(std::memory_order_acquire);
+    const auto tag_size = static_cast<std::uint32_t>(tag.size() + 1);
+    const auto text_size = static_cast<std::uint32_t>(text.size() + 1);
+    const std::uint32_t block =
+        logger != 0 ? registry.AllocateData(sizeof(GuestLogMessage) + tag_size + text_size) : 0;
+    if (block == 0) {
+        LogWriteAndroid(priority, tag.c_str(), "%s", text.c_str());
+        return;
+    }
+    const std::uint32_t tag_address = block + sizeof(GuestLogMessage);
+    const GuestLogMessage message{sizeof(GuestLogMessage), buffer, priority, tag_address, file,
+                                  line, tag_address + tag_size};
+    call.CopyOut(block, &message, sizeof(message));
+    call.CopyOut(tag_address, tag.c_str(), tag_size);
+    call.CopyOut(message.message, text.c_str(), text_size);
+    call.Machine().CallNested(logger, {block});
+    registry.ReleaseData(block);
+}
+
+void GuestLog(HleCall& call, HleRegistry& registry, int buffer, int priority,
+              const std::string& tag, const std::string& text) {
+    const int minimum = g_guest_log.minimum.load(std::memory_order_relaxed);
+    if (minimum != ANDROID_LOG_DEFAULT &&
+        __android_log_is_loggable(priority, tag.empty() ? nullptr : tag.c_str(), minimum) == 0) {
+        return;
+    }
+    DeliverGuestLog(call, registry, buffer, priority, tag, text);
+}
+
+// The minimum priority the guest set stands in for a caller's default.
+int GuestDefaultPriority(std::uint32_t argument) {
+    const int minimum = g_guest_log.minimum.load(std::memory_order_relaxed);
+    return minimum != ANDROID_LOG_DEFAULT ? minimum : static_cast<int>(argument);
+}
+
+// Runs the aborter the guest set, which on a device does not return. False
+// when it set none.
+bool CallGuestAborter(HleCall& call, HleRegistry& registry, const std::string& text) {
+    const std::uint32_t aborter = g_guest_log.aborter.load(std::memory_order_acquire);
+    if (aborter == 0) {
+        return false;
+    }
+    const auto size = static_cast<std::uint32_t>(text.size() + 1);
+    const std::uint32_t copy = registry.AllocateData(size);
+    if (copy != 0) {
+        call.CopyOut(copy, text.c_str(), size);
+    }
+    call.Machine().CallNested(aborter, {copy});
+    if (copy != 0) {
+        registry.ReleaseData(copy);
+    }
+    return true;
 }
 
 
@@ -1118,21 +1216,19 @@ void RegisterExtraFunctions(HleRegistry& registry) {
                             static_cast<int>(call.Arg(3)), function.c_str(), message.c_str());
         call.Machine().Stop();
     });
-    registry.Add("__android_log_print", [](HleCall& call) {
+    registry.Add("__android_log_print", [&registry](HleCall& call) {
         std::string tag, format;
         call.ReadCString(call.Arg(1), tag, 256);
         call.ReadCString(call.Arg(2), format, 4096);
         const std::string text = FormatGuest(call, format, 3);
-        LogWriteAndroid(static_cast<int>(call.Arg(0)), tag.empty() ? "guest" : tag.c_str(), "%s",
-                        text.c_str());
+        GuestLog(call, registry, LOG_ID_MAIN, static_cast<int>(call.Arg(0)), tag, text);
         call.Return(static_cast<std::uint32_t>(text.size()));
     });
-    registry.Add("__android_log_write", [](HleCall& call) {
+    registry.Add("__android_log_write", [&registry](HleCall& call) {
         std::string tag, text;
         call.ReadCString(call.Arg(1), tag, 256);
         call.ReadCString(call.Arg(2), text, 8192);
-        LogWriteAndroid(static_cast<int>(call.Arg(0)), tag.empty() ? "guest" : tag.c_str(), "%s",
-                        text.c_str());
+        GuestLog(call, registry, LOG_ID_MAIN, static_cast<int>(call.Arg(0)), tag, text);
         call.Return(static_cast<std::uint32_t>(text.size()));
     });
     // A library that logs through a va_list hands over its own argument block,
@@ -1140,52 +1236,51 @@ void RegisterExtraFunctions(HleRegistry& registry) {
     // reaches the journal, and a message a guest writes just before it stops is
     // often the only account of why.
     const auto log_vprint = [&registry](const char* name, std::size_t format_argument) {
-        registry.Add(name, [format_argument](HleCall& call) {
+        registry.Add(name, [&registry, format_argument](HleCall& call) {
             std::string tag, format;
             call.ReadCString(call.Arg(1), tag, 256);
             call.ReadCString(call.Arg(format_argument), format, 4096);
             const std::string text =
                 FormatVaList(call, format, call.Arg(format_argument + 1));
-            LogWriteAndroid(static_cast<int>(call.Arg(0)), tag.empty() ? "guest" : tag.c_str(),
-                            "%s", text.c_str());
+            GuestLog(call, registry, LOG_ID_MAIN, static_cast<int>(call.Arg(0)), tag, text);
             call.Return(static_cast<std::uint32_t>(text.size()));
         });
     };
     log_vprint("__android_log_vprint", 2);
     // __android_log_buf_vprint(buffer, priority, tag, format, arguments)
-    registry.Add("__android_log_buf_vprint", [](HleCall& call) {
+    registry.Add("__android_log_buf_vprint", [&registry](HleCall& call) {
         std::string tag, format;
         call.ReadCString(call.Arg(2), tag, 256);
         call.ReadCString(call.Arg(3), format, 4096);
         const std::string text = FormatVaList(call, format, call.Arg(4));
-        LogWriteAndroid(static_cast<int>(call.Arg(1)), tag.empty() ? "guest" : tag.c_str(),
-                        "%s", text.c_str());
+        GuestLog(call, registry, static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)), tag,
+                 text);
         call.Return(static_cast<std::uint32_t>(text.size()));
     });
     // __android_log_buf_write(buffer, priority, tag, text): the line goes to
     // the main log whatever buffer the guest names, as its other lines do.
-    registry.Add("__android_log_buf_write", [](HleCall& call) {
+    registry.Add("__android_log_buf_write", [&registry](HleCall& call) {
         std::string tag, text;
         call.ReadCString(call.Arg(2), tag, 256);
         call.ReadCString(call.Arg(3), text, 8192);
-        LogWriteAndroid(static_cast<int>(call.Arg(1)), tag.empty() ? "guest" : tag.c_str(), "%s",
-                        text.c_str());
+        GuestLog(call, registry, static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)), tag,
+                 text);
         call.Return(static_cast<std::uint32_t>(text.size()));
     });
     // __android_log_buf_print(buffer, priority, tag, format, ...)
-    registry.Add("__android_log_buf_print", [](HleCall& call) {
+    registry.Add("__android_log_buf_print", [&registry](HleCall& call) {
         std::string tag, format;
         call.ReadCString(call.Arg(2), tag, 256);
         call.ReadCString(call.Arg(3), format, 4096);
         const std::string text = FormatGuest(call, format, 4);
-        LogWriteAndroid(static_cast<int>(call.Arg(1)), tag.empty() ? "guest" : tag.c_str(), "%s",
-                        text.c_str());
+        GuestLog(call, registry, static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)), tag,
+                 text);
         call.Return(static_cast<std::uint32_t>(text.size()));
     });
     // __android_log_assert(condition, tag, format, ...): liblog writes the
     // message at FATAL and aborts. Here the abort stops the calling thread, as
     // the container's abort() does, with the place recorded for the report.
-    registry.Add("__android_log_assert", [](HleCall& call) {
+    registry.Add("__android_log_assert", [&registry](HleCall& call) {
         std::string condition, tag, format, text;
         call.ReadCString(call.Arg(1), tag, 256);
         if (call.Arg(2) != 0 && call.ReadCString(call.Arg(2), format, 4096)) {
@@ -1195,8 +1290,8 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         } else {
             text = "Unspecified assertion failed";
         }
-        LogWriteAndroid(ANDROID_LOG_FATAL, tag.empty() ? "guest" : tag.c_str(), "%s",
-                        text.c_str());
+        GuestLog(call, registry, LOG_ID_CRASH, ANDROID_LOG_FATAL, tag, text);
+        CallGuestAborter(call, registry, text);
         NoteGuestAbort(call.Machine().Reg(14));
         ARMBAT_LOG_ERROR("Armbat", "guest __android_log_assert from %s stops its thread: %s",
                          armbat::DescribeGuestAddress(call.Machine().Reg(14)).c_str(),
@@ -1210,7 +1305,65 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         call.ReadCString(call.Arg(1), tag, 256);
         call.Return(static_cast<std::uint32_t>(__android_log_is_loggable(
             static_cast<int>(call.Arg(0)), call.Arg(1) != 0 ? tag.c_str() : nullptr,
-            static_cast<int>(call.Arg(2)))));
+            GuestDefaultPriority(call.Arg(2)))));
+    });
+    // liblog's API 30 calls. A guest that sets a logger, an aborter, a default
+    // tag or a minimum priority gets them for its own lines, and the ones it
+    // did not set answer as liblog does.
+    registry.Add("__android_log_set_minimum_priority", [](HleCall& call) {
+        call.Return(static_cast<std::uint32_t>(g_guest_log.minimum.exchange(
+            static_cast<int>(call.Arg(0)), std::memory_order_relaxed)));
+    });
+    registry.Add("__android_log_get_minimum_priority", [](HleCall& call) {
+        call.Return(static_cast<std::uint32_t>(g_guest_log.minimum.load(std::memory_order_relaxed)));
+    });
+    registry.Add("__android_log_set_default_tag", [](HleCall& call) {
+        std::string tag;
+        call.ReadCString(call.Arg(0), tag, 256);
+        const std::lock_guard lock(g_guest_log.mutex);
+        g_guest_log.default_tag = std::move(tag);
+    });
+    registry.Add("__android_log_set_logger", [](HleCall& call) {
+        g_guest_log.logger.store(call.Arg(0), std::memory_order_release);
+    });
+    registry.Add("__android_log_set_aborter", [](HleCall& call) {
+        g_guest_log.aborter.store(call.Arg(0), std::memory_order_release);
+    });
+    // __android_log_write_log_message(message): the caller already asked
+    // whether the line is loggable.
+    registry.Add("__android_log_write_log_message", [&registry](HleCall& call) {
+        GuestLogMessage message;
+        std::string tag, text;
+        if (ReadGuestLogMessage(call, &message, &tag, &text)) {
+            DeliverGuestLog(call, registry, message.buffer, message.priority, tag, text,
+                            message.file, message.line);
+        }
+    });
+    // The two loggers liblog offers as arguments of __android_log_set_logger.
+    for (const char* name : {"__android_log_logd_logger", "__android_log_stderr_logger"}) {
+        registry.Add(name, [](HleCall& call) {
+            GuestLogMessage message;
+            std::string tag, text;
+            if (ReadGuestLogMessage(call, &message, &tag, &text)) {
+                LogWriteAndroid(message.priority, tag.empty() ? "guest" : tag.c_str(), "%s",
+                                text.c_str());
+            }
+        });
+    }
+    registry.Add("__android_log_call_aborter", [&registry](HleCall& call) {
+        std::string text;
+        call.ReadCString(call.Arg(0), text, 8192);
+        if (!CallGuestAborter(call, registry, text)) {
+            NoteGuestAbort(call.Machine().Reg(14));
+            call.Machine().Stop();
+        }
+    });
+    registry.Add("__android_log_default_aborter", [](HleCall& call) {
+        std::string text;
+        call.ReadCString(call.Arg(0), text, 8192);
+        ARMBAT_LOG_ERROR("Armbat", "abort: %s", text.c_str());
+        NoteGuestAbort(call.Machine().Reg(14));
+        call.Machine().Stop();
     });
     registry.Add("__android_log_is_loggable_len", [](HleCall& call) {
         std::string tag;
@@ -1223,13 +1376,14 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         }
         call.Return(static_cast<std::uint32_t>(__android_log_is_loggable_len(
             static_cast<int>(call.Arg(0)), tag.empty() ? nullptr : tag.data(), tag.size(),
-            static_cast<int>(call.Arg(3)))));
+            GuestDefaultPriority(call.Arg(3)))));
     });
     registry.Add("__google_potentially_blocking_region_begin", [](HleCall&) {});
     registry.Add("__google_potentially_blocking_region_end", [](HleCall&) {});
     registry.Add("srand48", [](HleCall& call) { ::srand48(static_cast<long>(call.Arg(0))); });
     registry.Add("lrand48", [](HleCall& call) { call.Return(static_cast<std::uint32_t>(::lrand48())); });
 
+    RegisterApiErrors(registry);
     RegisterAndroidFunctions(registry);
 
 

@@ -34,6 +34,11 @@
 # Also: the tb32-names guest test (tests/hard/names.c), the guest's getaddrinfo() family.
 # Also: the tb32-oldlocks guest test (tests/hard/oldlocks.c), the kernel's helper page, SWP and the CP15 barriers.
 # Also: the GLES shims are built with gl.xml (--gl), so they export the ES 2+ extension commands.
+# Also: the calls newer than Android 7 (src/hle/guest_api_errors.cpp,
+# guest_newer_api.cpp, runtime/guest/newer.c as c.so, a dependency of the
+# guest's libc.so), and the OpenMAX AL, MIDI, NDK binder, NNAPI,
+# libnativehelper, libsync and libicu shims; src/kernel/refused_imports.cpp and
+# the tb32-newer guest test (tests/hard/newer.c).
 add_library(armbat_core STATIC
     src/armbat/version.cpp
     src/bionic/bionic_boot.cpp
@@ -48,6 +53,8 @@ add_library(armbat_core STATIC
     src/hle/guest_extra.cpp
     src/hle/fast_calls.cpp
     src/hle/guest_android.cpp
+    src/hle/guest_api_errors.cpp
+    src/hle/guest_newer_api.cpp
     src/hle/guest_opensles.cpp
     src/hle/guest_aaudio.cpp
     src/hle/guest_mediandk.cpp
@@ -63,6 +70,7 @@ add_library(armbat_core STATIC
     src/kernel/guest_kernel.cpp
     src/kernel/guest_signal.cpp
     src/kernel/guest_memory.cpp
+    src/kernel/refused_imports.cpp
     src/kernel/guest_modules.cpp
     src/kernel/guest_ptrace.cpp
     src/kernel/guest_itimer.cpp
@@ -477,10 +485,23 @@ tb32_guest_command(
     VERBATIM
 )
 
+# The guest's libc.so names one more dependency, c.so (runtime/guest/newer.c,
+# below), so every library that has libc in reach also reaches the libc calls
+# newer than Android 7, after its own libraries.
+set(_newer_libc "${_guest_lib_dir}/newer/libc.so")
+tb32_guest_command(
+    OUTPUT "${_newer_libc}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_guest_lib_dir}/newer"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/add_guest_needed.py"
+            --input "${_sysroot_dir}/lib/libc.so" --needed c.so --output "${_newer_libc}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/add_guest_needed.py" "${_sysroot_dir}/lib/libc.so"
+    COMMENT "Adding c.so to the guest libc's dependencies"
+    VERBATIM
+)
+
 # One embedded image per file, named after the guest path it serves.
 set(_sysroot_embeds
     "linker:bin/linker:sysroot_linker:kLinker"
-    "libc:lib/libc.so:sysroot_libc:kLibc"
     "libm:lib/libm.so:sysroot_libm:kLibm"
     "libdl:lib/libdl.so:sysroot_libdl:kLibdl"
     "libstdcxx:lib/libstdc++.so:sysroot_libstdcpp:kLibstdcpp"
@@ -557,6 +578,10 @@ foreach(_icu_entry IN ITEMS "libicuuc:kLibicuuc" "libicui18n:kLibicui18n")
     list(APPEND _sysroot_header_list "${_header}")
 endforeach()
 
+set(_newer_libc_header "${CMAKE_BINARY_DIR}/generated/sysroot_libc.h")
+armbat_embed_binary("${_newer_libc}" "${_newer_libc_header}" sysroot_libc kLibc)
+list(APPEND _sysroot_header_list "${_newer_libc_header}")
+
 set(_boot_header "${CMAKE_BINARY_DIR}/generated/guest_boot.h")
 armbat_embed_binary("${_sysroot_boot}" "${_boot_header}" guest_boot kBoot)
 
@@ -573,12 +598,16 @@ add_dependencies(guest_sysroot icu_guest)
 set(_shim_work "${CMAKE_BINARY_DIR}/shims")
 set(_shim_libraries
     libEGL libGLESv1_CM libGLESv2 libGLESv3 libandroid libjnigraphics liblog libmediandk
-    libOpenSLES libcamera2ndk)
+    libOpenSLES libOpenMAXAL libcamera2ndk)
 set(_shim_outputs "")
 # The generator reads the NDK stubs; a re-installed NDK has to rebuild the shims.
 set(_shim_stub_deps "")
 foreach(_library IN LISTS _shim_libraries)
-    list(APPEND _shim_outputs "${_shim_work}/lib/${_library}.so")
+    if(_library STREQUAL "libOpenMAXAL")  # nothing stands behind it, see _late_libraries
+        list(APPEND _shim_outputs "${_shim_work}/lib/_ibOpenMAXAL.so")
+    else()
+        list(APPEND _shim_outputs "${_shim_work}/lib/${_library}.so")
+    endif()
     file(GLOB _stubs
         "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/24/${_library}.so")
     list(APPEND _shim_stub_deps ${_stubs})
@@ -645,7 +674,71 @@ tb32_guest_command(
     VERBATIM
 )
 list(APPEND _shim_outputs "${_vulkan_shim}")
-add_custom_target(guest_shims DEPENDS ${_shim_outputs})
+# Libraries newer than API 24, whole: a guest that links one loads. MIDI, NDK
+# binder and NNAPI answer that there is no device (src/hle/guest_api_errors.cpp),
+# so like OpenMAX AL they go by a hidden name, _ib<...>.so, that only
+# src/kernel/refused_imports.cpp leads to: dlopen of the real one still fails.
+# libnativehelper and libsync are src/hle/guest_newer_api.cpp.
+set(_late_libraries libamidi libbinder_ndk libneuralnetworks libnativehelper libsync)
+set(_late_shims "")
+set(_late_stubs "")
+foreach(_library IN LISTS _late_libraries)
+    if(_library MATCHES "^lib(amidi|binder_ndk|neuralnetworks)$")
+        list(APPEND _late_shims "${_shim_work}/lib/_ib${CMAKE_MATCH_1}.so")
+    else()
+        list(APPEND _late_shims "${_shim_work}/lib/${_library}.so")
+    endif()
+    file(GLOB _stubs
+        "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/sysroot/usr/lib/arm-linux-androideabi/35/${_library}.so")
+    list(APPEND _late_stubs ${_stubs})
+endforeach()
+tb32_guest_command(
+    OUTPUT ${_late_shims}
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shim_work}/lib"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            --ndk "${ANDROID_NDK}" --out "${_shim_work}" --api 35 ${_late_libraries}
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py" ${_late_stubs}
+    COMMENT "Building the guest shims of the libraries newer than API 24"
+    VERBATIM
+)
+list(APPEND _shim_outputs ${_late_shims})
+# libicu (API 31): the C names without a version over the guest's own ICU.
+set(_icu_shim "${_shim_work}/icu/lib/libicu.so")
+tb32_guest_command(
+    OUTPUT "${_icu_shim}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            --ndk "${ANDROID_NDK}" --out "${_shim_work}/icu" --icu "${_icu_build_dir}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            "${_icu_build_dir}/libicuuc.so" "${_icu_build_dir}/libicui18n.so"
+    COMMENT "Building the guest libicu"
+    VERBATIM
+)
+# c.so: the libc, libm, libz and libdl calls newer than the guest's Android 7
+# (runtime/guest/newer.c and the NDK's static libc for the rest), and a trap
+# under a hidden name for each platform call no shim above exports
+# (refused_names.inc, src/kernel/refused_imports.cpp). Only what newer.map names comes
+# out; everything it uses comes from the guest's own libc.
+set(_newer_so "${_guest_lib_dir}/c.so")
+tb32_guest_command(
+    OUTPUT "${_shim_work}/newer.S" "${_shim_work}/newer.map" "${_shim_work}/refused_names.inc"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py"
+            --ndk "${ANDROID_NDK}" --out "${_shim_work}" --newer "${_sysroot_dir}/lib"
+            "${_guest_props_so}" "${_guest_compat_so}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen_platform_shims.py" ${_shim_outputs}
+            "${_guest_props_so}" "${_guest_compat_so}"
+    COMMENT "Listing the Android calls newer than the guest's libraries"
+    VERBATIM
+)
+armbat_guest_module("${_newer_so}" "c.so"
+    "${PROJECT_SOURCE_DIR}/runtime/guest/newer.c" "${ARMBAT_GUEST_CC}"
+    "${ARMBAT_GUEST_ARCH_FLAGS};-O2;-fPIC;-shared;-Wall;-Wextra;-nostdlib;-Wl,--build-id=none;-Wl,--no-undefined;-Wl,--gc-sections;-Wl,--hash-style=both"
+    "${_shim_work}/newer.S" "${_shim_work}/newer.map"
+    "${_sysroot_dir}/lib/libc.so" "${_sysroot_dir}/lib/libdl.so"
+    "${_crt_dir}/../libc.a" "${_crt_dir}/../libm.a")
+set(_newer_header "${CMAKE_BINARY_DIR}/generated/guest_newer.h")
+armbat_embed_binary("${_newer_so}" "${_newer_header}" guest_newer kNewer)
+add_custom_target(guest_shims DEPENDS ${_shim_outputs} "${_icu_shim}" "${_newer_so}")
+add_dependencies(guest_shims icu_guest)
 
 # One embedded image per shim, so the runtime carries them inside the JNI
 # library and writes them into the guest sysroot on first launch.
@@ -663,8 +756,16 @@ set(_shim_embeds
     "libnativewindow:libnativewindow:kNativewindow"
     "libvulkan:libvulkan:kVulkan"
     "libcamera2ndk:libcamera2ndk:kCamera2ndk"
+    "_ibOpenMAXAL:libopenmaxal:kOpenmaxal"
+    "_ibamidi:libamidi:kAmidi"
+    "_ibbinder_ndk:libbinder_ndk:kBinderNdk"
+    "_ibneuralnetworks:libneuralnetworks:kNeuralnetworks"
+    "libnativehelper:libnativehelper:kNativehelper"
+    "libsync:libsync:kSync"
 )
-set(_shim_header_list "")
+set(_icu_header "${CMAKE_BINARY_DIR}/generated/shim_libicu.h")
+armbat_embed_binary("${_icu_shim}" "${_icu_header}" shims kIcu)
+set(_shim_header_list "${_newer_header}" "${_icu_header}" "${_shim_work}/refused_names.inc")
 foreach(_entry IN LISTS _shim_embeds)
     string(REPLACE ":" ";" _parts "${_entry}")
     list(GET _parts 0 _library)
@@ -675,7 +776,9 @@ foreach(_entry IN LISTS _shim_embeds)
     list(APPEND _shim_header_list "${_header}")
 endforeach()
 add_custom_target(guest_shim_headers DEPENDS ${_shim_header_list})
+add_dependencies(guest_shim_headers icu_guest)
 add_dependencies(armbat_core guest_shim_headers)
+target_include_directories(armbat_core PRIVATE "${_shim_work}")
 
 # --- Vulkan bridge thunks (Throwback32) ---------------------------------------
 # tools/gen_vulkan_thunks.py reads the Khronos registry and writes the 32-to-64
@@ -1106,6 +1209,32 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(tb32_icu_guest ALL DEPENDS "${_tb32_icu_apk}")
+
+# tb32-newer (tests/hard/newer.c): a library built for API 35. The calls newer
+# than Android 7 work, or answer an error to a strong import and are absent for
+# dlsym, dlopen and weak imports. libguesttest_dep.so is the application's own
+# iconv, which must win. Headless under throwback32-run.
+set(_tb32_newer_own "${_guest_lib_dir}/libtb32_newer_own.so")  # its name in the APK is the soname
+set(_tb32_newer_so "${_guest_lib_dir}/libtb32_newer.so")
+set(_tb32_newer_apk "${_tb32_bench_dir}/tb32-newer.apk")
+armbat_guest_module("${_tb32_newer_own}" "libguesttest_dep.so"
+    "${PROJECT_SOURCE_DIR}/tests/hard/newer_own.c" "${ARMBAT_GUEST_CC}"
+    "${ARMBAT_GUEST_LINKED_FLAGS}")
+armbat_guest_module("${_tb32_newer_so}" "libtb32_newer.so"
+    "${PROJECT_SOURCE_DIR}/tests/hard/newer.c" "${ARMBAT_GUEST_CC}"
+    "${ARMBAT_GUEST_LINKED_FLAGS};--target=armv7a-linux-androideabi35;-funwind-tables;-Wno-deprecated-declarations;-Wno-nonnull;-Wl,--no-as-needed;-llog;-landroid;-ljnigraphics;-lneuralnetworks;-lbinder_ndk;-lOpenMAXAL;-licu;-ldl"
+    "${_tb32_newer_own}")
+add_custom_command(
+    OUTPUT "${_tb32_newer_apk}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_newer_so}" --name "libtb32_newer.so"
+            --extra-library "${_tb32_newer_own}" --output "${_tb32_newer_apk}"
+    DEPENDS "${_tb32_newer_so}" "${_tb32_newer_own}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-newer.apk"
+    VERBATIM
+)
+add_custom_target(tb32_newer_guest ALL DEPENDS "${_tb32_newer_apk}")
 
 # tb32-vkclear (tests/vulkan/tb32vk.c): the Vulkan bridge's end-to-end test.
 # One library: its main() runs headless under throwback32-run, and its

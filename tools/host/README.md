@@ -84,6 +84,7 @@ path. It changes the machine it runs on; do not use it on your own.
 | `guest-file` | `tb32-guest-file` on `bench/sysload` |
 | `late-library` | `tb32-late-library bench/tb32-sysload-late.apk` on `bench/sysload` |
 | `icu` | `throwback32-run bench/tb32-icu.apk` |
+| `newer` | `throwback32-run bench/tb32-newer.apk`: a library built for API 35. Calls newer than Android 7 work; the ones the container refuses answer an error to a strong import and are absent for `dlsym`, `dlopen` and weak imports |
 | `exclusive-aba` | `tb32-exclusive-aba 8 20000 8` |
 | `unix-socket` | `throwback32-run bench/tb32-unixsock.apk`: a too-long AF_UNIX socket name in the guest's data tree; its node goes to `<cache dir>/../sockets` |
 | `fifo` | `throwback32-run bench/tb32-fifo.apk`: a Realm-style FIFO in the guest's data tree; its node goes to `<cache dir>/../fifos` |
