@@ -1,0 +1,116 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index f5dad1ef..052a25b7 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -192,6 +192,17 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t
+     }
+ }
+ 
++// Throwback32: whether the instruction gives the same result under any FPCR, or
++// sets the one it needs itself (MaybeStandardFPSCRValue).
++static bool WorksUnderAnyFpcr(IR::Opcode opcode) {
++    const auto within = [opcode](IR::Opcode first, IR::Opcode last) { return first <= opcode && opcode <= last; };
++    return within(IR::Opcode::A32SetCheckBit, IR::Opcode::A32SetGEFlagsCompressed)
++        || within(IR::Opcode::GetCarryFromOp, IR::Opcode::ZeroVector)
++        || within(IR::Opcode::FPVectorAbs16, IR::Opcode::FPVectorToUnsignedFixed64)
++        || within(IR::Opcode::A32ReadMemory8, IR::Opcode::A32ReadMemory64)
++        || within(IR::Opcode::A32WriteMemory8, IR::Opcode::A32WriteMemory64);
++}
++
+ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+     if (conf.very_verbose_debugging_output) {
+         std::puts(IR::DumpBlock(block).c_str());
+@@ -225,6 +236,10 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+ 
++        if (!WorksUnderAnyFpcr(inst->GetOpcode())) {
++            ctx.RestoreGuestFpcr(code);
++        }
++
+         switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)                    \
+     case IR::Opcode::name:                         \
+@@ -258,6 +273,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+         }
+     }
+ 
++    ctx.RestoreGuestFpcr(code);
+     fpsr_manager.Spill();
+ 
+     reg_alloc.AssertNoMoreUses();
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+index bdff5a6d..468ee687 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+@@ -51,12 +51,21 @@ static void MaybeStandardFPSCRValue(oaknut::CodeGenerator& code, EmitContext& ct
+     // Throwback32: Unsafe_IgnoreStandardFPCRValue runs the op under the guest's
+     // FPCR instead of switching to the standard value and back (as x64 does).
+     if (ctx.FPCR(fpcr_controlled) != ctx.FPCR() && !ctx.conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreStandardFPCRValue)) {
+-        code.MOV(Wscratch0, ctx.FPCR(fpcr_controlled).Value());
+-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        if (!ctx.standard_fpcr) {
++            code.MOV(Wscratch0, ctx.FPCR(fpcr_controlled).Value());
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        }
++        if (ctx.conf.HasOptimization(OptimizationFlag::FpcrRuns)) {
++            // EmitArm64 switches back before the first instruction that cares.
++            ctx.standard_fpcr = true;
++            emit();
++            return;
++        }
+         emit();
+         code.MOV(Wscratch0, ctx.FPCR().Value());
+         code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+     } else {
++        ctx.RestoreGuestFpcr(code);
+         emit();
+     }
+ }
+diff --git a/src/dynarmic/backend/arm64/emit_context.h b/src/dynarmic/backend/arm64/emit_context.h
+index 8b120b66..5bc64d22 100644
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -11,6 +11,7 @@
+ 
+ #include <oaknut/oaknut.hpp>
+ 
++#include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
+ #include "dynarmic/common/fp/fpcr.h"
+@@ -51,6 +52,18 @@ struct EmitContext {
+     // instruction wrote to the state, for the terminal that follows it.
+     bool location_in_scratch0 = false;
+ 
++    // Throwback32: the host's FPCR holds the standard FPSCR value and not the
++    // guest's own (OptimizationFlag::FpcrRuns).
++    bool standard_fpcr = false;
++
++    void RestoreGuestFpcr(oaknut::CodeGenerator& code) {
++        if (standard_fpcr) {
++            code.MOV(Wscratch1, FPCR().Value());
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch1);
++            standard_fpcr = false;
++        }
++    }
++
+     FP::FPCR FPCR(bool fpcr_controlled = true) const {
+         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());
+         return fpcr_controlled ? fpcr : fpcr.ASIMDStandardValue();
+diff --git a/src/dynarmic/interface/optimization_flags.h b/src/dynarmic/interface/optimization_flags.h
+index cbe43b4b..737759e2 100644
+--- a/src/dynarmic/interface/optimization_flags.h
++++ b/src/dynarmic/interface/optimization_flags.h
+@@ -54,6 +54,11 @@ enum class OptimizationFlag : std::uint32_t {
+     /// registers do not go through a general register.
+     /// This is a safe optimization.
+     VectorMemory = 0x00000400,
++    /// Throwback32, arm64 A32: a run of vector operations under the standard
++    /// FPSCR value switches the host's FPCR once and not for each operation.
++    /// Without effect under Unsafe_IgnoreStandardFPCRValue, which never switches.
++    /// This is a safe optimization.
++    FpcrRuns = 0x00000800,
+ 
+     /// This is an UNSAFE optimization that reduces accuracy of fused multiply-add operations.
+     /// This unfuses fused instructions to improve performance on host CPUs without FMA support.

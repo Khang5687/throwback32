@@ -94,7 +94,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           export ARMBAT_NINJA="$(command -v ninja)"
-          cmake --build --preset host-arm64-plain --target tb32-a32-difftest throwback32-run tb32_bench_guests tb32_bench_static
+          cmake --build --preset host-arm64-plain --target tb32-a32-difftest tb32-a32-blocktest throwback32-run tb32_bench_guests tb32_bench_static
+
+      - name: Block test
+        # Names the JIT switch whose code went wrong.
+        if: ${{ !cancelled() }}
+        run: build/host-arm64-plain/tests/tb32-a32-blocktest --expect tests/difftest/a32_blocktest.x64
 
       - name: Pack the programs for the next jobs
         if: ${{ !cancelled() }}
@@ -246,6 +251,16 @@ jobs:
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+      - name: Speed tests without each JIT switch
+        # The same machine, so the numbers compare: 0 is every switch on, the
+        # others leave one out (debug.armbat.jitoff in a32_machine.cpp).
+        if: ${{ !cancelled() }}
+        run: |
+          for off in 0 2000 200 40 80 100 400 800 1000 3fc0; do
+            echo "== without $off"
+            env debug.armbat.jitoff=$off tools/bench/arm64_bench.py --build programs --out "switches/$off" --runs 3 || true
+          done
+
       - name: Upload the results
         if: always()
         uses: actions/upload-artifact@v4
@@ -254,4 +269,6 @@ jobs:
           path: |
             machine.txt
             results
+            switches
             !results/cache
+            !switches/*/cache

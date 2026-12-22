@@ -210,6 +210,13 @@ int __system_property_foreach(void (*callback)(const prop_info* pi, void* cookie
 }
 
 int __system_property_get(const char* name, char* value) {
+    // Switches come from the environment: env debug.armbat.jitoff=200 throwback32-run ...
+    if (std::strncmp(name, "debug.armbat.", 13) == 0) {
+        if (const char* set = std::getenv(name); set != nullptr && std::strlen(set) < PROP_VALUE_MAX) {
+            std::strcpy(value, set);
+            return static_cast<int>(std::strlen(set));
+        }
+    }
     const prop_info* info = __system_property_find(name);
     if (info == nullptr) {
         value[0] = '\0';
