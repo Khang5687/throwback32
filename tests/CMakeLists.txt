@@ -140,6 +140,23 @@ target_link_options(tb32-guest-pages PRIVATE
     -Wl,--wrap=mmap,--wrap=mprotect,--wrap=madvise,--wrap=msync,--wrap=mremap)
 target_compile_features(tb32-guest-pages PRIVATE cxx_std_20)
 
+# Throwback32: the property tests (tests/property/README.md): one program for
+# each tests/property/<name>.cpp, tb32-prop-<name>. tools/host/run-tests.sh runs
+# them as prop-<name>.
+if(ARMBAT_HOST_BUILD)
+    file(GLOB _tb32_properties CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/property/*.cpp")
+    add_custom_target(tb32_properties)
+    foreach(_tb32_source IN LISTS _tb32_properties)
+        get_filename_component(_tb32_name "${_tb32_source}" NAME_WE)
+        add_executable(tb32-prop-${_tb32_name} "${_tb32_source}")
+        target_include_directories(tb32-prop-${_tb32_name} PRIVATE "${PROJECT_SOURCE_DIR}/runtime/src")
+        target_include_directories(tb32-prop-${_tb32_name} PRIVATE "${PROJECT_SOURCE_DIR}/runtime/src/hle")
+        target_link_libraries(tb32-prop-${_tb32_name} PRIVATE armbat_core dynarmic armbat_warnings)
+        target_compile_features(tb32-prop-${_tb32_name} PRIVATE cxx_std_20)
+        add_dependencies(tb32_properties tb32-prop-${_tb32_name})
+    endforeach()
+endif()
+
 # --- Speed tests (Throwback32) -------------------------------------------------
 # Native arm64 builds of tests/bench (`cpubench`, `fpops`) and of
 # tests/speed (`neonf`, `fastcalls`), the baseline for the translated runs built
