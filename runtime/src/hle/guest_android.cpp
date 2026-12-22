@@ -3060,10 +3060,10 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         int minor = 0;
         const int result =
             (function != nullptr && display != nullptr) ? function(display, &major, &minor) : 0;
-        if (call.Arg(1) != 0) {
+        if (result != 0 && call.Arg(1) != 0) {
             call.CopyOut(call.Arg(1), &major, sizeof(major));
         }
-        if (call.Arg(2) != 0) {
+        if (result != 0 && call.Arg(2) != 0) {
             call.CopyOut(call.Arg(2), &minor, sizeof(minor));
         }
         Log("eglInitialize(display=" + std::to_string(call.Arg(0)) + ") -> " +
@@ -3095,19 +3095,17 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             }
             call.CopyOut(call.Arg(2), handles.data(), handles.size() * sizeof(std::uint32_t));
         }
-        // EGL writes num_config only when the call succeeds.
+        // EGL writes num_config only when the call succeeds, and with an array
+        // it is the number written: an engine that asks for 32 and loops over
+        // the answer would run past its array on the driver's total.
         if (result != 0 && call.Arg(4) != 0) {
-            call.CopyOut(call.Arg(4), &found, sizeof(found));
+            const int written = call.Arg(2) != 0 ? std::clamp(count, 0, found) : found;
+            call.CopyOut(call.Arg(4), &written, sizeof(written));
         }
+        // eglGetError is the guest's to call: asking here would clear it.
         std::string line = "eglChooseConfig(display=" + std::to_string(call.Arg(0)) + " count=" +
                            std::to_string(count) + ") -> " + std::to_string(result) + " found=" +
-                           std::to_string(found) + " err=";
-        {
-            using GetError = int (*)(void);
-            const auto get_error = reinterpret_cast<GetError>(EglSymbol("eglGetError"));
-            line += std::to_string(get_error != nullptr ? get_error() : -1);
-        }
-        line += " attribs:";
+                           std::to_string(found) + " attribs:";
         for (const std::int32_t value : attribs) {
             line += " " + std::to_string(value);
         }
@@ -3124,7 +3122,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                 ? function(LookupHostHandle(call.Arg(0)), config, static_cast<int>(call.Arg(2)),
                            &value)
                 : 0;
-        if (call.Arg(3) != 0) {
+        if (result != 0 && call.Arg(3) != 0) {
             call.CopyOut(call.Arg(3), &value, sizeof(value));
         }
         Log("eglGetConfigAttrib(config=" + std::to_string(call.Arg(1)) + " attr=" +
@@ -3171,15 +3169,33 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglCreateContext", [](HleCall& call) {
         using Function = void* (*)(void*, void*, void*, const int*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglCreateContext"));
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3));
-        // Throwback32: the version the guest asks for goes through as it is. The
-        // ES 3.0 surface is served now, and the driver answers ES 3.x for 2
-        // anyway; rewriting 3 to 2 under a minor version the guest also sent
-        // (Unity probes 3.0 to 3.2 that way) asked the driver for an ES 2.1 or
-        // 2.2 that does not exist.
+        std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(3));
+        // Throwback32: a version up to 3.0 goes through as it is; the driver
+        // answers ES 3.x for 2 anyway. 3.1 and 3.2 are refused, because every
+        // version answer this layer gives says 3.0 (GlesOverrideValue). Unity
+        // 5.3 probes 3.1 here, picks its ES 3.1 level when it gets a context,
+        // then reads 3.0 back and exits with "GPU not supported" (Ketchapp's
+        // Stack); refused, it takes its ES 3.0 level as on a 3.0 device. The
+        // refusal is the driver's own, for a version nobody has, so
+        // eglGetError answers what it does for any such request.
         std::string attrib_text;
         for (const std::int32_t value : attribs) {
             attrib_text += " " + std::to_string(value);
+        }
+        std::int32_t* major = nullptr;
+        std::int32_t minor = 0;
+        for (std::size_t index = 0; index + 1 < attribs.size() && attribs[index] != 0x3038;
+             index += 2) {
+            if (attribs[index] == 0x3098) {  // EGL_CONTEXT_MAJOR_VERSION
+                major = &attribs[index + 1];
+            } else if (attribs[index] == 0x30fb) {  // EGL_CONTEXT_MINOR_VERSION
+                minor = attribs[index + 1];
+            }
+        }
+        if (major != nullptr && *major == 3 && minor > 0) {
+            Log("eglCreateContext: version 3." + std::to_string(minor) +
+                " refused, the guest is told 3.0");
+            *major = 9;
         }
         // Debug switch "gles2": a context above ES 2 is refused, as on a device
         // whose driver has only ES 2, so the renderer falls back to its ES 2 path.
@@ -3305,8 +3321,8 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // Android has no native pixmaps: the host refuses each of these with
     // EGL_BAD_NATIVE_PIXMAP (or EGL_BAD_PARAMETER), and the guest reads that
     // from eglGetError as on a device.
-    for (const char* name : {"eglCreatePixmapSurface", "eglCreatePlatformPixmapSurface",
-                             "eglCreatePlatformPixmapSurfaceEXT"}) {
+    for (const char* name :
+         {"eglCreatePlatformPixmapSurface", "eglCreatePlatformPixmapSurfaceEXT"}) {
         void* const proc = EglProc(name);
         registry.Add(name, [proc](HleCall& call) {
             using Function = void* (*)(void*, void*, void*, const void*);
@@ -3319,26 +3335,6 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             call.Return(RegisterHostHandle(surface));
         });
     }
-    registry.Add("eglCopyBuffers", [proc = EglProc("eglCopyBuffers")](HleCall& call) {
-        using Function = unsigned int (*)(void*, void*, void*);
-        call.Return(proc != nullptr ? reinterpret_cast<Function>(proc)(
-                                          LookupHostHandle(call.Arg(0)),
-                                          LookupHostHandle(call.Arg(1)), nullptr)
-                                    : 0u);
-    });
-    registry.Add("eglCreatePbufferFromClientBuffer",
-                 [proc = EglProc("eglCreatePbufferFromClientBuffer")](HleCall& call) {
-        using Function = void* (*)(void*, unsigned int, void*, void*, const int*);
-        const std::vector<std::int32_t> attribs = ReadInts(call, call.Arg(4));
-        void* surface =
-            proc != nullptr
-                ? reinterpret_cast<Function>(proc)(
-                      LookupHostHandle(call.Arg(0)), call.Arg(1),
-                      reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(2))),
-                      LookupHostHandle(call.Arg(3)), attribs.empty() ? nullptr : attribs.data())
-                : nullptr;
-        call.Return(RegisterHostHandle(surface));
-    });
     // An EGLImage. The client buffer is a GL object name for the texture and
     // renderbuffer targets, a handle from eglCreateNativeClientBufferANDROID
     // for EGL_NATIVE_BUFFER_ANDROID, and must be null for a dma-buf import.
@@ -3470,13 +3466,13 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         }
         if (result == 0) {
             // A frame that never reaches the window: the surface is gone or was
-            // never this thread's. Said a few times, with EGL's reason.
-            using GetError = int (*)();
-            static const auto get_error = reinterpret_cast<GetError>(EglSymbol("eglGetError"));
+            // never this thread's. Said a few times. The reason is left for the
+            // guest's eglGetError: an engine rebuilds its surface or context on
+            // EGL_BAD_SURFACE or EGL_CONTEXT_LOST after a pause, and asking for
+            // it here answered EGL_SUCCESS there.
             static std::atomic<int> reported{0};
             if (reported.fetch_add(1, std::memory_order_relaxed) < 4) {
-                ARMBAT_LOG_WARN("Armbat", "egl: eglSwapBuffers(surface=%u) failed, error 0x%04x",
-                                call.Arg(1), get_error != nullptr ? get_error() : 0);
+                ARMBAT_LOG_WARN("Armbat", "egl: eglSwapBuffers(surface=%u) failed", call.Arg(1));
             }
         }
         call.Return(static_cast<std::uint32_t>(result));
@@ -3520,8 +3516,13 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     });
     registry.Add("eglGetError", [](HleCall& call) {
         using Function = int (*)(void);
-        const auto function = reinterpret_cast<Function>(EglSymbol("eglGetError"));
-        call.Return(static_cast<std::uint32_t>(function != nullptr ? function() : 0));
+        static const auto function = reinterpret_cast<Function>(EglSymbol("eglGetError"));
+        const int error = function != nullptr ? function() : 0;
+        static std::atomic<int> reported{0};
+        if (error != 0x3000 && reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+            Log("eglGetError -> " + std::to_string(error));
+        }
+        call.Return(static_cast<std::uint32_t>(error));
     });
     registry.Add("eglQuerySurface", [](HleCall& call) {
         using Function = int (*)(void*, void*, int, int*);
@@ -3532,7 +3533,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                                           LookupHostHandle(call.Arg(1)),
                                           static_cast<int>(call.Arg(2)), &value)
                                : 0;
-        if (call.Arg(3) != 0) {
+        if (result != 0 && call.Arg(3) != 0) {
             call.CopyOut(call.Arg(3), &value, sizeof(value));
         }
         call.Return(static_cast<std::uint32_t>(result));

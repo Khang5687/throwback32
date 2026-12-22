@@ -6,8 +6,8 @@
 #
 #   tools/host/run-tests.sh [asan|tsan|all] [test ...]
 #
-# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile log-ring (default:
-# all). A test fails when it exits non-zero or when its sanitizer reports
+# Tests: selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile log-ring
+# texture-decode shader-repair (default: all). A test fails when it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-x64-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
 #
@@ -39,7 +39,8 @@ all) flavours=(asan tsan) ;;
     exit 2
     ;;
 esac
-all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile log-ring)
+all_tests=(selftest t32hard thread-churn guest-file late-library icu exclusive-aba unix-socket fifo tmpfile log-ring
+    texture-decode shader-repair)
 if [[ $# -gt 0 ]]; then
     tests=("$@")
 else
@@ -144,6 +145,7 @@ for f in "${flavours[@]}"; do
     fi
     if ! "${prefix[@]}" "$cmake" --build "$build" --target armbat-selftest throwback32-run \
         tb32-thread-churn tb32-guest-file tb32-late-library tb32-exclusive-aba tb32-log-ring tb32_bench_guests \
+        tb32-texture-decode-test tb32-shader-repair-test \
         tb32_sysload_guests tb32_icu_guest >"$build/host-build.log" 2>&1; then
         echo "FAIL $preset build (see $build/host-build.log)"
         failed=1
@@ -167,6 +169,8 @@ for f in "${flavours[@]}"; do
         fifo) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-fifo.apk" "$cache") ;;
         tmpfile) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-tmpfile.apk" "$cache") ;;
         log-ring) cmd=("$build/tests/tb32-log-ring" "$cache") ;;
+        texture-decode) cmd=("$build/tests/tb32-texture-decode-test") ;;
+        shader-repair) cmd=("$build/tests/tb32-shader-repair-test") ;;
         esac
         log=$logs/$test.log
         start=$SECONDS

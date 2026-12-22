@@ -1373,6 +1373,32 @@ struct JniBridge::Impl {
 
     // ---- direct buffers ---------------------------------------------------
 
+    // A camera plane is refreshed once a frame. Nine refreshes of large external
+    // memory from the 100th and from the 1000th on (three frames' planes each)
+    // are sampled into the log: 0/0/0 is a frame nobody filled, a luma plane
+    // near 16 a covered lens. Called with mirrors_mutex held.
+    unsigned int external_refreshes = 0;
+    void NoteExternalRefresh(const std::byte* host, std::uint64_t capacity) {
+        if (capacity < 320 * 240 / 2) {
+            return;
+        }
+        const unsigned int count = ++external_refreshes;
+        if ((count < 100 || count > 108) && (count < 1000 || count > 1008)) {
+            return;
+        }
+        unsigned int low = 255;
+        unsigned int high = 0;
+        unsigned int sum = 0;
+        for (std::uint64_t i = 0; i < 1024; ++i) {
+            const auto value = std::to_integer<unsigned int>(host[i * capacity / 1024]);
+            low = std::min(low, value);
+            high = std::max(high, value);
+            sum += value;
+        }
+        ARMBAT_LOG_INFO("Armbat", "jni: external buffer refresh %u, %llu bytes, min/mean/max %u/%u/%u",
+                        count, static_cast<unsigned long long>(capacity), low, sum / 1024, high);
+    }
+
     // The arena address of a direct buffer's contents. A buffer that already
     // lives in the arena (one the guest made with NewDirectByteBuffer) answers
     // with its own offset; a buffer Java allocated is copied into an arena block
@@ -1420,6 +1446,7 @@ struct JniBridge::Impl {
                 // Written back already: what the owner put there since is newer.
                 std::memcpy(arena.Ptr(it->guest), host, it->capacity);
                 it->unsynced = true;
+                NoteExternalRefresh(host, it->capacity);
             } else {
                 // The guest's copy may hold writes no boundary has carried over
                 // yet. When every env call flushed, the flush in front of this

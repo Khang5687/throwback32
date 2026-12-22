@@ -1,11 +1,14 @@
 // Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest, and an incomplete draw framebuffer is described; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; ES 3.0-3.2 indexed, indirect and base-vertex draws, integer attribute pointers, glReadnPixels, glReadBuffer and sync-object labels are served, the plain rest through guest_gles3.cpp; GL_MAJOR/MINOR, the GLSL version and GL_NUM_EXTENSIONS/glGetStringi agree with the ES 3.0 version string and the filtered extension list; entry points missing from libGLESv2.so come from eglGetProcAddress; unresolved GL names get a stub that raises GL_INVALID_OPERATION; the "gles2" debug switch makes the version answers ES 2.0. With a buffer bound to GL_PIXEL_UNPACK_BUFFER or GL_PIXEL_PACK_BUFFER, the pointer of a texture upload or glReadPixels is an offset into that buffer and goes to the driver unchanged (WebRender streams its glyph cache this way). GL_EXTENSIONS offers each driver extension gl.xml knows whose entry points all resolve (per ES 1 / ES 2+ context; "glext" switch "safe" for the old nine), the generated extension and ES 1.1 calls are registered, the version/extension-count overrides cover every glGet*, multi-value glGet counts follow the driver's format counts, map records go on glBufferData/glDeleteBuffers, more buffer targets map, glShaderSource takes up to 65536 strings, GL_COMPUTE_WORK_GROUP_SIZE writes three ints, and glGetVertexAttribPointerv uses the attribute's own buffer; glMultiDrawElementsEXT resolves each index pointer like glDrawElements, and glExtGetBufferPointervQCOM answers a mapped buffer's guest shadow.
 // Also: GL_OES_mapbuffer (glMapBufferOES, glUnmapBufferOES, glGetBufferPointervOES) is served through the same guest shadow as glMapBufferRange.
+// Also: PVRTC, ATC and S3TC textures the GPU has no format for are decoded to RGBA8 (texture_decode.h) and ETC1 goes up as ETC2 where the driver dropped it; a large texture rewritten every frame (camera, video) is sampled into the log three times; glShaderSource drops uniform initialisers and moves late #extension lines up in ES 1.00 shaders (shader_repair.h).
 #include <android/log.h>
 
 #include "armbat/log.h"
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +24,9 @@
 #include "armbat/guest_arena.h"
 #include "armbat/hle.h"
 #include "gles_ext.h"
+#include "shader_repair.h"
+#include "texture_decode.h"
+#include "uniform_initialisers.h"
 
 // GLES is forwarded to the host driver. The guest address space is the
 // arena and the arena is ordinary host memory, so a guest pointer is already a
@@ -285,6 +291,8 @@ std::size_t ImageSize(unsigned width, unsigned height, unsigned format, unsigned
     return row * height;
 }
 
+std::size_t AddedTextureFormatCount();
+
 // How many ints glGetIntegerv writes for this pname. Multi-value state is the
 // exception; most queries write one value. The format lists are as long as the
 // driver's count of them (Throwback32: a fixed 16 cut off a longer compressed
@@ -329,7 +337,8 @@ std::size_t ValueCount(unsigned pname) {
         case 0x0b22:  // GL_SMOOTH_LINE_WIDTH_RANGE
             return 2;
         case 0x86a3:  // GL_COMPRESSED_TEXTURE_FORMATS
-            return driver_count(0x86a2);  // GL_NUM_COMPRESSED_TEXTURE_FORMATS
+            // GL_NUM_COMPRESSED_TEXTURE_FORMATS, and room for AppendTextureFormats.
+            return driver_count(0x86a2) + AddedTextureFormatCount();
         case 0x8df8:  // GL_SHADER_BINARY_FORMATS
             return driver_count(0x8df9);  // GL_NUM_SHADER_BINARY_FORMATS
         case 0x87ff:  // GL_PROGRAM_BINARY_FORMATS
@@ -389,6 +398,14 @@ struct GlesState {
         unsigned int access = 0;
     };
     std::unordered_map<unsigned int, Mapping> mappings;
+    // Start values RepairShaderSource took out of a shader, by shader name. A
+    // link uses what was compiled, not a source replaced since. Only shaders
+    // that had one are here.
+    struct ShaderInitialisers {
+        std::vector<UniformInitialiser> source;
+        std::vector<UniformInitialiser> compiled;
+    };
+    std::unordered_map<unsigned int, ShaderInitialisers> shader_initialisers;
 };
 
 // glMapBufferRange access bits.
@@ -464,9 +481,15 @@ std::uint32_t ShadowMapping(HleCall& call, GlesState& state, unsigned int target
 constexpr unsigned int kPixelPackBuffer = 0x88EB;
 constexpr unsigned int kPixelUnpackBuffer = 0x88EC;
 
+// ES 1 has no pixel buffers, and asking for the binding there is an error the
+// guest would then read from glGetError.
+unsigned int BoundPixelBuffer(unsigned int target) {
+    return CurrentClientVersion() == 1 ? 0 : BoundBuffer(target);
+}
+
 Buffer PixelBuffer(HleCall& call, unsigned int target, std::uint32_t address,
                    std::size_t length) {
-    if (BoundBuffer(target) != 0) {
+    if (BoundPixelBuffer(target) != 0) {
         return Buffer{reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), true};
     }
     return GuestBuffer(call, address, length);
@@ -517,6 +540,490 @@ std::uint32_t StringCellAddress(HleRegistry& registry, StringCell& cell,
         std::memcpy(registry.Arena().Ptr(cell.address), text.c_str(), text.size() + 1);
     }
     return cell.address;
+}
+
+// ---- compressed textures the GPU has no format for ---------------------------
+//
+// Old games carry PVRTC, ATC or S3TC textures for the GPU they shipped for. A
+// driver without the format refuses the upload with GL_INVALID_ENUM and the
+// game draws black or white. The upload is decoded to RGBA8 instead
+// (texture_decode.h); the texture is then an RGBA8 one for every later call.
+
+void SetPendingError(unsigned int error) {
+    if (pending_error == 0) {
+        pending_error = error;
+    }
+}
+
+bool DriverIsEs3() {
+    // Only asked with an ES 2+ context current; without one nothing is kept.
+    static std::atomic<int> known{-1};
+    int es3 = known.load(std::memory_order_relaxed);
+    if (es3 < 0) {
+        static const auto get = Gl<const unsigned char* (*)(unsigned int)>("glGetString");
+        const unsigned char* text = get != nullptr ? get(0x1f02) : nullptr;
+        if (text == nullptr) {
+            return false;
+        }
+        es3 = std::strncmp(reinterpret_cast<const char*>(text), "OpenGL ES 3", 11) == 0 ? 1 : 0;
+        known.store(es3, std::memory_order_relaxed);
+    }
+    return es3 != 0;
+}
+
+// The compressed families (TextureFamily bits) the current context's driver
+// takes itself. Everything while no context is current, so nothing is decoded
+// on a guess.
+unsigned int DriverTextureFamilies() {
+    static std::atomic<int> known[2] = {-1, -1};
+    const int slot = CurrentClientVersion() == 1 ? 1 : 0;
+    const int cached = known[slot].load(std::memory_order_acquire);
+    if (cached >= 0) {
+        return static_cast<unsigned int>(cached);
+    }
+    static const auto get = Gl<const unsigned char* (*)(unsigned int)>("glGetString");
+    const unsigned char* text = get != nullptr ? get(0x1f03) : nullptr;
+    if (text == nullptr) {
+        return ~0u;
+    }
+    const std::string list = " " + std::string(reinterpret_cast<const char*>(text)) + " ";
+    const auto has = [&list](const char* name) {
+        return list.find(" " + std::string(name) + " ") != std::string::npos;
+    };
+    unsigned int families = 0;
+    if (has("GL_IMG_texture_compression_pvrtc")) families |= kTexturePvrtc;
+    if (has("GL_EXT_pvrtc_sRGB")) families |= kTexturePvrtcSrgb;
+    if (has("GL_AMD_compressed_ATC_texture") || has("GL_ATI_texture_compression_atitc")) {
+        families |= kTextureAtc;
+    }
+    if (has("GL_EXT_texture_compression_s3tc") || has("GL_NV_texture_compression_s3tc")) {
+        families |= kTextureDxt1 | kTextureS3tc;
+    }
+    if (has("GL_EXT_texture_compression_dxt1")) families |= kTextureDxt1;
+    if (has("GL_EXT_texture_compression_s3tc_srgb") || has("GL_NV_sRGB_formats")) {
+        families |= kTextureS3tcSrgb;
+    }
+    if (has("GL_OES_compressed_ETC1_RGB8_texture")) families |= kTextureEtc1;
+    if (known[slot].exchange(static_cast<int>(families), std::memory_order_acq_rel) < 0) {
+        ARMBAT_LOG_INFO("Armbat", "gles: ES %d driver takes PVRTC %d, ATC %d, S3TC %d, ETC1 %d",
+                        slot == 1 ? 1 : 2, (families & kTexturePvrtc) != 0,
+                        (families & kTextureAtc) != 0, (families & kTextureS3tc) != 0,
+                        (families & kTextureEtc1) != 0);
+    }
+    return families;
+}
+
+// The families the guest is told about on top of the driver's. ETC1 whenever it
+// can go up as ETC2, which costs nothing. The decoded ones only on request (the
+// "gltex" log switch: "all", or any of "pvrtc", "atc", "s3tc"): a game that
+// picks its assets by extension would otherwise leave ETC1 or ASTC, which the
+// GPU has, for textures that take 4 to 16 times the memory once decoded.
+unsigned int AddedTextureFamilies() {
+    if (CurrentClientVersion() == 1) {
+        return 0;
+    }
+    static const unsigned int asked = [] {
+        const std::string value = LogSwitch("debug.armbat.gltex");
+        const bool all = value.find("all") != std::string::npos;
+        unsigned int families = 0;
+        if (all || value.find("pvrtc") != std::string::npos) families |= kTexturePvrtc;
+        if (all || value.find("atc") != std::string::npos) families |= kTextureAtc;
+        if (all || value.find("s3tc") != std::string::npos) families |= kTextureDxt1 | kTextureS3tc;
+        if (families != 0) {
+            ARMBAT_LOG_INFO("Armbat", "gles: offering decoded texture formats: %s (debug switch)",
+                            value.c_str());
+        }
+        return families;
+    }();
+    return (asked | (DriverIsEs3() ? kTextureEtc1 : 0u)) & ~DriverTextureFamilies();
+}
+
+// What glGet* adds to the driver's GL_COMPRESSED_TEXTURE_FORMATS.
+const std::vector<unsigned int>& AddedTextureFormats() {
+    static std::mutex mutex;
+    static std::unordered_map<unsigned int, std::vector<unsigned int>> lists;
+    const unsigned int families = AddedTextureFamilies();
+    const std::lock_guard lock(mutex);
+    const auto [found, inserted] = lists.try_emplace(families);
+    if (inserted) {
+        for (const CompressedFormat& format : kCompressedFormats) {
+            if ((families & format.family) != 0) {
+                found->second.push_back(format.gl);
+            }
+        }
+        if ((families & kTextureEtc1) != 0) {
+            found->second.push_back(0x8d64);  // GL_ETC1_RGB8_OES
+        }
+    }
+    return found->second;
+}
+
+std::size_t AddedTextureFormatCount() {
+    return AddedTextureFormats().size();
+}
+
+// The driver's own length of that list; 0 when it cannot say.
+std::size_t DriverTextureFormatCount() {
+    static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    int count = 0;
+    if (get != nullptr) {
+        get(0x86a2, &count);  // GL_NUM_COMPRESSED_TEXTURE_FORMATS
+    }
+    return count > 0 ? static_cast<std::size_t>(count) : 0;
+}
+
+// After a glGet* of `pname` wrote the driver's values to `out`.
+template <typename Value>
+void AppendTextureFormats(unsigned int pname, Value* out) {
+    if (pname != 0x86a3) {  // GL_COMPRESSED_TEXTURE_FORMATS
+        return;
+    }
+    const std::vector<unsigned int>& added = AddedTextureFormats();
+    if (added.empty()) {
+        return;
+    }
+    out += DriverTextureFormatCount();
+    for (const unsigned int format : added) {
+        *out++ = static_cast<Value>(format);
+    }
+}
+
+// The format to decode here because the driver lacks it, or null.
+const CompressedFormat* DecodedFormat(unsigned int internal_format) {
+    const CompressedFormat* format = FindCompressedFormat(internal_format);
+    return format != nullptr && (DriverTextureFamilies() & format->family) == 0 ? format : nullptr;
+}
+
+// GL_ETC1_RGB8_OES where the driver dropped it: ETC2 decodes every ETC1 block to
+// the same texels, and ES 3.0 has ETC2 in its core.
+unsigned int Etc1OrEtc2(unsigned int internal_format) {
+    const bool substitute = internal_format == 0x8d64 && CurrentClientVersion() != 1 &&
+                            (DriverTextureFamilies() & kTextureEtc1) == 0 && DriverIsEs3();
+    return substitute ? 0x9274 : internal_format;  // GL_COMPRESSED_RGB8_ETC2
+}
+
+// The sized format a decoded texture is stored in.
+unsigned int DecodedStorage(const CompressedFormat& format) {
+    return format.srgb ? 0x8c43 : 0x8058;  // GL_SRGB8_ALPHA8 : GL_RGBA8
+}
+
+struct CompressedUpload {
+    const char* function;
+    unsigned int target;
+    int level;
+    int x = 0;
+    int y = 0;
+    int z = 0;
+    int width;
+    int height;
+    int depth = 1;
+    int border = 0;
+    int size;
+    std::uint32_t data;
+    bool sub;     // glCompressedTexSubImage*
+    bool volume;  // the 3D forms
+};
+
+// Unpack state applies to the RGBA8 upload and not to the compressed one it
+// stands for, so it goes to its defaults for the call and back afterwards.
+class DefaultUnpackState {
+public:
+    explicit DefaultUnpackState(unsigned int buffer) : buffer_(buffer) {
+        static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+        const std::size_t count = CurrentClientVersion() != 1 && DriverIsEs3() ? kCount : 1;
+        for (std::size_t i = 0; i < count; ++i) {
+            values_[i] = kDefaults[i].value;
+            get(kDefaults[i].pname, &values_[i]);
+            if (values_[i] != kDefaults[i].value) {
+                Store(kDefaults[i].pname, kDefaults[i].value);
+            }
+        }
+        if (buffer_ != 0) {
+            Bind(0);
+        }
+    }
+    ~DefaultUnpackState() {
+        for (std::size_t i = 0; i < kCount; ++i) {
+            if (values_[i] != kDefaults[i].value) {
+                Store(kDefaults[i].pname, values_[i]);
+            }
+        }
+        if (buffer_ != 0) {
+            Bind(buffer_);
+        }
+    }
+    DefaultUnpackState(const DefaultUnpackState&) = delete;
+    DefaultUnpackState& operator=(const DefaultUnpackState&) = delete;
+
+private:
+    struct Parameter {
+        unsigned int pname;
+        int value;
+    };
+    static constexpr std::size_t kCount = 6;
+    static constexpr Parameter kDefaults[kCount] = {
+        {0x0cf5, 4},  // GL_UNPACK_ALIGNMENT; the rest is ES 3.0
+        {0x0cf2, 0},  // GL_UNPACK_ROW_LENGTH
+        {0x0cf3, 0},  // GL_UNPACK_SKIP_ROWS
+        {0x0cf4, 0},  // GL_UNPACK_SKIP_PIXELS
+        {0x806d, 0},  // GL_UNPACK_SKIP_IMAGES
+        {0x806e, 0},  // GL_UNPACK_IMAGE_HEIGHT
+    };
+    static void Store(unsigned int pname, int value) {
+        static const auto store = Gl<void (*)(unsigned int, int)>("glPixelStorei");
+        store(pname, value);
+    }
+    static void Bind(unsigned int buffer) {
+        static const auto bind = Gl<void (*)(unsigned int, unsigned int)>("glBindBuffer");
+        bind(kPixelUnpackBuffer, buffer);
+    }
+    int values_[kCount] = {4, 0, 0, 0, 0, 0};
+    unsigned int buffer_;
+};
+
+// Reads the compressed image (guest memory, or the bound unpack buffer) and
+// uploads it as RGBA8. Raises what the driver would for a bad size.
+void UploadDecoded(HleCall& call, const CompressedFormat& format, const CompressedUpload& u) {
+    constexpr unsigned int kRgba = 0x1908;
+    constexpr unsigned int kUnsignedByte = 0x1401;
+    if (u.width < 0 || u.height < 0 || u.depth < 0 || u.border != 0 || u.size < 0) {
+        SetPendingError(0x0501);  // GL_INVALID_VALUE
+        return;
+    }
+    const std::size_t texels =
+        static_cast<std::size_t>(u.width) * static_cast<std::size_t>(u.height);
+    const std::size_t slice = CompressedImageSize(format.codec, static_cast<std::uint32_t>(u.width),
+                                                  static_cast<std::uint32_t>(u.height));
+    const std::size_t slices = static_cast<std::size_t>(u.depth);
+    // Sides a GPU can have, so the product below stays far from overflow.
+    const bool sane = u.width <= 16384 && u.height <= 16384 && u.depth <= 2048;
+    if (!sane || slice * slices != static_cast<std::size_t>(u.size) ||
+        (slice == 0 && texels * slices != 0)) {
+        SetPendingError(0x0501);
+        ARMBAT_LOG_WARN("Armbat", "gles: %s of %s %dx%dx%d with %d bytes refused", u.function,
+                        format.name, u.width, u.height, u.depth, u.size);
+        return;
+    }
+    const std::size_t size = static_cast<std::size_t>(u.size);
+    const unsigned int buffer = BoundPixelBuffer(kPixelUnpackBuffer);
+    static const auto map = Gl<void* (*)(unsigned int, std::ptrdiff_t, std::ptrdiff_t, unsigned int)>(
+        "glMapBufferRange");
+    static const auto unmap = Gl<UnmapFunction>("glUnmapBuffer");
+    const std::uint8_t* data = nullptr;
+    if (buffer != 0 && size != 0) {
+        data = map != nullptr && unmap != nullptr
+                   ? static_cast<const std::uint8_t*>(
+                         map(kPixelUnpackBuffer, static_cast<std::ptrdiff_t>(u.data),
+                             static_cast<std::ptrdiff_t>(size), kMapRead))
+                   : nullptr;
+        if (data == nullptr) {
+            return;  // the driver has raised the error
+        }
+    } else if (size != 0) {
+        const Buffer range = GuestBuffer(call, u.data, size);
+        if (!CheckBuffer(u.function, u.data, range, size)) {
+            return;
+        }
+        data = static_cast<const std::uint8_t*>(range.bytes);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::unique_ptr<std::uint8_t[]> rgba;
+    if (data != nullptr) {
+        rgba.reset(new std::uint8_t[texels * slices * 4]);
+        for (std::size_t z = 0; z < slices; ++z) {
+            DecodeCompressedImage(format, data + z * slice, static_cast<std::uint32_t>(u.width),
+                                  static_cast<std::uint32_t>(u.height),
+                                  rgba.get() + z * texels * 4);
+        }
+    }
+    const auto took = std::chrono::steady_clock::now() - start;
+    if (buffer != 0 && size != 0) {
+        unmap(kPixelUnpackBuffer);
+    }
+    {
+        const DefaultUnpackState defaults(buffer);
+        // Unsized for the 2D form, which ES 1 and ES 2 contexts take too.
+        const int internal = static_cast<int>(format.srgb || u.volume ? DecodedStorage(format) : kRgba);
+        if (u.volume && u.sub) {
+            static const auto upload =
+                Gl<void (*)(unsigned int, int, int, int, int, int, int, int, unsigned int,
+                            unsigned int, const void*)>("glTexSubImage3D");
+            upload(u.target, u.level, u.x, u.y, u.z, u.width, u.height, u.depth, kRgba,
+                   kUnsignedByte, rgba.get());
+        } else if (u.volume) {
+            static const auto upload =
+                Gl<void (*)(unsigned int, int, int, int, int, int, int, unsigned int, unsigned int,
+                            const void*)>("glTexImage3D");
+            upload(u.target, u.level, internal, u.width, u.height, u.depth, 0, kRgba,
+                   kUnsignedByte, rgba.get());
+        } else if (u.sub) {
+            static const auto upload = Gl<void (*)(unsigned int, int, int, int, int, int,
+                                                   unsigned int, unsigned int, const void*)>(
+                "glTexSubImage2D");
+            upload(u.target, u.level, u.x, u.y, u.width, u.height, kRgba, kUnsignedByte,
+                   rgba.get());
+        } else {
+            static const auto upload = Gl<void (*)(unsigned int, int, int, int, int, int,
+                                                   unsigned int, unsigned int, const void*)>(
+                "glTexImage2D");
+            upload(u.target, u.level, internal, u.width, u.height, 0, kRgba, kUnsignedByte,
+                   rgba.get());
+        }
+    }
+    // Running totals at 1, 2, 4, 8, ... images: what the missing format costs.
+    static std::atomic<std::uint64_t> images{0};
+    static std::atomic<std::uint64_t> bytes{0};
+    static std::atomic<std::uint64_t> micros{0};
+    const std::uint64_t count = images.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::uint64_t total =
+        bytes.fetch_add(texels * slices * 4, std::memory_order_relaxed) + texels * slices * 4;
+    const std::uint64_t us =
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(took).count());
+    const std::uint64_t spent = micros.fetch_add(us, std::memory_order_relaxed) + us;
+    if ((count & (count - 1)) == 0) {
+        ARMBAT_LOG_INFO("Armbat",
+                        "gles: %s is not in this GPU, decoded %dx%d; %llu images so far, "
+                        "%.1f MB as RGBA8, %.1f ms",
+                        format.name, u.width, u.height, static_cast<unsigned long long>(count),
+                        static_cast<double>(total) / 1048576.0, static_cast<double>(spent) / 1000.0);
+    }
+}
+
+// A large image sent into textures again and again is a camera or video
+// picture. Its 30th, 300th and 3000th upload is sampled into the log: an
+// all-zero picture (no frame was ever converted), a dark one (a covered lens)
+// and a good one that is drawn wrong all look the same on the screen.
+void ProbeStreamUpload(const void* pixels, int width, int height, unsigned int format,
+                       unsigned int type, std::size_t length) {
+    constexpr std::size_t kSmallest = 320 * 240 * 2;
+    if (length < kSmallest || pixels == nullptr) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, unsigned int> uploads;
+    const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<unsigned int>(width)) << 48) ^
+                              (static_cast<std::uint64_t>(static_cast<unsigned int>(height)) << 32) ^
+                              (static_cast<std::uint64_t>(format) << 16) ^ type;
+    unsigned int count = 0;
+    {
+        const std::lock_guard lock(mutex);
+        if (uploads.size() >= 64 && uploads.find(key) == uploads.end()) {
+            return;
+        }
+        count = ++uploads[key];
+    }
+    if (count != 30 && count != 300 && count != 3000) {
+        return;
+    }
+    // 1024 pixels spread over the picture, byte by byte of a pixel.
+    const std::size_t pixel = PixelSize(format, type);
+    const std::size_t channels = std::min<std::size_t>(pixel, 4);
+    const auto* bytes = static_cast<const std::uint8_t*>(pixels);
+    const std::size_t step = length / pixel / 1024;
+    unsigned int low[4] = {255, 255, 255, 255};
+    unsigned int high[4] = {};
+    unsigned int sum[4] = {};
+    for (std::size_t i = 0; i < 1024; ++i) {
+        const std::uint8_t* at = bytes + i * step * pixel;
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            low[channel] = std::min<unsigned int>(low[channel], at[channel]);
+            high[channel] = std::max<unsigned int>(high[channel], at[channel]);
+            sum[channel] += at[channel];
+        }
+    }
+    std::string text;
+    for (std::size_t channel = 0; channel < channels; ++channel) {
+        char part[40];
+        std::snprintf(part, sizeof(part), " %u/%u/%u", low[channel], sum[channel] / 1024,
+                      high[channel]);
+        text += part;
+    }
+    ARMBAT_LOG_INFO("Armbat", "gles: stream upload %u, %dx%d format 0x%04x type 0x%04x, min/mean/max:%s",
+                    count, width, height, format, type, text.c_str());
+}
+
+// Records what a shader's new source starts its uniforms at, and names each
+// uniform whose value is lost: not a plain constant, or not the same in every
+// #if branch.
+void KeepShaderInitialisers(GlesState& state, unsigned int shader,
+                            std::vector<UniformInitialiser> values) {
+    static std::mutex seen_mutex;
+    static std::set<std::string> seen;
+    std::erase_if(values, [shader](const UniformInitialiser& value) {
+        if (value.type != nullptr) {
+            return false;
+        }
+        const std::lock_guard lock(seen_mutex);
+        if (seen.insert(value.name).second) {
+            ARMBAT_LOG_WARN("Armbat",
+                            "gles: shader %u: no start value worked out for uniform %s, it "
+                            "starts at 0",
+                            shader, value.name.c_str());
+        }
+        return true;
+    });
+    const std::lock_guard lock(state.mutex);
+    const auto found = state.shader_initialisers.find(shader);
+    if (found != state.shader_initialisers.end()) {
+        found->second.source = std::move(values);
+    } else if (!values.empty()) {
+        state.shader_initialisers[shader].source = std::move(values);
+    }
+}
+
+// The values the shaders of `program` were compiled with, before its link. The
+// driver is asked for the shaders: it still lists one that was deleted after
+// it was attached.
+std::vector<UniformInitialiser> ProgramInitialisers(GlesState& state, unsigned int program) {
+    std::vector<UniformInitialiser> values;
+    const std::lock_guard lock(state.mutex);
+    if (state.shader_initialisers.empty()) {
+        return values;
+    }
+    static const auto is_program = Gl<unsigned char (*)(unsigned int)>("glIsProgram");
+    static const auto get_attached =
+        Gl<void (*)(unsigned int, int, int*, unsigned int*)>("glGetAttachedShaders");
+    if (is_program(program) == 0) {
+        return values;
+    }
+    unsigned int shaders[8] = {};
+    int attached = 0;
+    get_attached(program, 8, &attached, shaders);
+    std::vector<std::string> conflicts;
+    for (int i = 0; i < attached; ++i) {
+        const auto found = state.shader_initialisers.find(shaders[i]);
+        if (found != state.shader_initialisers.end()) {
+            MergeUniformInitialisers(found->second.compiled, values, conflicts);
+        }
+    }
+    for (const std::string& name : conflicts) {
+        ARMBAT_LOG_WARN("Armbat",
+                        "gles: program %u: its shaders start uniform %s at different values, the "
+                        "first one is used",
+                        program, name.c_str());
+    }
+    return values;
+}
+
+void SetProgramInitialisers(unsigned int program, const std::vector<UniformInitialiser>& values) {
+    int set = 0;
+    const UniformInitialiserResult result =
+        SetUniformInitialisers(program, values, GlSymbol, set);
+    static std::atomic<int> reported{0};
+    if (result == UniformInitialiserResult::kNotLinked ||
+        reported.fetch_add(1, std::memory_order_relaxed) >= 16) {
+        return;
+    }
+    if (result == UniformInitialiserResult::kProgramPinned) {
+        ARMBAT_LOG_WARN("Armbat",
+                        "gles: program %u: uniform start values not set, the current program can "
+                        "not be switched",
+                        program);
+        return;
+    }
+    ARMBAT_LOG_INFO("Armbat", "gles: program %u: %d of %zu uniform start values set (first: %s)",
+                    program, set, values.size(), values.front().name.c_str());
 }
 
 // Extensions are filtered down to the ones whose advertised surface is fully
@@ -598,6 +1105,24 @@ std::string FilterExtensions(const HleRegistry& registry, bool es1, const std::s
             list += ' ';
         }
         list += name;
+    }
+    // Formats this layer takes in the driver's place (AddedTextureFamilies).
+    const unsigned int added = es1 || GlExtensionsSafeOnly() ? 0 : AddedTextureFamilies();
+    static constexpr struct {
+        unsigned int family;
+        const char* names;
+    } kAdded[] = {
+        {kTexturePvrtc, "GL_IMG_texture_compression_pvrtc"},
+        {kTextureAtc, "GL_AMD_compressed_ATC_texture GL_ATI_texture_compression_atitc"},
+        {kTextureS3tc, "GL_EXT_texture_compression_s3tc"},
+        {kTextureDxt1, "GL_EXT_texture_compression_dxt1"},
+        {kTextureEtc1, "GL_OES_compressed_ETC1_RGB8_texture"},
+    };
+    for (const auto& entry : kAdded) {
+        if ((added & entry.family) != 0) {
+            out += out.empty() ? "" : " ";
+            out += entry.names;
+        }
     }
     static std::atomic<bool> reported[2] = {false, false};
     if (!dropped.empty() && !reported[es1 ? 1 : 0].exchange(true)) {
@@ -729,6 +1254,13 @@ bool GlesOverrideValue(const HleRegistry& registry, unsigned int pname, std::int
             return true;
         case 0x821d:  // GL_NUM_EXTENSIONS
             *value = GlesLimitedToEs2() ? 0 : static_cast<std::int64_t>(ExtensionNames(registry).size());
+            return true;
+        case 0x86a2:  // GL_NUM_COMPRESSED_TEXTURE_FORMATS
+            if (AddedTextureFormats().empty()) {
+                return false;
+            }
+            *value = static_cast<std::int64_t>(DriverTextureFormatCount() +
+                                               AddedTextureFormats().size());
             return true;
         default:
             return false;
@@ -920,6 +1452,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         function(call.Arg(0), out);
+        AppendTextureFormats(call.Arg(0), out);
     });
     registry.Add("glGetFloatv", [&registry](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, float*)>("glGetFloatv");
@@ -938,6 +1471,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         function(call.Arg(0), out);
+        AppendTextureFormats(call.Arg(0), out);
     });
     registry.Add("glGetBooleanv", [&registry](HleCall& call) {
         static const auto function =
@@ -957,6 +1491,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         function(call.Arg(0), out);
+        AppendTextureFormats(call.Arg(0), out);
     });
     registry.Add("glGetShaderPrecisionFormat", [](HleCall& call) {
         static const auto function =
@@ -1509,9 +2044,16 @@ void RegisterGlesFunctions(HleRegistry& registry) {
 
     // ---- shaders and programs ---------------------------------------------
 
-    registry.Add("glCreateShader", [](HleCall& call) {
+    registry.Add("glCreateShader", [state](HleCall& call) {
         static const auto function = Gl<unsigned int (*)(unsigned int)>("glCreateShader");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
+        const unsigned int shader = function != nullptr ? function(call.Arg(0)) : 0;
+        {
+            // A deleted shader's record stays, since a program may still hold
+            // the shader. It ends here, when the driver gives its name out again.
+            const std::lock_guard lock(state->mutex);
+            state->shader_initialisers.erase(shader);
+        }
+        call.Return(shader);
     });
     registry.Add("glCreateProgram", [](HleCall& call) {
         static const auto function = Gl<unsigned int (*)(void)>("glCreateProgram");
@@ -1527,7 +2069,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         call.Return(program);
     });
-    registry.Add("glShaderSource", [](HleCall& call) {
+    registry.Add("glShaderSource", [state](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, int, const char* const*, const int*)>("glShaderSource");
         if (function == nullptr) {
@@ -1583,11 +2125,34 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             sizes[static_cast<std::size_t>(i)] =
                 static_cast<int>(copies[static_cast<std::size_t>(i)].size());
         }
+        std::string whole;
+        for (const std::string& copy : copies) {
+            whole += copy;
+        }
+        ShaderRepair repair = RepairShaderSource(whole);
+        KeepShaderInitialisers(*state, call.Arg(0), std::move(repair.initialisers));
+        if (repair.changed) {
+            static std::atomic<int> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+                ARMBAT_LOG_INFO("Armbat",
+                                "gles: shader %u repaired (uniform initialiser or late #extension)",
+                                call.Arg(0));
+            }
+            const char* text = whole.data();
+            const int size = static_cast<int>(whole.size());
+            function(call.Arg(0), 1, &text, &size);
+            return;
+        }
         function(call.Arg(0), count, strings.data(), sizes.data());
     });
-    registry.Add("glCompileShader", [](HleCall& call) {
+    registry.Add("glCompileShader", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glCompileShader");
         if (function != nullptr) function(call.Arg(0));
+        const std::lock_guard lock(state->mutex);
+        const auto found = state->shader_initialisers.find(call.Arg(0));
+        if (found != state->shader_initialisers.end()) {
+            found->second.compiled = found->second.source;
+        }
     });
     registry.Add("glReleaseShaderCompiler", [](HleCall&) {
         static const auto function = Gl<void (*)(void)>("glReleaseShaderCompiler");
@@ -1626,9 +2191,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             Gl<void (*)(unsigned int, unsigned int)>("glDetachShader");
         if (function != nullptr) function(call.Arg(0), call.Arg(1));
     });
-    registry.Add("glLinkProgram", [](HleCall& call) {
+    registry.Add("glLinkProgram", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glLinkProgram");
-        if (function != nullptr) function(call.Arg(0));
+        if (function == nullptr) return;
+        const std::vector<UniformInitialiser> values = ProgramInitialisers(*state, call.Arg(0));
+        function(call.Arg(0));
+        if (!values.empty()) {
+            SetProgramInitialisers(call.Arg(0), values);
+        }
     });
     registry.Add("glValidateProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glValidateProgram");
@@ -3057,6 +3627,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (!CheckBuffer("glTexSubImage2D", call.Arg(8), pixels, 1)) {
             return;
         }
+        if (length != 0 && pixels.bytes == call.Mapped(call.Arg(8), length)) {
+            ProbeStreamUpload(pixels.bytes, static_cast<int>(call.Arg(4)),
+                              static_cast<int>(call.Arg(5)), call.Arg(6), call.Arg(7), length);
+        }
         function(call.Arg(0), static_cast<int>(call.Arg(1)), static_cast<int>(call.Arg(2)),
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
                  static_cast<int>(call.Arg(5)), call.Arg(6), call.Arg(7), pixels.bytes);
@@ -3069,7 +3643,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int, int, int)>("glTexStorage2D");
         if (function == nullptr) return;
-        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
+        const CompressedFormat* decoded = DecodedFormat(call.Arg(2));
+        function(call.Arg(0), static_cast<int>(call.Arg(1)),
+                 decoded != nullptr ? DecodedStorage(*decoded) : call.Arg(2),
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)));
     });
     registry.Add("glTexStorage3D", [](HleCall& call) {
@@ -3077,7 +3653,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             Gl<void (*)(unsigned int, int, unsigned int, int, int, int)>(
                 "glTexStorage3D");
         if (function == nullptr) return;
-        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
+        const CompressedFormat* decoded = DecodedFormat(call.Arg(2));
+        function(call.Arg(0), static_cast<int>(call.Arg(1)),
+                 decoded != nullptr ? DecodedStorage(*decoded) : call.Arg(2),
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
                  static_cast<int>(call.Arg(5)));
     });
@@ -3133,6 +3711,21 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                         const void*)>("glCompressedTexImage3D");
         if (function == nullptr) return;
         const int size = static_cast<int>(call.Arg(7));
+        if (const CompressedFormat* decoded = DecodedFormat(call.Arg(2))) {
+            UploadDecoded(call, *decoded,
+                          {.function = "glCompressedTexImage3D",
+                           .target = call.Arg(0),
+                           .level = static_cast<int>(call.Arg(1)),
+                           .width = static_cast<int>(call.Arg(3)),
+                           .height = static_cast<int>(call.Arg(4)),
+                           .depth = static_cast<int>(call.Arg(5)),
+                           .border = static_cast<int>(call.Arg(6)),
+                           .size = size,
+                           .data = call.Arg(8),
+                           .sub = false,
+                           .volume = true});
+            return;
+        }
         if (size < 0) return;
         const Buffer data = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(8), static_cast<std::size_t>(size));
         if (!CheckBuffer("glCompressedTexImage3D", call.Arg(8), data,
@@ -3150,6 +3743,23 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                         int, const void*)>("glCompressedTexSubImage3D");
         if (function == nullptr) return;
         const int size = static_cast<int>(call.Arg(9));
+        if (const CompressedFormat* decoded = DecodedFormat(call.Arg(8))) {
+            UploadDecoded(call, *decoded,
+                          {.function = "glCompressedTexSubImage3D",
+                           .target = call.Arg(0),
+                           .level = static_cast<int>(call.Arg(1)),
+                           .x = static_cast<int>(call.Arg(2)),
+                           .y = static_cast<int>(call.Arg(3)),
+                           .z = static_cast<int>(call.Arg(4)),
+                           .width = static_cast<int>(call.Arg(5)),
+                           .height = static_cast<int>(call.Arg(6)),
+                           .depth = static_cast<int>(call.Arg(7)),
+                           .size = size,
+                           .data = call.Arg(10),
+                           .sub = true,
+                           .volume = true});
+            return;
+        }
         if (size < 0) return;
         const Buffer data = PixelBuffer(call, kPixelUnpackBuffer, call.Arg(10), static_cast<std::size_t>(size));
         if (!CheckBuffer("glCompressedTexSubImage3D", call.Arg(10), data,
@@ -3308,6 +3918,20 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         const int size = static_cast<int>(call.Arg(6));
+        if (const CompressedFormat* decoded = DecodedFormat(call.Arg(2))) {
+            UploadDecoded(call, *decoded,
+                          {.function = "glCompressedTexImage2D",
+                           .target = call.Arg(0),
+                           .level = static_cast<int>(call.Arg(1)),
+                           .width = static_cast<int>(call.Arg(3)),
+                           .height = static_cast<int>(call.Arg(4)),
+                           .border = static_cast<int>(call.Arg(5)),
+                           .size = size,
+                           .data = call.Arg(7),
+                           .sub = false,
+                           .volume = false});
+            return;
+        }
         if (size < 0) {
             return;
         }
@@ -3316,7 +3940,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                          static_cast<std::size_t>(size))) {
             return;
         }
-        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
+        function(call.Arg(0), static_cast<int>(call.Arg(1)), Etc1OrEtc2(call.Arg(2)),
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
                  static_cast<int>(call.Arg(5)), size, data.bytes);
     });
@@ -3328,6 +3952,21 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         const int size = static_cast<int>(call.Arg(7));
+        if (const CompressedFormat* decoded = DecodedFormat(call.Arg(6))) {
+            UploadDecoded(call, *decoded,
+                          {.function = "glCompressedTexSubImage2D",
+                           .target = call.Arg(0),
+                           .level = static_cast<int>(call.Arg(1)),
+                           .x = static_cast<int>(call.Arg(2)),
+                           .y = static_cast<int>(call.Arg(3)),
+                           .width = static_cast<int>(call.Arg(4)),
+                           .height = static_cast<int>(call.Arg(5)),
+                           .size = size,
+                           .data = call.Arg(8),
+                           .sub = true,
+                           .volume = false});
+            return;
+        }
         if (size < 0) {
             return;
         }
@@ -3338,7 +3977,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(call.Arg(0), static_cast<int>(call.Arg(1)), static_cast<int>(call.Arg(2)),
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
-                 static_cast<int>(call.Arg(5)), call.Arg(6), size, data.bytes);
+                 static_cast<int>(call.Arg(5)), Etc1OrEtc2(call.Arg(6)), size, data.bytes);
     });
     registry.Add("glCopyTexImage2D", [](HleCall& call) {
         static const auto function =

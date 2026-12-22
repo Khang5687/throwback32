@@ -82,6 +82,17 @@ add_executable(tb32-log-ring runtime/log_ring.cpp)
 target_link_libraries(tb32-log-ring PRIVATE armbat_core armbat_warnings)
 target_compile_features(tb32-log-ring PRIVATE cxx_std_20)
 
+# Throwback32: the software texture decoders (runtime/src/hle/texture_decode.h)
+# and the ES 1.00 shader repairs (shader_repair.h) on known inputs. Header-only,
+# so neither needs the runtime.
+add_executable(tb32-texture-decode-test runtime/texture_decode_test.cpp)
+add_executable(tb32-shader-repair-test runtime/shader_repair_test.cpp)
+foreach(_tb32_test tb32-texture-decode-test tb32-shader-repair-test)
+    target_include_directories(${_tb32_test} PRIVATE ${PROJECT_SOURCE_DIR}/runtime/src/hle)
+    target_link_libraries(${_tb32_test} PRIVATE armbat_warnings)
+    target_compile_features(${_tb32_test} PRIVATE cxx_std_20)
+endforeach()
+
 # --- Speed tests (Throwback32) -------------------------------------------------
 # Native arm64 builds of tests/bench (`cpubench`, `fpops`) and of
 # tests/speed (`neonf`, `fastcalls`), the baseline for the translated runs built
