@@ -971,8 +971,12 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(importer.results) {
             val results = importer.results ?: return@LaunchedEffect
             notice = importNotice(context, results)?.let { (title, text) -> Notice(title, text) }
-            if (results.any { it is ImportResult.Added }) {
+            val added = results.any { it is ImportResult.Added }
+            if (added) {
                 screen = Screen.Home
+            }
+            // A cancelled import does not say which games it had finished.
+            if (added || results.isEmpty()) {
                 refresh()
             }
             importer.taken()

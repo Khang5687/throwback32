@@ -24,6 +24,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -47,7 +48,7 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
     var percent by mutableStateOf(-1)
         private set
 
-    /** What the last import did, until [taken]. */
+    /** What the last import did, until [taken]; empty after a cancel, which may have come after a first game. */
     var results by mutableStateOf<List<ImportResult>?>(null)
         private set
 
@@ -67,6 +68,9 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
                         progress = { done, total -> percent = if (total > 0) (done * 100 / total).toInt() else -1 },
                     )
                 }
+            } catch (cancel: CancellationException) {
+                results = emptyList()
+                throw cancel
             } finally {
                 running = false
             }

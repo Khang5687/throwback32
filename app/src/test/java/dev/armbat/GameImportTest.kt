@@ -4,6 +4,8 @@ package dev.armbat
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -419,6 +421,67 @@ class GameImportTest {
         assertEquals(3, files().size)
     }
 
+    @Test
+    fun anUpdateThatDiesBetweenTwoMovesLosesNothing() {
+        class Killed : Error()
+
+        val old = arrayOf(
+            "base.apk" to base(),
+            "split_config.armeabi_v7a.apk" to split("config.armeabi_v7a", "armeabi-v7a"),
+            "main.1.$GAME.obb" to OBB,
+        )
+        val new = zip(
+            "base.apk" to apk(abis = emptyList(), splitRequired = true, code = 2, name = "2.0"),
+            "split_config.armeabi_v7a.apk" to split("config.armeabi_v7a", "armeabi-v7a", code = 2),
+            "Android/obb/$GAME/main.1.$GAME.obb" to OBB + OBB,
+        )
+        var moves = 0
+        while (true) {
+            root.deleteRecursively()
+            run(*old)
+            val before = contents()
+            // Once killed, the process moves nothing any more, not even to clean up.
+            var made = 0
+            val rename = { from: File, to: File -> if (made++ >= moves) throw Killed() else from.renameTo(to) }
+            try {
+                added(GameImport(root, SDK, shelf, { freeBytes }, rename = rename).run(listOf(picked("game.apks", new))))
+                break
+            } catch (_: Killed) {
+            }
+            GameImport.clean(root)
+            assertEquals("killed at move $moves", before, contents())
+            moves++
+        }
+        assertEquals("two for the expansion file, two asides, two into place", 6, moves)
+    }
+
+    @Test
+    fun theOldGameIsKeptWhenItCannotBePutBack() {
+        val old = apk()
+        run("game.apk" to old)
+        val before = contents()
+        var made = 0
+        // The storage fails for good after the old APK went aside.
+        val importer = GameImport(root, SDK, shelf, { freeBytes }, rename = { from, to -> made++ == 0 && from.renameTo(to) })
+        val pick = listOf(picked("game.apk", apk(code = 2, name = "2.0")), picked("other.apk", apk("org.other.game")))
+
+        assertEquals(
+            listOf("game.apk", "other.apk").map { ImportResult.Refused(it, ImportProblem.NotSaved) },
+            importer.run(pick),
+        )
+        assertTrue(GameImport.clean(root))
+        assertEquals(before, contents())
+    }
+
+    @Test
+    fun sizesThatOverflowDoNotFit() {
+        for (size in listOf(Long.MAX_VALUE, Long.MAX_VALUE - GameImport.RESERVE + 1)) {
+            val archive = resized(zip("game.apk" to apk(), "main.1.$GAME.obb" to OBB), size)
+            refused(ImportProblem.NoRoom(Long.MAX_VALUE, freeBytes), "game.xapk" to archive)
+        }
+        refused(ImportProblem.Unreadable, "game.xapk" to resized(zip("game.apk" to apk(), "main.1.$GAME.obb" to OBB), -1L shl 40))
+    }
+
     // ---- Fixtures -------------------------------------------------------
 
     private val shelf = object : GameImport.Shelf {
@@ -460,6 +523,25 @@ class GameImportTest {
     private fun refused(problem: ImportProblem, vararg files: Pair<String, ByteArray>) {
         assertEquals(problem, (run(*files).single() as ImportResult.Refused).problem)
         assertEquals(emptyList<String>(), files())
+    }
+
+    /** Every file in the library with what is in it. */
+    private fun contents(): Map<String, List<Byte>> = files().associateWith { File(root, it).readBytes().toList() }
+
+    /** [archive] with the size its table gives for the last entry replaced by [size], in a zip64 field. */
+    private fun resized(archive: ByteArray, size: Long): ByteArray {
+        val bytes = ByteBuffer.wrap(archive).order(ByteOrder.LITTLE_ENDIAN)
+        val end = archive.size - 22
+        var at = bytes.getInt(end + 16)
+        repeat(bytes.getShort(end + 10) - 1) {
+            at += 46 + bytes.getShort(at + 28) + bytes.getShort(at + 30) + bytes.getShort(at + 32)
+        }
+        val nameEnd = at + 46 + bytes.getShort(at + 28)
+        val extra = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putShort(1).putShort(8).putLong(size).array()
+        bytes.putInt(at + 24, -1)
+        bytes.putShort(at + 30, (bytes.getShort(at + 30) + 12).toShort())
+        bytes.putInt(end + 12, bytes.getInt(end + 12) + 12)
+        return archive.copyOf(nameEnd) + extra + archive.copyOfRange(nameEnd, archive.size)
     }
 
     /** Every file in the library, by its path. */

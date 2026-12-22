@@ -1,4 +1,4 @@
-// Modified for Throwback32: scan() logs a library folder it cannot list; imports go through GameImport (split installs, .apks/.xapk/.apkm archives, expansion files; one at a time, staged in a hidden folder that read() clears after a killed import); delete, size and ABI lists cover the splits kept in <stem>.splits/.
+// Modified for Throwback32: scan() logs a library folder it cannot list; imports go through GameImport (split installs, .apks/.xapk/.apkm archives, expansion files; one at a time, staged in a hidden folder that read() clears after a killed import, putting a half-replaced game back first); delete, size and ABI lists cover the splits kept in <stem>.splits/.
 package dev.armbat
 
 import android.content.Context
@@ -48,7 +48,7 @@ class Library(private val context: Context) {
         // What an import left behind when its process was ended.
         if (importing.tryLock()) {
             try {
-                File(GuestStorage.root(), GameImport.STAGING).deleteRecursively()
+                GameImport.clean(GuestStorage.root())
             } finally {
                 importing.unlock()
             }

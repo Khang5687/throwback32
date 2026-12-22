@@ -5,8 +5,11 @@ import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 /** What an import did with one game, or with the files that were picked. */
@@ -68,7 +71,9 @@ internal class PickedFile(val name: String, val open: () -> Opened) {
  *
  * Everything is written to a hidden folder inside the library first, and moved
  * into place by renames once it is complete, so a full disk, a damaged archive
- * or a cancel leaves the library as it was. An archive's own paths are never
+ * or a cancel leaves the library as it was. Each rename is written down before
+ * it is made, so an import that dies between two of them is taken back by the
+ * next [clean]. An archive's own paths are never
  * trusted: APKs are stored under their package and split names, expansion
  * files below the game's own obb folder, and both are checked.
  */
@@ -82,6 +87,7 @@ internal class GameImport(
     private val check: () -> Unit = {},
     /** Bytes written, and bytes to write or -1 when not known. */
     private val progress: (Long, Long) -> Unit = { _, _ -> },
+    private val rename: (File, File) -> Boolean = File::renameTo,
 ) {
     /** The library the import adds to. */
     interface Shelf {
@@ -121,6 +127,7 @@ internal class GameImport(
     }
 
     private val staging = File(root, STAGING)
+    private val journal = File(staging, JOURNAL)
     private val opened = ArrayList<Closeable>()
     private val apks = ArrayList<Apk>()
     private val expansions = ArrayList<Expansion>()
@@ -140,8 +147,7 @@ internal class GameImport(
     fun run(files: List<PickedFile>, replaceChanged: Boolean = false): List<ImportResult> {
         var name = files.firstOrNull()?.name.orEmpty()
         try {
-            staging.deleteRecursively()
-            if (!staging.mkdirs()) {
+            if (!clean(root, rename) || !staging.mkdirs()) {
                 return listOf(ImportResult.Refused(name, ImportProblem.NotSaved))
             }
             for (file in files) {
@@ -171,7 +177,7 @@ internal class GameImport(
             return listOf(ImportResult.Refused(name, ImportProblem.Unreadable))
         } finally {
             opened.forEach { runCatching { it.close() } }
-            staging.deleteRecursively()
+            clean(root, rename)
         }
     }
 
@@ -234,7 +240,7 @@ internal class GameImport(
                 apk(path, stored, null) { zip.open(entry) }
             } else {
                 val staged = unpackedFile()
-                plan(entry.size)
+                plan(listOf(entry.size))
                 write(zip.open(entry), staged)
                 val stream = FileInputStream(staged).also(opened::add)
                 apk(path, Slice(stream.channel, 0, staged.length()), staged) { FileInputStream(staged) }
@@ -363,6 +369,11 @@ internal class GameImport(
     // ---- Into the library -----------------------------------------------
 
     private fun add(game: String, replaceChanged: Boolean): ImportResult {
+        // The game before this one could not be put back. Its old files are
+        // still in the staging folder, and nothing may go on top of that.
+        if (journal.exists()) {
+            throw Refusal(ImportProblem.NotSaved)
+        }
         val candidates = apks.filter { it.header.packageName == game }
         var set: ApkSet? = null
         if (candidates.isNotEmpty()) {
@@ -384,8 +395,8 @@ internal class GameImport(
             set = null
         }
         plan(
-            wanted.sumOf { it.size } +
-                (set?.let { (it.splits + it.base).filter { apk -> apk.staged == null }.sumOf(Apk::size) } ?: 0L),
+            wanted.map { it.size } +
+                set?.let { (it.splits + it.base).filter { apk -> apk.staged == null }.map(Apk::size) }.orEmpty(),
         )
 
         // ApkSplits finds the splits from the base's path, here as in the library.
@@ -440,9 +451,10 @@ internal class GameImport(
                 // The base goes last: until it exists the library shows nothing.
                 moves.replace(base, target)
             }
+            moves.commit()
         } catch (error: IOException) {
             ArmbatLog.e(TAG, "import: could not move $game into place", error)
-            moves.undo()
+            rollBack(root, rename)
             throw Refusal(ImportProblem.NotSaved)
         }
         if (target == null) {
@@ -493,35 +505,39 @@ internal class GameImport(
         return true
     }
 
-    /** Renames inside one storage, all of which can be taken back. */
-    private class Moves(private val old: File) {
-        private val done = ArrayList<Pair<File, File>>()
+    /** Renames inside [root], which [rollBack] takes back until [commit]. */
+    private inner class Moves(private val old: File) {
+        private var count = 0
 
         fun replace(from: File, to: File) {
             aside(to)
             move(from, to)
         }
 
-        /** Takes [file] out of the way; the staging folder's end deletes it. */
+        /** Takes [file] out of the way; [clean] deletes it after the [commit]. */
         fun aside(file: File) {
             if (file.exists()) {
-                move(file, File(old, done.size.toString()))
+                move(file, File(old, count.toString()))
             }
         }
 
         private fun move(from: File, to: File) {
             to.parentFile?.mkdirs()
-            if (!from.renameTo(to)) {
+            val line = JSONArray(listOf(from.relativeTo(root).path, to.relativeTo(root).path))
+            FileOutputStream(journal, true).use { output ->
+                output.write("$line\n".toByteArray())
+                output.fd.sync()
+            }
+            if (!rename(from, to)) {
                 throw IOException("cannot move $from to $to")
             }
-            done += from to to
+            count++
         }
 
-        fun undo() {
-            for ((from, to) in done.asReversed()) {
-                if (!to.renameTo(from)) {
-                    ArmbatLog.w(TAG, "import: could not put $from back")
-                }
+        /** The new files stay from here on, and the old ones may go. */
+        fun commit() {
+            if (journal.exists() && !journal.delete()) {
+                throw IOException("cannot delete $journal")
             }
         }
     }
@@ -534,20 +550,28 @@ internal class GameImport(
     private fun spool(source: PickedFile.Opened): Slice {
         val file = unpackedFile()
         if (source.size >= 0) {
-            plan(source.size)
+            plan(listOf(source.size))
         }
         write(source.stream, file)
         val stream = FileInputStream(file).also(opened::add)
         return Slice(stream.channel, 0, file.length())
     }
 
-    /** Announces [bytes] about to be written, and refuses them when they do not fit. */
-    private fun plan(bytes: Long) {
-        val free = freeBytes()
-        if (bytes > 0 && free < bytes + RESERVE) {
-            throw Refusal(ImportProblem.NoRoom(bytes + RESERVE, free))
+    /**
+     * Announces files of [sizes] about to be written, and refuses them when
+     * they do not fit. An archive may claim any size, so the sum stops at the
+     * largest number instead of wrapping around.
+     */
+    private fun plan(sizes: List<Long>) {
+        if (sizes.any { it < 0 }) {
+            throw Refusal(ImportProblem.Unreadable)
         }
-        planned += bytes
+        val needed = sizes.fold(RESERVE) { sum, size -> if (size > Long.MAX_VALUE - sum) Long.MAX_VALUE else sum + size }
+        val free = freeBytes()
+        if (needed > RESERVE && free < needed) {
+            throw Refusal(ImportProblem.NoRoom(needed, free))
+        }
+        planned += needed - RESERVE
     }
 
     private fun stage(apk: Apk, target: File) {
@@ -596,6 +620,9 @@ internal class GameImport(
         /** Inside the library: a rename from here is instant, and a scan lists files only. */
         const val STAGING = ".incoming-set"
 
+        /** In [STAGING]: the renames of the game being moved into place, a JSON array [from, to] per line. */
+        private const val JOURNAL = "journal"
+
         /** Left free on top of the game: its first start writes its rebuilt dex and saved translations. */
         const val RESERVE = 64L shl 20
 
@@ -614,5 +641,55 @@ internal class GameImport(
         private val OBB_NAME = Regex("""((?:main|patch)\.\d+\.([A-Za-z0-9_.]+?))(?: ?\(\d+\))?\.obb""")
 
         private val SHORTEST = compareBy<Apk>({ it.path.length }, { it.path })
+
+        /**
+         * Removes what an import left in the library at [root], and first puts
+         * the old game back when its files were still being moved. False when
+         * that failed: the staging folder then holds the only copy of a game,
+         * so it stays for the next try.
+         */
+        fun clean(root: File, rename: (File, File) -> Boolean = File::renameTo): Boolean =
+            rollBack(root, rename) && File(root, STAGING).deleteRecursively()
+
+        /**
+         * Takes back the renames in the journal, the last one first. One that
+         * was written down but never made, or is back already, still has its
+         * file at the old place and is left alone.
+         */
+        private fun rollBack(root: File, rename: (File, File) -> Boolean): Boolean {
+            val journal = File(root, "$STAGING/$JOURNAL")
+            if (!journal.exists()) {
+                return true
+            }
+            val lines = try {
+                journal.readLines()
+            } catch (error: IOException) {
+                ArmbatLog.e(TAG, "import: cannot read $journal", error)
+                return false
+            }
+            var whole = true
+            for (line in lines.asReversed()) {
+                val (from, to) = try {
+                    JSONArray(line).let { it.getString(0) to it.getString(1) }
+                } catch (_: JSONException) {
+                    // Cut off while it was written: its rename never began.
+                    continue
+                }
+                // Other applications can write here too; nothing outside the library moves.
+                if (".." in from.split('/') || ".." in to.split('/')) {
+                    continue
+                }
+                val old = File(root, from)
+                val new = File(root, to)
+                if (new.exists() && !old.exists()) {
+                    old.parentFile?.mkdirs()
+                    if (!rename(new, old)) {
+                        ArmbatLog.w(TAG, "import: could not put $old back")
+                        whole = false
+                    }
+                }
+            }
+            return whole && journal.delete()
+        }
     }
 }
