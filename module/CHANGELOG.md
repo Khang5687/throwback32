@@ -6,6 +6,9 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 
 ## Unreleased
 
+- A game keeps its 60 frames a second when the phone runs the screen at 90, 120 or 165 Hz and does not let the
+  game change that. Before, some games showed 45 on a 90 Hz screen (Stack Ball, Helix Jump) and others ran too
+  fast.
 - Asphalt 8 can download its data: Gameloft's server moved to https, and the game still asks over http. The same
   for other Gameloft games that use that server.
 - Games run at 60 frames a second on a faster screen, as they were made for; some ran too fast at 120. To pick

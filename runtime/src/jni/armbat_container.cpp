@@ -27,6 +27,7 @@
 #include <set>
 #include <vector>
 
+#include "armbat/frame_pacing.h"
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
 #include "armbat/guest_stdio.h"
@@ -659,6 +660,12 @@ Java_dev_armbat_GuestNatives_inputQueue(JNIEnv*, jobject /*self*/) {
         return;
     }
     LogLines(g_container->SetNativeInputQueue());
+}
+
+// The frame rate the guest is to see (GuestFrameRate).
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_setFrameRate(JNIEnv*, jobject /*self*/, jfloat rate) {
+    armbat::pacing::SetGuestRate(rate);
 }
 
 // Throwback32: the EGL window surfaces the guest made so far (GuestSurfaces).

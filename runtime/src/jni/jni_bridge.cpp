@@ -5,6 +5,7 @@
 // Also: direct-buffer mirrors are written back only before env calls that can run Java code (method calls, constructors, class initialization) and at a native method's return, not before every env call; a mirror of memory Java does not own (no backing array: a camera Image plane, a mapped file) is written back once after each refresh instead of at every boundary for as long as its buffer object lives. ShootAR (Unity 2018.2 Camera2) had 30 such plane mirrors, 40 MB, copied on every PushLocalFrame and ExceptionCheck: rendering stopped the moment the camera started.
 // Also: a guest FindClass the archive's class loader cannot answer falls back to ART's own lookup, which inside a JNI_OnLoad uses the loading library's class loader (Play services' DroidGuard library, loaded by a DexClassLoader, registers natives on its own classes).
 // Also: a guest JNI call takes no lock and allocates nothing in the bridge: reference, method and field tables whose entries never move are read without refs_mutex (a call used to index a vector another thread could be growing), a method's signature is parsed once when its id is made, and the method's name is put into words only for a log line.
+// Also: Choreographer.postFrameCallback and Display.getRefreshRate called from native code follow the guest's frame rate while the panel is faster (armbat/frame_pacing.h).
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -42,6 +43,7 @@
 #include "armbat/guest_arena.h"
 #include "armbat/guest_container.h"
 #include "armbat/dex_methods.h"
+#include "armbat/frame_pacing.h"
 #include "armbat/guest_apk.h"
 #include "armbat/guest_heap.h"
 #include "armbat/guest_modules.h"
@@ -626,6 +628,9 @@ struct JniBridge::Impl {
         char returns = 'V';             // first letter of the result's descriptor
         std::size_t result_at = 0;      // where that descriptor starts; 0 for none
         bool is_get_file_data = false;  // named getFileDataBytes, see CallThrough
+        // Looks like one of the calls that count the panel's refreshes, see PacedCall.
+        enum class Paced : std::uint8_t { kNo, kPost, kPostDelayed, kRemove, kRate };
+        Paced paced = Paced::kNo;
 
         const char* ResultDescriptor() const {
             return result_at != 0 ? signature.c_str() + result_at : nullptr;
@@ -2671,6 +2676,7 @@ struct JniBridge::Impl {
             ref.signature = signature;
             ref.is_static = is_static;
             ref.is_get_file_data = name == "getFileDataBytes";
+            ref.paced = PacedKind(name, signature);
             ParseSignature(ref);
         });
         method_ids.emplace(method, id);
@@ -2684,6 +2690,19 @@ struct JniBridge::Impl {
             ref.signature = signature;
             ref.is_static = is_static;
         });
+    }
+
+    static MethodRef::Paced PacedKind(const std::string& name, const std::string& signature) {
+        using Paced = MethodRef::Paced;
+        return name == "postFrameCallback" && signature == "(Landroid/view/Choreographer$FrameCallback;)V"
+                   ? Paced::kPost
+               : name == "postFrameCallbackDelayed" &&
+                       signature == "(Landroid/view/Choreographer$FrameCallback;J)V"
+                   ? Paced::kPostDelayed
+               : name == "removeFrameCallback" && signature == "(Landroid/view/Choreographer$FrameCallback;)V"
+                   ? Paced::kRemove
+               : name == "getRefreshRate" && signature == "()F" ? Paced::kRate
+                                                                 : Paced::kNo;
     }
 
     // Reads the parameter letters and the result out of a method signature.
@@ -3560,6 +3579,55 @@ struct JniBridge::Impl {
         }
     }
 
+    static bool IsA(JNIEnv* env, jobject object, const char* name) {
+        jclass const type = env->FindClass(name);
+        const bool is = env->IsInstanceOf(object, type) == JNI_TRUE;
+        env->DeleteLocalRef(type);
+        return is;
+    }
+
+    // An engine that counts refreshes through Java (Unity's own frame pacing
+    // posts a Choreographer callback from native code) gets the guest's rate
+    // while the panel is faster (armbat/frame_pacing.h). True: answered here,
+    // the platform is not called.
+    static bool PacedCall(HleCall& call, JNIEnv* env, const MethodRef& ref, jobject object,
+                          const jvalue* values) {
+        using Paced = MethodRef::Paced;
+        if (env->ExceptionCheck()) {
+            return false;
+        }
+        switch (ref.paced) {
+            case Paced::kPost:
+            case Paced::kPostDelayed:
+                if (!pacing::PanelOutruns() || !IsA(env, object, "android/view/Choreographer") ||
+                    !pacing::PostJavaFrame(env, object, values[0].l,
+                                           ref.paced == Paced::kPostDelayed ? values[1].j : 0)) {
+                    return false;
+                }
+                call.Return(0);
+                return true;
+            case Paced::kRemove:
+                // The platform may have it too, from before the panel's change.
+                pacing::RemoveJavaFrame(env, values[0].l);
+                return false;
+            case Paced::kRate: {
+                if (!IsA(env, object, "android/view/Display") && !IsA(env, object, "android/view/Display$Mode")) {
+                    return false;
+                }
+                const jfloat rate = env->CallFloatMethod(object, ref.method);
+                if (env->ExceptionCheck()) {
+                    call.Return(0);
+                    return true;
+                }
+                call.Return(std::bit_cast<std::uint32_t>(pacing::ReportedRate(rate)));
+                return true;
+            }
+            case Paced::kNo:
+                break;
+        }
+        return false;
+    }
+
     // `family` is 0 for an instance call, 1 for nonvirtual, 2 for static; `form`
     // is 0 for the plain varargs entry point, 1 for V (va_list) and 2 for A
     // (jvalue array).
@@ -3627,6 +3695,10 @@ struct JniBridge::Impl {
                                     current_env_lr, call.Machine().Reg(0), call.Machine().Reg(1),
                                     call.Machine().Reg(2), call.Machine().Reg(3));
             }
+        }
+        if (ref.paced != MethodRef::Paced::kNo && family == 0 &&
+            PacedCall(call, env, ref, object, values.data())) {
+            return;
         }
         const MethodRef* const previous = current_call;
         current_call = &ref;
@@ -4063,6 +4135,7 @@ struct JniBridge::Impl {
     std::string RegisterExports(JNIEnv* env, jobject class_loader) {
         this->loader = env->NewGlobalRef(class_loader);
         env->GetJavaVM(&g_vm);
+        pacing::PaceJavaSwaps(env);
 
         std::vector<GuestContainer::GuestExport> exports;
         for (const LoadedLibrary& library : container.Modules().Libraries()) {

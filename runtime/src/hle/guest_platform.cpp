@@ -20,7 +20,9 @@
 //   callback takes a 32-bit `long`, so the guest gets the low half of the
 //   frame time, exactly what a 32-bit device hands it. A vsync callback's
 //   AChoreographerFrameCallbackData is a per-thread token the
-//   AChoreographerFrameCallbackData_* calls answer from while it runs.
+//   AChoreographerFrameCallbackData_* calls answer from while it runs. While
+//   the panel is faster than the guest's rate, the frames come from the
+//   guest's own clock instead (armbat/frame_pacing.h).
 // - ANativeWindow_setFrameRate(WithChangeStrategy), setBuffersTransform,
 //   set/getBuffersDataSpace and tryAllocateBuffers, straight through.
 // - ATrace, straight through.
@@ -45,14 +47,17 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "armbat/a32_machine.h"
+#include "armbat/frame_pacing.h"
 #include "armbat/guest_arena.h"
 #include "armbat/handles.h"
 #include "armbat/hle.h"
@@ -316,22 +321,23 @@ void CallGuestHere(std::uint32_t callback, const std::vector<std::uint32_t>& arg
     }
 }
 
-void RunFrameCallback(FrameCallback* frame, std::int64_t nanos, bool wide) {
+void RunFrameCallback(const FrameCallback& frame, std::int64_t nanos, bool wide) {
     const auto bits = static_cast<std::uint64_t>(nanos);
-    CallGuestHere(frame->callback,
+    CallGuestHere(frame.callback,
                   wide ? std::vector<std::uint32_t>{static_cast<std::uint32_t>(bits),
                                                     static_cast<std::uint32_t>(bits >> 32),
-                                                    frame->data}
-                       : std::vector<std::uint32_t>{static_cast<std::uint32_t>(bits), frame->data});
-    delete frame;
+                                                    frame.data}
+                       : std::vector<std::uint32_t>{static_cast<std::uint32_t>(bits), frame.data});
 }
 
 void HostFrame(long nanos, void* cookie) {
-    RunFrameCallback(static_cast<FrameCallback*>(cookie), nanos, false);
+    const std::unique_ptr<FrameCallback> frame(static_cast<FrameCallback*>(cookie));
+    RunFrameCallback(*frame, nanos, false);
 }
 
 void HostFrame64(std::int64_t nanos, void* cookie) {
-    RunFrameCallback(static_cast<FrameCallback*>(cookie), nanos, true);
+    const std::unique_ptr<FrameCallback> frame(static_cast<FrameCallback*>(cookie));
+    RunFrameCallback(*frame, nanos, true);
 }
 
 // API 33 calls, looked up at run time: the container is built for API 31.
@@ -379,6 +385,8 @@ const VsyncApi& Vsync() {
 // accessors answer from the data of the callback running on their thread.
 constexpr std::uint32_t kFrameDataToken = 0x0EF00001u;
 thread_local const AChoreographerFrameCallbackData* t_frame_data = nullptr;
+// The frame time instead, for a callback on the guest's own clock.
+thread_local std::int64_t t_own_frame_time = 0;
 
 void HostVsync(const AChoreographerFrameCallbackData* data, void* cookie) {
     auto* frame = static_cast<FrameCallback*>(cookie);
@@ -389,8 +397,21 @@ void HostVsync(const AChoreographerFrameCallbackData* data, void* cookie) {
     delete frame;
 }
 
+void OwnVsync(const FrameCallback& frame, std::int64_t frame_time) {
+    const std::int64_t outer = std::exchange(t_own_frame_time, frame_time);
+    CallGuestHere(frame.callback, {kFrameDataToken, frame.data});
+    t_own_frame_time = outer;
+}
+
 const AChoreographerFrameCallbackData* FrameData(std::uint32_t token) {
     return token == kFrameDataToken ? t_frame_data : nullptr;
+}
+
+// The frame time of the callback running on the guest's own clock, 0 outside
+// one. Its frame data is one timeline: ready by the next refresh, shown at the
+// one after, and no vsync id of the platform's (-1, its "none").
+std::int64_t OwnFrameTime(std::uint32_t token) {
+    return token == kFrameDataToken ? t_own_frame_time : 0;
 }
 
 void ReturnWide(HleCall& call, std::int64_t value) {
@@ -412,7 +433,9 @@ std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, RefreshRateCal
 
 void HostRefreshRate(std::int64_t period, void* cookie) {
     const RefreshRateCallback target = *static_cast<const RefreshRateCallback*>(cookie);
-    const auto bits = static_cast<std::uint64_t>(period);
+    // Swappy counts how many of these its frame takes: 16.7 ms on a 90 Hz panel
+    // is two, so 45 frames a second.
+    const auto bits = static_cast<std::uint64_t>(pacing::ReportedPeriod(period));
     CallGuestHere(target.callback,
                   {static_cast<std::uint32_t>(bits), static_cast<std::uint32_t>(bits >> 32),
                    target.data});
@@ -425,6 +448,9 @@ void RegisterChoreographer(HleRegistry& registry) {
         const bool pumped = PumpThreadLooperOnHost();
         AChoreographer* host = AChoreographer_getInstance();
         const std::uint32_t handle = host != nullptr ? RegisterHostHandle(host) : 0u;
+        if (host != nullptr) {
+            pacing::AdoptChoreographer(host);
+        }
         if (LogAllowed("choreographer.instance", 16)) {
             ARMBAT_LOG_INFO(kTag, "choreographer: tid %d gets %u (guest looper pumped: %s)",
                             ::gettid(), handle, pumped ? "yes" : "no");
@@ -438,8 +464,15 @@ void RegisterChoreographer(HleRegistry& registry) {
             if (host == nullptr || call.Arg(1) == 0) {
                 return;
             }
-            auto* frame = new FrameCallback{call.Arg(1), call.Arg(2)};
-            const std::uint32_t delay = call.Arg(3);
+            const FrameCallback posted{call.Arg(1), call.Arg(2)};
+            const std::uint32_t delay = delayed ? call.Arg(3) : 0;
+            if (pacing::PanelOutruns() &&
+                pacing::PostTick(host, delay, [posted, wide](std::int64_t frame_time) {
+                    RunFrameCallback(posted, frame_time, wide);
+                })) {
+                return;
+            }
+            auto* frame = new FrameCallback(posted);
             // The 32-bit-time calls are deprecated from API 29 but still the
             // platform's; the guest chose them.
 #pragma clang diagnostic push
@@ -469,7 +502,13 @@ void RegisterChoreographer(HleRegistry& registry) {
             call.Return(static_cast<std::uint32_t>(-1));
             return;
         }
-        auto* frame = new FrameCallback{call.Arg(1), call.Arg(2)};
+        const FrameCallback posted{call.Arg(1), call.Arg(2)};
+        if (pacing::PanelOutruns() &&
+            pacing::PostTick(host, 0, [posted](std::int64_t frame_time) { OwnVsync(posted, frame_time); })) {
+            call.Return(0);
+            return;
+        }
+        auto* frame = new FrameCallback(posted);
         const int result = Vsync().post(host, HostVsync, frame);
         if (result != 0) {
             delete frame;
@@ -478,13 +517,14 @@ void RegisterChoreographer(HleRegistry& registry) {
     });
     registry.Add("AChoreographerFrameCallbackData_getFrameTimeNanos", [](HleCall& call) {
         const auto* data = FrameData(call.Arg(0));
-        ReturnWide(call, data != nullptr && Vsync().frame_time != nullptr ? Vsync().frame_time(data) : 0);
+        ReturnWide(call, data != nullptr && Vsync().frame_time != nullptr ? Vsync().frame_time(data)
+                                                                          : OwnFrameTime(call.Arg(0)));
     });
     registry.Add("AChoreographerFrameCallbackData_getFrameTimelinesLength", [](HleCall& call) {
         const auto* data = FrameData(call.Arg(0));
         call.Return(data != nullptr && Vsync().timelines != nullptr
                         ? static_cast<std::uint32_t>(Vsync().timelines(data))
-                        : 0u);
+                        : OwnFrameTime(call.Arg(0)) != 0 ? 1u : 0u);
     });
     registry.Add("AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex",
                  [](HleCall& call) {
@@ -493,8 +533,15 @@ void RegisterChoreographer(HleRegistry& registry) {
                                      ? static_cast<std::uint32_t>(Vsync().preferred(data))
                                      : 0u);
                  });
-    const auto timeline = [&registry](const char* name, VsyncApi::WideAt VsyncApi::*field) {
-        registry.Add(name, [field](HleCall& call) {
+    // `periods`: how many refreshes after the frame time the guest's own clock
+    // puts it; -1 for the vsync id.
+    const auto timeline = [&registry](const char* name, VsyncApi::WideAt VsyncApi::*field, int periods) {
+        registry.Add(name, [field, periods](HleCall& call) {
+            if (const std::int64_t own = OwnFrameTime(call.Arg(0)); own != 0) {
+                const bool first = call.Arg(1) == 0;
+                ReturnWide(call, periods < 0 ? -1 : first ? own + periods * pacing::GuestPeriod() : 0);
+                return;
+            }
             const auto* data = FrameData(call.Arg(0));
             const VsyncApi::WideAt read = Vsync().*field;
             // The platform aborts on an index past the timelines; the guest
@@ -504,11 +551,11 @@ void RegisterChoreographer(HleRegistry& registry) {
             ReturnWide(call, valid ? read(data, call.Arg(1)) : 0);
         });
     };
-    timeline("AChoreographerFrameCallbackData_getFrameTimelineVsyncId", &VsyncApi::vsync_id);
+    timeline("AChoreographerFrameCallbackData_getFrameTimelineVsyncId", &VsyncApi::vsync_id, -1);
     timeline("AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos",
-             &VsyncApi::presentation);
+             &VsyncApi::presentation, 2);
     timeline("AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos",
-             &VsyncApi::deadline);
+             &VsyncApi::deadline, 1);
 
     // (choreographer, callback, data)
     registry.Add("AChoreographer_registerRefreshRateCallback", [](HleCall& call) {
@@ -660,6 +707,7 @@ void RegisterWindowLock(HleRegistry& registry) {
                 it->second.host_bits = nullptr;
             }
         }
+        pacing::BeforePresent(window);
         call.Return(static_cast<std::uint32_t>(ANativeWindow_unlockAndPost(window)));
     });
 }

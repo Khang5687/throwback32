@@ -15,6 +15,8 @@ import java.net.Proxy;
 import java.net.URL;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * The Java side of the root module's per-game fixes. The container app
@@ -155,6 +157,7 @@ public final class ModuleFixes {
 
     private static final class GameWindows extends Watcher {
         private final float stored;
+        private final Map<Activity, RateRetry> retries = new HashMap<>();
 
         GameWindows(float stored) {
             this.stored = stored;
@@ -172,8 +175,23 @@ public final class ModuleFixes {
         @Override
         public void onActivityResumed(Activity activity) {
             float rate = ask(activity, "resumed");
+            retries.computeIfAbsent(activity, it -> new RateRetry(it, line ->
+                    ArmbatLog.INSTANCE.i("Armbat", "display: " + line))).asked(rate);
             // The window reaches the screen after this, so the first surface is seen too.
             GuestSurfaces.watch(activity.getWindow().getDecorView(), ModuleFixes::windowSurfaces, rate);
+        }
+
+        @Override
+        public void onActivityPaused(Activity activity) {
+            RateRetry retry = retries.get(activity);
+            if (retry != null) {
+                retry.stop();
+            }
+        }
+
+        @Override
+        public void onActivityDestroyed(Activity activity) {
+            retries.remove(activity);
         }
 
         private float ask(Activity activity, String why) {

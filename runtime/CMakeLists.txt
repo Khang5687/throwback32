@@ -60,6 +60,7 @@ add_library(armbat_core STATIC
     src/hle/guest_mediandk.cpp
     src/hle/guest_camera.cpp
     src/hle/guest_platform.cpp
+    src/hle/frame_pacing.cpp
     src/hle/guest_input.cpp
     src/hle/guest_gles.cpp
     src/hle/guest_vulkan.cpp
@@ -111,6 +112,7 @@ if(ARMBAT_HOST_BUILD)
         src/hle/guest_mediandk.cpp
         src/hle/guest_camera.cpp
         src/hle/guest_platform.cpp
+        src/hle/frame_pacing.cpp
         src/hle/guest_vulkan.cpp
         src/hle/guest_gles3.cpp
         src/hle/guest_hardware_buffer.cpp

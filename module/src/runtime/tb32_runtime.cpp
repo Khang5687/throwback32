@@ -36,6 +36,7 @@
 #include <thread>
 #include <vector>
 
+#include "armbat/frame_pacing.h"
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
 #include "armbat/guest_signal.h"
@@ -374,6 +375,10 @@ std::size_t FixesDexSize() {
 bool SwitchedOff(const char* name) { return armbat::LogSwitch(name) == "0"; }
 
 std::unique_ptr<armbat::GuestContainer> NewContainer() {
+    // Whatever the panel does, the game's frames are held to its rate (frame_pacing.h): 60, unless the user chose
+    // one a panel can have.
+    const float rate = strtof(armbat::LogSwitch("debug.armbat.framerate").c_str(), nullptr);
+    armbat::pacing::SetGuestRate(rate >= 30 && rate <= 240 ? rate : armbat::pacing::kDefaultRate);
     armbat::SetStdioSink(armbat::LineLogSink());
     // The app runs as itself here, with no crash watcher: a guest crash must reach the platform as a crash
     // (tombstone, ActivityManager's crash handling), or Android relaunches the top app after the SIGKILL.

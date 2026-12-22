@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "armbat/a32_machine.h"
+#include "armbat/frame_pacing.h"
 #include "armbat/bench.h"
 #include "armbat/guest_apk.h"
 #include "armbat/guest_arena.h"
@@ -3324,6 +3325,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         const std::uint32_t handle = RegisterHostHandle(surface);
         if (surface != nullptr) {
             g_window_surfaces.fetch_add(1, std::memory_order_relaxed);
+            pacing::ForgetTarget(surface);  // its address may be an older one's
         }
         Log("eglCreateWindowSurface(display=" + std::to_string(call.Arg(0)) + " config=" +
             std::to_string(call.Arg(1)) + " window=" + std::to_string(call.Arg(2)) + ") -> " +
@@ -3338,6 +3340,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                             ? function(LookupHostHandle(call.Arg(0)),
                                        LookupHostHandle(call.Arg(1)), attribs.data())
                             : nullptr;
+        pacing::NoteSwapInterval(surface, 0);  // no panel shows it
         call.Return(RegisterHostHandle(surface));
     });
     // Throwback32: the EGL 1.5 and extension calls whose native objects or
@@ -3527,11 +3530,12 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         if (FrameProbeEnabled()) {
             ProbeFrame(display, surface);
         }
-        const bool pacing = PacingEnabled();
-        const auto before = pacing ? std::chrono::steady_clock::now()
+        pacing::BeforePresent(surface);
+        const bool timed = PacingEnabled();
+        const auto before = timed ? std::chrono::steady_clock::now()
                                    : std::chrono::steady_clock::time_point{};
         const int result = function != nullptr ? function(display, surface) : 0;
-        if (pacing) {
+        if (timed) {
             NotePacing(static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - before)
@@ -3566,6 +3570,12 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglSwapInterval", [](HleCall& call) {
         using Function = int (*)(void*, int);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglSwapInterval"));
+        using GetCurrentSurface = void* (*)(int);
+        static const auto current = reinterpret_cast<GetCurrentSurface>(EglSymbol("eglGetCurrentSurface"));
+        if (current != nullptr) {
+            constexpr int kDraw = 0x3059;  // EGL_DRAW
+            pacing::NoteSwapInterval(current(kDraw), static_cast<int>(call.Arg(1)));
+        }
         const int result = function != nullptr
                                ? function(LookupHostHandle(call.Arg(0)),
                                           static_cast<int>(call.Arg(1)))

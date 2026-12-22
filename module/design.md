@@ -244,6 +244,25 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
 A new per-game fix: a rule in the app's code, an entry point in `ModuleFixes.java`, a line in `kFixes`, and a case
 in `tools/java-fixes-test.sh`.
 
+## Frame pacing
+
+The panel's rate is Android's choice: a window's request is a preference (`preferredDisplayModeId`), and OxygenOS
+ignores it at launch. So the runtime holds a game to its rate on any panel (`runtime/include/armbat/frame_pacing.h`,
+the same code as in the app). 60, unless the switch `debug.armbat.framerate` names another rate from 30 to 240.
+
+- **When.** Only while `AChoreographer_registerRefreshRateCallback` reports a panel more than 3% faster than the
+  game's rate. On a panel that obeys the platform's own refreshes go through.
+- **Counting refreshes.** `AChoreographer` and Java's `Choreographer` called from native code run on a timer
+  (`timerfd` on the caller's looper) at the game's rate, and `Display.getRefreshRate` read from native code says
+  that rate. Not "skip some refreshes": 60 on 90 Hz would come as 11 and 22 ms, and an engine that waits for
+  16.7 ms falls to 45 on those (Swappy's `calculateSwapInterval`, Unity).
+- **Showing frames.** `eglSwapBuffers`, `vkQueuePresentKHR` and `ANativeWindow_unlockAndPost` wait for the frame's
+  turn. GLSurfaceView swaps from Java, past the game's EGL, so `EGLImpl.eglSwapBuffers` gets our native.
+- **Not covered.** A game that swaps through `android.opengl.EGL14` from Java or posts to `Choreographer` from its
+  own Java code sees the panel's rate there.
+- **Log.** `pace: the panel runs at 90.0 Hz, the game at 60.0 Hz: the game gets its own clock`. The switch
+  `debug.armbat.frame_pacing` set to 0 turns it off, to compare.
+
 ## Crash reports (rooted app)
 
 - **Abort, so the platform sees the crash (0.2.1).** A guest crash ends in `KillGuestProcess`

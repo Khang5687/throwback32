@@ -106,6 +106,12 @@ internal object GuestNatives {
     external fun windowSurfaces(): Int
 
     /**
+     * The frames a second the guest is to see and show, on any panel
+     * (runtime/include/armbat/frame_pacing.h). 60 until this is called.
+     */
+    external fun setFrameRate(rate: Float)
+
+    /**
      * One touch in the archive's own window pixels. A native activity reads
      * input through AInputQueue, not through the view it drew on, so the event
      * is queued there for the archive's own loop to pick up.

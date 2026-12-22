@@ -97,6 +97,7 @@ path. It changes the machine it runs on; do not use it on your own.
 | `guest-pages` | `tb32-guest-pages [rounds]`: mmap, munmap, mprotect, mremap, brk and shared files with 4 KiB guest pages on 4 KiB and on emulated 16 KiB host pages |
 | `texture-decode` | `tb32-texture-decode-test`: PVRTC, ATC and S3TC blocks and images with known pixels |
 | `shader-repair` | `tb32-shader-repair-test`: the two ES 1.00 shader repairs, shaders that must stay as they are, and uniform start values: read, merged and set on a fake driver |
+| `frame-pacing` | `tb32-frame-pacing-test`: three kinds of 60 fps game on simulated panels of 48 to 165 Hz: 60 frames a second and never more on a faster panel, not one frame moved on a panel that obeys |
 | `library-stamps` | `tb32-library-stamps`: when an unpacked library may be used again and when it is unpacked fresh |
 | `linked-archive` | `tb32-linked-archive <any-guest.apk> <cache> [folder]`: a guest started through a link to a picked file keeps reading its archive while the link moves to the library's copy and the picked file goes |
 | `crossing` | `tb32-crossing-bench <tb32-crossing.apk> <cache> [calls] [threads]`: what one guest call into host code costs (GLES draw, JNI, memcpy, mutex); fails on a wrong answer |

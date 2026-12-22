@@ -81,6 +81,7 @@
 #include <unistd.h>
 
 #include "armbat/a32_machine.h"
+#include "armbat/frame_pacing.h"
 #include "armbat/guest_arena.h"
 #include "armbat/handles.h"
 #include "armbat/hardware_buffer.h"
@@ -2818,6 +2819,14 @@ void RegisterVulkanFunctions(HleRegistry& registry) {
         }
         if (thunk == nullptr) {
             ARMBAT_LOG_ERROR(kTag, "vulkan: %s has no implementation", info.name);
+            continue;
+        }
+        if (std::strcmp(info.name, "vkQueuePresentKHR") == 0) {
+            registry.Add(info.name, [thunk](HleCall& call) {
+                // One frame a present; the queue stands for the window it feeds.
+                pacing::BeforePresent(reinterpret_cast<const void*>(std::uintptr_t{call.Arg(0)}));
+                thunk(call);
+            });
             continue;
         }
         registry.Add(info.name, thunk);
