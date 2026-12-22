@@ -921,6 +921,21 @@ uint64_t PortableHash(Result result) {
     return Hash(&result.calls, sizeof(result.calls), hash);
 }
 
+void PrintState(const Result& result) {
+    std::printf("  strict: status %x cpsr %08x fpscr %08x memory %016llx calls %016llx\n", result.status, result.cpsr, result.fpscr,
+                static_cast<unsigned long long>(result.memory), static_cast<unsigned long long>(result.calls));
+    const auto row = [](const char* name, const auto& values) {
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            std::printf("%s%s%-2zu %08x", i % 8 ? " " : "    ", name, i, values[i]);
+            if (i % 8 == 7) {
+                std::puts("");
+            }
+        }
+    };
+    row("r", result.regs);
+    row("s", result.ext);
+}
+
 // --- Halting ------------------------------------------------------------------
 
 // Endless guest loops: Run must return soon after another thread asks for it,
@@ -1063,6 +1078,11 @@ std::vector<Known> KnownCases() {
          {{0, G + 8}}, {{0, 11}, {1, 12}, {2, 13}, {3, 14}}, {}, 0},
         {"vstm r0!, {s0-s3}", {0xECA00A04}, false, {{0, G - 8}}, {{0, 11}, {1, 12}, {2, 13}, {3, 14}}, {},
          {{0, G + 8}}, {}, {{G - 8, 11}, {G - 4, 12}, {G, 13}, {G + 4, 14}}, 0},
+
+        // The cumulative flags of a conversion stay when more follows a read of FPSCR.
+        {"vmrs; vcvt.f32.s32; vadd; vmrs", {0xEEF10A10, 0xF3BB0603, 0xEE3AAA8B, 0xEEF11A10}, false, {}, {{6, 0x4220C82F}}, {},
+         {{0, 0}, {1, 0x10}}, {}, {}},
+        {"vcvt.f32.u32 before the end", {0xEEF10A10, 0xF3BB0683}, false, {}, {{6, 0x4220C82F}}, {}, {{0, 0}}, {{0, 0x4E844190}}, {}},
 
         // One access over the edge: the address of the abort is the edge.
         {"vstr d0 over the edge", {0xED800B00}, false, {{0, G - 4}}, {{0, 11}, {1, 12}}, {}, {{0, G - 4}}, {}, {{G - 4, 11}, {G, 12}}, 0},
@@ -1315,6 +1335,12 @@ int main(int argc, char** argv) {
             for (std::size_t r = 0; r < 16; ++r) {
                 std::printf("r%zu %08x -> %08x\n", r, program.regs[r], results[0].regs[r]);
             }
+            for (std::size_t e = 0; e < program.ext.size(); ++e) {
+                std::printf("s%zu %08x -> %08x\n", e, program.ext[e], results[0].ext[e]);
+            }
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                std::printf("fpscr %08x with %s\n", results[i].fpscr, variants[i].name.c_str());
+            }
             std::printf("status %x where %x\n", results[0].status, results[0].where);
         }
 
@@ -1344,7 +1370,22 @@ int main(int argc, char** argv) {
         }
 
         if (program.portable) {
-            const uint64_t hash = PortableHash(results[0]);
+            // Without strict_neon each backend cuts its own corners: arm64 runs
+            // NEON under the guest's FPCR, x64 keeps default NaNs and more of
+            // the standard value. Only the strict result is the manual's.
+            Result strict = results[0];
+            if (!program.strict_neon) {
+                Machine& machine = *machines[1][0];
+                g_variant = "all off, strict";
+                ::alarm(20);
+                machine.jit->InvalidateCacheRange(at, kSlotSize);
+                strict = RunProgram(base, machine, program);
+                ::alarm(0);
+            }
+            const uint64_t hash = PortableHash(strict);
+            if (show) {
+                PrintState(strict);
+            }
             if (record) {
                 std::fprintf(record, "%llu %016llx\n", static_cast<unsigned long long>(seed), static_cast<unsigned long long>(hash));
             }
@@ -1352,6 +1393,7 @@ int main(int argc, char** argv) {
                 ++compared;
                 if (expected[seed] != hash && ++foreign <= 10) {
                     std::printf("note: seed %llu differs from the recorded result with every switch off\n", static_cast<unsigned long long>(seed));
+                    PrintState(strict);  // compare with --show on the other backend
                 }
             }
         }
