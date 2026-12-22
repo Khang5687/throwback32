@@ -113,12 +113,18 @@ void WriteGuestU32(HleCall& call, std::uint32_t address, std::uint32_t value) {
     }
 }
 
-// The pump of one callback stream: one guest callback per burst, then a
-// blocking write of that burst. It leaves when the stream is stopped or the
-// guest answers STOP.
+// The pump of one callback stream. Output: one guest callback per burst, then a
+// blocking write of that burst. Input: a blocking read of one burst, then the
+// callback that gets it. It leaves when the stream is stopped or the guest
+// answers STOP.
 void Pump(std::shared_ptr<Stream> stream) {
     using Write = std::int32_t (*)(void*, const void*, std::int32_t, std::int64_t);
     static const auto write = Fn<Write>("AAudioStream_write");
+    using Read = std::int32_t (*)(void*, void*, std::int32_t, std::int64_t);
+    static const auto read = Fn<Read>("AAudioStream_read");
+    using Direction = std::int32_t (*)(void*);
+    static const auto direction = Fn<Direction>("AAudioStream_getDirection");
+    constexpr std::int32_t kDirectionInput = 1;  // AAUDIO_DIRECTION_INPUT
     GuestCallResultRunner runner;
     HleRegistry* registry = nullptr;
     {
@@ -126,7 +132,8 @@ void Pump(std::shared_ptr<Stream> stream) {
         runner = g_runner;
         registry = g_registry;
     }
-    if (!runner || registry == nullptr || write == nullptr) {
+    const bool input = direction != nullptr && direction(stream->host) == kDirectionInput;
+    if (!runner || registry == nullptr || (input ? read == nullptr : write == nullptr)) {
         ARMBAT_LOG_WARN("Armbat", "aaudio: stream 0x%08x has no way to run its callback",
                         stream->handle);
         return;
@@ -135,6 +142,21 @@ void Pump(std::shared_ptr<Stream> stream) {
     void* bytes = registry->Arena().Ptr(stream->buffer);
     unsigned rounds = 0;
     while (stream->running.load(std::memory_order_acquire)) {
+        std::uint32_t got = 0;
+        while (input && got < frames && stream->running.load(std::memory_order_acquire)) {
+            const std::int32_t count =
+                read(stream->host, static_cast<std::uint8_t*>(bytes) + got * stream->frame_bytes,
+                     static_cast<std::int32_t>(frames - got), 1000000000LL);
+            if (count < 0) {
+                ARMBAT_LOG_WARN("Armbat", "aaudio: 0x%08x read failed %d", stream->handle, count);
+                stream->running.store(false, std::memory_order_release);
+                return;
+            }
+            got += static_cast<std::uint32_t>(count);
+        }
+        if (input && got < frames) {
+            break;  // stopped while it waited for the device
+        }
         std::uint32_t result = 0;
         if (!runner(stream->data_callback,
                     {stream->handle, stream->data_user, stream->buffer, frames}, &result)) {
@@ -145,6 +167,9 @@ void Pump(std::shared_ptr<Stream> stream) {
         if (static_cast<std::int32_t>(result) == kCallbackStop) {
             ARMBAT_LOG_INFO("Armbat", "aaudio: 0x%08x callback asked to stop", stream->handle);
             break;
+        }
+        if (input) {
+            continue;
         }
         const std::int32_t written =
             write(stream->host, bytes, static_cast<std::int32_t>(frames), 1000000000LL);

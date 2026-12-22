@@ -450,15 +450,19 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
             name.path.assign(target, static_cast<std::size_t>(got));
         }
         struct stat about {};
-        if (::fstat(fd, &about) == 0) {
+        const bool known = ::fstat(fd, &about) == 0;
+        if (known) {
             name.device = about.st_dev;
             name.inode = about.st_ino;
         }
         file = std::make_shared<const FileName>(std::move(name));
         // Asked before anything is taken away: a descriptor that cannot be read
         // (closed, write-only, a directory) must leave a MAP_FIXED range as it is.
+        // Not a device shared with it: an ashmem region from Java or a graphics
+        // buffer refuses a read and maps all the same.
+        const bool device = known && (flags & kMapShared) != 0 && !S_ISREG(about.st_mode) && !S_ISDIR(about.st_mode);
         char first = 0;
-        if (::pread(fd, &first, 1, static_cast<off_t>(page_offset) * static_cast<off_t>(kPageSize)) < 0) {
+        if (!device && ::pread(fd, &first, 1, static_cast<off_t>(page_offset) * static_cast<off_t>(kPageSize)) < 0) {
             return fail(errno);
         }
     }
