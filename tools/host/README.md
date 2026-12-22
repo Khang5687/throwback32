@@ -102,7 +102,8 @@ path. It changes the machine it runs on; do not use it on your own.
 
 Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine
 of freed memory otherwise fills over the 2000 threads and reads as RSS growth
-to the test's `rss_flat` check. Expect about 10 minutes for it under ASan and
+to the test's `rss_flat` check. Under TSan that check always passes, because
+the RSS holds TSan's own shadow. Expect about 10 minutes for it under ASan and
 5 under TSan (30 s plain).
 
 ## Teardown

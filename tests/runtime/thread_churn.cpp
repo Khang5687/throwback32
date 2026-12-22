@@ -154,7 +154,14 @@ int main(int argc, char** argv) {
           "key buffers never freed: " + std::to_string(left) + " of " + std::to_string(threads));
     check("guest_heap_flat", end_heap - base_heap <= kHeapSlackKib,
           "heap_kib " + std::to_string(base_heap) + " -> " + std::to_string(end_heap));
-    check("rss_flat", end_rss - base_rss <= kRssSlackKib,
+    // TSan's shadow memory is in the RSS, and TSan drops and refills it when it
+    // likes: the same build read 306 -> 310 MiB and 259 -> 304 MiB.
+#if defined(__SANITIZE_THREAD__)
+    constexpr bool kRssIsOurs = false;
+#else
+    constexpr bool kRssIsOurs = true;
+#endif
+    check("rss_flat", !kRssIsOurs || end_rss - base_rss <= kRssSlackKib,
           "rss_kib " + std::to_string(base_rss) + " -> " + std::to_string(end_rss) + " over " +
               std::to_string(threads - kBaselineThreads) + " threads");
     std::printf("CHURN DONE fails=%d\n", fails);

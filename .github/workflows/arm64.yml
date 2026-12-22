@@ -98,7 +98,12 @@ jobs:
 
       - name: Pack the programs for the next jobs
         if: ${{ !cancelled() }}
-        run: tar czf programs.tar.gz -C build/host-arm64-plain tests/throwback32-run tests/tb32-a32-difftest bench
+        # With Dynarmic's instruction tables, which the patches change and the
+        # difftest reads; the next jobs have no submodules.
+        run: |
+          tar czf programs.tar.gz \
+            -C "$GITHUB_WORKSPACE/build/host-arm64-plain" tests/throwback32-run tests/tb32-a32-difftest bench \
+            -C "$GITHUB_WORKSPACE" third_party/dynarmic/src/dynarmic/frontend/A32/decoder
 
       - name: Upload the programs
         if: ${{ !cancelled() }}
@@ -193,6 +198,7 @@ jobs:
             "$RUNNER_TEMP/venv/bin/python" tests/difftest/difftest.py \
               --harness programs/tests/tb32-a32-difftest "$@"
           }
+          cp -r programs/third_party/. third_party/
           mkdir -p difftest
           difftest regress | tee difftest/regress.txt
           difftest regress --config ship | tee difftest/regress-ship.txt
