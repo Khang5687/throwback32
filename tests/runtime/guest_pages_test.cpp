@@ -164,6 +164,21 @@ std::size_t Resident(void* address, std::size_t length) {
     return count;
 }
 
+// The kernel counts a page it is moving as resident, so one look can be wrong;
+// memory that was not given back stays.
+bool NoneResident(void* address, std::size_t length) {
+    std::size_t count = 0;
+    for (int look = 0; look < 100; ++look) {
+        count = Resident(address, length);
+        if (count == 0) {
+            return true;
+        }
+        ::usleep(2000);
+    }
+    std::printf("%zu host pages of %zu bytes at %p are still resident\n", count, length, address);
+    return false;
+}
+
 bool AllAre(const unsigned char* bytes, std::size_t length, unsigned char value) {
     for (std::size_t i = 0; i < length; ++i) {
         if (bytes[i] != value) {
@@ -421,12 +436,12 @@ void GivenBack(std::uint64_t host) {
     const std::uint32_t big = kWindow + 0x100000;
     CHECK(w.arena.UsedPages(big, big + kBig).second == 0);
     CHECK(w.Map(big, kBig, kAt) == big);
-    CHECK(Resident(w.At(big), kBig) == 0);
+    CHECK(NoneResident(w.At(big), kBig));
     CHECK(w.arena.UsedPages(big, big + kBig) == std::make_pair(std::uint64_t{big}, std::uint64_t{big + kBig}));
     std::memset(w.At(big), 0x61, kBig);
     CHECK(Resident(w.At(big), kBig) != 0);
     CHECK(w.memory.Unmap(big, kBig));
-    CHECK(Resident(w.At(big), kBig) == 0);
+    CHECK(NoneResident(w.At(big), kBig));
     CHECK(w.arena.UsedPages(big, big + kBig).second == 0);
     CHECK(w.Map(big, kBig, kAt) == big);
     CHECK(AllAre(w.At(big), kBig, 0));
@@ -434,7 +449,7 @@ void GivenBack(std::uint64_t host) {
     // Part of it goes, off the host's borders: what stays keeps its bytes.
     std::memset(w.At(big), 0x62, kBig);
     CHECK(w.memory.Unmap(big + kPage, kBig - 3 * kPage));
-    CHECK(Resident(w.At(big + 4 * kPage), kBig - 8 * kPage) == 0);
+    CHECK(NoneResident(w.At(big + 4 * kPage), kBig - 8 * kPage));
     CHECK(AllAre(w.At(big), kPage, 0x62) && AllAre(w.At(big + kBig - 2 * kPage), 2 * kPage, 0x62));
     // A small piece beside it, then one map over used and given-back pages.
     CHECK(w.memory.Unmap(big + kBig - 2 * kPage, kPage));
@@ -453,7 +468,7 @@ void GivenBack(std::uint64_t host) {
         for (std::uint32_t i = 0; i < kBig / kPage; ++i) {
             CHECK(w.memory.Unmap(big + (up ? i : kBig / kPage - 1 - i) * kPage, kPage));
         }
-        CHECK(Resident(w.At(big), kBig) == 0);
+        CHECK(NoneResident(w.At(big), kBig));
         CHECK(w.Map(big, kBig, kAt) == big);
         CHECK(AllAre(w.At(big), kBig, 0));
     }
@@ -504,7 +519,7 @@ void GivenBack(std::uint64_t host) {
         CHECK(FileByte(file, skip * kPage) == 0x21 && FileByte(file, view_size - 1) == 0x21 &&
               FileByte(file, 64 * kPage - 1) == 0x21);
         CHECK(w.memory.Unmap(big, kBig + skip * kPage));
-        CHECK(Resident(w.At(big), kBig) == 0);
+        CHECK(NoneResident(w.At(big), kBig));
     }
     // A view over private memory, and private memory again.
     CHECK(w.Map(big, kBig, kAt) == big);
@@ -518,13 +533,13 @@ void GivenBack(std::uint64_t host) {
     // mremap: the tail that goes, the range that is left behind, the growth.
     std::memset(w.At(big), 0x6b, kBig);
     CHECK(w.memory.Remap(big, kBig, 3 * kPage, 1, 0).address == big);
-    CHECK(Resident(w.At(big + 4 * kPage), kBig - 4 * kPage) == 0);
+    CHECK(NoneResident(w.At(big + 4 * kPage), kBig - 4 * kPage));
     CHECK(w.memory.Remap(big, 3 * kPage, kBig, 1, 0).address == big);
     CHECK(AllAre(w.At(big), 3 * kPage, 0x6b) && AllAre(w.At(big + 3 * kPage), kBig - 3 * kPage, 0));
     std::memset(w.At(big), 0x6c, kBig);
     const std::uint32_t target = big + 2 * kBig;
     CHECK(w.memory.Remap(big, kBig, kBig, 3, target).address == target);
-    CHECK(AllAre(w.At(target), kBig, 0x6c) && Resident(w.At(big), kBig) == 0);
+    CHECK(AllAre(w.At(target), kBig, 0x6c) && NoneResident(w.At(big), kBig));
     CHECK(w.Map(big, kBig, kAt) == big);
     CHECK(AllAre(w.At(big), kBig, 0));
 
@@ -533,7 +548,7 @@ void GivenBack(std::uint64_t host) {
     CHECK(w.memory.Break(kBrkEnd) == kBrkEnd);
     std::memset(w.At(kBrk), 0x6d, kBrkEnd - kBrk);
     CHECK(w.memory.Break(half) == half);
-    CHECK(Resident(w.At(kBrk + 103 * kPage), kBrkEnd - kBrk - 103 * kPage) == 0);
+    CHECK(NoneResident(w.At(kBrk + 103 * kPage), kBrkEnd - kBrk - 103 * kPage));
     CHECK(w.memory.Break(kBrkEnd) == kBrkEnd);
     CHECK(AllAre(w.At(kBrk), 101 * kPage, 0x6d) &&
           AllAre(w.At(kBrk + 101 * kPage), kBrkEnd - kBrk - 101 * kPage, 0));
