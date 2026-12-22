@@ -96,28 +96,9 @@ jobs:
           export ARMBAT_NINJA="$(command -v ninja)"
           cmake --build --preset host-arm64-plain --target tb32-a32-difftest throwback32-run tb32_bench_guests tb32_bench_static
 
-      - name: Difftest
+      - name: Pack the programs for the next jobs
         if: ${{ !cancelled() }}
-        # The regress command fails when an instruction the patches fixed goes
-        # wrong again. The random runs are a report: their mismatches need
-        # reading (encodings no ARMv7 CPU has, forms the manual leaves open).
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet unicorn==2.1.4
-          difftest() {
-            "$RUNNER_TEMP/venv/bin/python" tests/difftest/difftest.py \
-              --harness build/host-arm64-plain/tests/tb32-a32-difftest "$@"
-          }
-          mkdir -p difftest
-          difftest regress | tee difftest/regress.txt
-          difftest regress --config ship | tee difftest/regress-ship.txt
-          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --out difftest/strict | tee difftest/strict.txt
-          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --config ship --out difftest/ship | tee difftest/ship.txt
-        shell: bash
-
-      - name: Pack the programs for the speed tests
-        if: ${{ !cancelled() }}
-        run: tar czf programs.tar.gz -C build/host-arm64-plain tests/throwback32-run bench
+        run: tar czf programs.tar.gz -C build/host-arm64-plain tests/throwback32-run tests/tb32-a32-difftest bench
 
       - name: Upload the programs
         if: ${{ !cancelled() }}
@@ -138,7 +119,6 @@ jobs:
             build/*.configure.log
             build/host-arm64-plain/host-build.log
             build/host-arm64-plain/host-tests/*.log
-            difftest
 
   sanitize:
     needs: guest
@@ -181,6 +161,53 @@ jobs:
             build/*.configure.log
             build/host-arm64-*/host-build.log
             build/host-arm64-*/host-tests/*.log
+
+  difftest:
+    needs: [guest, plain]
+    if: ${{ !cancelled() && needs.guest.result == 'success' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the programs
+        uses: actions/download-artifact@v4
+        with:
+          name: programs
+
+      - name: Machine
+        run: tools/host/ci-arm64-setup.sh programs.tar.gz programs
+
+      - name: Difftest
+        # The regress command fails when an instruction the patches fixed goes
+        # wrong again. The random runs are a report: their mismatches need
+        # reading (encodings no ARMv7 CPU has, forms the manual leaves open).
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet unicorn==2.1.4
+          difftest() {
+            "$RUNNER_TEMP/venv/bin/python" tests/difftest/difftest.py \
+              --harness programs/tests/tb32-a32-difftest "$@"
+          }
+          mkdir -p difftest
+          difftest regress | tee difftest/regress.txt
+          difftest regress --config ship | tee difftest/regress-ship.txt
+          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --out difftest/strict | tee difftest/strict.txt
+          difftest run --count 50000 --seed "$GITHUB_RUN_NUMBER" --config ship --out difftest/ship | tee difftest/ship.txt
+        shell: bash
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: difftest
+          path: |
+            machine.txt
+            difftest
 
   bench:
     needs: [guest, plain]
