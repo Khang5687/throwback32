@@ -190,6 +190,17 @@ internal class GuestClaim<T : Any> {
     /** Whether [who] may end the game, its service and the process. */
     fun mayEnd(who: T): Boolean = holder == null || holder === who
 
+    /**
+     * [who] was asked for the game that is alive. Its holder alone brings it
+     * back, never another start of the container's activity: Android may not
+     * find the holder's task (a file manager's) and would build one more copy,
+     * which is asked the same again.
+     */
+    fun bringBack(who: T, back: (holder: T, elsewhere: Boolean) -> Unit) {
+        val holder = holder ?: return
+        back(holder, holder !== who)
+    }
+
     /** [who] has no game any more. A start still on its way keeps the process taken until [loaded]. */
     fun release(who: T) {
         if (holder !== who) {

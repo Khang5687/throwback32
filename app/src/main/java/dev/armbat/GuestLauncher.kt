@@ -1492,6 +1492,9 @@ class GuestLauncher(private val host: Activity) {
     /** Called when the archive has no activity left but runs on in a foreground service (see [GuestBackground]). */
     var onHeld: (() -> Unit)? = null
 
+    /** The player wants the archive that is alive here back; the request may come from another copy of the activity. */
+    var onWanted: (() -> Unit)? = null
+
     private val presence = GuestPresence()
 
     // The archive ended while the player was in the library: the process, and
@@ -1500,6 +1503,7 @@ class GuestLauncher(private val host: Activity) {
 
     // The archive's dialogs and popups, while the library lies over it.
     private var hiddenWindows: List<View> = emptyList()
+    private val watchWindows = Runnable(::hideLateWindows)
 
     /** Called on the UI thread for every step of the boot sequence. */
     var onStage: ((LaunchStage) -> Unit)? = null
@@ -2664,11 +2668,11 @@ class GuestLauncher(private val host: Activity) {
             deliverGuestPermissions(code, emptyArray(), IntArray(0))
             return
         }
-        runCatching {
-            screen.answered(presence, pending, { hosted }) {
-                deliverGuestPermissions(code, emptyArray(), IntArray(0))
-            }
-        }.onFailure { ArmbatLog.w(TAG, "guest ${screen.info.name} after its permission answer: ${it.cause ?: it}") }
+        // Not caught: what the archive throws from its answer ends the process
+        // with a crash report, as on a phone.
+        screen.answered(presence, pending, { hosted }) {
+            deliverGuestPermissions(code, emptyArray(), IntArray(0))
+        }
     }
 
     private fun grantedWithoutAsking(activity: Activity, permission: String): Boolean =
@@ -3157,24 +3161,35 @@ class GuestLauncher(private val host: Activity) {
             presence.holdOrientation(orientation)
             frameRate.clear()
         }
+        hideLateWindows()
         ArmbatLog.i(TAG, "guest behind the library: $alivePackage")
     }
 
     /**
-     * A dialog the archive opens behind the library is a window above it and
-     * takes the focus: it waits for the archive's return like the ones that
-     * were there before. Called when the container's window loses or gets the
-     * focus, and when it is back on screen.
+     * A window the archive opens behind the library lies above it: it waits
+     * for the archive's return like the ones that were there before. A dialog
+     * takes the focus, and the container's activity calls this then; a popup
+     * without focus tells nobody, so the list is also read again while the
+     * library is in front.
      */
     fun hideLateWindows() {
-        if (session != null && presence.covered) {
-            hideWindows { ofGuest(it.context) }
+        val decor = host.window.decorView
+        decor.removeCallbacks(watchWindows)
+        if (session == null || !presence.covered) {
+            return
+        }
+        hideWindows { ofGuest(it.context) }
+        if (presence.libraryInFront) {
+            decor.postDelayed(watchWindows, LATE_WINDOW_MS)
         }
     }
 
     private fun hideWindows(wanted: (View) -> Boolean) {
         val shown = android.view.inspector.WindowInspector.getGlobalWindowViews()
             .filter { it.visibility == View.VISIBLE && wanted(it) }
+        if (shown.isEmpty()) {
+            return
+        }
         shown.forEach { it.visibility = View.INVISIBLE }
         hiddenWindows = (hiddenWindows + shown).distinct()
     }
@@ -3187,6 +3202,20 @@ class GuestLauncher(private val host: Activity) {
 
     /** The orientation the archive asked for while the library is in front, or null. */
     val heldOrientation: Int? get() = presence.orientation
+
+    /**
+     * The player wants the archive that is alive: the copy of the activity that
+     * holds it brings it back and comes to the front with its own task. This
+     * one goes, when it is another.
+     */
+    fun wanted() = claim.bringBack(this) { holder, elsewhere ->
+        if (elsewhere) {
+            ArmbatLog.i(TAG, "launch: $alivePackage is alive in task ${holder.host.taskId}, which comes forward")
+            host.getSystemService(android.app.ActivityManager::class.java).moveTaskToFront(holder.host.taskId, 0)
+            host.finish()
+        }
+        holder.onWanted?.invoke()
+    }
 
     /** The player asked for the archive again; the time to its onResume counts from here. */
     fun ask() = presence.ask()
@@ -3798,6 +3827,9 @@ class GuestLauncher(private val host: Activity) {
         // QueuedWork's one message, and how long its writes may take.
         private const val QUEUED_WORK_RUN = 1
         private const val PREFERENCES_WAIT_MS = 2_000L
+
+        /** How long a popup the archive opens behind the library may be seen. */
+        private const val LATE_WINDOW_MS = 250L
 
         /** The process builds one guest world, however many copies of the container's activity it has. */
         private val claim = GuestClaim<GuestLauncher>()

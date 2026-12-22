@@ -50,6 +50,12 @@ class RestartActivity : Activity() {
         }
     }
 
+    // The old process may still be on its way out: leaving now would show a
+    // library whose taps do nothing.
+    @Deprecated("The manifest keeps this activity on the old back callback")
+    @Suppress("MissingSuperCall")
+    override fun onBackPressed() = Unit
+
     private fun askToEnd(token: IBinder, pid: Int) {
         if (gone) {
             return

@@ -156,6 +156,7 @@ class MainActivity : ComponentActivity() {
             showLibrary()
         }
         guest.onHeld = ::showLibrary
+        guest.onWanted = ::resumeGame
         // Only for the start it was sent with: a process Android ended comes
         // back to the library.
         playApk = intent?.getStringExtra(EXTRA_PLAY)?.takeIf { savedInstanceState == null }
@@ -262,22 +263,14 @@ class MainActivity : ComponentActivity() {
                     showLibrary()
                 }
             }
-            target == guest.alivePackage -> resumeGame()
+            target == guest.alivePackage -> guest.wanted()
             guest.isRunning() -> restartWith(Intent(intent))
             else -> launchRequests++
         }
     }
 
-    /** Back to the archive that is alive. Posted: the tap that asks for it comes from the view this removes. */
+    /** Back to the archive this copy of the activity holds (see [GuestLauncher.wanted]). Posted: the tap that asks for it comes from the view this removes. */
     private fun resumeGame() {
-        if (!guest.isRunning()) {
-            // Alive behind another copy of this activity (a file manager
-            // opened this one in its own task): that one comes forward.
-            val name = guest.alivePackage ?: return
-            finish()
-            startActivity(ownStart().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("launch", name))
-            return
-        }
         guest.ask()
         window.decorView.post {
             if (leaving || !guest.isRunning()) {
@@ -909,7 +902,7 @@ class MainActivity : ComponentActivity() {
                             launchError = getString(R.string.import_title)
                             return
                         }
-                        resumeGame()
+                        guest.wanted()
                         return
                     }
                     GuestPresence.Choice.SWITCH -> {

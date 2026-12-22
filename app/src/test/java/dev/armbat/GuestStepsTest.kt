@@ -4,6 +4,7 @@ package dev.armbat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -140,6 +141,28 @@ class GuestStepsTest {
         claim.release("second")
         assertEquals("first", claim.holder)
         assertTrue(claim.mayEnd("first"))
+    }
+
+    @Test
+    fun theCopyThatHoldsTheGameBringsItBackWhicheverIsAsked() {
+        val claim = GuestClaim<String>()
+        val back = ArrayList<Pair<String, Boolean>>()
+        claim.bringBack("first") { holder, elsewhere -> back += holder to elsewhere }
+        assertTrue(back.isEmpty())
+
+        claim.take("first")
+        claim.bringBack("first") { holder, elsewhere -> back += holder to elsewhere }
+        claim.bringBack("second") { holder, elsewhere -> back += holder to elsewhere }
+        assertEquals(listOf("first" to false, "first" to true), back)
+    }
+
+    @Test
+    fun whatAPermissionAnswerThrowsReachesTheProcess() {
+        val splash = Screen("splash")
+        inFront(splash)
+        assertThrows(IllegalStateException::class.java) {
+            splash.answered(presence, requests, { stack.lastOrNull() }) { error("no storage") }
+        }
     }
 
     @Test

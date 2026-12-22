@@ -332,7 +332,7 @@
             Ends the main process, which holds one game for its whole life,
             and starts it again: another game, or the library after Close. In
             the crash watcher's process, which runs while a game does. A
-            rotation must not build it twice.
+            rotation must not build it twice, and back does nothing there.
         -->
         <activity
             android:name=".RestartActivity"
@@ -340,6 +340,7 @@
             android:process=":report"
             android:taskAffinity="${applicationId}.restart"
             android:excludeFromRecents="true"
+            android:enableOnBackInvokedCallback="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|colorMode|keyboard|keyboardHidden|navigation"
             android:theme="@style/Theme.Armbat" />
 
