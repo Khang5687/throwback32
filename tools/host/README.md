@@ -98,6 +98,7 @@ path. It changes the machine it runs on; do not use it on your own.
 | `texture-decode` | `tb32-texture-decode-test`: PVRTC, ATC and S3TC blocks and images with known pixels |
 | `shader-repair` | `tb32-shader-repair-test`: the two ES 1.00 shader repairs, shaders that must stay as they are, and uniform start values: read, merged and set on a fake driver |
 | `library-stamps` | `tb32-library-stamps`: when an unpacked library may be used again and when it is unpacked fresh |
+| `linked-archive` | `tb32-linked-archive <any-guest.apk> <cache> [folder]`: a guest started through a link to a picked file keeps reading its archive while the link moves to the library's copy and the picked file goes |
 | `crossing` | `tb32-crossing-bench <tb32-crossing.apk> <cache> [calls] [threads]`: what one guest call into host code costs (GLES draw, JNI, memcpy, mutex); fails on a wrong answer |
 
 Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine

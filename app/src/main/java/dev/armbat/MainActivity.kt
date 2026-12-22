@@ -37,6 +37,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
@@ -898,6 +899,13 @@ class MainActivity : ComponentActivity() {
             if (!requireStorage()) {
                 return
             }
+            // A game that is alive has its files open; any other has to find them.
+            if (guest.choose(app.path) != GuestPresence.Choice.RESUME) {
+                library.hindrance(app)?.let { note ->
+                    launchError = gameNoteText(context, note)
+                    return
+                }
+            }
             if (running == null) {
                 when (guest.choose(app.path)) {
                     GuestPresence.Choice.RESUME -> {
@@ -1018,6 +1026,21 @@ class MainActivity : ComponentActivity() {
         }
 
         LaunchedEffect(resumes) { refreshRoot() }
+
+        // What could not be copied into the library is tried again: the user
+        // may have made room, or put the card back in.
+        LaunchedEffect(resumes) {
+            if (GuestStorage.isAvailable()) {
+                withContext(Dispatchers.IO) { library.retry() }
+            }
+        }
+
+        // A copy behind the library is done, or failed.
+        LaunchedEffect(Library.changes) {
+            if (Library.changes > 0) {
+                refresh()
+            }
+        }
 
         fun switchRoot(on: Boolean) {
             val state = root ?: return
@@ -1174,6 +1197,12 @@ class MainActivity : ComponentActivity() {
             // A cancelled import does not say which games it had finished.
             if (added || results.isEmpty()) {
                 if (root != null) refreshRoot() else refresh()
+            }
+            if (added) {
+                // The first frame draws the new tile; the second comes when that one is on its way out.
+                repeat(2) { withFrameNanos {} }
+                val spent = android.os.SystemClock.elapsedRealtime() - importer.pickedAt
+                ArmbatLog.i("Armbat", "import times: pick to tile $spent ms")
             }
             importer.taken()
         }

@@ -10,7 +10,7 @@
 # all: asan and tsan. plain: no sanitizer, full speed.
 #
 # Tests: selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls names structcopy oldlocks
-# log-ring crash-record texture-decode shader-repair guest-pages library-stamps crossing (default: all). A test fails when it exits non-zero or when its sanitizer reports
+# log-ring crash-record texture-decode shader-repair guest-pages library-stamps linked-archive crossing (default: all). A test fails when it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-<x64|arm64>-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
 #
@@ -50,7 +50,7 @@ aarch64 | arm64) arch=arm64 ;;
 *) arch=x64 ;;
 esac
 all_tests=(selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls names structcopy oldlocks
-    log-ring crash-record texture-decode shader-repair guest-pages library-stamps crossing)
+    log-ring crash-record texture-decode shader-repair guest-pages library-stamps linked-archive crossing)
 if [[ $# -gt 0 ]]; then
     tests=("$@")
 else
@@ -157,7 +157,7 @@ for f in "${flavours[@]}"; do
     fi
     if ! "${prefix[@]}" "$cmake" --build "$build" --target armbat-selftest throwback32-run \
         tb32-thread-churn tb32-guest-file tb32-late-library tb32-exclusive-aba tb32-log-ring tb32-crash-record tb32_bench_guests \
-        tb32-texture-decode-test tb32-shader-repair-test tb32-guest-pages tb32-library-stamps tb32-crossing-bench \
+        tb32-texture-decode-test tb32-shader-repair-test tb32-guest-pages tb32-library-stamps tb32-linked-archive tb32-crossing-bench \
         tb32_sysload_guests tb32_icu_guest tb32_newer_guest >"$build/host-build.log" 2>&1; then
         echo "FAIL $preset build (see $build/host-build.log)"
         failed=1
@@ -197,6 +197,7 @@ for f in "${flavours[@]}"; do
         shader-repair) cmd=("$build/tests/tb32-shader-repair-test") ;;
         guest-pages) cmd=("$build/tests/tb32-guest-pages") ;;
         library-stamps) cmd=("$build/tests/tb32-library-stamps" "$cache") ;;
+        linked-archive) cmd=("$build/tests/tb32-linked-archive" "$build/bench/tb32-names.apk" "$cache") ;;
         # A speed test, run here for its checked answers and the race checker.
         crossing) cmd=("$build/tests/speed/tb32-crossing-bench" "$build/bench/tb32-crossing.apk" "$cache" 5000 4) ;;
         esac

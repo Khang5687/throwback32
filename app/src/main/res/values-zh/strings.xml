@@ -67,6 +67,12 @@
     <string name="import_newer_android">此游戏需要 Android %1$s 或更高版本。</string>
     <string name="import_no_room">可用空间不足：需要 %1$s，仅剩 %2$s。</string>
     <string name="import_not_saved">手机无法保存文件。请检查存储空间后重试。</string>
+    <string name="game_copying">仍在复制，请暂时保留所选文件。</string>
+    <string name="game_no_room">未复制：可用空间不足。请保留所选文件并清理空间。</string>
+    <string name="game_not_saved">未复制：手机无法保存。请保留所选文件。</string>
+    <string name="game_file_gone">所选文件已不存在。请重新添加游戏。</string>
+    <string name="game_file_changed">所选文件已被更改。请重新添加游戏。</string>
+    <string name="game_file_damaged">所选文件已损坏。请重新获取文件，再添加游戏。</string>
     <string name="error_already_added">已添加</string>
     <string name="error_already_added_detail">%1$s 已在应用库中。</string>
     <string name="ok">确定</string>

@@ -41,6 +41,7 @@ class ImportTextTest {
     )
 
     private fun texts(): List<String> = problems.map { importProblemText(context, it) } +
+        GameNote.entries.map { gameNoteText(context, it) } +
         listOf(
             ImportResult.Duplicate(app),
             ImportResult.Expansions("com.example.game", app),

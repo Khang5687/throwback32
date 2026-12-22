@@ -1,4 +1,4 @@
-// Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it; the details screen offers the game's frame rate.
+// Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it; the details screen offers the game's frame rate; a game whose copy is not in the library yet says so (GameNote).
 // Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet) and a "Clear saved translations" row with their size (SavedTranslations), greyed out while the game starts or when nothing is saved.
 // Also: a game that is alive is marked in the list with Resume and Close, a tap on its row resumes it (a long press opens its details), and its details offer Close instead of Delete.
 @file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -368,6 +368,7 @@ private fun GameRow(
                 if (app.version.isNotBlank()) {
                     Text(app.version, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                app.note?.let { GameNoteLine(it) }
                 if (showPackage) {
                     // Whole, over two lines if it must, broken only after a
                     // dot (a zero-width space there): the part that tells the
@@ -525,7 +526,10 @@ fun DetailsScreen(
                         Text(app.label, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     },
                     supportingContent = {
-                        Text("${app.packageName} · ${app.version}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Column {
+                            Text("${app.packageName} · ${app.version}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            app.note?.let { GameNoteLine(it) }
+                        }
                     },
                 )
                 OutlinedButton(

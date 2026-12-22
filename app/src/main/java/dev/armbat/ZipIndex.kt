@@ -98,6 +98,31 @@ internal class ZipIndex private constructor(private val data: Slice, val entries
     fun open(entry: Entry): InputStream = Checked(content(entry), entry)
 
     /**
+     * The first entry that does not read back as the table says, or null.
+     * [step] is called between chunks. The packers of some protected games set
+     * the encrypted flag or name a method that does not exist, which the
+     * platform ignores, so those entries say nothing.
+     */
+    fun damaged(step: () -> Unit): Entry? {
+        val buffer = ByteArray(BUFFER)
+        return entries.firstOrNull { entry ->
+            if (entry.encrypted || (!entry.deflated && entry.packedSize != entry.size)) {
+                return@firstOrNull false
+            }
+            try {
+                open(entry).use { input ->
+                    while (input.read(buffer) >= 0) {
+                        step()
+                    }
+                }
+                false
+            } catch (_: IOException) {
+                true
+            }
+        }
+    }
+
+    /**
      * A small entry in memory; one over [limit] throws. Not held to its CRC:
      * the platform does not check a manifest's either.
      */

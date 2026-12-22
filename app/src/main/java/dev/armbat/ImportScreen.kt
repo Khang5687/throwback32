@@ -4,6 +4,7 @@ package dev.armbat
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.text.format.Formatter
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -20,6 +22,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
@@ -52,11 +56,16 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
     var results by mutableStateOf<List<ImportResult>?>(null)
         private set
 
+    /** When the pick of the last import reached the app, for the log. */
+    var pickedAt = 0L
+        private set
+
     /** Imports [uris] into the library, or with [install] into Android itself (root mode). */
     fun start(uris: List<Uri>, install: Boolean = false) {
         if (running || uris.isEmpty()) {
             return
         }
+        pickedAt = SystemClock.elapsedRealtime()
         running = true
         percent = -1
         job = viewModelScope.launch {
@@ -179,6 +188,27 @@ internal fun importProblemText(context: Context, problem: ImportProblem): String
         "NO_MATCHING_ABIS" in problem.reason -> context.getString(R.string.root_install_off)
         else -> context.getString(R.string.root_install_failed, problem.reason)
     }
+}
+
+/** What the library says about a game that is not copied yet, or could not be. */
+internal fun gameNoteText(context: Context, note: GameNote): String = context.getString(
+    when (note) {
+        GameNote.COPYING -> R.string.game_copying
+        GameNote.NO_ROOM -> R.string.game_no_room
+        GameNote.NOT_SAVED -> R.string.game_not_saved
+        GameNote.GONE -> R.string.game_file_gone
+        GameNote.CHANGED -> R.string.game_file_changed
+        GameNote.DAMAGED -> R.string.game_file_damaged
+    },
+)
+
+/** [gameNoteText] below a game's name; red when something is wrong. */
+@Composable
+internal fun GameNoteLine(note: GameNote) {
+    Text(
+        gameNoteText(LocalContext.current, note),
+        color = if (note == GameNote.COPYING) Color.Unspecified else MaterialTheme.colorScheme.error,
+    )
 }
 
 /** The version a phone's About page shows for an API level the app can meet (it needs 31 itself). */

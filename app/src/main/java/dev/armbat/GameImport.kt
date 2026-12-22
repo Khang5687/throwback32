@@ -1,6 +1,7 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import dev.armbat.ImportTimes.Part
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
@@ -50,15 +51,16 @@ internal class PickedFile(val name: String, val open: () -> Opened) {
     /**
      * [data] is the file when it can be read at any position, and null for a
      * provider that only streams (a cloud drive); [size] is -1 when unknown.
+     * [file] is set when the container can open the same file by its path.
      */
-    class Opened(val data: Slice?, val size: Long, val stream: InputStream) : Closeable {
+    class Opened(val data: Slice?, val size: Long, val stream: InputStream, val file: File? = null) : Closeable {
         override fun close() = stream.close()
     }
 
     companion object {
         fun of(file: File) = PickedFile(file.name) {
             val stream = FileInputStream(file)
-            Opened(Slice(stream.channel, 0, file.length()), file.length(), stream)
+            Opened(Slice(stream.channel, 0, file.length()), file.length(), stream, file)
         }
     }
 }
@@ -79,6 +81,9 @@ internal class PickedFile(val name: String, val open: () -> Opened) {
  * next [clean]. An archive's own paths are never
  * trusted: APKs are stored under their package and split names, expansion
  * files below the game's own obb folder, and both are checked.
+ *
+ * With [links], a game that is nothing but plain APK files is not copied here:
+ * it is added by reference, and [GameLinks.settle] makes the copy later.
  */
 internal class GameImport(
     private val root: File,
@@ -91,6 +96,7 @@ internal class GameImport(
     /** Bytes written, and bytes to write or -1 when not known. */
     private val progress: (Long, Long) -> Unit = { _, _ -> },
     private val rename: (File, File) -> Boolean = File::renameTo,
+    private val links: GameLinks? = null,
 ) {
     /** The library the import adds to. */
     interface Shelf {
@@ -113,6 +119,8 @@ internal class GameImport(
         val abis: Set<String>,
         /** Set when the APK had to be unpacked to be read. */
         val staged: File?,
+        /** Set when the APK is a file of its own that was picked. */
+        val picked: GameLinks.Source?,
         val open: () -> InputStream,
     )
 
@@ -120,6 +128,7 @@ internal class GameImport(
         val packageName: String?,
         val path: String,
         val size: Long,
+        val packed: Boolean,
         val open: () -> InputStream,
     )
 
@@ -137,6 +146,7 @@ internal class GameImport(
     private var written = 0L
     private var planned = 0L
     private var unpacked = 0
+    private val times = ImportTimes()
 
     /**
      * Imports [files]. Files of one game (base, splits, obb) belong together
@@ -148,6 +158,12 @@ internal class GameImport(
      * ran the old build.
      */
     fun run(files: List<PickedFile>, replaceChanged: Boolean = false): List<ImportResult> {
+        val results = times.measure(Part.LOOK) { import(files, replaceChanged) }
+        ArmbatLog.i(TAG, "import times: ${files.firstOrNull()?.name}: $times, $written bytes written")
+        return results
+    }
+
+    private fun import(files: List<PickedFile>, replaceChanged: Boolean): List<ImportResult> {
         var name = files.firstOrNull()?.name.orEmpty()
         try {
             if (!clean(root, rename) || !staging.mkdirs()) {
@@ -165,7 +181,7 @@ internal class GameImport(
             return games.map { game ->
                 name = apks.firstOrNull { it.header.packageName == game }?.path?.substringAfterLast('/') ?: game
                 try {
-                    add(game, replaceChanged)
+                    links?.takeIf { !replaceChanged }?.let { link(game, it) } ?: add(game, replaceChanged)
                 } catch (refusal: Refusal) {
                     ImportResult.Refused(name, refusal.problem)
                 } catch (error: IOException) {
@@ -188,13 +204,15 @@ internal class GameImport(
 
     private fun collect(file: PickedFile) {
         val source = file.open().also(opened::add)
+        // Its time is taken before it is read: a file that changes from here on is seen to have changed.
+        val time = source.file?.lastModified() ?: 0
         val data = source.data ?: spool(source)
         if (file.name.endsWith(".obb", true)) {
             val known = OBB_NAME.matchEntire(file.name)
             // A browser's second download is "main.1.com.x (1).obb"; the game
             // asks for the name without the number.
             val path = known?.let { it.groupValues[1] + ".obb" } ?: file.name
-            expansions += expansion(known?.groupValues?.get(2), path, data.size) { data.stream() }
+            expansions += expansion(known?.groupValues?.get(2), path, data.size, packed = false) { data.stream() }
             return
         }
         val zip = ZipIndex.open(data)
@@ -204,7 +222,8 @@ internal class GameImport(
             throw Refusal(if (encrypted) ImportProblem.Encrypted else ImportProblem.Unreadable)
         }
         if (zip.find(ApkManifest.FILE) != null) {
-            apks += apk(file.name, data, null) { data.stream() }
+            val picked = source.file?.let { GameLinks.Source(it, null, data.size, time) }
+            apks += apk(file.name, data, null, picked) { data.stream() }
         } else {
             collect(zip, file.name)
         }
@@ -235,7 +254,7 @@ internal class GameImport(
                 throw Refusal(ImportProblem.Encrypted)
             }
             if (target != null) {
-                found += expansion(target.first, target.second, entry.size) { zip.open(entry) }
+                found += expansion(target.first, target.second, entry.size, packed = true) { zip.open(entry) }
                 continue
             }
             val stored = zip.stored(entry)
@@ -244,7 +263,7 @@ internal class GameImport(
             } else {
                 val staged = unpackedFile()
                 plan(listOf(entry.size))
-                write(zip.open(entry), staged)
+                write(zip.open(entry), staged, Part.UNPACK)
                 val stream = FileInputStream(staged).also(opened::add)
                 apk(path, Slice(stream.channel, 0, staged.length()), staged) { FileInputStream(staged) }
             }
@@ -290,16 +309,28 @@ internal class GameImport(
         return if (file.endsWith(".obb", true)) OBB_NAME.matchEntire(file)?.groupValues?.get(2) to file else null
     }
 
-    private fun expansion(packageName: String?, path: String, size: Long, open: () -> InputStream): Expansion {
+    private fun expansion(
+        packageName: String?,
+        path: String,
+        size: Long,
+        packed: Boolean,
+        open: () -> InputStream,
+    ): Expansion {
         val safe = path.split('/').none { it.isEmpty() || it == "." || it == ".." || '\u0000' in it }
         if (!safe || (packageName != null && !PACKAGE.matches(packageName))) {
             ArmbatLog.w(TAG, "import: refused the expansion path $packageName: $path")
             throw Refusal(ImportProblem.Unreadable)
         }
-        return Expansion(packageName, path, size, open)
+        return Expansion(packageName, path, size, packed, open)
     }
 
-    private fun apk(path: String, data: Slice, staged: File?, open: () -> InputStream): Apk {
+    private fun apk(
+        path: String,
+        data: Slice,
+        staged: File?,
+        picked: GameLinks.Source? = null,
+        open: () -> InputStream,
+    ): Apk {
         val zip = ZipIndex.open(data)
         val header = zip?.find(ApkManifest.FILE)?.let { ApkManifest.header(zip.readBytes(it, MAX_MANIFEST)) }
         // Both names become file names.
@@ -316,7 +347,7 @@ internal class GameImport(
                 abis += entry.name.substring(4, slash)
             }
         }
-        return Apk(path, data.size, header, abis, staged, open)
+        return Apk(path, data.size, header, abis, staged, picked?.copy(split = header.split), open)
     }
 
     // ---- What fits this phone -------------------------------------------
@@ -369,6 +400,58 @@ internal class GameImport(
         }
     }
 
+    /** The set of [candidates] to install, or a refusal that says why none runs here. */
+    private fun fitting(candidates: List<Apk>): ApkSet {
+        val chosen = choose(candidates)
+        problem(chosen)?.let { throw Refusal(it) }
+        return ApkSet(chosen.base, chosen.splits.filterNot { FOREIGN_SPLIT.containsMatchIn(it.header.split.orEmpty()) })
+    }
+
+    // ---- By reference ---------------------------------------------------
+
+    /**
+     * Adds [game] without copying it, or answers null when it has to be
+     * copied first: something of it is packed in an archive, only streams, or
+     * is an expansion file, which the game looks for in a folder of its own.
+     */
+    private fun link(game: String, links: GameLinks): ImportResult? {
+        val candidates = apks.filter { it.header.packageName == game }
+        if (candidates.isEmpty() || candidates.any { it.picked == null } ||
+            expansions.any { it.packageName == null || it.packageName == game }
+        ) {
+            return null
+        }
+        val set = fitting(candidates)
+        val there = listOfNotNull(links.sound(game)) + shelf.installed(game)
+        there.firstOrNull { sameBuild(it, set, set.base.header.versionName) }?.let { return ImportResult.Duplicate(it) }
+        // The copy that follows needs the room.
+        plan((set.splits + set.base).map(Apk::size))
+        val sources = (set.splits + set.base).mapNotNull(Apk::picked)
+        val draft = links.draft(game, sources) ?: return null
+        try {
+            val info = inspected(game, draft)
+            there.firstOrNull { sameBuild(it, set, info.version) }?.let { return ImportResult.Duplicate(it) }
+            shelf.prepare(game)
+            val app = try {
+                links.add(draft, info, sources)
+            } catch (error: IOException) {
+                ArmbatLog.e(TAG, "import: cannot link $game", error)
+                throw Refusal(ImportProblem.NotSaved)
+            }
+            ArmbatLog.i(TAG, "import linked: $game base + ${set.splits.size} splits")
+            return ImportResult.Added(app)
+        } finally {
+            links.discard(draft)
+        }
+    }
+
+    private fun inspected(game: String, base: File): ApkInfo = times.measure(Part.CHECK) { shelf.inspect(base.path) }
+        ?.takeIf { it.packageName == game }
+        ?: run {
+            ArmbatLog.w(TAG, "import: the platform does not read $game's base APK")
+            throw Refusal(ImportProblem.Unreadable)
+        }
+
     // ---- Into the library -----------------------------------------------
 
     private fun add(game: String, replaceChanged: Boolean): ImportResult {
@@ -378,12 +461,7 @@ internal class GameImport(
             throw Refusal(ImportProblem.NotSaved)
         }
         val candidates = apks.filter { it.header.packageName == game }
-        var set: ApkSet? = null
-        if (candidates.isNotEmpty()) {
-            val chosen = choose(candidates)
-            problem(chosen)?.let { throw Refusal(it) }
-            set = ApkSet(chosen.base, chosen.splits.filterNot { FOREIGN_SPLIT.containsMatchIn(it.header.split.orEmpty()) })
-        }
+        var set = if (candidates.isEmpty()) null else fitting(candidates)
         val folder = shelf.expansionFolder(game)
         // The name carries the version, so a file of that name and size is
         // the same one.
@@ -393,7 +471,8 @@ internal class GameImport(
             .filterNot { File(folder, it.path).let { file -> file.isFile && file.length() == it.size } }
 
         val installed = shelf.installed(game)
-        var twin = set?.let { new -> installed.firstOrNull { sameBuild(it, new, new.base.header.versionName) } }
+        val there = listOfNotNull(links?.sound(game)) + installed
+        var twin = set?.let { new -> there.firstOrNull { sameBuild(it, new, new.base.header.versionName) } }
         if (twin != null && !replaceChanged) {
             set = null
         }
@@ -410,64 +489,51 @@ internal class GameImport(
             for (split in new.splits) {
                 stage(split, File(ApkSplits.directory(base.path), "${split.header.split}.apk"))
             }
-            val info = shelf.inspect(base.path)
-            if (info == null || info.packageName != game) {
-                ArmbatLog.w(TAG, "import: the platform does not read $game's base APK")
-                throw Refusal(ImportProblem.Unreadable)
-            }
+            val info = inspected(game, base)
             // The manifest may name its version by a resource, which only the
             // platform resolves.
-            twin = installed.firstOrNull { sameBuild(it, new, info.version) }
-            if (twin?.let { !replaceChanged || sameBytes(it.path, base.path) } != true) {
+            twin = there.firstOrNull { sameBuild(it, new, info.version) }
+            if (twin?.let { !replaceChanged || times.measure(Part.CHECK) { sameBytes(it.path, base.path) } } != true) {
                 parsed = info
             }
         }
         val files = File(staging, "$game/obb")
         for (expansion in wanted) {
-            write(expansion.open(), File(files, expansion.path))
+            write(expansion.open(), File(files, expansion.path), if (expansion.packed) Part.UNPACK else Part.COPY)
         }
         check()
 
-        val target = parsed?.let {
-            val stem = "$game-${it.version.ifBlank { "app" }}".replace(Regex("[^A-Za-z0-9._-]"), "_")
-            File(root, "$stem.apk")
-        }
-        val moves = Moves(File(staging, "$game/old"))
+        val target = parsed?.let { File(root, fileName(game, it.version)) }
+        val moves = Moves(root, File(staging, "$game/old"), rename)
         try {
-            shelf.prepare(game)
-            for (expansion in wanted) {
-                val place = File(folder, expansion.path)
-                if (!place.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
-                    throw IOException("${expansion.path} leaves $folder")
+            times.measure(Part.RENAME) {
+                shelf.prepare(game)
+                for (expansion in wanted) {
+                    val place = File(folder, expansion.path)
+                    if (!place.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
+                        throw IOException("${expansion.path} leaves $folder")
+                    }
+                    moves.replace(File(files, expansion.path), place)
                 }
-                moves.replace(File(files, expansion.path), place)
+                if (target != null) {
+                    moves.install(base, target, installed.map { File(it.path) })
+                }
+                moves.commit()
             }
-            if (target != null) {
-                for (old in installed.map { File(it.path) } + target) {
-                    moves.aside(old)
-                    moves.aside(ApkSplits.directory(old.path))
-                }
-                val splits = ApkSplits.directory(base.path)
-                if (splits.isDirectory) {
-                    moves.replace(splits, ApkSplits.directory(target.path))
-                }
-                // The base goes last: until it exists the library shows nothing.
-                moves.replace(base, target)
-            }
-            moves.commit()
         } catch (error: IOException) {
             ArmbatLog.e(TAG, "import: could not move $game into place", error)
             rollBack(root, rename)
             throw Refusal(ImportProblem.NotSaved)
         }
         if (target == null) {
-            val app = twin ?: installed.firstOrNull()
+            val app = twin ?: there.firstOrNull()
             return if (candidates.isNotEmpty() && wanted.isEmpty() && app != null) {
                 ImportResult.Duplicate(app)
             } else {
                 ImportResult.Expansions(game, app)
             }
         }
+        links?.drop(game)
         for (old in installed) {
             old.iconPath?.let { File(it).delete() }
         }
@@ -508,9 +574,24 @@ internal class GameImport(
         return true
     }
 
-    /** Renames inside [root], which [rollBack] takes back until [commit]. */
-    private inner class Moves(private val old: File) {
+    /** Renames inside [root], which [rollBack] takes back until [commit]. What they replace goes to [old]. */
+    private class Moves(private val root: File, private val old: File, private val rename: (File, File) -> Boolean) {
+        private val journal = File(root, "$STAGING/$JOURNAL")
         private var count = 0
+
+        /** Puts a game's [base] and the splits next to it in place of [installed]. */
+        fun install(base: File, target: File, installed: List<File>) {
+            for (file in installed + target) {
+                aside(file)
+                aside(ApkSplits.directory(file.path))
+            }
+            val splits = ApkSplits.directory(base.path)
+            if (splits.isDirectory) {
+                replace(splits, ApkSplits.directory(target.path))
+            }
+            // The base goes last: until it exists the library shows nothing.
+            replace(base, target)
+        }
 
         fun replace(from: File, to: File) {
             aside(to)
@@ -555,7 +636,7 @@ internal class GameImport(
         if (source.size >= 0) {
             plan(listOf(source.size))
         }
-        write(source.stream, file)
+        write(source.stream, file, Part.COPY)
         val stream = FileInputStream(file).also(opened::add)
         return Slice(stream.channel, 0, file.length())
     }
@@ -580,13 +661,13 @@ internal class GameImport(
     private fun stage(apk: Apk, target: File) {
         target.parentFile?.mkdirs()
         if (apk.staged == null) {
-            write(apk.open(), target)
+            write(apk.open(), target, if (apk.picked == null) Part.UNPACK else Part.COPY)
         } else if (!apk.staged.renameTo(target)) {
             throw Refusal(ImportProblem.NotSaved)
         }
     }
 
-    private fun write(source: InputStream, target: File) {
+    private fun write(source: InputStream, target: File, part: Part) = times.measure(part) {
         val buffer = ByteArray(CHUNK)
         source.use { input ->
             target.parentFile?.mkdirs()
@@ -616,6 +697,39 @@ internal class GameImport(
 
     companion object {
         private const val TAG = "Armbat"
+
+        /** The library's file for a game: its package and version. */
+        fun fileName(packageName: String, version: String): String =
+            "$packageName-${version.ifBlank { "app" }}".replace(Regex("[^A-Za-z0-9._-]"), "_") + ".apk"
+
+        /**
+         * Moves a finished copy, [base] and the splits next to it, to [target]
+         * in the library at [root], and [installed] out of it. False when that
+         * failed; everything is then where it was, or [clean] puts it back.
+         */
+        fun place(
+            root: File,
+            base: File,
+            target: File,
+            installed: List<File>,
+            rename: (File, File) -> Boolean = File::renameTo,
+        ): Boolean {
+            val staging = File(root, STAGING)
+            if (!clean(root, rename) || !staging.mkdirs()) {
+                return false
+            }
+            try {
+                val moves = Moves(root, File(staging, "old"), rename)
+                moves.install(base, target, installed)
+                moves.commit()
+                return true
+            } catch (error: IOException) {
+                ArmbatLog.e(TAG, "import: could not move $base into place", error)
+                return false
+            } finally {
+                clean(root, rename)
+            }
+        }
 
         /** What a folder is searched for; a picked file may have any name. */
         val EXTENSIONS = setOf("apk", "apks", "xapk", "apkm", "zip", "obb")

@@ -48,6 +48,7 @@
 #include <chrono>
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1260,13 +1261,13 @@ struct GuestContainer::Impl {
                 }
             }
             if (path.compare(0, host_data_dir.size(), host_data_dir) == 0) {
-                return path;
+                return ArchiveFile(path);
             }
             if (path.compare(0, data_alias.size(), data_alias) == 0) {
                 std::string real = host_data_dir + path.substr(data_alias.size());
                 std::error_code missing;
                 if (std::filesystem::exists(real, missing)) {
-                    return real;
+                    return ArchiveFile(real);
                 }
             }
             // The CPU the JIT emulates, not the one under the phone's heatsink.
@@ -1342,6 +1343,11 @@ struct GuestContainer::Impl {
             if (!guest_shared_root.empty()) {
                 if (path == guest_shared_root ||
                     path.compare(0, host_shared_dir.size(), host_shared_dir) == 0) {
+                    return path;
+                }
+                // The guest's Java half asked for its archive's canonical path.
+                if (std::any_of(linked_archives.begin(), linked_archives.end(),
+                                [&path](const auto& archive) { return archive.second == path; })) {
                     return path;
                 }
                 if (path == "/sdcard") {
@@ -1443,6 +1449,25 @@ struct GuestContainer::Impl {
     // else, so the guest tree is the only thing the link path reveals.
     std::string armbat_root;
     std::string app_lib_dir;
+    // The archive's APKs whose paths are links, and what they led to at the
+    // start: a game added by reference starts from a file elsewhere on the
+    // shared storage (GameLinks.kt).
+    std::vector<std::pair<std::string, std::string>> linked_archives;
+
+    // `path`, or the file it leads to now when it is a linked archive. The
+    // guest sees a plain file under the path it was given: its realpath()
+    // would otherwise walk to the file through folders that name the guest's
+    // own ones.
+    std::string ArchiveFile(const std::string& path) const {
+        for (const auto& [link, target] : linked_archives) {
+            if (path == link) {
+                std::error_code error;
+                const std::filesystem::path now = std::filesystem::read_symlink(link, error);
+                return error ? path : now.string();
+            }
+        }
+        return path;
+    }
     // The installer's library folder (SetNativeLibraryDir); empty in the container.
     std::string native_library_dir;
     // Libraries exporting JNI_OnLoad, in load order, waiting for the guest's
@@ -2310,6 +2335,15 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     }
     if (!split_paths.empty()) {
         report += "splits: " + std::to_string(split_paths.size()) + "\n";
+    }
+    std::vector<std::string> archive_paths = split_paths;
+    archive_paths.push_back(apk_path);
+    impl_->linked_archives.clear();
+    for (const std::string& path : archive_paths) {
+        char resolved[PATH_MAX];
+        if (::realpath(path.c_str(), resolved) != nullptr && path != resolved) {
+            impl_->linked_archives.emplace_back(path, resolved);
+        }
     }
     const std::vector<std::string> libraries = apk.NativeLibraries();
     report += "entries: " + std::to_string(apk.Entries().size()) + "\n";

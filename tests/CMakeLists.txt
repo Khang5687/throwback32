@@ -64,6 +64,12 @@ add_executable(tb32-library-stamps runtime/library_stamps.cpp)
 target_link_libraries(tb32-library-stamps PRIVATE armbat_core armbat_warnings z)
 target_compile_features(tb32-library-stamps PRIVATE cxx_std_20)
 
+# Throwback32: `tb32-linked-archive <any-guest.apk> <cache> [folder]`: a guest
+# started through a link keeps reading its archive while the link moves.
+add_executable(tb32-linked-archive runtime/linked_archive.cpp)
+target_link_libraries(tb32-linked-archive PRIVATE armbat_core armbat_warnings)
+target_compile_features(tb32-linked-archive PRIVATE cxx_std_20)
+
 # Throwback32: the JIT half of the A32/T32 differential tester
 # (tests/difftest/difftest.py). Static, so qemu-aarch64 runs it on the build
 # host next to the reference CPU.

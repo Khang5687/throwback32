@@ -76,6 +76,12 @@
     <string name="import_newer_android">This game needs Android %1$s or newer.</string>
     <string name="import_no_room">Not enough free space: it needs %1$s and %2$s is free.</string>
     <string name="import_not_saved">The phone could not save the files. Check the storage and try again.</string>
+    <string name="game_copying">Still copying. Keep the file you picked for now.</string>
+    <string name="game_no_room">Not copied: not enough free space. Keep the file you picked and free some space.</string>
+    <string name="game_not_saved">Not copied: the phone could not save it. Keep the file you picked.</string>
+    <string name="game_file_gone">The file you picked is gone. Add the game again.</string>
+    <string name="game_file_changed">The file you picked was changed. Add the game again.</string>
+    <string name="game_file_damaged">The file you picked is damaged. Get a new one and add the game again.</string>
     <string name="error_already_added">Already added</string>
     <string name="error_already_added_detail">%1$s is already in the library.</string>
     <string name="ok">OK</string>

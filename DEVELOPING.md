@@ -147,6 +147,18 @@ import that fails, is cancelled or is cut off changes nothing. Importing another
 version of the same package replaces the previous one. An APK copied into the
 folder by hand is picked up as well.
 
+An import that picks nothing but plain APK files which the container can open by
+their path adds the game by reference (`GameLinks`): the game is in the library
+and starts from the picked files at once, through links in the app's private
+`files/linked/`, while a thread copies them to `.incoming-copy/`, checks every
+entry's CRC, renames the copy into place and moves the links to it. The game
+keeps the path of its link from then on. `files/linked/<package>.json` says what
+is still to be copied; it goes when the copy is in, so a copy that is cut off
+starts again with the app. The picked files are only read. One that is gone,
+changed or damaged before the copy is in place is named as such on the game's
+row, and nothing of it stays in the folder. The log has the time of each step
+(`import times:`).
+
 Data can be put in place before the first launch: these directories are created
 when the archive is imported, and again whenever the guest asks for one. An obb
 only has to be copied into `Android/obb/<package>/` or picked with Add game, a

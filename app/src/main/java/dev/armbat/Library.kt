@@ -1,15 +1,23 @@
-// Modified for Throwback32: scan() logs a library folder it cannot list; imports go through GameImport (split installs, .apks/.xapk/.apkm archives, expansion files; one at a time, staged in a hidden folder that read() clears after a killed import, putting a half-replaced game back first); delete, size and ABI lists cover the splits kept in <stem>.splits/.
+// Modified for Throwback32: scan() logs a library folder it cannot list; imports go through GameImport (split installs, .apks/.xapk/.apkm archives, expansion files; one at a time, staged in a hidden folder that read() clears after a killed import, putting a half-replaced game back first); delete, size and ABI lists cover the splits kept in <stem>.splits/; a picked plain file is added by reference (GameLinks) and copied behind the game; what an unchanged archive holds is read once per process.
 package dev.armbat
 
 import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.ZipFile
+import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
 
 /** An imported archive and the metadata the launcher draws. */
@@ -22,6 +30,8 @@ data class ApkInfo(
     val arm32: List<String>,
     val arm64: List<String>,
     val iconPath: String?,
+    /** Set while the library has no copy of the game yet, or when an update of it failed. */
+    val note: GameNote? = null,
 )
 
 /**
@@ -45,21 +55,110 @@ class Library(private val context: Context) {
      * shows one game twice.
      */
     fun read(): List<ApkInfo> {
+        val links = links()
         // What an import left behind when its process was ended.
         if (importing.tryLock()) {
             try {
                 GameImport.clean(GuestStorage.root())
+                links.sweep()
             } finally {
                 importing.unlock()
             }
         }
-        return scan().distinctBy { it.packageName }
+        val linked = links.all()
+        val apps = links.merge(linked, scan())
+        if (linked.any { it.note.retries }) {
+            settle()
+        }
+        return apps
     }
 
-    fun delete(app: ApkInfo) {
-        File(app.path).delete()
-        ApkSplits.directory(app.path).deleteRecursively()
+    /** Removes [app] from the library. A file it was only linked to is the user's own and stays. */
+    fun delete(app: ApkInfo) = importing.withLock {
+        val links = links()
+        val files = if (links.find(app.packageName) == null) {
+            listOf(links.placed(app.path))
+        } else {
+            // An update on its way: the version it was to replace goes too.
+            scan().filter { it.packageName == app.packageName }.map { File(it.path) }
+        }
+        links.drop(app.packageName)
+        for (file in files) {
+            file.delete()
+            ApkSplits.directory(file.path).deleteRecursively()
+        }
         app.iconPath?.let { File(it).delete() }
+        links.sweep()
+    }
+
+    /**
+     * Why [app] cannot be started now, or null. The file it was picked from may
+     * be gone since the list was read. Starting the version that is there after
+     * an update of it failed takes the note about that away.
+     */
+    fun hindrance(app: ApkInfo): GameNote? {
+        if (app.note == null) {
+            return null
+        }
+        val links = links()
+        val link = links.find(app.packageName) ?: return null
+        if (link.app.path != app.path) {
+            if (link.note.blocks) {
+                links.drop(app.packageName)
+            }
+            return null
+        }
+        val problem = if (link.copied) null else link.problem()
+        return when {
+            link.note.blocks -> link.note
+            problem == null -> null
+            // What is open is still read to its end.
+            copying == link.key -> GameNote.COPYING
+            else -> problem.also { retry() }
+        }
+    }
+
+    // ---- Games added by reference ---------------------------------------
+
+    private fun links() = GameLinks(File(context.filesDir, "linked"), GuestStorage.root(), importing)
+
+    /** Copies what was only linked so far, one game at a time, behind whatever the user does. */
+    private fun settle() {
+        synchronized(tried) {
+            if (settling) {
+                return
+            }
+            settling = true
+        }
+        thread(name = "armbat-import-copy", isDaemon = true) {
+            // A game may be starting: it comes first.
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            val links = links()
+            while (true) {
+                val link = synchronized(tried) {
+                    val next = links.all().filter { it.note.retries && it.key !in tried }.minByOrNull { it.id }
+                    if (next == null) {
+                        settling = false
+                    } else {
+                        tried += next.key
+                    }
+                    copying = next?.key
+                    next
+                } ?: break
+                val note = links.settle(link) { name -> scan().filter { it.packageName == name } }
+                if (note != link.note) {
+                    changes++
+                }
+            }
+        }
+    }
+
+    /** Tries again to copy what could not be copied before: there may be room now, or the card is back. */
+    fun retry() {
+        if (links().all().any { it.note.retries }) {
+            synchronized(tried) { tried.clear() }
+            settle()
+        }
     }
 
     /**
@@ -84,9 +183,19 @@ class Library(private val context: Context) {
             override fun expansionFolder(packageName: String) = GuestStorage.obbDir(packageName)
             override fun prepare(packageName: String) = GuestStorage.ensure(packageName)
         }
+        val root = GuestStorage.root()
+        val links = links()
         val results = importing.withLock {
-            GameImport(GuestStorage.root(), Build.VERSION.SDK_INT, shelf, check = check, progress = progress)
-                .run(files, replaceChanged)
+            GameImport(
+                root,
+                Build.VERSION.SDK_INT,
+                shelf,
+                // Less what the copies still to be made will take.
+                freeBytes = { root.usableSpace - links.outstanding() },
+                check = check,
+                progress = progress,
+                links = links,
+            ).run(files, replaceChanged)
         }
         for (result in results) {
             // The first launch would otherwise spend seconds rewriting the dex.
@@ -120,10 +229,31 @@ class Library(private val context: Context) {
             val whole = descriptor.statSize
             val size = if (asset.declaredLength >= 0) asset.declaredLength else whole - asset.startOffset
             if (whole >= 0) {
-                PickedFile.Opened(Slice(stream.channel, asset.startOffset, size), size, stream)
+                val file = if (asset.startOffset == 0L && size == whole) plainFile(uri, descriptor) else null
+                PickedFile.Opened(Slice(stream.channel, asset.startOffset, size), size, stream, file)
             } else {
                 PickedFile.Opened(null, asset.declaredLength, stream)
             }
+        }
+    }
+
+    /**
+     * The file behind an open document when the container can read it by its
+     * path too, or null. The descriptor names it, though maybe by another
+     * mount, and the platform's own providers name it in the document's id.
+     * Size and time tell whether a name leads to the very file that is open.
+     */
+    private fun plainFile(uri: Uri, descriptor: ParcelFileDescriptor): File? {
+        val open = File("/proc/self/fd/${descriptor.fd}")
+        val named = runCatching { Files.readSymbolicLink(open.toPath()).toString() }.getOrNull()
+        val document = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        val library = GuestStorage.root()
+        val file = plainPaths(named, uri.authority, document).map(::File).firstOrNull {
+            it.isFile && it.canRead() && it.length() == descriptor.statSize && it.lastModified() == open.lastModified()
+        }
+        // One in the library's own folder is ours to move.
+        return file?.takeUnless { it.startsWith(library) }.also {
+            ArmbatLog.i("Armbat", "import: $uri is ${it ?: "not a plain file ($named)"}")
         }
     }
 
@@ -148,9 +278,25 @@ class Library(private val context: Context) {
                 return emptyList()
             }
         return files
-            .mapNotNull { inspect(it.absolutePath) }
-            .onEach { GuestStorage.ensure(it.packageName) }
+            .mapNotNull { known(it.absolutePath) }
             .sortedByDescending { File(it.path).lastModified() }
+    }
+
+    /** [inspect], once for an archive that stays as it is: a refresh reads every archive again. */
+    private fun known(path: String): ApkInfo? {
+        val locales = context.resources.configuration.locales.toLanguageTags()
+        val stamp = ApkSplits.all(path).joinToString(prefix = "$locales ") {
+            File(it).let { file -> "${file.name} ${file.length()} ${file.lastModified()}" }
+        }
+        inspected[path]?.let { (at, app) ->
+            if (at == stamp && app.iconPath?.let { File(it).isFile } != false) {
+                return app
+            }
+        }
+        return inspect(path)?.also {
+            GuestStorage.ensure(it.packageName)
+            inspected[path] = stamp to it
+        }
     }
 
     internal fun inspect(path: String): ApkInfo? {
@@ -205,8 +351,53 @@ class Library(private val context: Context) {
         )
     }
 
-    private companion object {
+    companion object {
         /** Held by the import that runs: there is one staging folder. */
-        val importing = ReentrantLock()
+        private val importing = ReentrantLock()
+
+        private val inspected = ConcurrentHashMap<String, Pair<String, ApkInfo>>()
+
+        /** Counts what the copies behind the library changed in it: a reason to [read] again. */
+        var changes by mutableIntStateOf(0)
+            private set
+
+        /** The copies this process tried already ([GameLinks.Link.key]); also guards [settling]. */
+        private val tried = HashSet<String>()
+        private var settling = false
+
+        /** The copy that is being made. */
+        @Volatile
+        private var copying: String? = null
+
+        /**
+         * Where on the shared storage the file may be that a descriptor calls
+         * [open]: another process's mounts have other names for the same
+         * folders. [document] is the document's id at the platform's own
+         * providers.
+         */
+        internal fun plainPaths(open: String?, authority: String?, document: String?): List<String> = buildList {
+            if (open != null) {
+                val mount = MOUNT.find(open)
+                val media = MEDIA.find(open)
+                when {
+                    mount != null -> add("/storage/" + open.substring(mount.range.last + 1))
+                    media != null -> add("/storage/emulated/" + open.substring(media.range.last + 1))
+                    else -> add(open)
+                }
+            }
+            if (document != null) {
+                val id = document.substringAfter(':')
+                when (authority) {
+                    "com.android.externalstorage.documents" -> when (val volume = document.substringBefore(':')) {
+                        "primary" -> add("/storage/emulated/${Process.myUid() / 100_000}/$id")
+                        else -> add("/storage/$volume/$id")
+                    }
+                    "com.android.providers.downloads.documents" -> if (document.startsWith("raw:")) add(id)
+                }
+            }
+        }
+
+        private val MOUNT = Regex("^/mnt/(user/\\d+|pass_through/\\d+|installer/\\d+|androidwritable/\\d+|runtime/\\w+|media_rw)/")
+        private val MEDIA = Regex("^/data/media/")
     }
 }
