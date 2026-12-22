@@ -1031,7 +1031,8 @@ set(_tb32_bench_outputs)
 # guest (threadchurn, driven by tb32-thread-churn), the lock-free stack ABA
 # guest (abastack), the AF_UNIX socket-name test (unixsock), the FIFO test
 # (fifo), the temporary-file test (tmpfile), the system-call test (syscalls),
-# the name-lookup test (names) and the ARMv5/ARMv6 lock test (oldlocks) are not speed tests but are built the same way: the library runs
+# the name-lookup test (names), the compiler's memory helpers (structcopy) and
+# the ARMv5/ARMv6 lock test (oldlocks) are not speed tests but are built the same way: the library runs
 # under throwback32-run, the executable is the native reference.
 set(_tb32_bench_list
     "cpubench=${TB32_BENCH_DIR}/cpubench.c"
@@ -1050,6 +1051,7 @@ set(_tb32_bench_list
     "crash=${PROJECT_SOURCE_DIR}/tests/hard/crash.c"
     "syscalls=${PROJECT_SOURCE_DIR}/tests/hard/syscalls.c"
     "names=${PROJECT_SOURCE_DIR}/tests/hard/names.c"
+    "structcopy=${PROJECT_SOURCE_DIR}/tests/hard/structcopy.c"
     "oldlocks=${PROJECT_SOURCE_DIR}/tests/hard/oldlocks.c")
 foreach(_tb32_entry IN LISTS _tb32_bench_list)
     string(REPLACE "=" ";" _tb32_parts "${_tb32_entry}")

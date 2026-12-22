@@ -1,4 +1,5 @@
-// Throwback32: memcpy, memmove, memset, memcmp and strlen, fast under the JIT.
+// Throwback32: memcpy, memmove, memset (and the __aeabi_ names compilers give
+// those three), memcmp and strlen, fast under the JIT.
 // GPL-3.0-or-later, see LICENSE.
 //
 // The library is marked global (-z global) and opened before the application's
@@ -293,6 +294,35 @@ void* memset(void* destination, int value, size_t length) {
     fill((unsigned char*)destination, (unsigned char)value, length);
     return destination;
 }
+
+// The ARM run-time ABI's names for the same work. A compiler writes a struct
+// copy or an array's clearing as one of these, not as memcpy or memset, and a
+// library that imports them (newer NDKs link in their own, which call memcpy)
+// ran bionic's code each time: one 3868-byte struct copy was a tenth of the
+// time VLC's scan spent on the largest system font. The 4 and 8 variants promise aligned pointers, which
+// nothing here needs. memset takes the length second.
+#define TB32_EABI(name, target) \
+    void* name(void* to, const void* from, size_t length) __attribute__((alias(#target)))
+TB32_EABI(__aeabi_memcpy, memcpy);
+TB32_EABI(__aeabi_memcpy4, memcpy);
+TB32_EABI(__aeabi_memcpy8, memcpy);
+TB32_EABI(__aeabi_memmove, memmove);
+TB32_EABI(__aeabi_memmove4, memmove);
+TB32_EABI(__aeabi_memmove8, memmove);
+
+void __aeabi_memset(void* destination, size_t length, int value) {
+    memset(destination, value, length);
+}
+void __aeabi_memset4(void* destination, size_t length, int value)
+    __attribute__((alias("__aeabi_memset")));
+void __aeabi_memset8(void* destination, size_t length, int value)
+    __attribute__((alias("__aeabi_memset")));
+
+void __aeabi_memclr(void* destination, size_t length) {
+    memset(destination, 0, length);
+}
+void __aeabi_memclr4(void* destination, size_t length) __attribute__((alias("__aeabi_memclr")));
+void __aeabi_memclr8(void* destination, size_t length) __attribute__((alias("__aeabi_memclr")));
 
 static int compare_bytes(const unsigned char* a, const unsigned char* b, size_t length) {
     while (length >= 4) {
