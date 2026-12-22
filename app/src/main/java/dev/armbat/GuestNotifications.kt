@@ -5,10 +5,14 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.res.Resources
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.Icon
 import android.os.Build.VERSION_CODES
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Where a guest's NotificationManager.notify lands.
+ * Where a guest's NotificationManager.notify and cancel(int) land.
  *
  * An application that targets below 26 posts notifications without a channel,
  * and the platform puts them in the "Miscellaneous" channel it keeps for such
@@ -23,6 +27,16 @@ import android.os.Build.VERSION_CODES
  * channel-less notification from such an archive that channel. A newer archive
  * gets the platform's answer: without a channel, nothing is shown.
  *
+ * An icon given as a resource id names the archive's package, which the
+ * notification shade looks up among the installed ones and does not find; such
+ * icons (the small and large one, the actions') are drawn here and posted as
+ * bitmaps.
+ *
+ * The archive's notifications and the container's share one package, so an
+ * archive that uses the id of the container's own foreground notification
+ * ([GuestService]) would replace it, Close button included; that id is posted
+ * under a tag.
+ *
  * [GuestDex] redirects the archive's call sites here, the receiver first.
  */
 object GuestNotifications {
@@ -30,18 +44,86 @@ object GuestNotifications {
     private const val TAG = "Armbat"
     internal const val DEFAULT_CHANNEL = "armbat_miscellaneous"
 
+    // GuestService's notification id, and the tag an archive's own of that
+    // number goes under.
+    private const val CONTAINER_ID = 1
+    internal const val ARCHIVE_TAG = "archive"
+
     @Volatile
     private var warned = false
 
+    // The archive's icons by resource id: a progress notification is posted
+    // many times a second with the same one.
+    private val icons = ConcurrentHashMap<Int, Icon>()
+
+    private fun tag(id: Int): String? = if (id == CONTAINER_ID) ARCHIVE_TAG else null
+
+    @JvmStatic
+    fun cancel(manager: NotificationManager, id: Int) {
+        manager.cancel(tag(id), id)
+    }
+
     @JvmStatic
     fun notify(manager: NotificationManager, id: Int, notification: Notification) {
-        manager.notify(id, withChannel(manager, notification))
+        manager.notify(tag(id), id, withChannel(manager, withIcons(notification)))
     }
 
     @JvmStatic
     fun notify(manager: NotificationManager, tag: String?, id: Int, notification: Notification) {
-        manager.notify(tag, id, withChannel(manager, notification))
+        manager.notify(tag ?: tag(id), id, withChannel(manager, withIcons(notification)))
     }
+
+    private fun withIcons(notification: Notification): Notification {
+        replace(notification, "mSmallIcon", notification.smallIcon)
+        replace(notification, "mLargeIcon", notification.getLargeIcon())
+        notification.actions?.forEach { action -> action?.let { replace(it, "mIcon", it.getIcon()) } }
+        return notification
+    }
+
+    /** Puts a bitmap of the archive's [icon] into [field] of [target]; the platform has no setter for it. */
+    private fun replace(target: Any, field: String, icon: Icon?) {
+        if (icon == null || icon.type != Icon.TYPE_RESOURCE) {
+            return
+        }
+        // An action built from a bare id has no package at all: the shade
+        // takes the poster's, which here is the container.
+        val owner = icon.resPackage
+        if (owner.isNotEmpty() && owner != GuestProcess.guestPackage) {
+            return
+        }
+        val archive = GuestReceivers.application ?: return
+        val id = icon.resId
+        if (id == 0) {
+            return
+        }
+        try {
+            val drawn = icons[id] ?: drawn(archive, id)?.also { icons[id] = it } ?: return
+            GuestReflection.getDeclaredField(target.javaClass, field).apply { isAccessible = true }.set(target, drawn)
+        } catch (error: Exception) {
+            if (reported.add(id)) {
+                ArmbatLog.w(TAG, "notifications: icon 0x${id.toString(16)} not drawn: $error")
+            }
+        }
+    }
+
+    private val reported = ConcurrentHashMap.newKeySet<Int>()
+
+    private fun drawn(archive: android.content.Context, id: Int): Icon? {
+        val drawable = archive.resources.getDrawable(id, archive.theme) ?: return null
+        val usual = (ICON_DP * archive.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+        fun side(size: Int) = if (size > 0) size.coerceAtMost(usual * 4) else usual
+        val bitmap = Bitmap.createBitmap(
+            side(drawable.intrinsicWidth),
+            side(drawable.intrinsicHeight),
+            Bitmap.Config.ARGB_8888,
+        )
+        drawable.setBounds(0, 0, bitmap.width, bitmap.height)
+        drawable.draw(Canvas(bitmap))
+        return Icon.createWithBitmap(bitmap)
+    }
+
+    // A status bar icon's size, for a drawable that has none of its own.
+    private const val ICON_DP = 24f
 
     private fun withChannel(manager: NotificationManager, notification: Notification): Notification {
         val target = GuestAlarms.targetSdk

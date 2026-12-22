@@ -34,6 +34,17 @@ import java.lang.reflect.Proxy
  * connection (an IServiceConnection), not the connection: the hosts get a
  * connection that reports to that dispatcher, and the dispatcher calls the
  * guest's connection on its own handler or executor, as for any service.
+ *
+ * Two more calls name a package and mean the archive's:
+ * - A PendingIntent made by code whose call site was not rewritten names the
+ *   archive as its sender, and the platform refuses it ("getIntentSender()
+ *   ... not allowed to send as package"; Facebook's ad library in Helix Jump
+ *   fails every bidder token on it). It is made for the container, with the
+ *   archive's own targets routed as [GuestPendingIntents] routes them.
+ * - ActivityManager.clearApplicationUserData takes the package from a
+ *   container context: the platform would wipe the container, every archive
+ *   and save in its private folders included. It clears the archive's data
+ *   and ends the process, which is what the caller gets on a phone.
  */
 internal object GuestActivityManager {
     private const val TAG = "Armbat"
@@ -109,6 +120,11 @@ internal object GuestActivityManager {
         "updateServiceGroup" -> updateServiceGroup(route, args)
         "startService" -> start(route, args)
         "stopService" -> stop(route, args)
+        "getIntentSenderWithFeature", "getIntentSender" -> {
+            sendAsContainer(route.guestPackage, args)
+            PASS
+        }
+        "clearApplicationUserData" -> clearData(route, args)
         else -> PASS
     }
 
@@ -167,6 +183,68 @@ internal object GuestActivityManager {
         val stopped = route.slots.stop(intent) ?: route.services.stop(intent) ?: return PASS
         return if (stopped) 1 else 0
     }
+
+    /**
+     * getIntentSender's type, sending package, intents and their types, put
+     * right in [args] when the sender is the archive.
+     */
+    internal fun sendAsContainer(guestPackage: String, args: Array<Any?>) {
+        val type = args.getOrNull(0) as? Int ?: return
+        if (args.getOrNull(1) != guestPackage) {
+            return
+        }
+        args[1] = BuildConfig.APPLICATION_ID
+        val at = args.indexOfFirst { it is Array<*> && it.isArrayOf<Intent>() }
+        if (at < 0) {
+            return
+        }
+        @Suppress("UNCHECKED_CAST")
+        val intents = (args[at] as Array<Intent>).copyOf()
+        @Suppress("UNCHECKED_CAST")
+        val types = (args.getOrNull(at + 1) as? Array<*>)?.takeIf { it.isArrayOf<String>() }?.copyOf() as Array<String?>?
+        for (index in intents.indices) {
+            val intent = intents[index]
+            val routed = when (type) {
+                SENDER_BROADCAST -> GuestReceivers.pendingIntent(guestPackage, intent)
+                SENDER_ACTIVITY -> launcher(guestPackage, intent)
+                // A service one stays the container's: only the caller of
+                // PendingIntent.getService can make it a broadcast instead.
+                else -> null
+            } ?: continue
+            intents[index] = routed
+            types?.set(index, null)
+        }
+        args[at] = intents
+        if (types != null) {
+            args[at + 1] = types
+        }
+    }
+
+    /** [intent] at the container's launcher with the archive to open, when it is for the archive itself. */
+    internal fun launcher(guestPackage: String, intent: Intent): Intent? {
+        if (intent.component?.packageName != guestPackage && intent.`package` != guestPackage) {
+            return null
+        }
+        return Intent(Intent.ACTION_MAIN)
+            .setClassName(BuildConfig.APPLICATION_ID, MainActivity::class.java.name)
+            .putExtra("launch", guestPackage)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    private fun clearData(route: Route, args: Array<Any?>): Any? {
+        val named = args.getOrNull(0)
+        if (named != BuildConfig.APPLICATION_ID && named != route.guestPackage) {
+            return PASS
+        }
+        val cleared = GuestStorage.clear(route.guestPackage)
+        ArmbatLog.w(TAG, "activity manager: ${route.guestPackage} cleared its own data (complete=$cleared)")
+        GuestProcess.killProcess(android.os.Process.myPid())
+        return cleared
+    }
+
+    // ActivityManager.INTENT_SENDER_BROADCAST and INTENT_SENDER_ACTIVITY.
+    private const val SENDER_BROADCAST = 1
+    private const val SENDER_ACTIVITY = 2
 
     /**
      * The connection the hosts see for a platform dispatcher. Each callback

@@ -179,10 +179,12 @@ class GuestJobService : Service() {
 
         val reported: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+        // Hidden from the container's target SDK on Android 12 to 16; with
+        // -1 for both, abandon() told the platform nothing.
         fun transaction(name: String): Int = runCatching {
-            Class.forName("$DESCRIPTOR\$Stub").getDeclaredField("TRANSACTION_$name")
+            GuestReflection.getDeclaredField(Class.forName("$DESCRIPTOR\$Stub"), "TRANSACTION_$name")
                 .apply { isAccessible = true }
                 .getInt(null)
-        }.getOrDefault(-1)
+        }.onFailure { ArmbatLog.w(TAG, "jobs: no transaction code for $name: $it") }.getOrDefault(-1)
     }
 }

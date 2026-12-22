@@ -309,6 +309,7 @@ class GuestDexRedirectTest {
                 "notify",
                 listOf("Ljava/lang/String;", "I", "Landroid/app/Notification;"),
             ) to "V",
+            Triple("Landroid/app/NotificationManager;", "cancel", listOf("I")) to "V",
         )
         for ((call, returnType) in calls) {
             assertReachesStaticHelper(call, returnType)
@@ -326,6 +327,32 @@ class GuestDexRedirectTest {
             ),
         )
         assertNull(GuestDex.redirect(listener, lineage))
+    }
+
+    /**
+     * Every Geocoder lookup and shortcut call the rewrite moves has a helper
+     * with the platform's own parameters.
+     */
+    @Test
+    fun geocoderAndShortcutCallsReachStaticHelpers() {
+        val moved = listOf(
+            android.location.Geocoder::class.java to setOf("getFromLocation", "getFromLocationName"),
+            android.content.pm.ShortcutManager::class.java to setOf(
+                "setDynamicShortcuts", "addDynamicShortcuts", "pushDynamicShortcut", "updateShortcuts",
+                "removeDynamicShortcuts", "removeAllDynamicShortcuts", "getDynamicShortcuts",
+                "isRequestPinShortcutSupported", "requestPinShortcut",
+            ),
+        )
+        for ((type, names) in moved) {
+            val calls = type.methods.filter { it.name in names }
+            assertEquals(names, calls.map { it.name }.toSet())
+            for (call in calls) {
+                assertReachesStaticHelper(
+                    Triple(descriptor(type), call.name, call.parameterTypes.map { descriptor(it) }),
+                    descriptor(call.returnType),
+                )
+            }
+        }
     }
 
     /**
@@ -399,7 +426,7 @@ class GuestDexRedirectTest {
         val instruction = ImmutableInstruction3rc(
             Opcode.INVOKE_VIRTUAL_RANGE,
             10,
-            parameters.sumOf { if (it == "J") 2 else 1 } + 1,
+            parameters.sumOf { if (it == "J" || it == "D") 2 else 1 } + 1,
             ImmutableMethodReference(owner, name, parameters, returnType),
         )
 
@@ -424,6 +451,7 @@ class GuestDexRedirectTest {
         type == Integer.TYPE -> "I"
         type == java.lang.Long.TYPE -> "J"
         type == java.lang.Boolean.TYPE -> "Z"
+        type == java.lang.Double.TYPE -> "D"
         else -> "L" + type.name.replace('.', '/') + ";"
     }
 }

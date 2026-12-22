@@ -599,6 +599,8 @@ class GuestLauncher(private val host: Activity) {
             WINDOW_SERVICE -> guestWindows ?: super.getSystemService(name)
             APPWIDGET_SERVICE -> (super.getSystemService(name) as? android.appwidget.AppWidgetManager)
                 ?.let { GuestAppWidgets.install(it, guestPackage) }
+            APP_OPS_SERVICE -> (super.getSystemService(name) as? android.app.AppOpsManager)
+                ?.let { GuestAppOps.install(it, guestPackage) { permission -> grantedHere(permission) } }
             else -> super.getSystemService(name)
         }
 
@@ -956,7 +958,7 @@ class GuestLauncher(private val host: Activity) {
                 return null
             }
             slots.start(service)?.let { return it }
-            services.start(service)?.let { return it }
+            services.start(service, promised = true)?.let { return it }
             return super.startForegroundService(service)
         }
 
@@ -1995,7 +1997,8 @@ class GuestLauncher(private val host: Activity) {
      * startActivity()): on a device the process outlives its activities and
      * the new one opens. The session ends only once nothing was started for
      * [LAST_ACTIVITY_GRACE_MS]; before, the finish was applied first and the
-     * start that followed found no session.
+     * start that followed found no session. A foreground service of the
+     * archive's keeps the session too, for as long as it runs.
      */
     private fun lastFinished(session: Session, last: Hosted) {
         if (pending.any { it is Action.Start }) {
@@ -2003,7 +2006,9 @@ class GuestLauncher(private val host: Activity) {
         }
         host.window.decorView.postDelayed({
             if (this.session === session && session.stack.isEmpty() && pending.none { it is Action.Start }) {
-                guestFinished(last)
+                if (host.callingActivity != null || !background.keep { guestFinished(last) }) {
+                    guestFinished(last)
+                }
             }
         }, LAST_ACTIVITY_GRACE_MS)
     }
@@ -2507,6 +2512,17 @@ class GuestLauncher(private val host: Activity) {
      */
     private val services = GuestServices(::resolveGuestService, ::createGuestService)
 
+    /** Keeps the session while a foreground service runs without an activity (see [GuestBackground]). */
+    private val background by lazy {
+        GuestBackground(
+            services.foreground,
+            screenless = {
+                session?.let { current -> current.stack.isEmpty() && pending.none { it is Action.Start } } == true
+            },
+            hide = { host.moveTaskToBack(true) },
+        )
+    }
+
     private fun resolveGuestService(intent: Intent): ComponentName? {
         val session = session ?: return null
         val component = intent.component ?: return null
@@ -2602,10 +2618,29 @@ class GuestLauncher(private val host: Activity) {
             val asked = permissions.filterNot { grantedWithoutAsking(activity, it) }.toTypedArray()
             ArmbatLog.i(TAG, "guest permission request $requestCode for ${permissions.joinToString()}")
             if (asked.isEmpty()) {
-                deliverGuestPermissions(code, emptyArray(), IntArray(0))
+                // Once the callback that asks has returned, as the platform's answer.
+                host.window.decorView.post { answerWithoutAsking(code) }
             } else {
                 host.requestPermissions(asked, code)
             }
+        }
+    }
+
+    /**
+     * On a phone the permission screen is an activity of its own even when it
+     * has nothing to ask: the one that asked is paused, gets its answer and is
+     * resumed. ES File Explorer goes on from its splash in that onResume.
+     */
+    private fun answerWithoutAsking(code: Int) {
+        val asking = pendingPermissions[code]?.activity ?: return
+        val covered = hosted?.let { it.activity === asking && it.resumed } == true
+        if (covered) {
+            pause()
+        }
+        deliverGuestPermissions(code, emptyArray(), IntArray(0))
+        // Unless the answer made it finish or start another one.
+        if (covered && hosted?.let { it.activity === asking && !it.finished } == true) {
+            resume()
         }
     }
 
@@ -3090,6 +3125,13 @@ class GuestLauncher(private val host: Activity) {
     )
 
     fun resume() {
+        if (background.returned()) {
+            session?.prepared?.let {
+                ArmbatLog.i(TAG, "guest background: back on screen, opens ${it.name}")
+                request(Action.Start(it.name, Intent(Intent.ACTION_MAIN).setClassName(it.packageName, it.name), -1))
+            }
+            return
+        }
         val hosted = hosted ?: return
         frameRate.ask("resume")
         runCatching {
@@ -3222,6 +3264,7 @@ class GuestLauncher(private val host: Activity) {
         // session is being torn down would otherwise be built on a released
         // display.
         pending.clear()
+        background.forget()
         session?.stack?.let { stack ->
             while (stack.isNotEmpty()) {
                 destroyHosted(stack.removeLast())

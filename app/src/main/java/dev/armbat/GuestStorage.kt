@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over); the debug tree is checked before the all-files grant; a tagged build (BuildConfig.BUILD_TAG) keeps its shared tree in its own armbat-<tag> folder.
+// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over); the debug tree is checked before the all-files grant; a tagged build (BuildConfig.BUILD_TAG) keeps its shared tree in its own armbat-<tag> folder; clear() empties one guest's data, as "clear data" does.
 package dev.armbat
 
 import android.content.Context
@@ -7,6 +7,12 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import androidx.core.net.toUri
 
 /**
@@ -136,6 +142,37 @@ object GuestStorage {
         externalFilesDir(packageName).mkdirs()
         externalCacheDir(packageName).mkdirs()
         obbDir(packageName).mkdirs()
+    }
+
+    /**
+     * What "clear data" does to an installed application: its private and
+     * external files go, its expansion files stay. Links are removed, never
+     * followed. False when something could not be deleted.
+     */
+    fun clear(packageName: String): Boolean {
+        val data = dataDir(packageName)
+        if (packageName.isEmpty() || !data.isDirectory) {
+            return false
+        }
+        var complete = true
+        Files.walkFileTree(
+            data.toPath(),
+            object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attributes: BasicFileAttributes) = delete(file)
+
+                override fun visitFileFailed(file: Path, error: IOException) = delete(file)
+
+                override fun postVisitDirectory(folder: Path, error: IOException?) = delete(folder)
+
+                private fun delete(path: Path): FileVisitResult {
+                    if (runCatching { Files.delete(path) }.isFailure) {
+                        complete = false
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+        return complete
     }
 
     /**

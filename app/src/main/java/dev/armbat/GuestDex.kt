@@ -242,6 +242,25 @@ object GuestDex {
         listOf(STRING_CLASS, "I", NOTIFICATION),
     )
 
+    // A lookup names the package of the context the geocoder was made with
+    // ([GuestGeocoder]); shortcuts carry it as well ([GuestShortcuts]).
+    private const val GEOCODER_CLASS = "Landroid/location/Geocoder;"
+    private const val GUEST_GEOCODER = "Ldev/armbat/GuestGeocoder;"
+    private const val SHORTCUT_MANAGER_CLASS = "Landroid/content/pm/ShortcutManager;"
+    private const val GUEST_SHORTCUTS = "Ldev/armbat/GuestShortcuts;"
+    private val GEOCODER_METHODS = setOf("getFromLocation", "getFromLocationName")
+    private val SHORTCUT_MANAGER_METHODS = setOf(
+        "setDynamicShortcuts",
+        "addDynamicShortcuts",
+        "pushDynamicShortcut",
+        "updateShortcuts",
+        "removeDynamicShortcuts",
+        "removeAllDynamicShortcuts",
+        "getDynamicShortcuts",
+        "isRequestPinShortcutSupported",
+        "requestPinShortcut",
+    )
+
     // A guest's accounts of the types its own authenticator declares
     // ([GuestAccounts]); by name and parameters.
     private const val ACCOUNT_MANAGER_CLASS = "Landroid/accounts/AccountManager;"
@@ -569,6 +588,8 @@ object GuestDex {
                         "showDialog",
                         "Landroid/app/",
                         TOAST_CLASS,
+                        GEOCODER_CLASS,
+                        SHORTCUT_MANAGER_CLASS,
                     ) + listOfNotNull(LOG_CLASS.takeIf { GuestLog.tags.isNotEmpty() }),
             )
         ) {
@@ -1053,7 +1074,7 @@ object GuestDex {
      *   PendingIntent alarms: the platform answers by the process's target
      *   SDK; [GuestAlarms] answers by the archive's.
      *
-     * NotificationManager.notify: a notification without a channel from an
+     * NotificationManager.notify and cancel(int): a notification without a channel from an
      *   archive that targets below 26 goes to a default channel on a phone and
      *   is dropped for the container; [GuestNotifications] gives it one.
      *
@@ -1079,6 +1100,13 @@ object GuestDex {
      *   PendingIntent.getBroadcast threw); [GuestDexFiles] asks its rewrite
      *   first.
      *
+     * Geocoder.getFromLocation/getFromLocationName: the location service
+     *   refuses the archive's package name for this uid (Opera Mini);
+     *   [GuestGeocoder] has the geocoder ask as the container.
+     *
+     * ShortcutManager's dynamic and pinned shortcuts: the platform refuses a
+     *   shortcut built from the archive's context; [GuestShortcuts] keeps them.
+     *
      * URL.openConnection(): HttpURLConnection follows no redirect from http to
      *   https, which is all some game servers still answer (Asphalt 8's data);
      *   [GuestHttp] opens those as https.
@@ -1087,8 +1115,9 @@ object GuestDex {
      * site needs no other change; the instance ones (VideoView, Runtime,
      * AlarmManager, ActivityManager, NotificationManager, AccountManager,
      * WebChromeClient, Notification.Builder, Class, UserManager,
-     * RestrictionsManager, DexFile) take the receiver as their
-     * first argument and become a static call on the same registers.
+     * RestrictionsManager, DexFile, Geocoder, ShortcutManager) take the
+     * receiver as their first argument and become a static call on the same
+     * registers.
      */
     internal fun redirect(instruction: Instruction, lineage: Lineage): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
@@ -1134,9 +1163,23 @@ object GuestDex {
             )
             NOTIFICATION_MANAGER_CLASS -> Triple(
                 GUEST_NOTIFICATIONS.takeIf {
-                    reference.name == "notify" &&
-                        reference.parameterTypes.map { it.toString() } in NOTIFICATION_MANAGER_METHODS
+                    val parameters = reference.parameterTypes.map { it.toString() }
+                    when (reference.name) {
+                        "notify" -> parameters in NOTIFICATION_MANAGER_METHODS
+                        "cancel" -> parameters == listOf("I")
+                        else -> false
+                    }
                 },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            GEOCODER_CLASS -> Triple(
+                GUEST_GEOCODER.takeIf { reference.name in GEOCODER_METHODS },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            SHORTCUT_MANAGER_CLASS -> Triple(
+                GUEST_SHORTCUTS.takeIf { reference.name in SHORTCUT_MANAGER_METHODS },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )

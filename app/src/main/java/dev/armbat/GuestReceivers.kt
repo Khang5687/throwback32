@@ -43,7 +43,8 @@ import java.util.concurrent.ConcurrentHashMap
  *   starting does not reboot the device.
  * - Broadcast PendingIntents the guest makes for itself (alarms, notification
  *   actions): GuestPendingIntents points them at [GuestBroadcastReceiver],
- *   which hands the original intent back here.
+ *   which hands the original intent back here. A service PendingIntent for
+ *   one of the archive's services comes the same way and starts the service.
  *
  * Every delivery to a receiver goes through one container broadcast, the bus,
  * which reaches every container process; the one hosting the receiver's guest
@@ -66,6 +67,7 @@ internal object GuestReceivers {
     private const val EXTRA_PROCESS = "dev.armbat.receiver.PROCESS"
     private const val EXTRA_RECEIVER = "dev.armbat.receiver.CLASS"
     private const val EXTRA_INTENT = "dev.armbat.receiver.INTENT"
+    private const val EXTRA_SERVICE = "dev.armbat.receiver.SERVICE"
 
     // A component no receiver has: an ordered broadcast sent there reaches
     // nobody and goes straight to its result receiver.
@@ -192,6 +194,11 @@ internal object GuestReceivers {
     @Volatile
     private var world: World? = null
 
+    /** The archive's Application in this process; null while no guest runs here. */
+    @Volatile
+    internal var application: Application? = null
+        private set
+
     // Receivers already reported once (delivered, dropped), so a busy action
     // does not fill the log.
     private val reported = ConcurrentHashMap.newKeySet<String>()
@@ -202,6 +209,7 @@ internal object GuestReceivers {
      * the providers are installed, before Application.onCreate.
      */
     fun install(application: Application, loader: ClassLoader, process: String, context: Context) {
+        this.application = application
         val manager = application.packageManager as? GuestPackageManager ?: return
         val host = (context as? ContextWrapper)?.baseContext?.applicationContext ?: context.applicationContext
         world?.let { old -> old.registered.forEach { runCatching { old.host.unregisterReceiver(it) } } }
@@ -327,7 +335,18 @@ internal object GuestReceivers {
      * two distinct guest PendingIntents stay distinct and FLAG_NO_CREATE finds
      * the one the guest made before. Null leaves the intent to the platform.
      */
-    fun pendingIntent(guestPackage: String, intent: Intent): Intent? {
+    fun pendingIntent(guestPackage: String, intent: Intent): Intent? = wrapped(guestPackage, intent, "guest")
+
+    /**
+     * The same for a service PendingIntent (a player's buttons in its
+     * notification, a download service's alarm): the platform would create it
+     * and find no service to start when it fires. [fromPendingIntent] starts
+     * the service through the archive's own context.
+     */
+    fun servicePendingIntent(guestPackage: String, intent: Intent): Intent? =
+        wrapped(guestPackage, intent, "guest-service")?.putExtra(EXTRA_SERVICE, true)
+
+    private fun wrapped(guestPackage: String, intent: Intent, kind: String): Intent? {
         val own = intent.component?.packageName == guestPackage || intent.`package` == guestPackage
         if (!own) {
             return null
@@ -343,26 +362,36 @@ internal object GuestReceivers {
         return Intent()
             .setClassName(BuildConfig.APPLICATION_ID, GuestBroadcastReceiver::class.java.name)
             .putExtra(EXTRA_INTENT, intent)
-            .setIdentifier("guest:$identity")
+            .setIdentifier("$kind:$identity")
     }
 
     /** A guest PendingIntent fired ([GuestBroadcastReceiver]); [carrier] is that receiver. */
     fun fromPendingIntent(wrapper: Intent, carrier: BroadcastReceiver) {
-        val original = innerIntent(wrapper) ?: return
-        val current = world ?: run {
-            ArmbatLog.w(TAG, "receivers: a guest PendingIntent fired while no guest runs: $original")
+        val guest = application ?: run {
+            ArmbatLog.w(TAG, "receivers: a guest PendingIntent fired while no guest runs")
             return
         }
+        val original = innerIntent(wrapper) ?: return
+        val service = wrapper.getBooleanExtra(EXTRA_SERVICE, false)
         // Extras a sender filled in land on the wrapper.
         wrapper.extras?.let { extras ->
             extras.remove(EXTRA_INTENT)
+            extras.remove(EXTRA_SERVICE)
             if (!extras.isEmpty) {
                 original.putExtras(extras)
             }
         }
-        val targets = targets(current, original)
-        if (targets.isEmpty()) {
+        if (service) {
+            runCatching { guest.startService(original) }
+                .onSuccess { ArmbatLog.i(TAG, "receivers: service PendingIntent started ${it?.className} (${original.action})") }
+                .onFailure { ArmbatLog.w(TAG, "receivers: service PendingIntent $original failed", it) }
+            return
+        }
+        val current = world
+        val targets = if (current == null) emptyList() else targets(current, original)
+        if (current == null || targets.isEmpty()) {
             ArmbatLog.w(TAG, "receivers: no archive receiver takes the PendingIntent $original")
+            return
         }
         // The carrier's result serves one receiver; every other goes through
         // the bus with a result of its own.

@@ -1,4 +1,4 @@
-// Modified for Throwback32: the factories return PendingIntent? (null for FLAG_NO_CREATE with no match, as the platform does); a broadcast PendingIntent for the guest's own package goes to GuestBroadcastReceiver, which hands it to the archive's receiver (GuestReceivers).
+// Modified for Throwback32: the factories return PendingIntent? (null for FLAG_NO_CREATE with no match, as the platform does); a broadcast PendingIntent for the guest's own package goes to GuestBroadcastReceiver, which hands it to the archive's receiver (GuestReceivers); a service one goes there too and starts the archive's service.
 // Also: the container's package is the installed build's (BuildConfig.APPLICATION_ID), not the code's namespace, so a guest's own activity PendingIntent opens the launcher of dev.armbat.debug or dev.throwback32 alike.
 package dev.armbat
 
@@ -43,7 +43,6 @@ object GuestPendingIntents {
     // The installed build's package; the classes keep the dev.armbat namespace
     // whatever the package (dev.armbat.debug, dev.throwback32).
     private val CONTAINER_PACKAGE = BuildConfig.APPLICATION_ID
-    private val MAIN_ACTIVITY = MainActivity::class.java.name
 
     /**
      * The container's own context. A PendingIntent belongs to the package of
@@ -73,14 +72,7 @@ object GuestPendingIntents {
         if (guest == CONTAINER_PACKAGE) {
             return intent
         }
-        val own = intent.component?.packageName == guest || intent.`package` == guest
-        if (!own) {
-            return intent
-        }
-        return Intent(Intent.ACTION_MAIN)
-            .setClassName(CONTAINER_PACKAGE, MAIN_ACTIVITY)
-            .putExtra("launch", guest)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return GuestActivityManager.launcher(guest, intent) ?: intent
     }
 
     @JvmStatic
@@ -161,6 +153,20 @@ object GuestPendingIntents {
         return PendingIntent.getBroadcast(sender(context), requestCode, routed, legacy(flags))
     }
 
+    /**
+     * A service of the archive's own is started the same way as a broadcast
+     * reaches its receiver: the platform finds no such service to start.
+     */
+    private fun ownService(context: Context, requestCode: Int, intent: Intent, flags: Int): PendingIntent? =
+        PendingIntent.getBroadcast(sender(context), requestCode, intent, legacy(flags))
+
+    private fun serviceRoute(context: Context, intent: Intent): Intent? =
+        if (context.packageName == CONTAINER_PACKAGE) {
+            null
+        } else {
+            GuestReceivers.servicePendingIntent(context.packageName, intent)
+        }
+
     @JvmStatic
     fun getService(
         context: Context,
@@ -168,7 +174,8 @@ object GuestPendingIntents {
         intent: Intent,
         flags: Int,
     ): PendingIntent? =
-        PendingIntent.getService(sender(context), requestCode, intent, legacy(flags))
+        serviceRoute(context, intent)?.let { return ownService(context, requestCode, it, flags) }
+            ?: PendingIntent.getService(sender(context), requestCode, intent, legacy(flags))
 
     @JvmStatic
     fun getForegroundService(
@@ -177,7 +184,8 @@ object GuestPendingIntents {
         intent: Intent,
         flags: Int,
     ): PendingIntent? =
-        PendingIntent.getForegroundService(sender(context), requestCode, intent, legacy(flags))
+        serviceRoute(context, intent)?.let { return ownService(context, requestCode, it, flags) }
+            ?: PendingIntent.getForegroundService(sender(context), requestCode, intent, legacy(flags))
 
     private fun sender(context: Context): Context = host ?: context
 }

@@ -1,6 +1,7 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.app.Notification
 import android.app.Service
 import android.content.ComponentName
 import android.content.Context
@@ -35,9 +36,10 @@ import java.util.concurrent.Executor
  *
  * Service talks to the platform through its activity manager field: stopSelf
  * and startForeground are calls on it. The service is given a proxy of that
- * interface instead, which ends the service here on stopServiceToken and
- * answers every other call with a default. The container's own foreground
- * service already keeps the process at the importance a playing app has.
+ * interface instead, which ends the service here on stopServiceToken, keeps
+ * its foreground state in [foreground] and answers every other call with a
+ * default. The container's own foreground service already keeps the process
+ * at the importance a playing app has.
  */
 internal class GuestServices(
     /** The archive's component an intent names, or null if it is not the archive's. */
@@ -46,6 +48,8 @@ internal class GuestServices(
     private val create: (ComponentName, IBinder, Any?) -> Service,
     /** Runs on the main thread when the last running service was destroyed. */
     private val idle: () -> Unit = {},
+    /** Which services are in the foreground, and their notifications. */
+    val foreground: GuestForeground = GuestForeground(),
 ) {
     private class Binding(val intent: Intent) {
         var binder: IBinder? = null
@@ -83,6 +87,8 @@ internal class GuestServices(
             Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { proxy, method, args ->
                 when (method.name) {
                     "stopServiceToken" -> stopToken(args[1] as IBinder?, args[2] as Int)
+                    "setServiceForeground" ->
+                        foreground.set(args[0] as ComponentName, args[2] as Int, args[3] as Notification?, args[4] as Int)
                     "equals" -> proxy === args?.getOrNull(0)
                     "hashCode" -> System.identityHashCode(proxy)
                     "toString" -> "GuestServices.activityManager"
@@ -92,9 +98,16 @@ internal class GuestServices(
         }.onFailure { ArmbatLog.w(TAG, "service: no activity manager proxy: $it") }.getOrNull()
     }
 
-    /** Context.startService for the archive; null when the intent is not the archive's. */
-    fun start(intent: Intent): ComponentName? {
+    /**
+     * Context.startService for the archive; null when the intent is not the
+     * archive's. [promised]: startForegroundService, which says the service
+     * will be in the foreground soon.
+     */
+    fun start(intent: Intent, promised: Boolean = false): ComponentName? {
         val component = resolve(intent) ?: return null
+        if (promised) {
+            foreground.promise(component)
+        }
         val delivered = Intent(intent).setComponent(component)
         ArmbatLog.i(TAG, "service: start ${component.className}")
         main.post {
@@ -240,6 +253,7 @@ internal class GuestServices(
         running.remove(record.component)
         runCatching { record.service.onDestroy() }
             .onFailure { ArmbatLog.e(TAG, "service ${record.component.className} onDestroy", it) }
+        foreground.ended(record.component)
         ArmbatLog.i(TAG, "service: destroyed ${record.component.className}")
         if (running.isEmpty()) {
             idle()

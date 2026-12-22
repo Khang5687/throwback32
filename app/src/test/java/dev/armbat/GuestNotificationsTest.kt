@@ -56,4 +56,19 @@ class GuestNotificationsTest {
         assertNull(shadowOf(manager).getNotification(7).channelId)
         assertNull(manager.getNotificationChannel(GuestNotifications.DEFAULT_CHANNEL))
     }
+
+    /** The container's own foreground notification has id 1, and its Close button with it. */
+    @Test
+    fun archivesNotificationOneLeavesTheContainersAlone() {
+        val own = channelless()
+        manager.notify(1, own)
+
+        GuestNotifications.notify(manager, 1, channelless())
+        assertEquals(own, shadowOf(manager).getNotification(1))
+        assertNotNull(shadowOf(manager).getNotification(GuestNotifications.ARCHIVE_TAG, 1))
+
+        GuestNotifications.cancel(manager, 1)
+        assertEquals(own, shadowOf(manager).getNotification(1))
+        assertNull(shadowOf(manager).getNotification(GuestNotifications.ARCHIVE_TAG, 1))
+    }
 }

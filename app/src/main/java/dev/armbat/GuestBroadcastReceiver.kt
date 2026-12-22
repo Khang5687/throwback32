@@ -13,7 +13,8 @@ import android.content.Intent
  * package, which the container's uid does not own, and would find no
  * receiver there if it did. GuestPendingIntents makes it for this receiver
  * instead, with the original intent inside, and [GuestReceivers] hands that to
- * the archive's receiver when the guest runs. Declared in the main process,
+ * the archive's receiver, or starts the archive's service for a service
+ * PendingIntent, when the guest runs. Declared in the main process,
  * not exported: only the container's own PendingIntents reach it.
  */
 class GuestBroadcastReceiver : BroadcastReceiver() {
