@@ -165,6 +165,7 @@ jobs:
           bench() { build/jitload/jitload-bench "$@" 2>&1 | tee -a jitload/report.txt; }
           bench image-check jitload/check.tb32code 20000 guest-library/libc++_shared.so
           bench image-races jitload/races.tb32code 30
+          bench ahead-check jitload/ahead.tb32code 20000 20 guest-library/libc++_shared.so
           bench image jitload/image.tb32code 20000 guest-library/libc++_shared.so
           bench hole 96 arm
         shell: bash

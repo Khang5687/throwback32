@@ -112,7 +112,8 @@ void Loop() {
             "bench: up_ms=%llu saved_indexed=%llu saved_open_ms=%llu saved_loaded=%llu "
             "saved_load_ms=%llu saved_stale=%llu saved_bad=%llu saved_written=%llu "
             "saved_dropped=%llu saved_verify_checked=%llu saved_verify_mismatch=%llu "
-            "image_blocks=%llu image_check_ms=%llu image_killed=%llu",
+            "image_blocks=%llu image_check_ms=%llu image_killed=%llu "
+            "ahead_made=%llu ahead_ms=%llu ahead_taken=%llu ahead_stale=%llu",
             static_cast<unsigned long long>(up_ms),
             static_cast<unsigned long long>(t.saved_indexed),
             static_cast<unsigned long long>(Ms(t.saved_open_ns)),
@@ -126,7 +127,11 @@ void Loop() {
             static_cast<unsigned long long>(t.saved_verify_mismatch),
             static_cast<unsigned long long>(t.image_blocks),
             static_cast<unsigned long long>(Ms(t.image_check_ns)),
-            static_cast<unsigned long long>(t.image_killed));
+            static_cast<unsigned long long>(t.image_killed),
+            static_cast<unsigned long long>(t.ahead_made),
+            static_cast<unsigned long long>(Ms(t.ahead_ns)),
+            static_cast<unsigned long long>(t.ahead_taken),
+            static_cast<unsigned long long>(t.ahead_stale));
     }
 }
 

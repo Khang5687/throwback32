@@ -113,6 +113,12 @@ again), as in `soak.sh`.
   `debug.armbat.codeimage` turns it off (`0`). It needs one launch of more than a
   minute, so measure the third: the first fills the file, the second makes the
   image (or the first does, if it is played for longer).
+- Translating ahead: patch `0092-arm64-translate-ahead.patch` has two threads
+  make the blocks that a new block leads to, before a guest thread gets there
+  (`ahead_made`, `ahead_ms`; `ahead_taken`: how many it then needed). A block is
+  only used when its guest code hashes the same at that moment (`ahead_stale`
+  when it did not), and only saved when it is used. The switch file
+  `debug.armbat.ahead` sets the number of threads (`0` for none).
 - Shader time: the HLE dispatch (`runtime/src/hle/hle.cpp`) times
   `glCompileShader`, `glLinkProgram` and `glProgramBinary` (container mode only).
 - Frame histogram: `eglSwapBuffers` gaps per thread (container mode only), a

@@ -117,6 +117,11 @@
 #                      the time hashing the guest code under them, image_killed
 #                      how many were taken out since that code changed or an
 #                      access faulted.
+#   ahead_made         blocks that threads of their own translated before a
+#                      guest thread needed them (debug.armbat.ahead), and the
+#                      time that took on those threads (ahead_ms); ahead_taken
+#                      is how many a guest thread then came to need. They are
+#                      not in translate_blocks.
 #   saved_verify_checked, saved_verify_mismatch
 #                      verify mode (debug.armbat.savedcode = verify): fresh
 #                      translations compared with the saved copy, and how many
@@ -391,7 +396,7 @@ def metrics(run):
         for key in ("translate_unique", "translate_other_cache", "translate_again", "shared_copied",
                     "shared_copy_ms", "shared_waits", "shared_wait_ms", "saved_indexed", "saved_open_ms",
                     "saved_loaded", "saved_load_ms", "saved_stale", "saved_written", "image_blocks",
-                    "image_check_ms", "image_killed"):
+                    "image_check_ms", "image_killed", "ahead_made", "ahead_ms", "ahead_taken"):
             if key in d:
                 m[key] = d[key]
         for key, ms, blocks in (("translate_us", m["translate_ms"], m["translate_blocks"]),
@@ -473,7 +478,7 @@ COLUMNS = STATE + ["first_frame_ms", "frame600_ms", "activity_window_ms", "resum
            "shared_copied", "shared_copy_ms", "shared_waits", "shared_wait_ms", "verify_checked",
            "verify_mismatch", "verify_guest_changed", "verify_ir_differs", "verify_host_differs", "saved_indexed",
            "saved_open_ms", "saved_loaded", "saved_load_ms", "saved_stale", "saved_written", "image_blocks",
-           "image_check_ms", "image_killed", "saved_verify_checked", "saved_verify_mismatch", "shader_ms",
+           "image_check_ms", "image_killed", "ahead_made", "ahead_ms", "ahead_taken", "saved_verify_checked", "saved_verify_mismatch", "shader_ms",
            "shader_compile_ms", "shader_link_ms", "shader_binary_ms", "shader_programs", "app_over_100ms"]
 
 # Game ids for the files the website reads: <id>.csv (time_s,frame_ms) and <id>.png.
