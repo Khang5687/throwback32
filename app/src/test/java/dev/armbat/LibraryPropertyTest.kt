@@ -256,8 +256,8 @@ class LibraryPropertyTest {
                 offsets.i32(if (text == null) -1 else values.size())
                 if (text != null) values.i16(8).i16(0).i32(index).i16(8).i8(0).i8(3).i32(held.indexOf(text))
             }
-            val types = stringPool(listOf("string"), utf8 = false)
-            val keys = stringPool(texts.indices.map { "text$it" }, utf8 = true)
+            val types = encodedPool(listOf("string"), utf8 = false)
+            val keys = encodedPool(texts.indices.map { "text$it" }, utf8 = true)
             val content = Bytes().apply {
                 write(types)
                 write(keys)
@@ -270,7 +270,7 @@ class LibraryPropertyTest {
             repeat(128) { header.i16(name.getOrNull(it)?.code ?: 0) }
             header.i32(288).i32(1).i32(288 + types.size).i32(texts.size).i32(0)
             val all = Bytes().apply {
-                write(stringPool(held, utf8 = true))
+                write(encodedPool(held, utf8 = true))
                 chunk(0x0200, header.toByteArray(), content.toByteArray())
             }
             return Bytes().apply { chunk(0x0002, Bytes().i32(1).toByteArray(), all.toByteArray()) }.toByteArray()

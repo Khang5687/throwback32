@@ -274,14 +274,14 @@ internal fun compiled(root: Tag, random: Random = Random(0)): ByteArray {
     node(0x0101, Bytes().i32(index("x")).i32(index("x")))
 
     val document = Bytes()
-    document.write(stringPool(pool, utf8 = random.nextBoolean()))
+    document.write(encodedPool(pool, utf8 = random.nextBoolean()))
     document.chunk(0x0180, ByteArray(0), Bytes().apply { ids.keys.forEach { i32(it) } }.toByteArray())
     document.write(body.toByteArray())
     return Bytes().apply { chunk(0x0003, ByteArray(0), document.toByteArray()) }.toByteArray()
 }
 
 /** A ResStringPool chunk. */
-internal fun stringPool(strings: List<String>, utf8: Boolean): ByteArray {
+internal fun encodedPool(strings: List<String>, utf8: Boolean): ByteArray {
     val data = Bytes()
     val offsets = Bytes()
     for (text in strings) {
