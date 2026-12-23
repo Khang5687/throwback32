@@ -13,6 +13,8 @@ import android.content.pm.PackageManager.NameNotFoundException
 import android.content.pm.PackageManager.ResolveInfoFlags
 import android.content.pm.ProviderInfo
 import android.content.pm.ServiceInfo
+import android.content.pm.Signature
+import android.content.pm.SigningInfo
 import android.content.pm.VersionedPackage
 import android.os.Bundle
 import org.junit.Assert.assertEquals
@@ -25,11 +27,44 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowApplicationPackageManager
+import org.robolectric.shadows.ShadowProcess
+import java.io.File
 import kotlin.random.Random
+
+/**
+ * The phone reads an archive as Android does: a component its manifest
+ * switches off is left out, unless the flags ask for it.
+ */
+@Implements(className = "android.app.ApplicationPackageManager", isInAndroidSdk = false)
+class ArchiveReader : ShadowApplicationPackageManager() {
+    @Implementation
+    public override fun getPackageArchiveInfo(archiveFilePath: String, flags: Int): PackageInfo? {
+        val read = super.getPackageArchiveInfo(archiveFilePath, flags) ?: return null
+        reads++
+        fun <T : ComponentInfo> on(declared: Array<T>?): List<T> =
+            declared?.filter { it.enabled || (flags and PackageManager.MATCH_DISABLED_COMPONENTS) != 0 }.orEmpty()
+        return PackageInfo().apply {
+            packageName = read.packageName
+            applicationInfo = read.applicationInfo
+            signingInfo = read.signingInfo
+            activities = on(read.activities).toTypedArray()
+            receivers = on(read.receivers).toTypedArray()
+            services = on(read.services).toTypedArray()
+            providers = on(read.providers).toTypedArray()
+        }
+    }
+
+    companion object {
+        var reads = 0
+    }
+}
 
 /** The package manager's answers agree whatever way they are asked, for the archive's own package and for the Play packages it must not see. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33])
+@Config(sdk = [33], shadows = [ArchiveReader::class])
 class GuestPackageManagerPropertyTest {
     private val app = RuntimeEnvironment.getApplication()
     private var turn = 0
@@ -49,8 +84,9 @@ class GuestPackageManagerPropertyTest {
     }
 
     /** One made-up archive and its manager. */
-    private inner class Archive(random: Random) {
+    private inner class Archive(random: Random, switches: Boolean = false, signer: SigningInfo? = null) {
         private val path = "/games/archive${turn++ % 4}.apk"
+        private val states = File(app.cacheDir, "components$turn")
         val application = ApplicationInfo().apply {
             packageName = ARCHIVE
             targetSdkVersion = random.nextInt(14, 35)
@@ -62,7 +98,10 @@ class GuestPackageManagerPropertyTest {
             flags = random.nextInt()
         }
 
+        private val off = if (switches) 3 else 0
+
         private fun <T : ComponentInfo> fill(info: T, kind: String, number: Int, random: Random): T = info.apply {
+            if (off > 0) enabled = random.nextInt(off) > 0
             packageName = ARCHIVE
             name = "$ARCHIVE.$kind$number"
             processName = listOf(null, ARCHIVE, "$ARCHIVE:other").random(random)
@@ -83,13 +122,17 @@ class GuestPackageManagerPropertyTest {
             shadowOf(app.packageManager).setPackageArchiveInfo(path, PackageInfo().also {
                 it.packageName = ARCHIVE
                 it.applicationInfo = application
+                it.signingInfo = signer
                 it.activities = activities.toTypedArray()
                 it.receivers = receivers.toTypedArray()
                 it.services = services.toTypedArray()
                 it.providers = providers.toTypedArray()
             })
-            manager = GuestPackageManager(app.packageManager, application, path, null, HOST)
+            manager = process()
         }
+
+        /** Another process of the archive, or the same one started again. */
+        fun process() = GuestPackageManager(app.packageManager, application, path, null, HOST, states)
     }
 
     private fun meta(random: Random) = if (random.nextBoolean()) PackageManager.GET_META_DATA else 0
@@ -331,6 +374,154 @@ class GuestPackageManagerPropertyTest {
             assertEquals("${component.name} data folder", info.dataDir, component.applicationInfo.dataDir)
             assertEquals("${component.name} meta-data without the flag", null, component.metaData)
         }
+    }
+
+    /**
+     * A component that is off, by the game's own switch or else by the
+     * manifest, is found only by those who ask for the ones that are off. The
+     * switches hold in every process of the game and after a restart.
+     */
+    @Test
+    fun aSwitchedOffComponentIsNotFound() {
+        var hidden = 0
+        var woken = 0
+        forAll(300) { random ->
+            val archive = Archive(random, switches = true)
+            val processes = arrayOf(archive.process(), archive.process())
+            val all = archive.activities + archive.receivers + archive.services + archive.providers
+            val states = HashMap<String, Int>()
+            val log = ArrayList<String>()
+            repeat(4) {
+                val manager = processes.random(random)
+                if (all.isNotEmpty() && random.nextInt(5) > 0) {
+                    val name = all.random(random).name
+                    val state = random.nextInt(5)
+                    val component = ComponentName(ARCHIVE, name)
+                    if (random.nextBoolean()) {
+                        manager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
+                    } else {
+                        manager.setComponentEnabledSettings(listOf(PackageManager.ComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)))
+                    }
+                    // The last two are states of a whole package; for a component Android leaves things as they are.
+                    if (state <= PackageManager.COMPONENT_ENABLED_STATE_DISABLED) states[name] = state
+                    log += "$name=$state"
+                }
+                if (random.nextInt(3) == 0) processes[random.nextInt(2)] = archive.process()
+                val asked = processes.random(random)
+                val every = random.nextInt(3) == 0
+                val flags = meta(random) or if (every) PackageManager.MATCH_DISABLED_COMPONENTS else 0
+                fun seen(info: ComponentInfo): Boolean {
+                    assertEquals("state of ${info.name} after $log", states[info.name] ?: 0, asked.getComponentEnabledSetting(ComponentName(ARCHIVE, info.name)))
+                    val on = when (states[info.name] ?: 0) {
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED -> false
+                        else -> info.enabled
+                    }
+                    if (!on) hidden++ else if (!info.enabled) woken++
+                    return on || every
+                }
+                fun check(way: String, info: ComponentInfo, found: Boolean) = assertEquals("$way ${info.name}, manifest ${info.enabled}, all $every, after $log", seen(info), found)
+                val packed = asked.getPackageInfo(
+                    ARCHIVE,
+                    flags or PackageManager.GET_ACTIVITIES or PackageManager.GET_RECEIVERS or PackageManager.GET_SERVICES or PackageManager.GET_PROVIDERS,
+                )
+                fun listed(infos: Array<out ComponentInfo>?, info: ComponentInfo) = infos.orEmpty().any { it.name == info.name }
+                for (info in archive.activities) {
+                    val name = ComponentName(ARCHIVE, info.name)
+                    val intent = Intent().setComponent(name)
+                    check("getActivityInfo", info, !missing { asked.getActivityInfo(name, flags) })
+                    check("queryIntentActivities", info, asked.queryIntentActivities(intent, flags).isNotEmpty())
+                    check("resolveActivity", info, asked.resolveActivity(intent, flags) != null)
+                    check("getPackageInfo", info, listed(packed.activities, info))
+                }
+                for (info in archive.receivers) {
+                    val name = ComponentName(ARCHIVE, info.name)
+                    check("getReceiverInfo", info, !missing { asked.getReceiverInfo(name, flags) })
+                    check("queryBroadcastReceivers", info, asked.queryBroadcastReceivers(Intent().setComponent(name), flags).isNotEmpty())
+                    check("getPackageInfo", info, listed(packed.receivers, info))
+                }
+                for (info in archive.services) {
+                    val name = ComponentName(ARCHIVE, info.name)
+                    val intent = Intent().setComponent(name)
+                    check("getServiceInfo", info, !missing { asked.getServiceInfo(name, flags) })
+                    check("queryIntentServices", info, asked.queryIntentServices(intent, flags).isNotEmpty())
+                    check("resolveService", info, asked.resolveService(intent, flags) != null)
+                    check("getPackageInfo", info, listed(packed.services, info))
+                }
+                for (info in archive.providers) {
+                    check("getProviderInfo", info, !missing { asked.getProviderInfo(ComponentName(ARCHIVE, info.name), flags) })
+                    for (authority in info.authority.split(";")) check("resolveContentProvider", info, asked.resolveContentProvider(authority, flags) != null)
+                    check("getPackageInfo", info, listed(packed.providers, info))
+                }
+            }
+        }
+        assertTrue("the archive is read as a phone reads it", ArchiveReader.reads > 0)
+        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("off: $hidden, on against the manifest: $woken", hidden > 1000 && woken > 200)
+    }
+
+    /** One package's signers: those it has now and, when it changed its key, the older ones first. */
+    private class Signers(val now: List<Int>, val past: List<Int>?) {
+        fun info(): SigningInfo = SigningInfo().also { info ->
+            fun certificates(keys: List<Int>) = keys.map { Signature(byteArrayOf(it.toByte())) }.toTypedArray()
+            shadowOf(info).setSignatures(certificates(now))
+            past?.let { shadowOf(info).setPastSigningCertificates(certificates(it)) }
+        }
+
+        fun oldest() = past?.take(1) ?: now
+        override fun toString() = "$now after $past"
+    }
+
+    private fun signers(random: Random): Signers? {
+        val keys = (1..3).shuffled(random)
+        return when (random.nextInt(8)) {
+            0 -> null
+            1, 2 -> Signers(keys.take(2), null)
+            // The newest key ends the history.
+            3, 4 -> Signers(keys.take(1), listOf(keys[1], keys[0]))
+            else -> Signers(keys.take(1), null)
+        }
+    }
+
+    /**
+     * checkSignatures: the game matches itself, by name and by uid, and is
+     * compared with another package by the current keys, then by the oldest
+     * ones when either changed its key.
+     */
+    @Test
+    fun theArchivesSignersAreCompared() {
+        val answers = HashMap<Int, Int>()
+        // Robolectric draws the uid anew in every run; it must never be the other package's.
+        ShadowProcess.setUid(10123)
+        shadowOf(app.packageManager).setPackagesForUid(10200, OTHER)
+        forAll(500) { random ->
+            val own = signers(random)
+            val other = signers(random)
+            shadowOf(app.packageManager).installPackage(PackageInfo().apply {
+                packageName = OTHER
+                applicationInfo = ApplicationInfo().apply { packageName = OTHER; uid = 10200 }
+                signingInfo = other?.info()
+            })
+            val manager = Archive(random, signer = own?.info()).manager
+            val uid = android.os.Process.myUid()
+            assertEquals(PackageManager.SIGNATURE_MATCH, manager.checkSignatures(ARCHIVE, ARCHIVE))
+            assertEquals(PackageManager.SIGNATURE_MATCH, manager.checkSignatures(uid, uid))
+            fun expected(first: Signers?, second: Signers?) = when {
+                first == null && second == null -> PackageManager.SIGNATURE_NEITHER_SIGNED
+                first == null -> PackageManager.SIGNATURE_FIRST_NOT_SIGNED
+                second == null -> PackageManager.SIGNATURE_SECOND_NOT_SIGNED
+                first.now.toSet() == second.now.toSet() || first.oldest().toSet() == second.oldest().toSet() -> PackageManager.SIGNATURE_MATCH
+                else -> PackageManager.SIGNATURE_NO_MATCH
+            }
+            assertEquals("$own and $other", expected(own, other), manager.checkSignatures(ARCHIVE, OTHER))
+            assertEquals("$other and $own", expected(other, own), manager.checkSignatures(OTHER, ARCHIVE))
+            assertEquals("uids, $own and $other", expected(own, other), manager.checkSignatures(uid, 10200))
+            assertEquals("uids, $other and $own", expected(other, own), manager.checkSignatures(10200, uid))
+            assertEquals(PackageManager.SIGNATURE_UNKNOWN_PACKAGE, manager.checkSignatures(ARCHIVE, "com.never.installed"))
+            assertEquals(PackageManager.SIGNATURE_UNKNOWN_PACKAGE, manager.checkSignatures("com.google.android.gms", ARCHIVE))
+            assertEquals(PackageManager.SIGNATURE_UNKNOWN_PACKAGE, manager.checkSignatures(uid, 10999))
+            answers.merge(expected(own, other), 1, Int::plus)
+        }
+        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("answers: $answers", answers.size == 5 && answers.values.all { it > 3 })
     }
 
     private companion object {

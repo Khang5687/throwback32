@@ -80,7 +80,7 @@ class GuestJobsPropertyTest {
                     }
                 }.toTypedArray()
             })
-            GuestPackageManager(app.packageManager, info, "/games/$guest.apk", null, HOST)
+            GuestPackageManager(app.packageManager, info, "/games/$guest.apk", null, HOST, app.cacheDir)
         }
         val host = object : ContextWrapper(app) {
             override fun getSystemService(name: String): Any? = if (name == Context.JOB_SCHEDULER_SERVICE) phone else super.getSystemService(name)

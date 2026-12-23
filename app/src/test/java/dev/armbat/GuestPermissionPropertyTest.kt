@@ -72,7 +72,7 @@ class GuestPermissionPropertyTest {
                 if (allFiles) AppOpsManager.MODE_ALLOWED else AppOpsManager.MODE_ERRORED,
             )
             assertEquals(allFiles, Environment.isExternalStorageManager())
-            packages = GuestPackageManager(app.packageManager, archive, path, null, HOST)
+            packages = GuestPackageManager(app.packageManager, archive, path, null, HOST, app.cacheDir)
             context = guestContext(Container(held.toSet()), path, archive)
         }
 

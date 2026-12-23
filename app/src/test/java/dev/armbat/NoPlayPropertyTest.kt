@@ -123,7 +123,7 @@ class NoPlayPropertyTest {
     // e541caa, 8b252a4: every question, for the int and the text forms alike.
     @Test
     fun aPlayPackageIsAskedAboutAsOneNobodyInstalled() {
-        val packages = GuestPackageManager(app.packageManager, null, "/nonexistent.apk", null, app.packageName)
+        val packages = GuestPackageManager(app.packageManager, null, "/nonexistent.apk", null, app.packageName, app.cacheDir)
         val methods = PackageManager::class.java.methods
             .filter { it.declaringClass == PackageManager::class.java && !Modifier.isStatic(it.modifiers) && !it.name.contains('$') }
             .filter { method -> CHANGES.none { method.name.startsWith(it) } && !method.name.endsWith("AsUser") }

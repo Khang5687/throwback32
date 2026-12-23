@@ -160,9 +160,11 @@ object GuestPendingIntents {
     private fun ownService(context: Context, requestCode: Int, intent: Intent, flags: Int): PendingIntent? =
         PendingIntent.getBroadcast(sender(context), requestCode, intent, legacy(flags))
 
-    private fun serviceRoute(context: Context, intent: Intent): Intent? =
+    private fun serviceRoute(context: Context, intent: Intent, foreground: Boolean): Intent? =
         if (context.packageName == CONTAINER_PACKAGE) {
             null
+        } else if (foreground) {
+            GuestReceivers.foregroundServicePendingIntent(context.packageName, intent)
         } else {
             GuestReceivers.servicePendingIntent(context.packageName, intent)
         }
@@ -174,7 +176,7 @@ object GuestPendingIntents {
         intent: Intent,
         flags: Int,
     ): PendingIntent? =
-        serviceRoute(context, intent)?.let { return ownService(context, requestCode, it, flags) }
+        serviceRoute(context, intent, foreground = false)?.let { return ownService(context, requestCode, it, flags) }
             ?: PendingIntent.getService(sender(context), requestCode, intent, legacy(flags))
 
     @JvmStatic
@@ -184,7 +186,7 @@ object GuestPendingIntents {
         intent: Intent,
         flags: Int,
     ): PendingIntent? =
-        serviceRoute(context, intent)?.let { return ownService(context, requestCode, it, flags) }
+        serviceRoute(context, intent, foreground = true)?.let { return ownService(context, requestCode, it, flags) }
             ?: PendingIntent.getForegroundService(sender(context), requestCode, intent, legacy(flags))
 
     private fun sender(context: Context): Context = host ?: context

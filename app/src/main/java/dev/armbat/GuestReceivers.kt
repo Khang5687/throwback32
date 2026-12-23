@@ -68,6 +68,7 @@ internal object GuestReceivers {
     private const val EXTRA_RECEIVER = "dev.armbat.receiver.CLASS"
     private const val EXTRA_INTENT = "dev.armbat.receiver.INTENT"
     private const val EXTRA_SERVICE = "dev.armbat.receiver.SERVICE"
+    private const val EXTRA_FOREGROUND = "dev.armbat.receiver.FOREGROUND"
 
     // A component no receiver has: an ordered broadcast sent there reaches
     // nobody and goes straight to its result receiver.
@@ -348,6 +349,10 @@ internal object GuestReceivers {
     fun servicePendingIntent(guestPackage: String, intent: Intent): Intent? =
         wrapped(guestPackage, intent, "guest-service")?.putExtra(EXTRA_SERVICE, true)
 
+    /** PendingIntent.getForegroundService: another PendingIntent than getService's, and it promises a startForeground. */
+    fun foregroundServicePendingIntent(guestPackage: String, intent: Intent): Intent? =
+        wrapped(guestPackage, intent, "guest-foreground-service")?.putExtra(EXTRA_SERVICE, true)?.putExtra(EXTRA_FOREGROUND, true)
+
     private fun wrapped(guestPackage: String, intent: Intent, kind: String): Intent? {
         val own = intent.component?.packageName == guestPackage || intent.`package` == guestPackage
         if (!own) {
@@ -382,16 +387,18 @@ internal object GuestReceivers {
         }
         val original = innerIntent(wrapper) ?: return
         val service = wrapper.getBooleanExtra(EXTRA_SERVICE, false)
+        val foreground = wrapper.getBooleanExtra(EXTRA_FOREGROUND, false)
         // Extras a sender filled in land on the wrapper.
         wrapper.extras?.let { extras ->
             extras.remove(EXTRA_INTENT)
             extras.remove(EXTRA_SERVICE)
+            extras.remove(EXTRA_FOREGROUND)
             if (!extras.isEmpty) {
                 original.putExtras(extras)
             }
         }
         if (service) {
-            runCatching { guest.startService(original) }
+            runCatching { if (foreground) guest.startForegroundService(original) else guest.startService(original) }
                 .onSuccess { ArmbatLog.i(TAG, "receivers: service PendingIntent started ${it?.className} (${original.action})") }
                 .onFailure { ArmbatLog.w(TAG, "receivers: service PendingIntent $original failed", it) }
             return

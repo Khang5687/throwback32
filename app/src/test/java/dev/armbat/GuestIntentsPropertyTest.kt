@@ -15,6 +15,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Looper
+import android.os.Parcel
 import android.os.PatternMatcher
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -39,6 +40,9 @@ import java.util.zip.ZipOutputStream
 import kotlin.random.Random
 
 private val received = ArrayList<Pair<String, Intent>>()
+
+/** The services the archive was asked to start, true for those that promise a notification. */
+private val started = ArrayList<Pair<Boolean, Intent>>()
 
 /** The archive's receivers: they write down what they get. */
 internal open class NotingReceiver : BroadcastReceiver() {
@@ -122,7 +126,10 @@ class GuestIntentsPropertyTest {
     private inner class World(random: Random, val receivers: List<Receiver>, target: Int) {
         private val file = File(folder.root, "game${apks++}.apk")
         val manager: GuestPackageManager
-        val application = Application()
+        val application = object : Application() {
+            override fun startService(service: Intent): ComponentName? = service.component.also { started += false to service }
+            override fun startForegroundService(service: Intent): ComponentName? = service.component.also { started += true to service }
+        }
 
         init {
             val nodes = receivers.map { receiver ->
@@ -149,7 +156,7 @@ class GuestIntentsPropertyTest {
                     }
                 }.toTypedArray()
             })
-            manager = GuestPackageManager(app.packageManager, info, file.path, null, HOST)
+            manager = GuestPackageManager(app.packageManager, info, file.path, null, HOST, File(folder.root, "components$apks"))
             val context = object : ContextWrapper(app) {
                 override fun getPackageName() = GUEST
                 override fun getPackageManager(): PackageManager = manager
@@ -365,6 +372,38 @@ class GuestIntentsPropertyTest {
             received.clear()
         }
         if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("fired: $fired", fired > 100)
+    }
+
+    /** getService and getForegroundService make two PendingIntents of one intent, and each starts the service its own way. */
+    @Test
+    fun aServicePendingIntentStartsItsOwnWay() = forAll(300) { random ->
+        val world = World(random, emptyList(), 30)
+        val intent = ownIntent(random, odd = false)
+        val ways = listOf(false, true).associateWith { promised ->
+            val made = if (promised) {
+                GuestPendingIntents.getForegroundService(world.application, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+            } else {
+                GuestPendingIntents.getService(world.application, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+            }
+            shadowOf(made!!).savedIntent
+        }
+        assertTrue("two PendingIntents for $intent", !ways.getValue(false).filterEquals(ways.getValue(true)))
+        for (promised in listOf(false, true).shuffled(random)) {
+            // Each firing reaches the process as a parcel, so with an intent of its own inside.
+            val parcel = Parcel.obtain()
+            ways.getValue(promised).writeToParcel(parcel, 0)
+            parcel.setDataPosition(0)
+            val sent = Intent.CREATOR.createFromParcel(parcel)
+            parcel.recycle()
+            val filled = random.nextBoolean()
+            if (filled) sent.putExtra("fill", "in")
+            GuestReceivers.fromPendingIntent(sent, GuestBroadcastReceiver())
+            val (foreground, got) = started.single()
+            started.clear()
+            assertEquals("promise of a notification", promised, foreground)
+            assertTrue("$got is $intent", got.filterEquals(intent))
+            assertEquals(if (filled) setOf("n", "fill") else setOf("n"), got.extras!!.keySet().toSet())
+        }
     }
 
     /** One broadcast of the phone calls a receiver once, however many of its filters it matches. */

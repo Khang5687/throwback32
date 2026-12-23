@@ -67,7 +67,7 @@ class NoPlayTest {
                 addDataScheme("market")
             },
         )
-        packages = GuestPackageManager(app.packageManager, null, "/nonexistent.apk", null, app.packageName)
+        packages = GuestPackageManager(app.packageManager, null, "/nonexistent.apk", null, app.packageName, app.cacheDir)
     }
 
     private fun playPackage(name: String): PackageInfo {

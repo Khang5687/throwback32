@@ -67,7 +67,7 @@ class GuestPermissionCheckTest {
             },
         )
         val archive = ApplicationInfo().apply { packageName = ARCHIVE }
-        packages = GuestPackageManager(app.packageManager, archive, ARCHIVE_PATH, null, HOST)
+        packages = GuestPackageManager(app.packageManager, archive, ARCHIVE_PATH, null, HOST, app.cacheDir)
     }
 
     @Test
@@ -159,7 +159,7 @@ class GuestPermissionCheckTest {
             },
         )
         val archive = ApplicationInfo().apply { packageName = ARCHIVE }
-        val defining = GuestPackageManager(app.packageManager, archive, DEFINING_PATH, null, HOST)
+        val defining = GuestPackageManager(app.packageManager, archive, DEFINING_PATH, null, HOST, app.cacheDir)
 
         assertEquals(PackageManager.PERMISSION_GRANTED, defining.checkPermission(own, ARCHIVE))
         assertEquals(PackageManager.PERMISSION_GRANTED, defining.checkPermission(licence, ARCHIVE))

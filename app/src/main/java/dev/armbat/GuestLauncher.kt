@@ -366,6 +366,7 @@ class GuestLauncher(private val host: Activity) {
                 guestApkPath,
                 guestLibraryDir,
                 container.packageName,
+                File(container.filesDir, "guest-components/$guestPackage"),
             )
         }
 

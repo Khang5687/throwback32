@@ -79,6 +79,8 @@ class GuestProvidersPropertyTest {
         val works = info.name != BrokenProvider::class.java.name
     }
 
+    private var turn = 0
+
     private fun install(declared: List<Declared>, process: String) {
         val path = "/games/providers.apk"
         val info = ApplicationInfo().apply { packageName = GUEST }
@@ -87,7 +89,7 @@ class GuestProvidersPropertyTest {
             applicationInfo = info
             providers = declared.map { it.info }.toTypedArray()
         })
-        val guests = GuestPackageManager(app.packageManager, info, path, null, HOST)
+        val guests = GuestPackageManager(app.packageManager, info, path, null, HOST, java.io.File(app.cacheDir, "components${turn++}"))
         for (one in declared) if (one.state != 0) guests.setComponentEnabledSetting(ComponentName(GUEST, one.info.name), one.state, 0)
         val application = Application()
         GuestLauncher.attachBaseContext(application, object : ContextWrapper(app) {
