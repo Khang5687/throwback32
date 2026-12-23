@@ -1671,6 +1671,7 @@ class GuestLauncher(private val host: Activity) {
         // is read from the manifest rather than from the guest's context.
         val archivePackage = archive.packageName.orEmpty()
         GuestStorage.ensure(archivePackage)
+        LinkedFiles.start(host, archivePackage)
         GuestProcess.guestPackage = archivePackage
         ArmbatLog.i(TAG, "guest package: $archivePackage")
         presentGuestAbi(host)
@@ -3140,6 +3141,7 @@ class GuestLauncher(private val host: Activity) {
 
     private fun stage(value: LaunchStage) {
         ArmbatLog.i(TAG, "launch stage: $value")
+        CopyBreak.stage(value)
         host.runOnUiThread {
             if (!host.isDestroyed && !host.isFinishing) {
                 onStage?.invoke(value)

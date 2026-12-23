@@ -61,16 +61,22 @@ class Library(private val context: Context) {
             try {
                 GameImport.clean(GuestStorage.root())
                 links.sweep()
+                obbs().sweep()
             } finally {
                 importing.unlock()
             }
         }
         val linked = links.all()
         val apps = links.merge(linked, scan())
-        if (linked.any { it.note.retries }) {
+        if (waiting().isNotEmpty()) {
             settle()
         }
-        return apps
+        val obbs = obbs()
+        return apps.map { app ->
+            // A game that cannot start says why first.
+            val note = if (app.note?.blocks == true) null else obbs.note(app.packageName)
+            if (note == null || (app.note != null && note == GameNote.COPYING)) app else app.copy(note = note)
+        }
     }
 
     /** Removes [app] from the library. A file it was only linked to is the user's own and stays. */
@@ -83,6 +89,7 @@ class Library(private val context: Context) {
             scan().filter { it.packageName == app.packageName }.map { File(it.path) }
         }
         links.drop(app.packageName)
+        obbs().drop(app.packageName)
         for (file in files) {
             file.delete()
             ApkSplits.directory(file.path).deleteRecursively()
@@ -101,26 +108,66 @@ class Library(private val context: Context) {
             return null
         }
         val links = links()
-        val link = links.find(app.packageName) ?: return null
+        val link = links.find(app.packageName) ?: return missingFile(app.packageName)
         if (link.app.path != app.path) {
             if (link.note.blocks) {
                 links.drop(app.packageName)
             }
-            return null
+            return missingFile(app.packageName)
         }
         val problem = if (link.copied) null else link.problem()
         return when {
             link.note.blocks -> link.note
-            problem == null -> null
+            problem == null -> missingFile(app.packageName)
             // What is open is still read to its end.
             copying == link.key -> GameNote.COPYING
             else -> problem.also { retry() }
         }
     }
 
+    /**
+     * [hindrance] for the expansion files of a game. It is said once: a game
+     * may do without them, or fetch its own, so the next try starts it.
+     */
+    private fun missingFile(packageName: String): GameNote? {
+        val obbs = obbs()
+        for (link in obbs.of(packageName)) {
+            // Android may have been updated since the pick: then the game finds only the copy.
+            val problem = link.problem() ?: if (LinkedFiles.works(context)) continue else link.note
+            if (copying == link.key || problem == GameNote.COPYING) {
+                return GameNote.COPYING
+            }
+            if (told.add(link.key)) {
+                retry()
+                return problem
+            }
+            obbs.drop(packageName, link.name)
+            changes++
+        }
+        return null
+    }
+
     // ---- Games added by reference ---------------------------------------
 
-    private fun links() = GameLinks(File(context.filesDir, "linked"), GuestStorage.root(), importing)
+    private fun links() =
+        GameLinks(File(context.filesDir, "linked"), GuestStorage.root(), importing, step = CopyBreak::await)
+
+    private fun obbs() = ObbLinks(LinkedFiles.records(context), GuestStorage.root(), step = CopyBreak::await)
+
+    /** A copy that is still to be made. */
+    private class Waiting(val key: String, val id: Long, val note: GameNote, val settle: () -> GameNote?)
+
+    private fun waiting(): List<Waiting> {
+        val links = links()
+        val obbs = obbs()
+        val games = links.all().map { link ->
+            Waiting(link.key, link.id, link.note) {
+                links.settle(link) { name -> scan().filter { it.packageName == name } }
+            }
+        }
+        val files = obbs.all().map { link -> Waiting(link.key, link.id, link.note) { obbs.settle(link) } }
+        return (games + files).filter { it.note.retries }
+    }
 
     /** Copies what was only linked so far, one game at a time, behind whatever the user does. */
     private fun settle() {
@@ -133,10 +180,9 @@ class Library(private val context: Context) {
         thread(name = "armbat-import-copy", isDaemon = true) {
             // A game may be starting: it comes first.
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-            val links = links()
             while (true) {
-                val link = synchronized(tried) {
-                    val next = links.all().filter { it.note.retries && it.key !in tried }.minByOrNull { it.id }
+                val copy = synchronized(tried) {
+                    val next = waiting().filter { it.key !in tried }.minByOrNull { it.id }
                     if (next == null) {
                         settling = false
                     } else {
@@ -145,8 +191,8 @@ class Library(private val context: Context) {
                     copying = next?.key
                     next
                 } ?: break
-                val note = links.settle(link) { name -> scan().filter { it.packageName == name } }
-                if (note != link.note) {
+                val note = copy.settle()
+                if (note != copy.note) {
                     changes++
                 }
             }
@@ -155,7 +201,7 @@ class Library(private val context: Context) {
 
     /** Tries again to copy what could not be copied before: there may be room now, or the card is back. */
     fun retry() {
-        if (links().all().any { it.note.retries }) {
+        if (waiting().isNotEmpty()) {
             synchronized(tried) { tried.clear() }
             settle()
         }
@@ -183,6 +229,7 @@ class Library(private val context: Context) {
             override fun expansionFolder(packageName: String) = GuestStorage.obbDir(packageName)
             override fun prepare(packageName: String) = GuestStorage.ensure(packageName)
         }
+        val obbs = obbs()
         val root = GuestStorage.root()
         val links = links()
         val results = importing.withLock {
@@ -191,12 +238,15 @@ class Library(private val context: Context) {
                 Build.VERSION.SDK_INT,
                 shelf,
                 // Less what the copies still to be made will take.
-                freeBytes = { root.usableSpace - links.outstanding() },
+                freeBytes = { root.usableSpace - links.outstanding() - obbs.outstanding() },
                 check = check,
                 progress = progress,
                 links = links,
+                obbs = obbs.takeIf { files.any { it.name.endsWith(".obb", true) } && LinkedFiles.works(context) },
             ).run(files, replaceChanged)
         }
+        // A file picked for a game that runs behind the library.
+        obbs.all().forEach { LinkedFiles.start(context, it.packageName) }
         for (result in results) {
             // The first launch would otherwise spend seconds rewriting the dex.
             // Build the same cache now, while the user is still looking at the
@@ -361,9 +411,12 @@ class Library(private val context: Context) {
         var changes by mutableIntStateOf(0)
             private set
 
-        /** The copies this process tried already ([GameLinks.Link.key]); also guards [settling]. */
+        /** The copies this process tried already ([Waiting.key]); also guards [settling]. */
         private val tried = HashSet<String>()
         private var settling = false
+
+        /** The expansion files whose loss was said ([missingFile]). */
+        private val told = HashSet<String>()
 
         /** The copy that is being made. */
         @Volatile

@@ -62,7 +62,8 @@ internal class GameLinks(
     /** A picked file as it was when it was looked at. [split] is null for the base. */
     data class Source(val file: File, val split: String?, val size: Long, val time: Long) {
         fun problem(): GameNote? = when {
-            !file.isFile -> GameNote.GONE
+            // Unreadable: the card it is on is out, or the access was taken back.
+            !file.isFile || !file.canRead() -> GameNote.GONE
             file.length() != size || file.lastModified() != time -> GameNote.CHANGED
             else -> null
         }

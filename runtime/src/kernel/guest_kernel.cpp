@@ -33,6 +33,7 @@
 
 #include "armbat/log.h"
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
@@ -78,6 +79,7 @@
 #include "armbat/guest_itimer.h"
 #include "armbat/guest_signal.h"
 #include "armbat/guest_stdio.h"
+#include "armbat/linked_files.h"
 #include "armbat/refused_imports.h"
 
 #include "../hle/shadow_pages.h"
@@ -675,6 +677,23 @@ struct TaskDirectory {
 std::mutex g_task_dirs_mutex;
 std::map<int, TaskDirectory> g_task_dirs;
 
+// A linux_dirent64 record at `out`; its length, or 0 when it is longer than `room`.
+std::size_t PutDirent(std::uint8_t* out, std::size_t room, std::uint64_t inode, std::int64_t offset,
+                      std::uint8_t type, const std::string& name) {
+    const std::size_t length = (19 + name.size() + 1 + 7) & ~std::size_t{7};
+    if (length > room) {
+        return 0;
+    }
+    std::memset(out, 0, length);
+    const std::uint16_t reclen = static_cast<std::uint16_t>(length);
+    std::memcpy(out, &inode, 8);
+    std::memcpy(out + 8, &offset, 8);
+    std::memcpy(out + 16, &reclen, 2);
+    out[18] = type;
+    std::memcpy(out + 19, name.c_str(), name.size() + 1);
+    return length;
+}
+
 // linux_dirent64 records for a TaskDirectory: ".", "..", then one per thread.
 std::int32_t ListTaskDirectory(TaskDirectory& directory, std::uint8_t* out, std::size_t room) {
     std::size_t used = 0;
@@ -684,20 +703,11 @@ std::int32_t ListTaskDirectory(TaskDirectory& directory, std::uint8_t* out, std:
         const std::string name = index == 0   ? std::string(".")
                                  : index == 1 ? std::string("..")
                                               : std::to_string(directory.tids[index - 2]);
-        const std::size_t length = (19 + name.size() + 1 + 7) & ~std::size_t{7};
-        if (used + length > room) {
+        const std::size_t length = PutDirent(out + used, room - used, index < 2 ? 1 : directory.tids[index - 2],
+                                             static_cast<std::int64_t>(index + 1), DT_DIR, name);
+        if (length == 0) {
             break;
         }
-        std::uint8_t* record = out + used;
-        std::memset(record, 0, length);
-        const std::uint64_t inode = index < 2 ? 1 : directory.tids[index - 2];
-        const std::int64_t offset = static_cast<std::int64_t>(index + 1);
-        const std::uint16_t reclen = static_cast<std::uint16_t>(length);
-        std::memcpy(record, &inode, 8);
-        std::memcpy(record + 8, &offset, 8);
-        std::memcpy(record + 16, &reclen, 2);
-        record[18] = 4;  // DT_DIR
-        std::memcpy(record + 19, name.c_str(), name.size() + 1);
         used += length;
         ++directory.next;
     }
@@ -706,6 +716,76 @@ std::int32_t ListTaskDirectory(TaskDirectory& directory, std::uint8_t* out, std:
     }
     return static_cast<std::int32_t>(used);
 }
+
+// An expansion folder opened by the guest with files in it that are still
+// elsewhere (linked_files.h). The host lists its own files, then these follow.
+struct LinkedDirectory {
+    std::vector<std::string> names;
+    std::size_t next = 0;
+};
+std::mutex g_linked_dirs_mutex;
+std::map<int, LinkedDirectory> g_linked_dirs;
+std::atomic<bool> g_has_linked_dirs{false};
+
+void ForgetLinkedDirectory(int fd) {
+    if (g_has_linked_dirs.load(std::memory_order_acquire)) {
+        const std::lock_guard lock(g_linked_dirs_mutex);
+        g_linked_dirs.erase(fd);
+        g_has_linked_dirs.store(!g_linked_dirs.empty(), std::memory_order_release);
+    }
+}
+
+void KeepLinkedDirectory(int fd, const std::string& folder) {
+    if (std::vector<std::string> names = linked_files::Unlisted(folder.c_str()); !names.empty()) {
+        const std::lock_guard lock(g_linked_dirs_mutex);
+        g_linked_dirs[fd] = LinkedDirectory{std::move(names), 0};
+        g_has_linked_dirs.store(true, std::memory_order_release);
+    } else {
+        // Of the descriptor that had this number, when dup2() ended it.
+        ForgetLinkedDirectory(fd);
+    }
+}
+
+// rewinddir()
+void RewindLinkedDirectory(int fd) {
+    if (g_has_linked_dirs.load(std::memory_order_acquire)) {
+        const std::lock_guard lock(g_linked_dirs_mutex);
+        if (const auto found = g_linked_dirs.find(fd); found != g_linked_dirs.end()) {
+            found->second.next = 0;
+        }
+    }
+}
+
+// getdents64 of the host descriptor `fd`, with the linked files at its end; -1 and errno.
+long ListHostDirectory(int fd, void* out, std::size_t room) {
+    const long result = ::syscall(SYS_getdents64, fd, out, room);
+    if (result != 0 || !g_has_linked_dirs.load(std::memory_order_acquire)) {
+        return result;
+    }
+    const std::lock_guard lock(g_linked_dirs_mutex);
+    const auto found = g_linked_dirs.find(fd);
+    if (found == g_linked_dirs.end()) {
+        return 0;
+    }
+    LinkedDirectory& directory = found->second;
+    std::size_t used = 0;
+    while (directory.next < directory.names.size()) {
+        const std::size_t length = PutDirent(static_cast<std::uint8_t*>(out) + used, room - used, 1,
+                                             INT32_MAX, DT_REG, directory.names[directory.next]);
+        if (length == 0) {
+            break;
+        }
+        used += length;
+        ++directory.next;
+    }
+    if (used == 0 && directory.next < directory.names.size()) {
+        errno = EINVAL;
+        return -1;
+    }
+    return static_cast<long>(used);
+}
+
+bool IsAbsolute(const std::string& path) { return !path.empty() && path[0] == '/'; }
 
 // The persona of a 32-bit process on an arm64 kernel.
 constexpr std::uint32_t kPerLinux32 = 0x0008;
@@ -2227,6 +2307,7 @@ void GuestKernel::CloseGuestFd(int fd) {
         const std::lock_guard lock(g_task_dirs_mutex);
         g_task_dirs.erase(fd);
     }
+    ForgetLinkedDirectory(fd);
     ReleaseGuestEpoll(fd, CallingMachine(machine_), "closed by a crash dumper's child");
     ::close(fd);
 }
@@ -2628,7 +2709,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int mode = static_cast<int>(args[with_directory ? 3 : 2]);
         const int directory = with_directory ? static_cast<int>(args[0]) : AT_FDCWD;
         path = GuestPathAt(directory, std::move(path));
-        const std::string host_path = MapPath(path);
+        const std::string host_path = linked_files::Whole(directory, MapPath(path));
 
         if (IsAshmemDevicePath(path)) {
             // An application targeting a current SDK is denied /dev/ashmem
@@ -2685,14 +2766,17 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return fd;
         }
 
-        const int fd = with_directory
-                           ? ::openat(static_cast<int>(args[0]), host_path.c_str(), flags, mode)
-                           : ::open(host_path.c_str(), flags, mode);
-        TracePath(path, host_path, fd < 0 ? -errno : 0);
-        if (fd >= 0) {
-            TrackGuestFd(fd);
+        const int fd = IsAbsolute(host_path)
+                           ? linked_files::Open(host_path.c_str(), flags, static_cast<mode_t>(mode))
+                           : ::openat(directory, host_path.c_str(), flags, mode);
+        const int error = errno;
+        TracePath(path, host_path, fd < 0 ? -error : 0);
+        if (fd < 0) {
+            return -error;
         }
-        return fd < 0 ? -errno : fd;
+        TrackGuestFd(fd);
+        KeepLinkedDirectory(fd, host_path);
+        return fd;
     }
 
     case kSysClose: {
@@ -2735,6 +2819,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             const std::lock_guard lock(g_task_dirs_mutex);
             g_task_dirs.erase(fd);
         }
+        ForgetLinkedDirectory(fd);
         const int result = ::close(fd);
         return result < 0 ? -errno : 0;
     }
@@ -2754,6 +2839,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (result < 0) {
             return -errno;
         }
+        if (result == 0) {
+            RewindLinkedDirectory(fd);
+        }
         const std::uint64_t guest = static_cast<std::uint64_t>(result);
         std::memcpy(arena_.Ptr(result_pointer), &guest, sizeof(guest));
         return 0;
@@ -2763,6 +2851,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const off_t result = ::lseek(static_cast<int>(args[0]),
                                      static_cast<off_t>(static_cast<std::int32_t>(args[1])),
                                      static_cast<int>(args[2]));
+        if (result == 0) {
+            RewindLinkedDirectory(static_cast<int>(args[0]));
+        }
         return result < 0 ? -errno : static_cast<std::int32_t>(result);
     }
 
@@ -2795,8 +2886,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const std::string host_path = MapPath(ResolveGuestPath(path));
         struct stat host {};
         const bool follow = number == kSysStat || number == kSysStat64;
-        const int result = follow ? ::stat(host_path.c_str(), &host)
-                                  : ::lstat(host_path.c_str(), &host);
+        const int result = follow ? linked_files::Stat(host_path.c_str(), &host)
+                                  : linked_files::Lstat(host_path.c_str(), &host);
         if (result != 0) {
             TracePath(path, host_path, -errno);
             return -errno;
@@ -2816,10 +2907,15 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         const std::string host_path =
-            (path.empty() && (flags & kAtEmptyPath) != 0) ? std::string()
-                                                           : MapPath(GuestPathAt(directory, path));
+            (path.empty() && (flags & kAtEmptyPath) != 0)
+                ? std::string()
+                : linked_files::Whole(directory, MapPath(GuestPathAt(directory, path)));
         struct stat host {};
-        if (::fstatat(directory, host_path.c_str(), &host, flags) != 0) {
+        const int result = !IsAbsolute(host_path) || (flags & ~AT_SYMLINK_NOFOLLOW) != 0
+                               ? ::fstatat(directory, host_path.c_str(), &host, flags)
+                           : flags == 0 ? linked_files::Stat(host_path.c_str(), &host)
+                                        : linked_files::Lstat(host_path.c_str(), &host);
+        if (result != 0) {
             return -errno;
         }
         if (host_path.empty() && IsAshmemStat(directory, host)) {
@@ -2840,8 +2936,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         // The kernel's call has no flags; r3 is whatever the caller left there.
         const int mode = static_cast<int>(args[at ? 2 : 1]);
-        const std::string host_path = MapPath(GuestPathAt(directory, path));
-        return ::faccessat(directory, host_path.c_str(), mode, 0) == 0 ? 0 : -errno;
+        const std::string host_path = linked_files::Whole(directory, MapPath(GuestPathAt(directory, path)));
+        const int result = IsAbsolute(host_path) ? linked_files::Access(host_path.c_str(), mode)
+                                                 : ::faccessat(directory, host_path.c_str(), mode, 0);
+        return result == 0 ? 0 : -errno;
     }
 
     // A game builds its own data tree -- directories, world saves, options --
@@ -2907,12 +3005,14 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         const int flags = at ? static_cast<int>(args[2]) : 0;
-        const std::string host_path = MapPath(GuestPathAt(directory, path));
-        const int result = at ? ::unlinkat(directory, host_path.c_str(), flags)
-                              : ::unlink(host_path.c_str());
-        TracePath(path, host_path, result == 0 ? 0 : -errno);
+        const std::string host_path = linked_files::Whole(directory, MapPath(GuestPathAt(directory, path)));
+        const int result = flags == 0 && IsAbsolute(host_path)
+                               ? linked_files::Unlink(host_path.c_str())
+                               : ::unlinkat(directory, host_path.c_str(), flags);
+        const int error = errno;
+        TracePath(path, host_path, result == 0 ? 0 : -error);
         if (result != 0) {
-            return -errno;
+            return -error;
         }
         ForgetNode(host_path);
         return 0;
@@ -2950,12 +3050,15 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return 0;
             }
         }
-        const int result =
-            at ? ::renameat(from_directory, host_from.c_str(), to_directory, host_to.c_str())
-               : ::rename(host_from.c_str(), host_to.c_str());
-        TracePath(from, host_from, result == 0 ? 0 : -errno);
+        const std::string whole_from = linked_files::Whole(from_directory, host_from);
+        const std::string whole_to = linked_files::Whole(to_directory, host_to);
+        const int result = IsAbsolute(whole_from) && IsAbsolute(whole_to)
+                               ? linked_files::Rename(whole_from.c_str(), whole_to.c_str())
+                               : ::renameat(from_directory, whole_from.c_str(), to_directory, whole_to.c_str());
+        const int error = errno;
+        TracePath(from, host_from, result == 0 ? 0 : -error);
         if (result != 0) {
-            return -errno;
+            return -error;
         }
         if (replaces) {
             ::unlink(node_to.c_str());
@@ -5214,7 +5317,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         // linux_dirent64 is ABI-identical on 32-bit and 64-bit Linux, and the
         // descriptor is the host's own, so the call passes straight through.
-        const long result = ::syscall(SYS_getdents64, fd, arena_.Ptr(buffer), length);
+        const long result = ListHostDirectory(fd, arena_.Ptr(buffer), length);
         if (result < 0) {
             return -errno;
         }
@@ -5254,7 +5357,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
         }
         if (filled < 0) {
-            filled = ::syscall(SYS_getdents64, fd, wide.data(), length);
+            filled = ListHostDirectory(fd, wide.data(), length);
             if (filled < 0) {
                 return -errno;
             }

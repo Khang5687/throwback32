@@ -83,7 +83,8 @@ internal class PickedFile(val name: String, val open: () -> Opened) {
  * files below the game's own obb folder, and both are checked.
  *
  * With [links], a game that is nothing but plain APK files is not copied here:
- * it is added by reference, and [GameLinks.settle] makes the copy later.
+ * it is added by reference, and [GameLinks.settle] makes the copy later. With
+ * [obbs] the same goes for loose expansion files, of any game that is there.
  */
 internal class GameImport(
     private val root: File,
@@ -97,6 +98,7 @@ internal class GameImport(
     private val progress: (Long, Long) -> Unit = { _, _ -> },
     private val rename: (File, File) -> Boolean = File::renameTo,
     private val links: GameLinks? = null,
+    private val obbs: ObbLinks? = null,
 ) {
     /** The library the import adds to. */
     interface Shelf {
@@ -129,6 +131,8 @@ internal class GameImport(
         val path: String,
         val size: Long,
         val packed: Boolean,
+        /** Set when it is a file of its own that was picked. */
+        val picked: GameLinks.Source?,
         val open: () -> InputStream,
     )
 
@@ -212,7 +216,8 @@ internal class GameImport(
             // A browser's second download is "main.1.com.x (1).obb"; the game
             // asks for the name without the number.
             val path = known?.let { it.groupValues[1] + ".obb" } ?: file.name
-            expansions += expansion(gameOf(file.name), path, data.size, packed = false) { data.stream() }
+            val picked = source.file?.let { GameLinks.Source(it, null, data.size, time) }
+            expansions += expansion(gameOf(file.name), path, data.size, packed = false, picked) { data.stream() }
             return
         }
         val zip = ZipIndex.open(data)
@@ -318,6 +323,7 @@ internal class GameImport(
         path: String,
         size: Long,
         packed: Boolean,
+        picked: GameLinks.Source? = null,
         open: () -> InputStream,
     ): Expansion {
         val safe = path.split('/').none { it.isEmpty() || it == "." || it == ".." || '\u0000' in it }
@@ -325,7 +331,7 @@ internal class GameImport(
             ArmbatLog.w(TAG, "import: refused the expansion path $packageName: $path")
             throw Refusal(ImportProblem.Unreadable)
         }
-        return Expansion(packageName, path, size, packed, open)
+        return Expansion(packageName, path, size, packed, picked, open)
     }
 
     private fun apk(
@@ -414,33 +420,62 @@ internal class GameImport(
 
     // ---- By reference ---------------------------------------------------
 
+    /** The picked expansion files [game] does not have yet. */
+    private fun wanted(game: String): List<Expansion> {
+        val folder = shelf.expansionFolder(game)
+        // One without a name goes to the game picked with it, not to one only another file names.
+        val picked = apks.any { it.header.packageName == game }
+        // The name carries the version, so a file of that name and size is
+        // the same one.
+        return expansions
+            .filter { it.packageName == game || (it.packageName == null && picked) }
+            .distinctBy { it.path }
+            .filterNot { File(folder, it.path).let { file -> file.isFile && file.length() == it.size } }
+            .filterNot { obbs?.has(game, it.path, it.size) == true }
+    }
+
+    private fun linkable(file: Expansion): Boolean =
+        obbs != null && file.picked != null && ObbLinks.fits(file.path, file.picked)
+
+    /** Gives [game] its picked [files] at once; [ObbLinks.settle] copies them later. */
+    private fun linkFiles(game: String, files: List<Expansion>) {
+        if (files.isNotEmpty()) {
+            obbs?.add(game, files.associate { it.path to checkNotNull(it.picked) })
+            ArmbatLog.i(TAG, "import linked: $game ${files.map { it.path }}")
+        }
+    }
+
     /**
      * Adds [game] without copying it, or answers null when it has to be
-     * copied first: something of it is packed in an archive, only streams, or
-     * is an expansion file, which the game looks for in a folder of its own.
+     * copied first: something of it is packed in an archive, or only streams.
+     * Also null when only its expansion files are new.
      */
     private fun link(game: String, links: GameLinks): ImportResult? {
         val candidates = apks.filter { it.header.packageName == game }
-        if (candidates.isEmpty() || candidates.any { it.picked == null } ||
-            expansions.any { it.packageName == null || it.packageName == game }
-        ) {
+        val files = wanted(game)
+        if (candidates.isEmpty() || candidates.any { it.picked == null } || !files.all(::linkable)) {
             return null
         }
         val set = fitting(candidates)
         val there = listOfNotNull(links.sound(game)) + shelf.installed(game)
-        there.firstOrNull { sameBuild(it, set, set.base.header.versionName) }?.let { return ImportResult.Duplicate(it) }
+        there.firstOrNull { sameBuild(it, set, set.base.header.versionName) }
+            ?.let { return if (files.isEmpty()) ImportResult.Duplicate(it) else null }
         // The copy that follows needs the room.
-        plan((set.splits + set.base).map(Apk::size))
+        plan((set.splits + set.base).map(Apk::size) + files.map { it.size })
         val sources = (set.splits + set.base).mapNotNull(Apk::picked)
         val draft = links.draft(game, sources) ?: return null
         try {
             val info = inspected(game, draft)
-            there.firstOrNull { sameBuild(it, set, info.version) }?.let { return ImportResult.Duplicate(it) }
+            there.firstOrNull { sameBuild(it, set, info.version) }
+                ?.let { return if (files.isEmpty()) ImportResult.Duplicate(it) else null }
             shelf.prepare(game)
             val app = try {
+                // First, so that the game is never there without them.
+                linkFiles(game, files)
                 links.add(draft, info, sources)
             } catch (error: IOException) {
                 ArmbatLog.e(TAG, "import: cannot link $game", error)
+                files.forEach { obbs?.drop(game, it.path) }
                 throw Refusal(ImportProblem.NotSaved)
             }
             ArmbatLog.i(TAG, "import linked: $game base + ${set.splits.size} splits")
@@ -468,16 +503,13 @@ internal class GameImport(
         val candidates = apks.filter { it.header.packageName == game }
         var set = if (candidates.isEmpty()) null else fitting(candidates)
         val folder = shelf.expansionFolder(game)
-        // The name carries the version, so a file of that name and size is
-        // the same one.
-        val wanted = expansions
-            // One without a name goes to the game picked with it, not to one only another file names.
-            .filter { it.packageName == game || (it.packageName == null && candidates.isNotEmpty()) }
-            .distinctBy { it.path }
-            .filterNot { File(folder, it.path).let { file -> file.isFile && file.length() == it.size } }
+        val wanted = wanted(game)
 
         val installed = shelf.installed(game)
         val there = listOfNotNull(links?.sound(game)) + installed
+        // Without a game there is no tile to say "keep the file you picked".
+        val mayLink = !replaceChanged && (set != null || there.isNotEmpty())
+        val (linked, copied) = wanted.partition { mayLink && linkable(it) }
         var twin = set?.let { new -> there.firstOrNull { sameBuild(it, new, new.base.header.versionName) } }
         if (twin != null && !replaceChanged) {
             set = null
@@ -504,7 +536,7 @@ internal class GameImport(
             }
         }
         val files = File(staging, "$game/obb")
-        for (expansion in wanted) {
+        for (expansion in copied) {
             write(expansion.open(), File(files, expansion.path), if (expansion.packed) Part.UNPACK else Part.COPY)
         }
         check()
@@ -514,7 +546,9 @@ internal class GameImport(
         try {
             times.measure(Part.RENAME) {
                 shelf.prepare(game)
-                for (expansion in wanted) {
+                linkFiles(game, linked)
+                for (expansion in copied) {
+                    obbs?.drop(game, expansion.path)
                     val place = File(folder, expansion.path)
                     if (!place.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
                         throw IOException("${expansion.path} leaves $folder")
@@ -529,6 +563,7 @@ internal class GameImport(
         } catch (error: IOException) {
             ArmbatLog.e(TAG, "import: could not move $game into place", error)
             rollBack(root, rename)
+            linked.forEach { obbs?.drop(game, it.path) }
             throw Refusal(ImportProblem.NotSaved)
         }
         if (target == null) {
@@ -536,7 +571,7 @@ internal class GameImport(
             return if (candidates.isNotEmpty() && wanted.isEmpty() && app != null) {
                 ImportResult.Duplicate(app)
             } else {
-                ImportResult.Expansions(game, app)
+                ImportResult.Expansions(game, if (linked.isEmpty()) app else app?.copy(note = GameNote.COPYING))
             }
         }
         links?.drop(game)

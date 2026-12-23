@@ -147,7 +147,8 @@ internal fun importNotice(context: Context, results: List<ImportResult>): Pair<S
 
             is ImportResult.Expansions -> context.getString(R.string.import_files_added) to
                 if (result.app != null) {
-                    context.getString(R.string.import_files_added_detail, result.app.label)
+                    context.getString(R.string.import_files_added_detail, result.app.label) +
+                        result.app.note?.let { " " + gameNoteText(context, it) }.orEmpty()
                 } else {
                     context.getString(R.string.import_files_need_game, result.packageName)
                 }

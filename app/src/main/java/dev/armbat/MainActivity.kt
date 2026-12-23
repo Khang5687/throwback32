@@ -1100,7 +1100,10 @@ class MainActivity : ComponentActivity() {
                         ?.listFiles { file -> file.isFile && file.extension.lowercase() in GameImport.EXTENSIONS }
                         ?.sortedBy { it.name }
                         ?: named
-                    library.import(files.map(PickedFile::of), replaceChanged = true)
+                    // `--ez import-pick true` adds them as the picker does:
+                    // linked first, so they have to stay until they are copied.
+                    val pick = intent?.getBooleanExtra("import-pick", false) == true
+                    library.import(files.map(PickedFile::of), replaceChanged = !pick)
                 }
                 for (result in results) {
                     val outcome = when (result) {
