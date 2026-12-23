@@ -119,6 +119,7 @@ if(ARMBAT_HOST_BUILD)
         PROPERTIES HEADER_FILE_ONLY ON)
     target_sources(armbat_core PRIVATE
         "${PROJECT_SOURCE_DIR}/runtime/host/host_android.cpp"
+        "${PROJECT_SOURCE_DIR}/runtime/host/host_pacing.cpp"
         "${PROJECT_SOURCE_DIR}/runtime/host/host_platform.cpp")
     # liblog, fdsan, system properties and jni.h, as runtime/host provides them.
     target_include_directories(armbat_core PUBLIC "${PROJECT_SOURCE_DIR}/runtime/host/include")
