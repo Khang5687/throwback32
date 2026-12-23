@@ -118,6 +118,7 @@ buttons. It did not log in or play.
 | Sonic Dash | Age screen |
 | Soul Knight | Title screen |
 | Speedtest | Welcome screen, privacy options |
+| Stack | In the game |
 | Telegram | Welcome screen |
 | Temple Run | Main menu |
 | Temple Run 2 | Main menu |
@@ -140,7 +141,6 @@ buttons. It did not log in or play.
 | FIFA Mobile | "No network" box on a black screen |
 | Netflix | Closes with an error |
 | Plants vs. Zombies 2 | "Download failed" screen, no game |
-| Stack | Closes at start |
 | WhatsApp | "Phone date is inaccurate" box |
 | YouTube | "Needs Google Play services" box, then closes |
 
@@ -177,9 +177,9 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 
 ## Known issues
 
-- **Facebook** stays on its logo. Its network library fails its server
-  certificate checks, so sign-in never loads.
-- **Stack** closes at start. Unity's graphics setup fails.
+- **Facebook** stays on its logo in 0.1.3 and older: Throwback32 never told
+  its login page that it was on screen. The release after 0.1.3 tells it. We
+  have not seen the login page on a phone yet.
 - **Asphalt 8** hangs after its age question while its old server does not
   answer. Let it download its files first, then turn on **Play offline** on its
   details screen and start it again.

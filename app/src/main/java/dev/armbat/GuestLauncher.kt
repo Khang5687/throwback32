@@ -3,6 +3,7 @@
 // Also: dex the archive adds to its own loader's path by reflection gets its rewrite ahead of it (GuestDexElements).
 // Also: a guest's start of the "all files access" Settings screen is answered inside the container (startExternal), never shown for the container.
 // Also: the guest lifecycle moves the platform fragment manager as Activity.perform* does (platformFragments), so an android.app.DialogFragment shows its dialog.
+// Also: the guest's onPostResume follows its onResume (platformFragments), and its DisplayManager answers the virtual screen as display 0 (GuestDisplays).
 // Also: the media read permissions the platform splits from READ_EXTERNAL_STORAGE are answered from all files access like their parent (STORAGE_FROM_ALL_FILES), so Unity 5's startup permission check finds nothing to ask.
 // Also: the dev launch takes `-e dev.armbat.type <mime>` with its data URI, as a file manager sends both (setDataAndType).
 // Also: a launch parses the archive's manifest once instead of four times (prepare), and opens the class path on a thread of its own while the native world boots; its log line says how long that took and whether Android compiled any of it.
@@ -616,11 +617,17 @@ class GuestLauncher(private val host: Activity) {
                 .getOrNull()
         }
 
+        /** Display 0 is the virtual screen too; a slot's guest has the panel itself. */
+        private val guestDisplays: DisplayManager? by lazy {
+            if (guestDisplay.displayId == Display.DEFAULT_DISPLAY) null else GuestDisplays.manager(container, guestDisplay)
+        }
+
         override fun getSystemService(name: String): Any? = when (name) {
             LAYOUT_INFLATER_SERVICE -> guestInflater
             android.content.Context.TELEPHONY_SERVICE -> guestTelephony ?: super.getSystemService(name)
             android.content.Context.JOB_SCHEDULER_SERVICE -> guestJobScheduler
             WINDOW_SERVICE -> guestWindows ?: super.getSystemService(name)
+            DISPLAY_SERVICE -> guestDisplays ?: super.getSystemService(name)
             APPWIDGET_SERVICE -> (super.getSystemService(name) as? android.appwidget.AppWidgetManager)
                 ?.let { GuestAppWidgets.install(it, guestPackage) }
             APP_OPS_SERVICE -> (super.getSystemService(name) as? android.app.AppOpsManager)
@@ -3609,7 +3616,7 @@ class GuestLauncher(private val host: Activity) {
      * without them its ActivityResultRegistry never hands a result to its
      * callback and its lifecycle-bound observers never run. They are called
      * here, around the method, as perform* does. So is the platform fragment
-     * manager's part of perform* ([platformFragments]).
+     * manager's part of perform*, and onPostResume ([platformFragments]).
      */
     private fun lifecycle(activity: Activity, name: String, argument: Any? = null) {
         val takesBundle = name == "onCreate" || name == "onRestoreInstanceState"
@@ -4182,12 +4189,25 @@ class GuestLauncher(private val host: Activity) {
          * order are perform*'s: activity-created after onCreate; pending
          * transactions and start around onStart; pending transactions and
          * resume around onResume; pause, stop and destroy before their method.
-         * AndroidX fragments have their own manager, moved by the Pre and Post
-         * callbacks.
+         *
+         * AndroidX fragments have their own manager, and only onPostResume,
+         * the last call of performResume, moves it to resumed. Without it no
+         * such fragment ever had its onResume: Facebook's login splash keeps
+         * its next step for that moment and stayed on its logo.
          */
-        @Suppress("DEPRECATION")
         internal fun platformFragments(activity: Activity, name: String, before: Boolean) {
-            val fragments = fragmentController(activity) ?: return
+            fragmentController(activity)?.let { moveFragments(it, name, before) }
+            if (name == "onResume" && !before) {
+                ON_POST_RESUME.invoke(activity)
+            }
+        }
+
+        private val ON_POST_RESUME: java.lang.reflect.Method by lazy {
+            Activity::class.java.getDeclaredMethod("onPostResume").apply { isAccessible = true }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun moveFragments(fragments: android.app.FragmentController, name: String, before: Boolean) {
             when (name) {
                 "onCreate" -> if (!before) fragments.dispatchActivityCreated()
                 "onStart" -> if (before) {

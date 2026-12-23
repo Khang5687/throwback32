@@ -1890,11 +1890,9 @@ std::string GuestContainer::SetNativeWindow(void* window) {
     std::string report = NotifyNative(7, impl_->native_window, true);   // created
     report += NotifyNative(8, impl_->native_window, true);              // resized
     report += NotifyNative(9, impl_->native_window, true);              // redraw needed
-    // The input queue follows the window. The glue's callback waits for its own
-    // thread to pick the queue up, and that thread only reaches the point where
-    // it does so once the window has been accepted -- exactly the order the
-    // platform uses on a device, where the queue arrives with the focused
-    // window and never during onCreate.
+    // The latest moment for the input queue. The platform hands it over before
+    // the window, and both callers do so themselves (SetNativeInputQueue); a
+    // queue that was already sent is not sent again.
     report += SetNativeInputQueue();
     return report;
 }
@@ -2037,11 +2035,10 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path, co
     ARMBAT_LOG_INFO("Armbat", "%s", table.c_str());
 
     // The platform hands a native activity its input queue: the glue keeps the
-    // pointer and drives it from its own loop. It is delivered with the window,
-    // not at onCreate: the glue answers the callback by waiting for its own
-    // thread to accept the queue, and before the window arrives that thread is
-    // still starting the engine -- the wait would never return. The pointer is
-    // prepared here and handed over in SetNativeWindow.
+    // pointer and drives it from its own loop. The glue answers the callback by
+    // waiting for its own thread to accept the queue, and during onCreate that
+    // thread may still be starting the engine, so the pointer is only prepared
+    // here. SetNativeInputQueue hands it over once the activity is resumed.
     impl_->native_input_queue = impl_->hle->AllocateData(8);
 
     char line[192];

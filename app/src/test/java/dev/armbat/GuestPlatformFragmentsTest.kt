@@ -6,6 +6,7 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.os.Bundle
 import android.os.Looper
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -32,6 +33,32 @@ class GuestPlatformFragmentsTest {
     class UpdateBox : android.app.DialogFragment() {
         override fun onCreateDialog(savedInstanceState: Bundle?): Dialog =
             AlertDialog.Builder(activity).setTitle("Update is available!").create()
+    }
+
+    class Recorder : Activity() {
+        val calls = mutableListOf<String>()
+
+        class Part : android.app.Fragment() {
+            override fun onResume() {
+                super.onResume()
+                (activity as Recorder).calls += "fragment"
+            }
+        }
+
+        override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
+            fragmentManager.beginTransaction().add(Part(), "part").commit()
+        }
+
+        override fun onResume() {
+            super.onResume()
+            calls += "onResume"
+        }
+
+        override fun onPostResume() {
+            super.onPostResume()
+            calls += "onPostResume"
+        }
     }
 
     /** One lifecycle step the way GuestLauncher.lifecycle makes it. */
@@ -67,5 +94,23 @@ class GuestPlatformFragmentsTest {
 
         step(activity, "onDestroy")
         assertNull("the box is gone with its activity", box.dialog)
+    }
+
+    /**
+     * AndroidX moves its fragments to resumed in onPostResume alone. Facebook's
+     * login splash waits for that and stayed on its logo while the container
+     * never made the call. Every resume ends with it, after the fragments.
+     */
+    @Test
+    fun everyResumeEndsWithOnPostResume() {
+        val activity = Robolectric.buildActivity(Recorder::class.java).get()
+        step(activity, "onCreate")
+        step(activity, "onStart")
+        for (time in 1..2) {
+            activity.calls.clear()
+            step(activity, "onResume")
+            assertEquals("resume $time", listOf("onResume", "fragment", "onPostResume"), activity.calls)
+            step(activity, "onPause")
+        }
     }
 }

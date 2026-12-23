@@ -21,6 +21,7 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
   installer refuses (Android 15 and newer: 6.0 and older).
 - A game that was not ready when Android handed it the screen gets the screen again, as in the app, instead of
   staying black (Spider-Man Unlimited; not yet seen on a phone under the module).
+- Older Unity games that showed their menu but ignored every tap take touch now (Stack). Not yet seen on a phone.
 - A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when
   that fails. Before, the module reported success and the library was missing (Facebook).
 - GreenAddress's pages get the browser feature Chrome removed (`applicationCache`).

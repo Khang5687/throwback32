@@ -742,9 +742,9 @@ void HostOnInputQueueCreated(ANativeActivity*, AInputQueue* queue) {
         }
     }
     AInputQueue_attachLooper(queue, ALooper_forThread(), ALOOPER_POLL_CALLBACK, &HostInputReady, queue);
-    // The guest's own queue is announced with the window (SetNativeWindow): the glue waits for its thread to take
-    // it, and that thread only gets there once it has a window. A window that came first gets it now.
-    if (g_container != nullptr && g_container->NativeWindow() != 0) {
+    // The guest gets its own queue now, window or not, as from the platform. Unity's activity draws on a view of its
+    // own (takeSurface(null)), so its window never comes: while the queue waited for that, Stack got no touch at all.
+    if (g_container != nullptr) {
         LogReport(g_container->SetNativeInputQueue());
     }
 }
