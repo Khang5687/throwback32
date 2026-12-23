@@ -1857,6 +1857,7 @@ class GuestLauncher(private val host: Activity) {
         }
         frameRate.start(GuestProcess.guestPackage)
         GuestOffline.start(host, GuestProcess.guestPackage)
+        GuestFpsLimit.start(host, GuestProcess.guestPackage)
         val (virtualWidth, virtualHeight) = prepared.virtualWidth to prepared.virtualHeight
         ArmbatLog.i(
             TAG,

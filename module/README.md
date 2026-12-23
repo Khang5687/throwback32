@@ -109,6 +109,14 @@ It is Android's own firewall for one app (`cmd connectivity set-package-networki
 boot. Android 15, or a late Android 14: an older one has no such command, and the switch says so. Apps that share
 one user id share the rule. A game installed again gets its rule at the next boot, or when you switch it off and on.
 
+## Asphalt 8 at 60 fps
+
+Asphalt 8 3.9.0 draws 30 frames a second. In the Throwback32 app, tap the three dots beside it and pick **60 fps**:
+a box says what it costs (races run about 5% slower than real time, the phone may get warmer). From its next start the
+game's own `FPSLimit` setting is 60; pick it again to put 30 back. The choice is a small file in the game's folder
+(`files/throwback32/switches/debug.armbat.fpslimit`), and at each start the module sets `GameOptions.jpk` to match,
+so a fresh download is covered.
+
 ## When a 32-bit app crashes
 
 It crashes the normal Android way: a tombstone in `/data/tombstones` (the abort message holds the 32-bit

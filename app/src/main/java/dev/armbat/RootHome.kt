@@ -79,6 +79,8 @@ fun RootHomeScreen(
     onFrameRate: ((RootApps.App) -> Unit)?,
     onWorks: (RootApps.App) -> Unit,
     onOffline: (RootApps.App, Boolean) -> Unit,
+    /** Asphalt 8's 60 fps switch ([RootModule.setSixtyFps]). */
+    onSixtyFps: (Boolean) -> Unit,
     onOpenReport: (CrashReport) -> Unit,
     onSettings: () -> Unit,
     banner: @Composable () -> Unit = {},
@@ -130,6 +132,8 @@ fun RootHomeScreen(
                         onWorks = { onWorks(app) },
                         onFrameRate = onFrameRate?.let { { it(app) } },
                         onOffline = { onOffline(app, it) },
+                        sixtyFps = state.sixtyFps,
+                        onSixtyFps = onSixtyFps,
                     )
                 }
             }
@@ -208,8 +212,20 @@ private fun RootAppRow(
     onWorks: () -> Unit,
     onFrameRate: (() -> Unit)?,
     onOffline: (Boolean) -> Unit,
+    sixtyFps: Boolean,
+    onSixtyFps: (Boolean) -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    var warning by remember { mutableStateOf(false) }
+    if (warning) {
+        SixtyFpsWarning(
+            onTurnOn = {
+                warning = false
+                onSixtyFps(true)
+            },
+            onDismiss = { warning = false },
+        )
+    }
     ListItem(
         modifier = Modifier.clickable(onClick = onOpen),
         leadingContent = { AppIcon(app.info, Modifier.size(48.dp)) },
@@ -250,6 +266,16 @@ private fun RootAppRow(
                                 onClick = {
                                     menuOpen = false
                                     onFrameRate()
+                                },
+                            )
+                        }
+                        if (app.info.packageName == FpsLimit.PACKAGE) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.sixty_fps)) },
+                                leadingIcon = { Checkbox(checked = sixtyFps, onCheckedChange = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    if (sixtyFps) onSixtyFps(false) else warning = true
                                 },
                             )
                         }

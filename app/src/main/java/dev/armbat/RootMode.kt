@@ -51,6 +51,8 @@ object RootModule {
         val tool: RootTool?,
         /** The packages that play offline ([setOffline]). */
         val offline: Set<String> = emptySet(),
+        /** Asphalt 8's 60 fps switch is on ([setSixtyFps]). */
+        val sixtyFps: Boolean = false,
     )
 
     /** A root manager to open: the tool it belongs to and its start intent. */
@@ -106,6 +108,7 @@ object RootModule {
             fi
             ${RootTool.PROBE}
             echo "tb32.offline=${'$'}(cat $STATE_DIR/offline 2>/dev/null | tr '\n' ',')"
+            echo "tb32.fps=${'$'}(cat '${dataDir(FpsLimit.PACKAGE)}/$FPS_FILE' 2>/dev/null)"
             true
             """.trimIndent(),
         ) ?: return Probe.NoRoot
@@ -136,6 +139,7 @@ object RootModule {
             tango32On = values["tb32.tango32"] == "1",
             tool = RootTool.of(values["tb32.tool"]),
             offline = values["tb32.offline"].orEmpty().split(',').filterTo(mutableSetOf()) { it.isNotEmpty() },
+            sixtyFps = values["tb32.fps"] == FpsLimit.HIGH.toString(),
         )
     }
 
@@ -162,25 +166,33 @@ object RootModule {
      * needs the game's user id and its SELinux label, which root's own new
      * files do not get there.
      */
-    internal fun frameRateScript(data: String, rate: Float): String {
-        if (rate == FrameRates.RATE) {
-            return "rm -f '$data/$RATE_FILE'"
-        }
-        return """
-            cd '$data' || exit 1
-            mkdir -p '${RATE_FILE.substringBeforeLast('/')}' && echo ${rate.toInt()} > '$RATE_FILE' || exit 1
-            p='$RATE_FILE'
-            while [ "${'$'}p" != . ]; do
-              chown "${'$'}(stat -c %u:%g .)" "${'$'}p" && chcon "${'$'}(stat -c %C .)" "${'$'}p" || exit 1
-              p=${'$'}(dirname "${'$'}p")
-            done
-        """.trimIndent()
-    }
+    internal fun frameRateScript(data: String, rate: Float): String =
+        if (rate == FrameRates.RATE) "rm -f '$data/$RATE_FILE'" else switchScript(data, RATE_FILE, rate.toInt())
+
+    /**
+     * Asphalt 8's 60 fps switch, from the game's next start (FpsLimit.java).
+     * Off is written too: that start puts the game's own limit back. Blocking.
+     */
+    fun setSixtyFps(on: Boolean): Boolean = RootShell.run(sixtyFpsScript(dataDir(FpsLimit.PACKAGE), on)) != null
+
+    internal fun sixtyFpsScript(data: String, on: Boolean): String =
+        switchScript(data, FPS_FILE, if (on) FpsLimit.HIGH else FpsLimit.OWN)
+
+    private fun switchScript(data: String, file: String, value: Int): String = """
+        cd '$data' || exit 1
+        mkdir -p '${file.substringBeforeLast('/')}' && echo $value > '$file' || exit 1
+        p='$file'
+        while [ "${'$'}p" != . ]; do
+          chown "${'$'}(stat -c %u:%g .)" "${'$'}p" && chcon "${'$'}(stat -c %C .)" "${'$'}p" || exit 1
+          p=${'$'}(dirname "${'$'}p")
+        done
+    """.trimIndent()
 
     private fun dataDir(packageName: String) = "/data/user/${Process.myUid() / 100_000}/$packageName"
 
     /** Read as a switch (LogSwitch, runtime/src/runtime/log.cpp). */
     private const val RATE_FILE = "files/throwback32/switches/debug.armbat.framerate"
+    private const val FPS_FILE = "files/throwback32/switches/debug.armbat.fpslimit"
 
     /**
      * "Play offline" for the installed app [packageName]: the module takes its

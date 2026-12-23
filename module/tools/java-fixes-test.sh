@@ -19,7 +19,7 @@ jdk=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")
 sh "$root/module/src/fixes/build.sh" "$work/fixes.dex"
 # The same sources for the JVM, with this folder's Log in place of android.jar's, which only throws.
 javac -nowarn -d "$work/fixes" -classpath "$android" "$here/java-fixes/android/util/Log.java" \
-    "$root/module/src/fixes/java/dev/armbat/"*.java "$app/FrameRates.java" "$app/GuestHttp.java" \
+    "$root/module/src/fixes/java/dev/armbat/"*.java "$app/FpsLimit.java" "$app/FrameRates.java" "$app/GuestHttp.java" \
     "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/RateRetry.java"
 javac -nowarn -d "$work/game" "$here/java-fixes/Game.java" "$here/java-fixes/dalvik/system/InMemoryDexClassLoader.java"
 # The NDK's jni.h: the calls sit at the same places in the JVM's table.
@@ -34,13 +34,19 @@ keytool -genkeypair -alias server -keyalg EC -dname CN=localhost -ext san=dns:lo
     -storetype PKCS12 -storepass tb32test -keystore "$work/server.p12" 2>/dev/null
 
 bad=0
+# run <package> <has the http fix> <dex loads> <60 fps switch, 0: never touched> <the game's FPSLimit afterwards>
 run() {
-  TB32_TEST_KEYS="$work/server.p12" "$work/java-fixes-test" "$work/fixes.dex" "$work/game" "$work/fixes:$android" "$@" || bad=1
+  rm -rf "$work/files"
+  mkdir -p "$work/files"
+  TB32_TEST_KEYS="$work/server.p12" "$work/java-fixes-test" "$work/fixes.dex" "$work/game" "$work/fixes:$android" \
+      "$1" "$2" "$3" "$work/files" "$4" "$5" || bad=1
 }
-run com.gameloft.android.ANMP.GloftA8HM 1 1
-run com.example.game 0 0
-run com.gameloftish.game 0 0
+run com.gameloft.android.ANMP.GloftA8HM 1 1 0 30
+run com.gameloft.android.ANMP.GloftA8HM 1 1 60 60
+run com.gameloft.android.ANMP.GloftA8HM 1 1 30 30
+run com.example.game 0 0 60 30
+run com.gameloftish.game 0 0 0 30
 # On this JVM there is no ActivityThread: a fix that cannot be installed must leave the app as it was.
-run it.greenaddress.cordova 0 1
+run it.greenaddress.cordova 0 1 0 30
 [ "$bad" = 0 ] && echo "java-fixes: PASS" || echo "java-fixes: FAIL"
 exit "$bad"

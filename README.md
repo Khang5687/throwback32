@@ -180,8 +180,12 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - **Facebook** stays on its logo. Its network library fails its server
   certificate checks, so sign-in never loads.
 - **Stack** closes at start. Unity's graphics setup fails.
-- **Asphalt 8** stays on its loading screen. Its data pack download fails.
-  The cause is not known yet.
+- **Asphalt 8** hangs after its age question while its old server does not
+  answer. Let it download its files first, then turn on **Play offline** on its
+  details screen and start it again.
+- **Asphalt 8** draws 30 frames a second. Its details screen has a **60 fps**
+  switch, off by default: smoother, but races run about 5% slower than real
+  time and the phone may get warmer.
 - **Plants vs. Zombies 2** cannot download its game files.
 - **Netflix** closes at start. Its database library needs a system call
   Throwback32 does not have yet.

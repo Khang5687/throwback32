@@ -32,7 +32,7 @@ set(TB32_APP_JAVA ${PROJECT_SOURCE_DIR}/app/src/main/java/dev/armbat)
 file(GLOB TB32_FIXES_JAVA CONFIGURE_DEPENDS fixes/java/dev/armbat/*.java)
 add_custom_command(OUTPUT ${TB32_FIXES_DEX}
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/fixes/build.sh ${TB32_FIXES_DEX}
-    DEPENDS fixes/build.sh ${TB32_FIXES_JAVA} ${TB32_APP_JAVA}/FrameRates.java ${TB32_APP_JAVA}/GuestHttp.java
+    DEPENDS fixes/build.sh ${TB32_FIXES_JAVA} ${TB32_APP_JAVA}/FpsLimit.java ${TB32_APP_JAVA}/FrameRates.java ${TB32_APP_JAVA}/GuestHttp.java
         ${TB32_APP_JAVA}/GuestSurfaces.java ${TB32_APP_JAVA}/GuestWebView.java
         ${TB32_APP_JAVA}/RateRetry.java
     VERBATIM)

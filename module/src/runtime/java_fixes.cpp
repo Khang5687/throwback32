@@ -183,6 +183,16 @@ void InstallTelephony(JNIEnv* env, jclass fixes) {
     FIX_LOG("java fixes: the phone service answers without READ_PHONE_STATE");
 }
 
+// The 60 fps switch: ModuleFixes.fpsLimit sets it in the game's file before the game reads that.
+void InstallFpsLimit(JNIEnv* env, jclass fixes, const std::string& files_dir, int fps) {
+    const jmethodID set = env->GetStaticMethodID(fixes, "fpsLimit", "(Ljava/lang/String;I)V");
+    if (Threw(env, "ModuleFixes.fpsLimit")) {
+        return;
+    }
+    env->CallStaticVoidMethod(fixes, set, env->NewStringUTF(files_dir.c_str()), static_cast<jint>(fps));
+    Threw(env, "the fps limit");
+}
+
 void InstallWebView(JNIEnv* env, jclass fixes) {
     jobject current = CurrentApplication(env);
     if (current == nullptr) {
@@ -230,7 +240,8 @@ void WithFixes(JavaVM* vm, const void* dex, std::size_t dex_size, Install instal
 
 }  // namespace
 
-void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, std::size_t dex_size) {
+void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, std::size_t dex_size,
+                      const std::string& files_dir, int fps) {
     const Fixes* wanted = FixesFor(package);
     if (wanted == nullptr) {
         return;
@@ -244,6 +255,9 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
         }
         if (wanted->telephony) {
             InstallTelephony(env, fixes);
+        }
+        if (fps != 0) {
+            InstallFpsLimit(env, fixes, files_dir, fps);
         }
     });
 }

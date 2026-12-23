@@ -8,6 +8,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.Display;
 import android.view.WindowManager;
+import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -25,7 +26,7 @@ import java.util.Map;
  * go in through the platform's own seams. java_fixes.cpp loads this class
  * from memory, only in the processes that need it, and calls the entry points
  * below. What a fix does is the app's own code: GuestHttp, GuestWebView,
- * FrameRates, GuestSurfaces.
+ * FrameRates, GuestSurfaces, FpsLimit.
  */
 public final class ModuleFixes {
     private ModuleFixes() {
@@ -57,6 +58,14 @@ public final class ModuleFixes {
                         throw thrown.getCause();
                     }
                 });
+    }
+
+    /** The 60 fps switch's {@code fps} into the game's file in {@code filesDir}, its external files (FpsLimit). */
+    public static void fpsLimit(String filesDir, int fps) {
+        String done = FpsLimit.set(new File(filesDir, FpsLimit.FILE), fps);
+        if (done != null) {
+            ArmbatLog.INSTANCE.i("Armbat", "fps: " + done);
+        }
     }
 
     /** GuestWebView for every activity. {@code currentApplication} is ActivityThread's. */

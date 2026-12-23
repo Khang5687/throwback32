@@ -6,6 +6,7 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
+import java.io.File
 
 /**
  * The panel's rate while a guest is on screen.
@@ -115,5 +116,30 @@ internal class GuestFrameRate(private val host: Activity) : DisplayManager.Displ
             if (rate == FrameRates.RATE) edit.remove(packageName) else edit.putFloat(packageName, rate)
             edit.apply()
         }
+    }
+}
+
+/** Asphalt 8's 60 fps switch ([FpsLimit]), kept per game like the frame rate. */
+internal object GuestFpsLimit {
+    private const val TAG = "Armbat"
+    private const val PREFS = "armbat.fps_limit"
+
+    /** The limit [packageName] starts with; 0 when its switch was never touched. */
+    fun stored(context: Context, packageName: String): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(packageName, 0)
+
+    /** Off is stored too: the next start puts the game's own limit back. */
+    fun store(context: Context, packageName: String, high: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(packageName, if (high) FpsLimit.HIGH else FpsLimit.OWN).apply()
+    }
+
+    /** Sets the stored limit in the game's file, before any of its code reads it. */
+    fun start(context: Context, packageName: String) {
+        if (packageName != FpsLimit.PACKAGE) {
+            return
+        }
+        val file = File(GuestStorage.externalFilesDir(packageName), FpsLimit.FILE)
+        FpsLimit.set(file, stored(context, packageName))?.let { ArmbatLog.i(TAG, "fps: $it") }
     }
 }

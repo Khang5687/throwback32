@@ -2,6 +2,7 @@
 // Runs the module's Java fixes (../../src/runtime/java_fixes.cpp, the file the phone runs) against a JVM on the
 // PC, then Game.java's checks. Built and run by ../java-fixes-test.sh.
 // Usage: java-fixes-test <dex> <class path> <fixes class path> <package> <has the http fix: 0|1> <dex loads>
+//                        <the game's external files> <60 fps switch> <the game's FPSLimit afterwards>
 #include <jni.h>
 
 #include <android/log.h>
@@ -27,7 +28,7 @@ extern "C" int __android_log_print(int, const char* tag, const char* format, ...
 }
 
 int main(int argc, char** argv) {
-    if (argc != 7) {
+    if (argc != 10) {
         std::fprintf(stderr, "see java-fixes-test.sh\n");
         return 2;
     }
@@ -58,21 +59,23 @@ int main(int argc, char** argv) {
         env->ExceptionDescribe();
         return 2;
     }
-    env->CallStaticVoidMethod(game, env->GetStaticMethodID(game, "before", "()V"));
+    jstring files = env->NewStringUTF(argv[7]);
+    env->CallStaticVoidMethod(game, env->GetStaticMethodID(game, "before", "(Ljava/lang/String;)V"), files);
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::printf("%s\n", argv[4]);
-    tb32::InstallJavaFixes(vm, argv[4], dex.data(), dex.size());
+    tb32::InstallJavaFixes(vm, argv[4], dex.data(), dex.size(), argv[7], std::atoi(argv[8]));
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         return 1;
     }
-    const jint failures = env->CallStaticIntMethod(game, env->GetStaticMethodID(game, "play", "(ZI)I"),
-                                                   static_cast<jboolean>(argv[5][0] == '1'),
-                                                   static_cast<jint>(std::atoi(argv[6])));
+    const jint failures = env->CallStaticIntMethod(
+        game, env->GetStaticMethodID(game, "play", "(ZILjava/lang/String;I)I"),
+        static_cast<jboolean>(argv[5][0] == '1'), static_cast<jint>(std::atoi(argv[6])), files,
+        static_cast<jint>(std::atoi(argv[9])));
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         return 1;

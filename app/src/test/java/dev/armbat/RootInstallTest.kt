@@ -105,6 +105,19 @@ class RootInstallTest {
     }
 
     @Test
+    fun theSixtyFpsSwitchIsKeptOnAndOff() {
+        tool("chcon", "true")
+        val own = File(data, "user/0/$GAME").apply { mkdirs() }
+        val file = File(own, "files/throwback32/switches/debug.armbat.fpslimit")
+
+        run(RootModule.sixtyFpsScript(own.path, true))
+        assertEquals("60", file.readText().trim())
+        // Off stays in the file: the game's next start puts its own limit back.
+        run(RootModule.sixtyFpsScript(own.path, false))
+        assertEquals("30", file.readText().trim())
+    }
+
+    @Test
     fun noRoomForAndroidsCopyIsSaidBeforeInstalling() {
         val result = install(ImportResult.Added(info(apk("base code"))), free = GameImport.RESERVE)
 

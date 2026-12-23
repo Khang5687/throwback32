@@ -81,11 +81,13 @@ class RootModePropertyTest {
         val state = RootModule.State(
             "0.${random.nextInt(9)}.${random.nextInt(99)}", 1 + random.nextInt(999), random.nextBoolean(), random.nextBoolean(), random.nextBoolean(),
             random.pick(null, *RootTool.entries.toTypedArray()),
+            sixtyFps = random.nextBoolean(),
         )
         val lines = listOfNotNull(
             "id=throwback32", "version=${state.version}", "versionCode=${state.versionCode}", "updateJson=https://x/y?a=b",
             "tb32.disable=1".takeIf { !state.onNextBoot }, "tb32.running=1".takeIf { state.running },
             "tb32.tango32=1".takeIf { state.tango32On }, "tb32.tool=${state.tool?.id.orEmpty()}",
+            if (state.sixtyFps) "tb32.fps=60" else random.pick("tb32.fps=", "tb32.fps=30", null),
         )
         assertEquals(state, RootModule.parseState(noisy(random, lines.shuffled(random))))
         assertNull(RootModule.parseState(noisy(random, lines.drop(1))))

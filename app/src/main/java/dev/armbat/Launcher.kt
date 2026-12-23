@@ -503,6 +503,51 @@ internal fun FrameRateDialog(
     )
 }
 
+/** Asphalt 8's 60 fps switch ([FpsLimit]); from its next start. */
+@Composable
+private fun SixtyFpsRow(app: ApkInfo) {
+    val context = LocalContext.current
+    var on by remember(app.packageName) { mutableStateOf(GuestFpsLimit.stored(context, app.packageName) == FpsLimit.HIGH) }
+    var asking by remember { mutableStateOf(false) }
+    fun pick(high: Boolean) {
+        GuestFpsLimit.store(context, app.packageName, high)
+        on = high
+    }
+    fun switch(high: Boolean) {
+        if (high) asking = true else pick(false)
+    }
+    ListItem(
+        modifier = Modifier.clickable(role = Role.Switch) { switch(!on) },
+        headlineContent = { Text(stringResource(R.string.sixty_fps)) },
+        trailingContent = { Switch(checked = on, onCheckedChange = { switch(it) }) },
+    )
+    if (asking) {
+        SixtyFpsWarning(
+            onTurnOn = {
+                asking = false
+                pick(true)
+            },
+            onDismiss = { asking = false },
+        )
+    }
+}
+
+/** What 60 fps costs, said before it is turned on; root mode's home shows it too. */
+@Composable
+internal fun SixtyFpsWarning(onTurnOn: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.sixty_fps)) },
+        text = { Text(stringResource(R.string.sixty_fps_warning), Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = {
+            TextButton(onClick = onTurnOn) { Text(stringResource(R.string.turn_on)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
+    )
+}
+
 /** Whether the game plays without a network ([GuestOffline]); from its next start. */
 @Composable
 private fun OfflineRow(app: ApkInfo) {
@@ -564,6 +609,9 @@ fun DetailsScreen(
                 InfoLine("ARM64", arm64Label(app))
                 SavedTranslationsRow(savedBytes, enabled = !launching && !alive && savedBytes > 0, alive = alive, onClear = onClearSaved)
                 FrameRateRow(app)
+                if (app.packageName == FpsLimit.PACKAGE) {
+                    SixtyFpsRow(app)
+                }
                 OfflineRow(app)
                 SectionTitle(stringResource(R.string.libraries))
                 val libraries = app.arm32 + app.arm64

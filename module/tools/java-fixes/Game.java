@@ -4,7 +4,9 @@ import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import dalvik.system.InMemoryDexClassLoader;
+import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -14,6 +16,10 @@ import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -31,14 +37,33 @@ public final class Game {
         }
     }
 
-    /** Run before the fixes: the platform has made its http handler by then, as a zygote may have. */
-    public static void before() throws Exception {
+    /**
+     * Run before the fixes: the platform has made its http handler by then, as a zygote may have, and the game has
+     * its GameOptions.jpk (FPSLimit 30) in {@code files} from an earlier run.
+     */
+    public static void before(String files) throws Exception {
         new URL("http://example.com/");
+        byte[] options = "[\n\"FPSLimit\",\n30.0,\n\"FPSLimit\",\n\"[0;99]\"\n]".getBytes(StandardCharsets.UTF_8);
+        ZipEntry entry = new ZipEntry("GameOptions.json");
+        entry.setMethod(ZipEntry.STORED);
+        entry.setSize(options.length);
+        CRC32 crc = new CRC32();
+        crc.update(options);
+        entry.setCrc(crc.getValue());
+        try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(new File(files, "GameOptions.jpk")))) {
+            zip.putNextEntry(entry);
+            zip.write(options);
+        }
     }
 
     /** The checks for a package with the http fix ({@code fixed}) or without; returns how many failed. */
-    public static int play(boolean fixed, int dexLoads) throws Exception {
+    public static int play(boolean fixed, int dexLoads, String files, int fps) throws Exception {
         check("the dex was loaded " + dexLoads + " times", InMemoryDexClassLoader.loads == dexLoads);
+        try (ZipFile zip = new ZipFile(new File(files, "GameOptions.jpk"));
+                InputStream options = zip.getInputStream(zip.getEntry("GameOptions.json"))) {
+            String text = new String(options.readAllBytes(), StandardCharsets.UTF_8);
+            check("FPSLimit is " + fps, text.contains("\"FPSLimit\",\n" + fps + ".0,"));
+        }
 
         // Nothing connects here: every address opens as the game wrote it, down to the URL object.
         for (String address : new String[] {"http://" + ASKED, "http://dl.gameloft.com:8080/x",

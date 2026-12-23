@@ -116,6 +116,9 @@
     <string name="frame_rate">Fotogramas por segundo</string>
     <string name="frame_rate_default">Predeterminado. Los juegos antiguos se hicieron para esto.</string>
     <string name="frame_rate_detail">Un valor más alto se ve más fluido, pero algunos juegos antiguos van demasiado rápido. El cambio se aplica en el próximo inicio del juego.</string>
+    <string name="sixty_fps_warning" formatted="false">Este juego se hizo para 30 fps. A 60 se ve más fluido, pero las carreras van cerca de un 5% más lentas que el tiempo real, y el teléfono puede calentarse más. Puedes desactivarlo cuando quieras. El cambio se aplica en el próximo inicio del juego.</string>
+    <string name="turn_on">Activar</string>
+    <string name="root_sixty_fps_failed">No se pudo guardar el interruptor de 60 fps. ¿Sigue Throwback32 con permiso de root?</string>
     <string name="offline">Jugar sin conexión</string>
     <string name="offline_detail">El juego no tiene red; el teléfono la conserva. Para juegos antiguos que se quedan colgados esperando a un servidor. Si el juego descarga archivos, deja que termine primero con conexión. El cambio se aplica en el próximo inicio del juego.</string>
 </resources>

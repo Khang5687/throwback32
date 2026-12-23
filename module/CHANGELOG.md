@@ -6,6 +6,8 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 
 ## Unreleased
 
+- Asphalt 8 has a **60 fps** switch in the Throwback32 app (the game's own limit is 30). It says what it costs first:
+  races run about 5% slower than real time and the phone may get warmer.
 - A game keeps its 60 frames a second when the phone runs the screen at 90, 120 or 165 Hz and does not let the
   game change that. Before, some games showed 45 on a 90 Hz screen (Stack Ball, Helix Jump) and others ran too
   fast.

@@ -861,7 +861,11 @@ void BeforeAppCode() {
     JNIEnv* env = CurrentEnv();
     JavaVM* vm = nullptr;
     if (env != nullptr && env->GetJavaVM(&vm) == JNI_OK) {
-        tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize());
+        // The game's external files, and its 60 fps switch in the Throwback32 app (RootModule.setSixtyFps), or 0.
+        const std::string files =
+            "/storage/emulated/" + std::to_string(getuid() / 100000) + "/Android/data/" + g_package + "/files";
+        const long fps = strtol(armbat::LogSwitch("debug.armbat.fpslimit").c_str(), nullptr, 10);
+        tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize(), files, static_cast<int>(fps));
     }
 }
 
