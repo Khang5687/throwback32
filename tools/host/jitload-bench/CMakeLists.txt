@@ -24,12 +24,19 @@ set(src "${DYNARMIC_DIR}/src/dynarmic")
 set(tested backend/arm64/address_space.cpp backend/arm64/a32_address_space.cpp backend/arm64/code_image.cpp
     common/shared_code.cpp common/saved_code.cpp)
 set(JITLOAD_BASE_DIR "" CACHE PATH "Older Dynarmic tree to compare with (optional)")
+# Dynarmic as commit 4ffb9d8 patches it (start_loader.h): `image` then times that
+# loader too. tools/bench/old_tree.sh <folder> dynarmic makes the tree.
+set(JITLOAD_START_DIR "" CACHE PATH "Dynarmic of commit 4ffb9d8 (optional)")
 
-file(GLOB_RECURSE sources CONFIGURE_DEPENDS
-    "${src}/common/*.cpp" "${src}/ir/*.cpp" "${src}/frontend/A32/*.cpp" "${src}/backend/arm64/*.cpp"
-    "${src}/frontend/*.cpp")
-list(FILTER sources EXCLUDE REGEX "/frontend/A64/translate/")
-list(FILTER sources EXCLUDE REGEX "x64_|_x64|_interface|address_space|code_image|shared_code|saved_code|/a64_.*_pass")
+function(jitload_sources out src exclude)
+    file(GLOB_RECURSE sources CONFIGURE_DEPENDS
+        "${src}/common/*.cpp" "${src}/ir/*.cpp" "${src}/frontend/A32/*.cpp" "${src}/backend/arm64/*.cpp"
+        "${src}/frontend/*.cpp")
+    list(FILTER sources EXCLUDE REGEX "/frontend/A64/translate/")
+    list(FILTER sources EXCLUDE REGEX "x64_|_x64|_interface|/a64_.*_pass|${exclude}")
+    set(${out} "${sources}" PARENT_SCOPE)
+endfunction()
+jitload_sources(sources "${src}" "address_space|code_image|shared_code|saved_code")
 add_library(translator STATIC ${sources} "${root}/third_party/lz4/lz4.c"
     "${DYNARMIC_DIR}/externals/fmt/src/format.cc" "${DYNARMIC_DIR}/externals/mcl/src/assert.cpp")
 
@@ -64,4 +71,14 @@ jitload_program(jitload-bench "${DYNARMIC_DIR}")
 if(JITLOAD_BASE_DIR)
     jitload_program(jitload-bench-base "${JITLOAD_BASE_DIR}")
     target_compile_definitions(jitload-bench-base PRIVATE JITLOAD_BASE=1)
+endif()
+if(JITLOAD_START_DIR)
+    # Two Dynarmics in one program: this one's namespace has another name.
+    jitload_sources(start_sources "${JITLOAD_START_DIR}/src/dynarmic" "a64_address_space")
+    add_library(start_loader STATIC start_loader.cpp ${start_sources}
+        "${JITLOAD_START_DIR}/src/dynarmic/backend/block_range_information.cpp")
+    jitload_setup(start_loader "${JITLOAD_START_DIR}")
+    target_compile_definitions(start_loader PRIVATE Dynarmic=DynarmicStart)
+    target_compile_definitions(jitload-bench PRIVATE JITLOAD_START=1)
+    target_link_libraries(jitload-bench PRIVATE start_loader translator)
 endif()

@@ -3,6 +3,8 @@
 
 #include <dynarmic/interface/translation_stats.h>
 
+#include <sys/resource.h>
+
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -25,7 +27,7 @@ void Loop() {
             g_frames[2].load(std::memory_order_relaxed), g_frames[3].load(std::memory_order_relaxed)};
         const std::uint64_t sum = t.blocks + t.shared_copied + t.cache_clears + g_shader_compile.count.load() +
                                   g_shader_link.count.load() + g_shader_binary.count.load() +
-                                  frames[0] + frames[1] + frames[2] + frames[3];
+                                  frames[0] + frames[1] + frames[2] + frames[3] + g_image_make_ns.load() + t.image_asked;
         if (sum == last_sum) {
             continue;
         }
@@ -85,7 +87,25 @@ void Loop() {
             static_cast<unsigned long long>(t.verify_guest_changed),
             static_cast<unsigned long long>(t.verify_ir_differs),
             static_cast<unsigned long long>(t.verify_host_differs));
-        // The saved-translation fields on a second line with the same up_ms
+        // What getting code ready costs beside the timers on the other two
+        // lines: the time of the threads that only do that, the blocks taken from the
+        // code image (no clock runs there), and the page faults of the process,
+        // Android's own code in it included.
+        rusage used{};
+        ::getrusage(RUSAGE_SELF, &used);
+        ARMBAT_LOG_INFO(
+            "Armbat",
+            "bench: up_ms=%llu saved_unpack_ms=%llu image_asked=%llu image_read_kb=%llu image_read_ms=%llu "
+            "image_make_ms=%llu faults_minor=%llu faults_major=%llu",
+            static_cast<unsigned long long>(up_ms),
+            static_cast<unsigned long long>(Ms(t.saved_unpack_ns)),
+            static_cast<unsigned long long>(t.image_asked),
+            static_cast<unsigned long long>(t.image_read_bytes / 1024),
+            static_cast<unsigned long long>(Ms(t.image_read_ns)),
+            static_cast<unsigned long long>(Ms(g_image_make_ns.load())),
+            static_cast<unsigned long long>(used.ru_minflt),
+            static_cast<unsigned long long>(used.ru_majflt));
+        // The saved-translation fields on a line of their own with the same up_ms
         // (the log cuts a line at about 1 KB); the report merges the two.
         ARMBAT_LOG_INFO(
             "Armbat",

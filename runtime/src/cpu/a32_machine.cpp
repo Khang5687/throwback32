@@ -966,11 +966,13 @@ void KeepImages() {
                 continue;
             }
             const auto start = std::chrono::steady_clock::now();
+            const std::uint64_t worked = Dynarmic::ThreadCpuNs();
             // The image's writer reads through the kernel, so an address where
             // nothing is mapped (any more) is an answer to it, not a crash.
             const auto made = store->UpdateImage([arena](std::uint32_t at, std::size_t) {
                 return reinterpret_cast<const std::uint8_t*>(arena + at);
             });
+            armbat::bench::g_image_make_ns.fetch_add(Dynarmic::ThreadCpuNs() - worked, std::memory_order_relaxed);
             using Update = Dynarmic::A32::SharedCode::ImageUpdate;
             if (made == Update::Written || made == Update::Failed) {
                 ARMBAT_LOG_INFO("Armbat", "jit: code image for the next run %s in %lld ms",

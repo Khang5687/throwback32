@@ -17,6 +17,9 @@
 #             CPU's own 32-bit mode, for this commit and for the one the speed
 #             work started from (tools/bench/old_tree.sh). Only on a branch
 #             x100/calls* and by hand
+#   image     aarch64: loading saved translations with the code image, with the
+#             loader without it, and with the one the speed work started from,
+#             in one program. By hand, and alone on a branch x100/image*
 name: arm64
 
 on:
@@ -100,6 +103,7 @@ jobs:
 
   plain:
     needs: guest
+    if: ${{ !startsWith(github.ref_name, 'x100/image') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
@@ -197,6 +201,7 @@ jobs:
 
   sanitize:
     needs: guest
+    if: ${{ !startsWith(github.ref_name, 'x100/image') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
     strategy:
@@ -239,7 +244,7 @@ jobs:
 
   difftest:
     needs: [guest, plain]
-    if: ${{ !cancelled() && needs.guest.result == 'success' }}
+    if: ${{ !cancelled() && needs.guest.result == 'success' && needs.plain.result != 'skipped' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -287,7 +292,7 @@ jobs:
 
   bench:
     needs: [guest, plain]
-    if: ${{ !cancelled() && needs.guest.result == 'success' }}
+    if: ${{ !cancelled() && needs.guest.result == 'success' && needs.plain.result != 'skipped' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     strategy:
@@ -409,3 +414,66 @@ jobs:
           path: |
             machine.txt
             calls
+
+  image:
+    needs: guest
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'x100/image') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the guest files
+        uses: actions/download-artifact@v4
+        with:
+          name: guest
+
+      - name: Download the library whose code is loaded
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-library
+          path: guest-library
+
+      - name: Machine
+        run: tools/host/ci-arm64-setup.sh tb32-guest.tar.gz guest
+
+      - name: Build with both loaders
+        run: |
+          for patch in patches/dynarmic/*.patch; do
+            git -C third_party/dynarmic apply --whitespace=nowarn "$GITHUB_WORKSPACE/$patch"
+          done
+          tools/bench/old_tree.sh "$RUNNER_TEMP/old" dynarmic
+          cmake -S tools/host/jitload-bench -B build/jitload -G Ninja \
+            -DJITLOAD_START_DIR="$RUNNER_TEMP/old/third_party/dynarmic"
+          cmake --build build/jitload --target jitload-bench
+
+      - name: Loading saved translations
+        # Correctness first, then the times, twice: each run is a line "image
+        # against the start" of its own.
+        run: |
+          mkdir -p image
+          bench() { build/jitload/jitload-bench "$@" 2>&1 | tee -a image/report.txt; }
+          bench image-check image/check.tb32code 20000 guest-library/libc++_shared.so
+          bench image-races image/races.tb32code 30
+          bench image image/image.tb32code 20000 guest-library/libc++_shared.so
+          bench image image/image.tb32code 20000 guest-library/libc++_shared.so
+          { echo '```'; grep 'image against' image/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.machine }}
+          path: |
+            machine.txt
+            image/report.txt

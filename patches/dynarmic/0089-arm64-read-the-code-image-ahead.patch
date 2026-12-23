@@ -1,0 +1,417 @@
+Read the code image ahead when it is opened
+
+After a reboot the image is not in memory, and each first touch of a page of it
+waited for the disk. The MADV_WILLNEED for the whole file did next to nothing:
+the kernel cuts one such request to the size of its read-ahead window.
+
+A thread of its own now reads the image into the page cache in small requests,
+two chunks ahead of the disk: the tables first, then the units in turn, each
+from the block that was needed first. It takes at most a sixteenth of the memory
+that is available, and maps nothing: what a game never uses the kernel can drop
+again. common/read_ahead.h has the order and the limit.
+
+For the count of what a start costs: the time of the threads that read ahead and
+that unpack the saved file, the bytes asked for, and the blocks the image gave.
+
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index 09d6cde5..50e88393 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -181,6 +181,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         interface/A32/coprocessor_util.h
+         interface/A32/disassembler.h
+         interface/A32/shared_code.h
++        common/read_ahead.h
+         common/shared_code.cpp
+         common/shared_code.h
+         common/saved_code.cpp
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index fffd09ee..6e381839 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -246,6 +246,10 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     if (image != nullptr && !translate_after_flush) {
+         const auto guest_code = [this](u32 start, size_t size) { return GuestCode(start, size); };
+         if (const CodePtr entry = image->Enter(descriptor.Value(), guest_code)) {
++            if (++image_asked == 64) {
++                TranslationStatsCounters::image_asked.fetch_add(image_asked, std::memory_order_relaxed);
++                image_asked = 0;
++            }
+             return entry;
+         }
+     }
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 9ecf0f55..046ccb95 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -104,6 +104,7 @@ protected:
+         u64 copy_ns = 0;
+         u64 load_ns = 0;
+     } copy_counts;
++    u32 image_asked = 0;  // blocks taken from the image, not added to the totals yet
+     void CountCopy(u64 ns, bool first_load);
+     void AddCopyCounts();
+ 
+diff --git a/src/dynarmic/backend/arm64/code_image.cpp b/src/dynarmic/backend/arm64/code_image.cpp
+index 5b219fd1..1fbc570b 100644
+--- a/src/dynarmic/backend/arm64/code_image.cpp
++++ b/src/dynarmic/backend/arm64/code_image.cpp
+@@ -27,6 +27,7 @@
+ #include <ctime>
+ #include <numeric>
+ #include <span>
++#include <system_error>
+ #include <utility>
+ 
+ #include <fcntl.h>
+@@ -35,6 +36,8 @@
+ #include <mcl/bit_cast.hpp>
+ #include <mcl/scope_exit.hpp>
+ #include <oaknut/oaknut.hpp>
++#include <pthread.h>
++#include <signal.h>
+ #include <sys/file.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -46,6 +49,7 @@
+ #include "dynarmic/backend/arm64/fast_dispatch.h"
+ #include "dynarmic/backend/arm64/guest_hash.h"
+ #include "dynarmic/common/block_table.h"
++#include "dynarmic/common/read_ahead.h"
+ #include "dynarmic/interface/translation_stats.h"
+ 
+ namespace Dynarmic::Backend::Arm64 {
+@@ -178,6 +182,31 @@ u64 StampOf(const timespec& now) {
+     return static_cast<u64>(now.tv_sec) * 1'000'000'000 + static_cast<u64>(now.tv_nsec);
+ }
+ 
++struct File {
++    explicit File(int fd) : fd(fd) {}
++    ~File() {
++        if (fd >= 0) {
++            ::close(fd);
++        }
++    }
++    File(const File&) = delete;
++    File& operator=(const File&) = delete;
++    const int fd;
++};
++
++/// What the kernel could give without swapping. 0 when it does not say.
++std::size_t AvailableMemory() {
++    std::array<char, 512> text{};
++    const File file{::open("/proc/meminfo", O_RDONLY | O_CLOEXEC)};
++    unsigned long long kilobytes = 0;
++    if (file.fd >= 0 && ::read(file.fd, text.data(), text.size() - 1) > 0) {
++        if (const char* const at = std::strstr(text.data(), "MemAvailable:")) {
++            std::sscanf(at, "MemAvailable: %llu", &kilobytes);
++        }
++    }
++    return static_cast<std::size_t>(kilobytes) * 1024;
++}
++
+ /// The hash of the guest words of a page that a unit's blocks were made from.
+ /// `words`: the page.
+ u64 PageHash(const u32* words, std::span<const CodeImage::Range> ranges) {
+@@ -255,18 +284,6 @@ u32 BranchTo(const void* from, const void* to, bool link) {
+     return (link ? 0x94000000 : 0x14000000) | (static_cast<u32>(words) & 0x03ffffff);
+ }
+ 
+-struct File {
+-    explicit File(int fd) : fd(fd) {}
+-    ~File() {
+-        if (fd >= 0) {
+-            ::close(fd);
+-        }
+-    }
+-    File(const File&) = delete;
+-    File& operator=(const File&) = delete;
+-    const int fd;
+-};
+-
+ bool ReadAll(int fd, u8* to, std::size_t size, std::size_t at) {
+     while (size != 0) {
+         const ssize_t got = ::pread(fd, to, size, static_cast<off_t>(at));
+@@ -330,8 +347,6 @@ std::unique_ptr<CodeImage> CodeImage::Open(const std::string& path, u64 key) {
+             return nullptr;
+         }
+         __builtin___clear_cache(static_cast<char*>(memory) + head.code_begin, static_cast<char*>(memory) + head.code_end);
+-    } else {
+-        ::madvise(memory, head.file_bytes, MADV_WILLNEED);
+     }
+ 
+     const u8* const bytes = static_cast<const u8*>(memory);
+@@ -377,9 +392,76 @@ std::unique_ptr<CodeImage> CodeImage::Open(const std::string& path, u64 key) {
+     image->alive = std::make_unique<std::atomic<u32>[]>(head.blocks / 32 + 1);
+     image->exception_handler.Register(memory, reserved);
+     image->exception_handler.SetFastmemCallback([self = image.get()](u64 host_pc) { return self->OnFault(host_pc); });
++    image->StartReading();
+     return image;
+ }
+ 
++CodeImage::~CodeImage() {
++    if (reader.joinable()) {
++        stop = true;
++        reader.join();
++    }
++}
++
++void CodeImage::StartReading() {
++    // The guest's signals are not for this thread.
++    sigset_t all;
++    sigset_t before;
++    ::sigfillset(&all);
++    ::pthread_sigmask(SIG_SETMASK, &all, &before);
++    try {
++        reader = std::thread{[this] { ReadAhead(); }};
++    } catch (const std::system_error&) {
++        // Then the pages come when they are needed.
++    }
++    ::pthread_sigmask(SIG_SETMASK, &before, nullptr);
++}
++
++void CodeImage::ReadAhead() {
++#ifdef __linux__
++    ::pthread_setname_np(::pthread_self(), "tb32-image");
++    // Two chunks are under way at a time: more would keep the disk from a guest
++    // thread that needs a page now.
++    constexpr std::size_t kChunk = 512 * 1024;
++    // One request reads no more than the disk's readahead or its largest
++    // transfer, whatever it asks for; 128 KiB is the least of those.
++    constexpr std::size_t kRequest = 128 * 1024;
++    std::size_t most = ReadAheadMost(AvailableMemory());
++    const auto ask = [&](std::size_t chunk) {
++        for (std::size_t at = chunk * kChunk; at < std::min((chunk + 1) * kChunk, file_bytes); at += kRequest) {
++            ::readahead(mapping.fd, static_cast<off64_t>(at), kRequest);
++        }
++        TranslationStatsCounters::image_read_bytes.fetch_add(kChunk, std::memory_order_relaxed);
++    };
++    const auto read = [&](std::span<const FilePiece> pieces) {
++        const std::vector<std::size_t> order = ReadAheadOrder(pieces, kChunk, most);
++        for (std::size_t i = 0; i < order.size() && !stop.load(std::memory_order_relaxed); ++i) {
++            if (i == 0) {
++                ask(order[0]);
++            }
++            if (i + 1 < order.size()) {
++                ask(order[i + 1]);
++            }
++            // Its last byte is there when the rest is.
++            u8 last;
++            (void)!::pread(mapping.fd, &last, 1, static_cast<off_t>(std::min((order[i] + 1) * kChunk, file_bytes) - 1));
++        }
++        most -= order.size() * kChunk;
++    };
++    read(std::array{FilePiece{0, code_begin}});
++    std::vector<FilePiece> pieces;
++    for (u32 n = 0; n < units && !stop.load(std::memory_order_relaxed); ++n) {
++        const u32 first = unit_list[n].first_block;
++        const u32 end = unit_list[n + 1].first_block;
++        if (first < end) {
++            pieces.push_back({records[first].entry, records[end - 1].entry + sizeof(u32)});
++        }
++    }
++    read(pieces);
++    TranslationStatsCounters::image_read_ns.fetch_add(ThreadCpuNs(), std::memory_order_relaxed);
++#endif
++}
++
+ CodeImage::Mapping::~Mapping() {
+     if (memory != nullptr) {
+         ::munmap(memory, size);
+diff --git a/src/dynarmic/backend/arm64/code_image.h b/src/dynarmic/backend/arm64/code_image.h
+index ebb0e5af..ea9fd850 100644
+--- a/src/dynarmic/backend/arm64/code_image.h
++++ b/src/dynarmic/backend/arm64/code_image.h
+@@ -37,6 +37,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <string>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -59,6 +60,7 @@ public:
+     /// was, and puts it in the place of `path`. False when that failed.
+     static bool Write(const std::string& path, u64 key, A32::ImageConfig config, const A32::SavedReader& journal,
+                       const A32::SharedCode::GuestCode& guest_code, std::size_t most_code = kMostCode);
++    ~CodeImage() override;
+ 
+     /// Only for Jits that are configured like this.
+     A32::ImageConfig Config() const { return config; }
+@@ -186,6 +188,13 @@ private:
+     }
+     void Check(u32 unit, GuestCodeRef guest_code, void* context);
+ 
++    // After a restart of the phone the file is not in memory, and a guest thread
++    // would wait for the disk at every few pages. A thread of its own asks for
++    // them first: the tables, then the start of each unit, where the blocks are
++    // that ran first, and so on, as far as there is memory to spare.
++    void StartReading();
++    void ReadAhead();
++
+     // Under `mutex`.
+     void Kill(u32 n);
+     template<typename Use>
+@@ -238,6 +247,9 @@ private:
+     std::atomic<bool> any_faulted{false};
+ 
+     ExceptionHandler exception_handler;
++
++    std::atomic<bool> stop{false};
++    std::thread reader;
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/common/read_ahead.h b/src/dynarmic/common/read_ahead.h
+new file mode 100644
+index 00000000..9265221c
+--- /dev/null
++++ b/src/dynarmic/common/read_ahead.h
+@@ -0,0 +1,57 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
++ *
++ * What to read of a big file before anybody asks for it (backend/arm64/code_image.cpp).
++ * Free of system calls and of the AArch64 backend, so that a test can try it.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <iterator>
++#include <span>
++#include <unordered_set>
++#include <vector>
++
++#include <mcl/stdint.hpp>
++
++namespace Dynarmic {
++
++/// Bytes of a file, `end` not among them.
++struct FilePiece {
++    std::size_t begin;
++    std::size_t end;
++};
++
++/// The chunks (of `chunk` bytes, by number) that hold the pieces, in the order
++/// to read them: the first chunk of every piece, then the second of each, and so
++/// on. No chunk comes twice. They hold `most` bytes at most.
++inline std::vector<std::size_t> ReadAheadOrder(std::span<const FilePiece> pieces, std::size_t chunk, std::size_t most) {
++    std::vector<std::size_t> order;
++    std::unordered_set<std::size_t> taken;
++    std::vector<FilePiece> left;
++    std::copy_if(pieces.begin(), pieces.end(), std::back_inserter(left), [](const FilePiece& piece) { return piece.begin < piece.end; });
++    while (!left.empty()) {
++        for (FilePiece& piece : left) {
++            const std::size_t at = piece.begin / chunk;
++            if (!taken.contains(at)) {
++                if ((order.size() + 1) * chunk > most) {
++                    return order;
++                }
++                taken.insert(at);
++                order.push_back(at);
++            }
++            piece.begin = (at + 1) * chunk;
++        }
++        std::erase_if(left, [](const FilePiece& piece) { return piece.begin >= piece.end; });
++    }
++    return order;
++}
++
++/// How much of memory may go to a file nobody has asked for yet, when so much is
++/// available: little enough that nothing else has to leave for it.
++constexpr std::size_t ReadAheadMost(std::size_t available) {
++    return available / 16;
++}
++
++}  // namespace Dynarmic
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+index a9deb89d..720d2786 100644
+--- a/src/dynarmic/common/saved_code.cpp
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -18,6 +18,8 @@
+ #include <unistd.h>
+ #include <zlib.h>
+ 
++#include "dynarmic/interface/translation_stats.h"
++
+ namespace Dynarmic::A32 {
+ 
+ namespace {
+@@ -357,6 +359,7 @@ void SavedCode::UnpackAhead() {
+ #ifdef __linux__
+     ::pthread_setname_np(::pthread_self(), "tb32-saved");
+ #endif
++    u64 counted = 0;
+     for (std::size_t i = 0; i < region_count; ++i) {
+         Region& region = regions[i];
+         if (region.blocks.load(std::memory_order_relaxed) != nullptr) {
+@@ -374,6 +377,9 @@ void SavedCode::UnpackAhead() {
+         if (i == 0) {
+             std::call_once(sorted, [this] { SortByPc(); });
+         }
++        const u64 now = ThreadCpuNs();
++        TranslationStatsCounters::saved_unpack_ns.fetch_add(now - counted, std::memory_order_relaxed);
++        counted = now;
+     }
+ }
+ 
+diff --git a/src/dynarmic/interface/translation_stats.h b/src/dynarmic/interface/translation_stats.h
+index 5d763062..7024eedf 100644
+--- a/src/dynarmic/interface/translation_stats.h
++++ b/src/dynarmic/interface/translation_stats.h
+@@ -12,9 +12,21 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <ctime>
+ 
+ namespace Dynarmic {
+ 
++/// Processor time of the calling thread, for a thread of our own to add its share.
++inline std::uint64_t ThreadCpuNs() {
++#ifdef CLOCK_THREAD_CPUTIME_ID
++    timespec now{};
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
++    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000 + static_cast<std::uint64_t>(now.tv_nsec);
++#else
++    return 0;
++#endif
++}
++
+ struct TranslationStats {
+     std::uint64_t blocks = 0;       // blocks emitted
+     std::uint64_t ir_ns = 0;        // translate + IR passes
+@@ -46,6 +58,13 @@ struct TranslationStats {
+     std::uint64_t verify_last_offset = 0;  // host code byte offset of its first difference
+     std::uint64_t shared_waits = 0;      // misses that waited for another Jit making the block
+     std::uint64_t shared_wait_ns = 0;    // time spent waiting
++    // What the saved file and the code image cost and the other counters leave
++    // out: processor time of their own threads, and how often a Jit asked the
++    // image for a block and got it. The last is counted 64 at a time.
++    std::uint64_t saved_unpack_ns = 0;   // unpacking the saved file ahead
++    std::uint64_t image_read_ns = 0;     // reading the image ahead
++    std::uint64_t image_read_bytes = 0;  // and how much was asked for
++    std::uint64_t image_asked = 0;
+     // Verify mismatches sorted by cause: the guest code under the block changed
+     // since the published translation, the IR differs from the same guest
+     // code, or only the host code differs.
+@@ -93,6 +112,10 @@ inline std::atomic<std::uint64_t> verify_last_pc{0};
+ inline std::atomic<std::uint64_t> verify_last_offset{0};
+ inline std::atomic<std::uint64_t> shared_waits{0};
+ inline std::atomic<std::uint64_t> shared_wait_ns{0};
++inline std::atomic<std::uint64_t> saved_unpack_ns{0};
++inline std::atomic<std::uint64_t> image_read_ns{0};
++inline std::atomic<std::uint64_t> image_read_bytes{0};
++inline std::atomic<std::uint64_t> image_asked{0};
+ inline std::atomic<std::uint64_t> verify_guest_changed{0};
+ inline std::atomic<std::uint64_t> verify_ir_differs{0};
+ inline std::atomic<std::uint64_t> verify_host_differs{0};
+@@ -121,6 +144,7 @@ inline TranslationStats GetTranslationStats() {
+             shared_published.load(r), shared_stale.load(r), shared_private.load(r),
+             verify_checked.load(r), verify_mismatch.load(r), verify_last_pc.load(r),
+             verify_last_offset.load(r), shared_waits.load(r), shared_wait_ns.load(r),
++            saved_unpack_ns.load(r), image_read_ns.load(r), image_read_bytes.load(r), image_asked.load(r),
+             verify_guest_changed.load(r), verify_ir_differs.load(r), verify_host_differs.load(r),
+             saved_indexed.load(r), saved_open_ns.load(r), saved_loaded.load(r), saved_load_ns.load(r),
+             saved_stale.load(r), saved_bad.load(r), saved_written.load(r), saved_dropped.load(r),

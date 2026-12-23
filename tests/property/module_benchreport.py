@@ -20,6 +20,12 @@ MS = 1_000_000
 report.WINDOW = 12  # seconds; 150 in a real run, the rules are the same
 
 
+# Where the time goes that code takes to get ready, beside the translation timers, and what is
+# only counted. A build logs those it knows.
+PARTS = ("shared_copy_ms", "saved_open_ms", "image_check_ms", "saved_unpack_ms", "image_read_ms", "image_make_ms",
+         "ahead_ms", "image_asked", "image_read_kb", "faults_minor", "faults_major")
+
+
 def no_graph(*_):
     raise ImportError("no graph in a test")
 
@@ -44,7 +50,8 @@ class Run:
         self.zone = random.choice([0, 420, -420, 345, 765, -570, 840, -720])  # minutes east
         self.samples = []  # (time, up_ms, first half, second half)
         n = dict.fromkeys(["translate_blocks", "translate_ir_ms", "translate_emit_ms", "compile_ms", "link_ms",
-                           "binary_ms", "link_n", "frames_gt100", "saved_loaded", "saved_load_ms"], 0)
+                           "binary_ms", "link_n", "frames_gt100", "saved_loaded", "saved_load_ms"] + list(PARTS), 0)
+        self.known = [key for key in PARTS if random.random() < 0.7]  # what this build logs
         for at in range(random.randrange(200, 2200), self.frames[-1] + 4000, 2000):
             for key in n:
                 n[key] += random.randrange(50)
@@ -73,6 +80,7 @@ class Run:
                                 "translate_blocks", "translate_ir_ms", "translate_emit_ms", "compile_ms", "link_n",
                                 "link_ms", "binary_ms", "frames_gt100")))))
             out.append((at, "bench: up_ms=%d saved_loaded=%d saved_load_ms=%d" % (at, n["saved_loaded"], n["saved_load_ms"])))
+            out.append((at, "bench: up_ms=%d " % at + " ".join("%s=%d" % (key, n[key]) for key in self.known)))
         for _ in range(random.randrange(20)):
             out.append((random.randrange(-10_000, 30_000), random.choice([
                 "gfx: eglSwapBuffers failed 600 times", "jni: FindClass gfx", "x" * 1000, ""])))
@@ -130,7 +138,10 @@ class Run:
             n = inside[-1]
             out.update(translate_ms=n["translate_ir_ms"] + n["translate_emit_ms"], translate_blocks=n["translate_blocks"],
                        shader_ms=n["compile_ms"] + n["link_ms"] + n["binary_ms"], app_over_100ms=n["frames_gt100"],
-                       saved_loaded=n["saved_loaded"], saved_load_ms=n["saved_load_ms"])
+                       saved_loaded=n["saved_loaded"], saved_load_ms=n["saved_load_ms"],
+                       code_ms=n["translate_ir_ms"] + n["translate_emit_ms"] + sum(
+                           n[key] for key in self.known if key.endswith("_ms")),
+                       **{key: n[key] for key in self.known if key != "ahead_ms"})
         return out
 
     def differs(self, got, keys=None):

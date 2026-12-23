@@ -77,6 +77,18 @@ void DropFromPageCache(const std::string& path) {
     }
 }
 
+std::vector<u8> ReadFile(const std::string& path) {
+    std::vector<u8> bytes;
+    if (FILE* const f = std::fopen(path.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        bytes.resize(static_cast<size_t>(std::ftell(f)));
+        std::rewind(f);
+        (void)std::fread(bytes.data(), 1, bytes.size(), f);
+        std::fclose(f);
+    }
+    return bytes;
+}
+
 // Times one launch as a guest thread sees it: the file is opened, each block
 // asked for once, and every cache line of each block's code read once, which is
 // the least that running it does.
@@ -84,8 +96,15 @@ struct Launch {
     double open_ns = 0;
     double get_ns = 0;
     double read_ns = 0;
+    double faults = 0;  // pages the kernel had to map, for the thread that asks
     double Total() const { return open_ns + get_ns + read_ns; }
 };
+
+double FaultsHere() {
+    rusage used{};
+    ::getrusage(RUSAGE_THREAD, &used);
+    return static_cast<double>(used.ru_minflt + used.ru_majflt);
+}
 
 // Where a block is, without asking as a thread does (no check, no lookup).
 CodePtr EntryIn(const CodeImage& image, u64 descriptor) {
@@ -98,11 +117,103 @@ CodePtr EntryIn(const CodeImage& image, u64 descriptor) {
     return image.At(numbers.at(descriptor)).entry;
 }
 
+// The loaders in the comparison. Start is the one of the commit the speed work
+// started from (start_loader.h), with a file of its own: its format is another.
+enum class Loader { Start,
+                    Today,
+                    Image };
+
+std::string StartFile(const std::string& file) {
+    return file + ".start";
+}
+
+// One launch: the open file and the threads that run from it.
+struct Game {
+    explicit Game(const std::string& file, Loader loader) : loader(loader) {
+#ifdef JITLOAD_START
+        if (loader == Loader::Start) {
+            start = start_loader::Open(StartFile(file));
+            return;
+        }
+#endif
+        today = OpenStore(file, loader == Loader::Image);
+    }
+    struct Runner {
+        std::unique_ptr<Thread> today;
+#ifdef JITLOAD_START
+        std::unique_ptr<start_loader::Thread> start;
+#endif
+        void GetAll(const std::vector<u64>& trace, std::vector<CodePtr>& entries) {
+#ifdef JITLOAD_START
+            if (start != nullptr) {
+                start->GetAll(trace, entries);
+                return;
+            }
+#endif
+            for (size_t i = 0; i < trace.size(); ++i) {
+                entries[i] = today->space->GetOrEmit(IR::LocationDescriptor{trace[i]});
+            }
+        }
+        void Flush(const std::shared_ptr<A32::SharedCode>& store, u32 at, u32 size) {
+#ifdef JITLOAD_START
+            if (start != nullptr) {
+                start->Flush(at, size);
+                return;
+            }
+#endif
+            store->impl->Invalidate(at, size);
+            Ranges range;
+            range.add(boost::icl::discrete_interval<u32>::closed(at, at + size - 1));
+            today->space->InvalidateCacheRanges(range);
+        }
+    };
+    std::unique_ptr<Runner> NewRunner() {
+        auto runner = std::make_unique<Runner>();
+#ifdef JITLOAD_START
+        if (loader == Loader::Start) {
+            runner->start = start_loader::NewThread(start);
+            return runner;
+        }
+#endif
+        runner->today = std::make_unique<Thread>(today);
+        return runner;
+    }
+    // Stops the bench when a timed launch did other work than loading.
+    static u64 Translated() {
+        u64 blocks = GetTranslationStats().blocks;
+#ifdef JITLOAD_START
+        blocks += start_loader::Translated();
+#endif
+        return blocks;
+    }
+
+    const Loader loader;
+    std::shared_ptr<A32::SharedCode> today;
+#ifdef JITLOAD_START
+    std::shared_ptr<start_loader::Store> start;
+#endif
+};
+
 int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds) {
     FirstLaunch(file, all);
+    std::vector<Loader> loaders{Loader::Today, Loader::Image};
+#ifdef JITLOAD_START
+    // The start's own first launch over the same guest code.
+    loaders.insert(loaders.begin(), Loader::Start);
+    start_loader::SetGuest(g_arena, g_pages);
+    ::unlink(StartFile(file).c_str());
+    {
+        Game game{file, Loader::Start};
+        std::vector<CodePtr> entries(all.size());
+        game.NewRunner()->GetAll(all, entries);
+    }
+    auto start_game = std::make_unique<Game>(file, Loader::Start);  // it locks its file
+    size_t start_missing = 0, start_differs = 0, other_code = 0;
+    u64 guest_bytes = 0, start_code = 0, today_code = 0;
+#endif
     // Blocks that are neither saved nor shared are translated either way.
     std::vector<u64> trace;
-    std::vector<u32> sizes;
+    std::vector<u32> today_sizes, start_sizes;
     // Linked code asks only for blocks that no block before them links to. Here it
     // also asks for the first block of every function, as if no function was ever
     // called by its name but all through pointers. Without an image a thread asks
@@ -115,6 +226,25 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
         for (const u64 value : all) {
             A32::SavedCode::Found found;
             if (const auto* block = store->impl->saved.load()->Take(value, [](const auto& b) { return std::optional<u64>{b.guest_hash}; }, found)) {
+#ifdef JITLOAD_START
+                // Only blocks both have, made of the same guest code. Today a block
+                // goes on over an ARM conditional branch, where the start's ended
+                // before it and needed one block more: those are in neither's work.
+                const auto old = start_game->start->Saved(value);
+                if (!old) {
+                    ++start_missing;
+                    continue;
+                }
+                if (old->end_pc != static_cast<u32>(block->end_descriptor)) {
+                    ++start_differs;
+                    continue;
+                }
+                guest_bytes += old->end_pc - static_cast<u32>(value);
+                start_code += old->code_bytes;
+                other_code += old->code_bytes != block->code_words * 4;
+                today_code += block->code_words * 4;
+                start_sizes.push_back(old->code_bytes);
+#endif
                 if (!linked.contains(value) || functions.contains(value)) {
                     asked.push_back(trace.size());
                 }
@@ -122,75 +252,97 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
                     linked.insert(block->Links()[i].target);
                 }
                 trace.push_back(value);
-                sizes.push_back(block->code_words * 4);
+                today_sizes.push_back(block->code_words * 4);
             }
         }
     }
+#ifdef JITLOAD_START
+    start_game = nullptr;
+#endif
     const double n = static_cast<double>(trace.size());
-    struct stat about {};
-    ::stat(file.c_str(), &about);
-    const double journal_bytes = static_cast<double>(about.st_size);
-    ::stat(ImageFile(file).c_str(), &about);
-    std::printf("%zu blocks saved; saved file %.1f, image %.1f bytes/block\n", trace.size(), journal_bytes / n, static_cast<double>(about.st_size) / n);
-
-    std::printf("%.1f%% of them start a function or have no earlier block that links to them\n", 100 * static_cast<double>(asked.size()) / n);
-    u64 sum = 0;
-    // As `run`, asking only where linked code leaves the image.
-    const auto run_linked = [&](Thread& thread, Launch& launch, const std::vector<CodePtr>& entries) {
-        const auto t0 = Clock::now();
-        for (const size_t i : asked) {
-            sum += static_cast<u64>(*thread.space->GetOrEmit(IR::LocationDescriptor{trace[i]}));
-        }
-        const auto t1 = Clock::now();
-        for (size_t i = 0; i < trace.size(); ++i) {
-            for (u32 at = 0; at < sizes[i]; at += 64) {
-                sum += static_cast<u64>(entries[i][at]);
-            }
-        }
-        launch.get_ns = Ns(t1 - t0) / n;
-        launch.read_ns = Ns(Clock::now() - t1) / n;
+    const auto bytes_of = [](const std::string& path) {
+        struct stat about {};
+        ::stat(path.c_str(), &about);
+        return static_cast<double>(about.st_size);
     };
-    const auto run = [&](Thread& thread, Launch& launch) {
-        std::vector<CodePtr> entries(trace.size());
-        const auto t0 = Clock::now();
-        for (size_t i = 0; i < trace.size(); ++i) {
-            entries[i] = thread.space->GetOrEmit(IR::LocationDescriptor{trace[i]});
-        }
-        const auto t1 = Clock::now();
+    std::printf("%zu blocks saved; saved file %.1f, image %.1f bytes/block\n", trace.size(), bytes_of(file) / n, bytes_of(ImageFile(file)) / n);
+#ifdef JITLOAD_START
+    std::printf("the start's own file: %.1f bytes/block\n", bytes_of(StartFile(file)) / n);
+    std::printf("same work: every loader is asked for the same %zu blocks in the same order; each covers the same guest code in both files (%.1f bytes/block);\n"
+                "    left out: %zu that the start never saved, %zu that the two cut differently\n"
+                "    code to touch: start %.1f, today %.1f bytes/block, of another size in %zu blocks\n",
+                trace.size(), static_cast<double>(guest_bytes) / n, start_missing, start_differs, static_cast<double>(start_code) / n, static_cast<double>(today_code) / n, other_code);
+    if (start_missing + start_differs > all.size() / 10) {
+        std::printf("WRONG: the start's file holds too little of the same code\n");
+        return 1;
+    }
+#endif
+    std::printf("%.1f%% of them start a function or have no earlier block that links to them\n", 100 * static_cast<double>(asked.size()) / n);
+    std::vector<u64> asked_for;
+    for (const size_t i : asked) {
+        asked_for.push_back(trace[i]);
+    }
+
+    u64 sum = 0;
+    const auto touch = [&](const std::vector<CodePtr>& entries, const std::vector<u32>& sizes) {
         for (size_t i = 0; i < trace.size(); ++i) {
             for (u32 at = 0; at < sizes[i]; at += 64) {
                 sum += static_cast<u64>(entries[i][at]);
             }
         }
-        launch.get_ns = Ns(t1 - t0) / n;
-        launch.read_ns = Ns(Clock::now() - t1) / n;
-        return entries;
     };
     struct Side {
         const char* name;
-        bool image;
-        std::vector<Launch> first, second, eight, cold, first_linked, second_linked;
+        Loader loader;
+        std::vector<Launch> first, second, eight, cold, cold_later, first_linked, second_linked;
         double first_own = 0, first_files = 0, second_own = 0, flush_ns = 0, first_flush_ns = 0, check_ns = 0;
     };
-    Side sides[]{{"today's loader", false}, {"code image", true}};
+    const auto run = [&](const Side& side, Game::Runner& thread, Launch& launch) {
+        std::vector<CodePtr> entries(trace.size());
+        const double faults = FaultsHere();
+        const auto t0 = Clock::now();
+        thread.GetAll(trace, entries);
+        const auto t1 = Clock::now();
+        touch(entries, side.loader == Loader::Start ? start_sizes : today_sizes);
+        launch.get_ns = Ns(t1 - t0) / n;
+        launch.read_ns = Ns(Clock::now() - t1) / n;
+        launch.faults = (FaultsHere() - faults) / n;
+    };
+    // As `run`, asking only where linked code leaves the image.
+    const auto run_linked = [&](Game::Runner& thread, Launch& launch, const std::vector<CodePtr>& entries) {
+        std::vector<CodePtr> got(asked_for.size());
+        const double faults = FaultsHere();
+        const auto t0 = Clock::now();
+        thread.GetAll(asked_for, got);
+        const auto t1 = Clock::now();
+        touch(entries, today_sizes);
+        launch.get_ns = Ns(t1 - t0) / n;
+        launch.read_ns = Ns(Clock::now() - t1) / n;
+        launch.faults = (FaultsHere() - faults) / n;
+    };
+    std::vector<Side> sides;
+    for (const Loader loader : loaders) {
+        sides.push_back({loader == Loader::Start ? "start (4ffb9d8)" : loader == Loader::Today ? "today's loader" : "code image", loader});
+    }
     const auto launch_linked = [&](Side& side) {
         const auto t = Clock::now();
-        const auto again = OpenStore(file, true);
+        Game again{file, Loader::Image};
         Launch linked;
         linked.open_ns = Ns(Clock::now() - t) / n;
         std::vector<CodePtr> entries;
         for (const u64 value : trace) {
-            entries.push_back(EntryIn(*ImageOf(again), value));
+            entries.push_back(EntryIn(*ImageOf(again.today), value));
         }
-        Thread a{again}, b{again};
-        run_linked(a, linked, entries);
+        const auto a = again.NewRunner(), b = again.NewRunner();
+        run_linked(*a, linked, entries);
         side.first_linked.push_back(linked);
         linked = {};
-        run_linked(b, linked, entries);
+        run_linked(*b, linked, entries);
         side.second_linked.push_back(linked);
     };
     const auto launch_once = [&](Side& side, int round) {
-        if (side.image) {
+        const bool image = side.loader == Loader::Image;
+        if (image) {
             launch_linked(side);
         }
         ::malloc_trim(0);
@@ -198,35 +350,33 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
         Launch launch;
         const u64 checked = GetTranslationStats().image_check_ns;
         const auto t0 = Clock::now();
-        const auto store = OpenStore(file, side.image);
+        Game game{file, side.loader};
         launch.open_ns = Ns(Clock::now() - t0) / n;
-        Thread first{store};
-        const u64 blocks = GetTranslationStats().blocks;
-        run(first, launch);
-        if (GetTranslationStats().blocks != blocks || (ImageOf(store) != nullptr) != side.image) {
+        const auto first = game.NewRunner();
+        const u64 blocks = Game::Translated();
+        run(side, *first, launch);
+        if (Game::Translated() != blocks || (game.today != nullptr && ImageOf(game.today) != nullptr) != image) {
             std::printf("WRONG: a block was translated\n");
             std::exit(1);
         }
         side.first.push_back(launch);
         side.check_ns = static_cast<double>(GetTranslationStats().image_check_ns - checked) / n;
-        if (!side.image) {
-            side.first_linked = side.first;
-        }
         const Memory one = MemoryNow();
         side.first_own = (one.own - empty.own) / n;
         side.first_files = (one.files - empty.files) / n;
-        Thread second{store};
+        const auto second = game.NewRunner();
         launch = {};
-        run(second, launch);
+        run(side, *second, launch);
         side.second.push_back(launch);
-        if (!side.image) {
+        if (!image) {
+            side.first_linked = side.first;
             side.second_linked = side.second;
         }
         side.second_own = (MemoryNow().own - one.own) / n;
         if (round % 4 == 0) {
-            std::vector<std::unique_ptr<Thread>> threads;
+            std::vector<std::unique_ptr<Game::Runner>> threads;
             for (int i = 0; i < 8; ++i) {
-                threads.push_back(std::make_unique<Thread>(store));
+                threads.push_back(game.NewRunner());
             }
             std::vector<Launch> launches(threads.size());
             std::vector<std::thread> running;
@@ -234,9 +384,7 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
                 running.emplace_back([&, i] {
                     std::vector<CodePtr> entries(trace.size());
                     const auto start = Clock::now();
-                    for (size_t b = 0; b < trace.size(); ++b) {
-                        entries[b] = threads[i]->space->GetOrEmit(IR::LocationDescriptor{trace[b]});
-                    }
+                    threads[i]->GetAll(trace, entries);
                     launches[i].get_ns = Ns(Clock::now() - start) / n;
                 });
             }
@@ -248,13 +396,7 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
             side.eight.push_back(mean);
         }
         std::mt19937 random{1};
-        const auto flush = [&] {
-            const u32 at = static_cast<u32>(trace[random() % trace.size()]) & ~3u;
-            store->impl->Invalidate(at, 8);
-            Ranges range;
-            range.add(boost::icl::discrete_interval<u32>::closed(at, at + 7));
-            second.space->InvalidateCacheRanges(range);
-        };
+        const auto flush = [&] { second->Flush(game.today, static_cast<u32>(trace[random() % trace.size()]) & ~3u, 8); };
         const auto t1 = Clock::now();
         flush();
         side.first_flush_ns = Ns(Clock::now() - t1);
@@ -265,22 +407,54 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
         side.flush_ns = Ns(Clock::now() - t2) / 1000;
     };
     for (int round = 0; round < rounds; ++round) {
-        launch_once(sides[round % 2], round);
-        launch_once(sides[1 - round % 2], round);
-    }
-    // With nothing of the files in memory, as after a restart of the phone.
-    for (int round = 0; round < 3; ++round) {
-        for (Side& side : sides) {
-            DropFromPageCache(file);
-            DropFromPageCache(ImageFile(file));
-            Launch launch;
-            const auto t0 = Clock::now();
-            const auto store = OpenStore(file, side.image);
-            launch.open_ns = Ns(Clock::now() - t0) / n;
-            Thread first{store};
-            run(first, launch);
-            side.cold.push_back(launch);
+        for (size_t i = 0; i < sides.size(); ++i) {
+            launch_once(sides[(static_cast<size_t>(round) + i) % sides.size()], round);
         }
+    }
+    // With nothing of the files in memory, as after a restart of the phone: once
+    // the guest runs right after the open, and once as long after it as on a
+    // phone, where Android's own libraries come first (75 ms and more from the
+    // open to the first code of the game's libraries, six phone logs). The wait
+    // is not in the time.
+    constexpr std::chrono::milliseconds kPhoneBoot{75};
+    std::vector<double> disk;
+    for (int round = 0; round < 5; ++round) {
+        for (Side& side : sides) {
+            for (const bool later : {false, true}) {
+                for (const std::string& path : {file, ImageFile(file), StartFile(file)}) {
+                    DropFromPageCache(path);
+                }
+                Launch launch;
+                const auto t0 = Clock::now();
+                Game game{file, side.loader};
+                launch.open_ns = Ns(Clock::now() - t0) / n;
+                if (later) {
+                    std::this_thread::sleep_for(kPhoneBoot);
+                }
+                run(side, *game.NewRunner(), launch);
+                (later ? side.cold_later : side.cold).push_back(launch);
+            }
+        }
+        DropFromPageCache(ImageFile(file));
+        const auto t0 = Clock::now();
+        const size_t bytes = ReadFile(ImageFile(file)).size();
+        disk.push_back(static_cast<double>(bytes) / Ns(Clock::now() - t0) * 1000);
+    }
+
+    // What the thread that reads ahead costs, left alone until it is done.
+    std::string ahead;
+    for (const bool cold : {false, true}) {
+        if (cold) {
+            DropFromPageCache(ImageFile(file));
+        }
+        const TranslationStats before = GetTranslationStats();
+        const auto store = OpenStore(file, true);
+        std::this_thread::sleep_for(std::chrono::seconds{1});
+        const TranslationStats after = GetTranslationStats();
+        char text[100];
+        std::snprintf(text, sizeof(text), "%s%.1f MB for %.2f ms%s", cold ? ", " : "", static_cast<double>(after.image_read_bytes - before.image_read_bytes) / 1e6,
+                      static_cast<double>(after.image_read_ns - before.image_read_ns) / 1e6, cold ? " when it is not" : " when the file is in memory");
+        ahead += text;
     }
 
     const auto best = [](const std::vector<Launch>& launches) {
@@ -291,8 +465,18 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
         return launches[launches.size() / 2].Total();
     };
     std::printf("\nns per block, %d rounds taking turns, the fastest (the middle one)\n", rounds);
-    std::printf("%-44s %18s %18s\n", "", sides[0].name, sides[1].name);
-    const auto row = [&](const char* name, auto&& of) { std::printf("%-44s %18.2f %18.2f\n", name, of(sides[0]), of(sides[1])); };
+    std::printf("%-46s", "");
+    for (const Side& side : sides) {
+        std::printf(" %16s", side.name);
+    }
+    std::printf("\n");
+    const auto row = [&](const char* name, auto&& of) {
+        std::printf("%-46s", name);
+        for (Side& side : sides) {
+            std::printf(" %16.2f", of(side));
+        }
+        std::printf("\n");
+    };
     row("1st thread: open the file", [&](Side& s) { return best(s.first).open_ns; });
     row("1st thread: ask for every block", [&](Side& s) { return best(s.first).get_ns; });
     row("    of it checking the guest code, last round", [&](Side& s) { return s.check_ns; });
@@ -311,9 +495,30 @@ int ImageBench(const std::string& file, const std::vector<u64>& all, int rounds)
     row("    the middle round", [&](Side& s) { return middle(s.second_linked); });
     row("8 threads at once: ask, mean of the threads", [&](Side& s) { return best(s.eight).get_ns; });
     row("1st thread, files not in memory: all of it", [&](Side& s) { return best(s.cold).Total(); });
-    std::printf("times faster: 1st thread %.0f, another %.0f; only functions asked for: %.0f and %.0f\n\n", best(sides[0].first).Total() / best(sides[1].first).Total(),
-                best(sides[0].second).Total() / best(sides[1].second).Total(), best(sides[0].first).Total() / best(sides[1].first_linked).Total(),
-                best(sides[0].second).Total() / best(sides[1].second_linked).Total());
+    row("    of it opening", [&](Side& s) { return best(s.cold).open_ns; });
+    row("    the middle round", [&](Side& s) { return middle(s.cold); });
+    row("the same, 75 ms after the open: all of it", [&](Side& s) { return best(s.cold_later).Total(); });
+    row("    the middle round", [&](Side& s) { return middle(s.cold_later); });
+    row("page faults, 1st thread, per 1000 blocks", [&](Side& s) { return best(s.first).faults * 1000; });
+    row("page faults, another thread, per 1000 blocks", [&](Side& s) { return best(s.second).faults * 1000; });
+    std::printf("reading the image ahead, on a thread of its own, processor time: %s\n", ahead.c_str());
+    std::printf("the disk gives the image at %.0f MB/s\n", *std::max_element(disk.begin(), disk.end()));
+    const Side& image = sides.back();
+    const auto times = [&](const char* against, const Side& old) {
+        std::printf("image against %s, times faster, the fastest rounds (the middle ones): 1st thread %.0f (%.0f), another %.0f (%.0f); "
+                    "only functions asked for: %.0f (%.0f) and %.0f (%.0f); files not in memory, 75 ms after the open: %.1f (%.1f)\n",
+                    against, best(old.first).Total() / best(image.first).Total(), middle(old.first) / middle(image.first),
+                    best(old.second).Total() / best(image.second).Total(), middle(old.second) / middle(image.second),
+                    best(old.first).Total() / best(image.first_linked).Total(), middle(old.first) / middle(image.first_linked),
+                    best(old.second).Total() / best(image.second_linked).Total(), middle(old.second) / middle(image.second_linked),
+                    best(old.cold_later).Total() / best(image.cold_later).Total(), middle(old.cold_later) / middle(image.cold_later));
+    };
+    std::printf("\n");
+    times("today's loader", sides[sides.size() - 2]);
+    if (sides.front().loader == Loader::Start) {
+        times("the start", sides.front());
+    }
+    std::printf("\n");
     row("memory of its own, 1st thread, bytes/block", [&](Side& s) { return s.first_own; });
     row("file pages in use, bytes/block", [&](Side& s) { return s.first_files; });
     row("memory of its own, one more thread", [&](Side& s) { return s.second_own; });
@@ -461,18 +666,6 @@ void CheckStubs(CodeImage& image, Thread& thread) {
     }
 }
 
-std::vector<u8> ReadFile(const std::string& path) {
-    std::vector<u8> bytes;
-    if (FILE* const f = std::fopen(path.c_str(), "rb")) {
-        std::fseek(f, 0, SEEK_END);
-        bytes.resize(static_cast<size_t>(std::ftell(f)));
-        std::rewind(f);
-        (void)std::fread(bytes.data(), 1, bytes.size(), f);
-        std::fclose(f);
-    }
-    return bytes;
-}
-
 void WriteFile(const std::string& path, const std::vector<u8>& bytes) {
     ::unlink(path.c_str());
     if (FILE* const f = std::fopen(path.c_str(), "wb")) {
@@ -539,6 +732,8 @@ int ImageCheck(const std::string& file, const std::vector<u64>& trace) {
             std::vector<unsigned> noted = image->FaultedIn(value);
             std::sort(noted.begin(), noted.end());
             std::sort(markers.begin(), markers.end());
+            // One instruction can have several accesses: STREX in place loads and stores.
+            markers.erase(std::unique(markers.begin(), markers.end()), markers.end());
             if (noted != markers || (image->Enter(value, LiveGuestCode) == nullptr) != !markers.empty()) {
                 Wrong("a fault in the image was not noted", value);
             }

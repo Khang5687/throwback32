@@ -4,7 +4,7 @@
  * block, and whether the copies are right. Dynarmic's arm64 backend runs here on
  * the x86-64 build machine: it translates real guest libraries into arm64 code,
  * saves it, loads it and copies it, but never runs it. Cache maintenance is
- * counted instead of done (shim/oaknut/code_block.hpp).
+ * counted, and done on an arm64 machine only (shim/oaknut/code_block.hpp).
  *
  *   jitload-bench bench  <file.tb32code> <blocks> <lib.so> [lib.so ...]
  *   jitload-bench check  <file.tb32code> <blocks> <lib.so> [lib.so ...]
@@ -22,7 +22,8 @@
  * its thread has seen fails the run (build it with -DJITLOAD_SANITIZE=thread).
  *
  * image, image-check, image-races: the same for the code image of the saved file
- * (image_modes.h); image times it beside the loader without one, in one run.
+ * (image_modes.h); image times it beside the loader without one, in one run, and
+ * beside the one of commit 4ffb9d8 when it is built in (JITLOAD_START_DIR).
  * hole: threads that all translate their first block at once, one that reads
  * the thread pointer, and what translate_ir_ms makes of it.
  */
@@ -46,6 +47,7 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -71,6 +73,9 @@
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/terminal.h"
+#ifdef JITLOAD_START
+#    include "start_loader.h"
+#endif
 
 using namespace Dynarmic;
 using Backend::Arm64::A32AddressSpace;

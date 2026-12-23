@@ -6,7 +6,10 @@
 # first that builds there, and nothing else of what came between. 56e864c
 # touches only build files and the stand-ins for liblog and libandroid.
 #
-#   tools/bench/old_tree.sh <folder>
+#   tools/bench/old_tree.sh <folder> [dynarmic]
+#
+# dynarmic: only that commit's patched Dynarmic, <folder>/third_party/dynarmic,
+# for tools/host/jitload-bench (JITLOAD_START_DIR).
 #
 # Needs the network; run it in a clone of the repository.
 set -euo pipefail
@@ -14,8 +17,17 @@ set -euo pipefail
 folder=$1
 old=4ffb9d89c45d725d135147918bc25dc04d3f4f18
 host_build=56e864cc063dbb2dd2b1871822aeeeb796eb7468
+only=${2:-}
 
 git cat-file -e "$old^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$old"
+if [[ $only == dynarmic ]]; then
+    git worktree add --detach "$folder" "$old"
+    git -C "$folder" submodule update --init --depth 1 third_party/dynarmic
+    for patch in "$folder"/patches/dynarmic/*.patch; do
+        git -C "$folder/third_party/dynarmic" apply --whitespace=nowarn "$(realpath "$patch")"
+    done
+    exit
+fi
 git cat-file -e "$host_build^^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=2 origin "$host_build"
 git worktree add --detach "$folder" "$old"
 git diff --binary "$host_build^" "$host_build" -- \

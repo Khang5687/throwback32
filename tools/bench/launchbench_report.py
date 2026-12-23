@@ -76,6 +76,21 @@
 #                      before; the rest were made again by another thread's
 #                      code cache (translate_other_cache) or by the same one
 #                      after an invalidation (translate_again).
+#   code_ms            all the time getting code ready took, over all threads, up
+#                      to the end of the WINDOW: translate_ms, shared_copy_ms
+#                      (saved_load_ms is in it), saved_open_ms (the code image's
+#                      too), image_check_ms, and the threads that do only this:
+#                      saved_unpack_ms, image_read_ms, image_make_ms (the image
+#                      for the next start) and ahead_ms where a build has it.
+#                      Reads low for older builds: before 0089 nothing counted
+#                      the unpacking thread, and before 0040 shared_copy_ms left
+#                      out unpacking and checking a saved block (saved_load_ms
+#                      had that, and the copy again). Not in it: image_asked,
+#                      how often a thread took a block from the image (tens of
+#                      ns each, jitload-bench image has the number), and
+#                      faults_minor and faults_major, the page faults of the
+#                      whole process, Android's own code in it included.
+#                      image_read_kb is what was read ahead of the image.
 #   shared_copied      blocks a thread copied from another thread's translation
 #                      instead of translating (switch debug.armbat.sharedcode),
 #                      and shared_copy_ms, the time that took. shared_waits and
@@ -165,6 +180,11 @@ RUN_START = dt.datetime.now()
 # What metrics() reads from every "bench:" sample.
 BENCH_KEYS = {"translate_ir_ms", "translate_emit_ms", "translate_blocks", "translate_code_kb", "cache_clears",
               "compile_ms", "link_ms", "binary_ms", "link_n", "frames_gt100"}
+
+
+# code_ms beside translate_ms: the counters whose times add up.
+CODE_MS = ("shared_copy_ms", "saved_open_ms", "image_check_ms", "saved_unpack_ms", "image_read_ms", "image_make_ms",
+           "ahead_ms")
 
 
 def kv(text):
@@ -274,13 +294,13 @@ def metrics(run):
         if "startup: natives registered" in text or "launch: start " in text:
             restarts.append(ts)
         if "bench: up_ms=" in text:
-            # a sample can take two lines with the same up_ms (the log cuts a line at about 1 KB)
+            # a sample can take several lines with the same up_ms (the log cuts a line at about 1 KB)
             sample = kv(text)
             if benches and benches[-1][1].get("up_ms") == sample.get("up_ms"):
                 benches[-1][1].update(sample)
             else:
                 benches.append((ts, sample))
-    # Half a sample (the log was pulled or lost lines between its two) counts for nothing.
+    # Half a sample (the log was pulled or lost lines between them) counts for nothing.
     benches = [b for b in benches if not BENCH_KEYS - b[1].keys()]
     if benches:
         at_end = benches[-1][1]
@@ -362,6 +382,11 @@ def metrics(run):
                  shader_compile_ms=d["compile_ms"], shader_link_ms=d["link_ms"], shader_binary_ms=d["binary_ms"],
                  shader_ms=d["compile_ms"] + d["link_ms"] + d["binary_ms"],
                  shader_programs=d["link_n"], app_over_100ms=d["frames_gt100"])
+        for key in ("saved_unpack_ms", "image_asked", "image_read_kb", "image_read_ms", "image_make_ms",
+                    "faults_minor", "faults_major"):
+            if key in d:
+                m[key] = d[key]
+        m["code_ms"] = m["translate_ms"] + sum(d.get(key, 0) for key in CODE_MS)
         # Builds from before these counters leave them out.
         for key in ("translate_unique", "translate_other_cache", "translate_again", "shared_copied",
                     "shared_copy_ms", "shared_waits", "shared_wait_ms", "saved_indexed", "saved_open_ms",
@@ -430,7 +455,7 @@ def compare(a, b, anyway):
         if not anyway:
             return 3
     mark = "" if same else "   NOT LIKE FOR LIKE"
-    for c in ("first_frame_ms", "frame600_ms", "resume_ms", "translate_ms", "shared_copy_ms", "saved_load_ms"):
+    for c in ("first_frame_ms", "frame600_ms", "resume_ms", "translate_ms", "shared_copy_ms", "saved_load_ms", "code_ms"):
         va, vb = ([m[c] for _, m in s if m.get(c)] for _, s in sets)
         if va and vb:
             x, y = statistics.median(va), statistics.median(vb)
@@ -441,6 +466,8 @@ def compare(a, b, anyway):
 STATE = ["battery_c", "thermal", "cpu_mhz", "cpu_cap_pct", "translate_us", "load_us"]
 COLUMNS = STATE + ["first_frame_ms", "frame600_ms", "activity_window_ms", "resume_ms", "resume_kept", "fps",
            "fps_playing", "low1_fps", "panel_hz",
+           "code_ms", "saved_unpack_ms", "image_asked", "image_read_kb", "image_read_ms", "image_make_ms",
+           "faults_minor", "faults_major",
            "over_33ms", "over_100ms", "translate_ms", "translate_blocks", "translate_code_kb",
            "translate_total_ms", "translate_unique", "translate_other_cache", "translate_again",
            "shared_copied", "shared_copy_ms", "shared_waits", "shared_wait_ms", "verify_checked",
