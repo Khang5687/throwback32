@@ -27,9 +27,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 PROGRAMS = ("crossing", "fastcalls")
+LIMIT = 300  # seconds for one run of one program
 # crossing: "<call> x<threads> <ns> right"
 CALL = re.compile(r"^(.+) x(\d+) ([\d.]+) (right|wrong)$")
 # fastcalls: "<call> <seconds>s (<check>)"
@@ -43,13 +46,17 @@ class CannotStart(Exception):
 def run(command, program):
     """{(program, call, threads): time}, {the same: check}, [complaint]."""
     words = [word.replace("{program}", program) for word in shlex.split(command)]
+    # Its log goes to a file: a pipe nobody reads yet stops it once it is full.
+    log = tempfile.TemporaryFile("w+", errors="replace")
     try:
-        child = subprocess.Popen(words, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        child = subprocess.Popen(words, stdout=subprocess.PIPE, stderr=log, text=True)
     except OSError as error:
         raise CannotStart(error.strerror) from None
     times, checks, complaints = {}, {}, []
     begin = end = None
-    with child:
+    timer = threading.Timer(LIMIT, child.kill)
+    timer.start()
+    with log, child:
         for line in child.stdout:
             line = line.rstrip()
             if line == "BEGIN":
@@ -71,8 +78,14 @@ def run(command, program):
                 checks[key] = match[3]
                 if re.search(r"diff=(?!0\b)", match[3]):
                     complaints.append(line)
-        # What it wrote there is short, or was read by the time it matters.
-        errors = child.stderr.read()
+        child.wait()
+        late = timer.finished.is_set()
+        timer.cancel()
+        log.seek(0)
+        errors = log.read()
+    if late:
+        complaints.append(f"stopped after {LIMIT} s: {errors.strip()[-300:]}")
+        return times, checks, complaints
     if not times:
         raise CannotStart(f"exit {child.returncode}: {errors.strip()[-300:]}")
     if child.returncode != 0:
@@ -99,6 +112,7 @@ def main():
             names = [name for name in modes if (name, program) not in absent]
             turn = round_number % max(len(names), 1)
             for name in names[turn:] + names[:turn]:
+                start = time.monotonic()
                 try:
                     times, checked, complaints = run(modes[name], program)
                 except CannotStart as reason:
@@ -106,6 +120,8 @@ def main():
                         wrong.append(f"{name}: {program} does not run")
                     absent[(name, program)] = str(reason)
                     continue
+                print(f"round {round_number + 1}: {name}, {program}: {time.monotonic() - start:.0f} s",
+                      *complaints, file=sys.stderr, flush=True)
                 wrong += [f"{name}, {program}: {complaint}" for complaint in complaints]
                 for key, value in times.items():
                     mine = best.setdefault(key, {})
