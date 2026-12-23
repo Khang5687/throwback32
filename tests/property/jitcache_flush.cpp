@@ -1043,6 +1043,8 @@ std::string OneRace(prop::Random& random) {
     };
 
     A32Machine machine(arena, A32Machine::Config{});
+    // The case before this one left its last code here, and the Jits share it.
+    machine.InvalidateCacheRange(kCode, sizeof code);
     const std::uint32_t sp = kStack + kStackSize;
     machine.SetSp(sp);
     machine.SetReturnTrap(kTrap);

@@ -458,9 +458,10 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
         file = std::make_shared<const FileName>(std::move(name));
         // Asked before anything is taken away: a descriptor that cannot be read
         // (closed, write-only, a directory) must leave a MAP_FIXED range as it is.
-        // Not a device shared with it: an ashmem region from Java or a graphics
-        // buffer refuses a read and maps all the same.
-        const bool device = known && (flags & kMapShared) != 0 && !S_ISREG(about.st_mode) && !S_ISDIR(about.st_mode);
+        // Not a sized device shared with it (MapSharedFile): a graphics buffer
+        // refuses a read and maps all the same.
+        const bool device = known && (flags & kMapShared) != 0 && about.st_size > 0 &&
+                            !S_ISREG(about.st_mode) && !S_ISDIR(about.st_mode);
         char first = 0;
         if (!device && ::pread(fd, &first, 1, static_cast<off_t>(page_offset) * static_cast<off_t>(kPageSize)) < 0) {
             return fail(errno);
