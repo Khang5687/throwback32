@@ -459,6 +459,103 @@ std::string NullClasses(prop::Random& random) {
     return java.misuse;
 }
 
+// A dialog or a toast a library shows is shown by the container, once, and
+// what goes wrong there reaches the library; every other show(), and all of
+// them without a container that takes them, goes where it was sent.
+std::string ShowsThroughTheContainer(prop::Random& random) {
+    Guest& guest = *g_guest;
+    Java& java = J();
+    static int made = 0;
+    const std::string number = std::to_string(++made);
+    std::vector<std::pair<const Method*, Object*>> calls;
+    const bool throws = random.Chance(30);
+    // The bridge keeps what it learned of a method, so each case has new ones.
+    const auto add = [&](Class* owner, const char* signature, bool is_static) -> const Method* {
+        owner->methods.emplace_front();
+        Method* const method = &owner->methods.front();
+        method->owner = owner;
+        method->name = "show";
+        method->signature = signature;
+        method->is_static = is_static;
+        method->run = [&, method](Object* self, const jvalue* args) {
+            calls.emplace_back(method, method->is_static ? J().Get(args[0].l, "GuestUi") : self);
+            if (throws) {
+                J().Throw("java/lang/IllegalStateException", "no window");
+            }
+            return jvalue{};
+        };
+        return method;
+    };
+    const auto derive = [&](const char* name, Class* parent) {
+        Class* const type = java.AddClass(name + number);
+        type->parent = parent;
+        return type;
+    };
+    Class* const dialog = java.ClassOf("android/app/Dialog");
+    Class* const toast = java.ClassOf("android/widget/Toast");
+    Class* const alert = java.ClassOf("android/app/AlertDialog");
+    alert->parent = dialog;
+    Class* const own = derive("game/Own", dialog);
+    Class* const stranger = derive("game/Stranger", nullptr);
+    Class* const ui = derive("dev/armbat/GuestUi", nullptr);
+    const Method* const dialog_show = add(dialog, "()V", false);
+    const Method* const toast_show = add(toast, "()V", false);
+    const Method* const own_show = add(own, "()V", false);
+    const Method* const stranger_show = add(stranger, "()V", false);
+    const Method* const ui_dialog = add(ui, "(Landroid/app/Dialog;)V", true);
+    const bool takes_toasts = random.Chance(70);
+    const Method* const ui_toast = takes_toasts ? add(ui, "(Landroid/widget/Toast;)V", true) : nullptr;
+
+    const bool there = random.Chance(70);
+    guest.jni.ShowThrough(&g_env, there ? static_cast<jclass>(java.Refer(ui->object)) : nullptr);
+    if (java.pending != nullptr) {
+        return "looking for the container's methods left an exception";
+    }
+    struct Case {
+        Class* type;
+        const Method* original;
+        const Method* container;
+    };
+    const std::vector<Case> all = {{dialog, dialog_show, ui_dialog},
+                                   {alert, dialog_show, ui_dialog},
+                                   {derive("game/Box", alert), dialog_show, ui_dialog},
+                                   {toast, toast_show, ui_toast},
+                                   {own, own_show, nullptr},
+                                   {derive("game/OwnBox", own), own_show, nullptr},
+                                   {stranger, stranger_show, nullptr}};
+    guest.WriteBytes(Guest::kMemory, "show", 5);
+    guest.WriteBytes(Guest::kMemory + 16, "()V", 4);
+    for (int i = 0; i < 6; ++i) {
+        const Case& each = random.Pick(all);
+        const std::uint32_t type = guest.Handle(each.type->object);
+        Object* const object = java.New(each.type->name);
+        const std::uint32_t receiver = guest.Handle(object);
+        const std::uint32_t method =
+            guest.Env(JNI_ENTRY(GetMethodID), {type, Guest::kMemory, Guest::kMemory + 16}).low;
+        const bool nonvirtual = random.Chance(20);
+        calls.clear();
+        if (nonvirtual) {
+            guest.Env(JNI_ENTRY(CallNonvirtualVoidMethod), {receiver, type, method});
+        } else {
+            const std::size_t entries[] = {JNI_ENTRY(CallVoidMethod), JNI_ENTRY(CallVoidMethodV),
+                                           JNI_ENTRY(CallVoidMethodA)};
+            guest.Env(entries[random.Below(3)], {receiver, method, Guest::kMemory + 64});
+        }
+        const Method* const want = there && !nonvirtual && each.container != nullptr ? each.container : each.original;
+        if (calls.size() != 1 || calls[0].first != want || calls[0].second != object) {
+            return "show() of " + each.type->name + (there ? "" : " without a container's") + (nonvirtual ? ", nonvirtual," : "") +
+                   " went to " + (calls.empty() ? "nobody" : calls[0].first->owner->name) + ", " +
+                   std::to_string(calls.size()) + " calls";
+        }
+        if ((guest.Env(JNI_ENTRY(ExceptionCheck), {}).low != 0) != throws) {
+            return throws ? "the library does not see what show() threw" : "the library sees an exception nobody threw";
+        }
+        guest.Env(JNI_ENTRY(ExceptionClear), {});
+    }
+    guest.jni.ShowThrough(&g_env, nullptr);
+    return java.misuse;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -476,6 +573,7 @@ int main(int argc, char** argv) {
         Check("FindClass finds what Android finds", 200, FindsClasses);
         Check("a library's entry finds the classes it is loaded for", 200, FindsClassesOfTheEntrysLoader);
         Check("a null class never reaches Android", 50, NullClasses);
+        Check("a library's dialog is shown by the container", 300, ShowsThroughTheContainer);
     });
     std::fflush(stdout);
     std::_Exit(prop::Finish());  // the container's threads are still parked

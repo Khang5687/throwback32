@@ -62,6 +62,7 @@ struct Class {
     bool listing_fails = false;    // getDeclaredMethods throws
     bool only_art_finds = false;   // not on the application's class loader
     Object* only_on = nullptr;     // on this class loader and no other
+    Class* parent = nullptr;       // null for java.lang.Object
     std::deque<Method> methods;
     std::deque<Field> fields;
     Object* object = nullptr;  // its java.lang.Class
@@ -385,7 +386,11 @@ inline Method* FindMethod(jclass type, const char* name, const char* signature, 
         java.Misuse(std::string(where) + " got no class");
         return nullptr;
     }
-    std::vector<std::string> owners = {object->names->name, "java/lang/Object"};
+    std::vector<std::string> owners;
+    for (const Class* at = object->names; at != nullptr; at = at->parent) {
+        owners.push_back(at->name);
+    }
+    owners.push_back("java/lang/Object");
     if (object->names->name.find("Error") != std::string::npos ||
         object->names->name.find("Exception") != std::string::npos) {
         owners.insert(owners.begin() + 1, "java/lang/Throwable");
