@@ -16,13 +16,18 @@
 
 using namespace fakejava;
 
-// The largest block the program asked for since it was set to 0. The address
-// sanitizer has its own allocator, and the rule that reads this holds there.
-static std::size_t g_largest_block = 0;
+// The largest block that the thread which counts asked for since it was set to
+// 0: the runtime's own threads, such as those that translate ahead, make tables
+// that are none of the references. The address sanitizer has its own allocator,
+// and the rule that reads this holds there.
+static std::atomic<std::size_t> g_largest_block{0};
+static thread_local bool t_counts = false;
 
 #ifndef __SANITIZE_ADDRESS__
 void* operator new(std::size_t size) {
-    g_largest_block = std::max(g_largest_block, size);
+    if (t_counts && size > g_largest_block.load(std::memory_order_relaxed)) {
+        g_largest_block.store(size, std::memory_order_relaxed);
+    }
     if (void* const block = std::malloc(size)) {
         return block;
     }
@@ -545,9 +550,11 @@ std::string OneNativeForHours(prop::Random&) {
         guest.InNative([&] {
             const std::uint32_t text = guest.Handle(J().NewString("text"));
             g_largest_block = 0;
+            t_counts = true;
             for (int i = 0; i < 36000; ++i) {
                 guest.Env(JNI_ENTRY(DeleteLocalRef), {guest.Env(JNI_ENTRY(NewLocalRef), {text}).low});
             }
+            t_counts = false;
             largest = g_largest_block;
         });
     });

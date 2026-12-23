@@ -6,15 +6,25 @@ guest thread that got there stood still while the block was made.
 
 Jit::TranslateAhead makes one of the blocks that a new one names, or that one
 of those names, four steps deep, and is for threads that do nothing else, on a
-Jit of their own that never runs. Such a block goes to the store that all Jits
-share, marked. The first Jit that takes it hashes its guest code, like that of a
-block from the saved file, as nobody has to report a change of code that never
-ran. Only then is it a block like the others, and saved. 65536 of them that
-nobody took are kept, the oldest go.
+Jit of their own that never runs. The Jit that then needs the block takes it,
+hashes its guest code, like that of a block from the saved file, as nobody has
+to report a change of code that never ran, and from there on does as if it had
+made the block: publishes it to the other Jits and saves it. 65536 that nobody
+took are kept at most.
+
+Such a thread may lose its core at any point. It hands its blocks over by an
+atomic exchange and takes no lock that a guest thread waits for: with the blocks
+in the shared store, a guest thread waited over 20 ms for a stripe's lock.
 
 These threads also meet bytes that are no code: the literals behind a call that
 never returns. An ASSERT that fails on such a thread throws, and the thread
 drops the block; on every other thread it ends the process as before.
+
+They are never stopped, so nothing that translating reads is freed at exit():
+the instruction and opcode tables, the fault handler, and the mutexes. The list
+is all of the arm64 library's __cxa_atexit calls but for those of empty
+containers, whose destructors free nothing. SharedCode::Finish writes what the
+store's destructor would, as such a thread holds the store.
 
 diff --git a/externals/mcl/include/mcl/assert.hpp b/externals/mcl/include/mcl/assert.hpp
 index 751dcfe..852a58e 100644
@@ -164,7 +174,7 @@ index 59df6b8..7094e29 100644
      impl->DumpDisassembly();
  }
 diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
-index fffd09e..e6d7779 100644
+index fffd09e..4e0b296 100644
 --- a/src/dynarmic/backend/arm64/address_space.cpp
 +++ b/src/dynarmic/backend/arm64/address_space.cpp
 @@ -15,6 +15,7 @@
@@ -175,7 +185,34 @@ index fffd09e..e6d7779 100644
  #include <mcl/bit_cast.hpp>
  
  #include "dynarmic/backend/arm64/a64_address_space.h"
-@@ -342,10 +343,76 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+@@ -38,9 +39,11 @@ namespace {
+ // Throwback32: which descriptors any code cache of this process has emitted,
+ // for the unique/other_cache split in translation_stats.h. A lock per emitted
+ // block; a block costs tens of microseconds, so it is not measurable.
+-std::mutex g_seen_mutex;
+-tsl::robin_set<IR::LocationDescriptor> g_seen_descriptors;
+-tsl::robin_set<u32> g_seen_pcs;
++// Never freed: threads still translate while the process exits, and Android ends
++// a process that locks a destroyed mutex.
++std::mutex& g_seen_mutex = *new std::mutex;
++auto& g_seen_descriptors = *new tsl::robin_set<IR::LocationDescriptor>;
++auto& g_seen_pcs = *new tsl::robin_set<u32>;
+ 
+ using Clock = std::chrono::steady_clock;
+ 
+@@ -303,6 +306,11 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+                 break;
+             }
+         }
++        if (claim_guard.store != nullptr) {
++            if (CodePtr taken = TakeAhead(descriptor)) {
++                return taken;
++            }
++        }
+     }
+     const u64 started_epoch = shared != nullptr ? shared->Epoch() : 0;
+     AddCopyCounts();
+@@ -342,10 +350,71 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
          } else {
              Stats::shared_private.fetch_add(1, std::memory_order_relaxed);
          }
@@ -199,18 +236,16 @@ index fffd09e..e6d7779 100644
 +        return false;
 +    }
 +    const CodeImage* const image = Image();
-+    if (shared->Has(next.descriptor) || (saved != nullptr && saved->Has(next.descriptor))
-+        || (image != nullptr && image->Names(next.descriptor))
-+        // The newest is often the one that the guest is at by now. It has no
-+        // claim here in turn: a guest thread never waits for one that only
-+        // gets a core when no other wants it.
-+        || shared->IsClaimed(next.descriptor)) {
++    // The newest is often the one that the guest is at by now: then it is known.
++    if (shared->ahead.load(std::memory_order_acquire)->Note(next.descriptor)
++        || (saved != nullptr && saved->Has(next.descriptor)) || (image != nullptr && image->Names(next.descriptor))) {
 +        return true;
 +    }
 +    try {
 +        MakeAhead(next);
-+    } catch (const mcl::assertion_failed&) {
-+        // Bytes that are no code: a literal behind a call that never returns.
++    } catch (...) {
++        // A failed ASSERT: bytes that are no code, as a literal behind a call
++        // that never returns. Or no memory. The block is not worth the process.
 +        ClearCache();
 +    }
 +    return true;
@@ -218,7 +253,6 @@ index fffd09e..e6d7779 100644
 +
 +void AddressSpace::MakeAhead(const A32::SharedCode::Impl::Wanted& next) {
 +    const IR::LocationDescriptor descriptor{next.descriptor};
-+    const u64 started_epoch = shared->Epoch();
 +    const auto t0 = Clock::now();
 +    IR::Block ir_block = GenerateIR(descriptor);
 +    const IR::LocationDescriptor end_location = ir_block.EndLocation();
@@ -240,56 +274,48 @@ index fffd09e..e6d7779 100644
 +    if (packed == nullptr) {
 +        return;
 +    }
-+    packed->flags |= A32::PackedBlock::kAhead;
-+    if (shared->PublishAhead(std::move(packed), started_epoch)) {
-+        namespace Stats = TranslationStatsCounters;
-+        Stats::ahead_made.fetch_add(1, std::memory_order_relaxed);
-+        Stats::ahead_ns.fetch_add(Ns(Clock::now() - t0), std::memory_order_relaxed);
-+        shared->LookAhead(emitted_links, next.depth + 1);
-+    }
++    shared->PutAhead(std::move(packed));
++    namespace Stats = TranslationStatsCounters;
++    Stats::ahead_made.fetch_add(1, std::memory_order_relaxed);
++    Stats::ahead_ns.fetch_add(Ns(Clock::now() - t0), std::memory_order_relaxed);
++    shared->LookAhead(emitted_links, next.depth + 1);
 +}
 +
  void AddressSpace::CountCopy(u64 ns, bool first_load) {
      ++copy_counts.copied;
      copy_counts.copy_ns += ns;
-@@ -420,9 +487,34 @@ CodePtr AddressSpace::CopyBlock(const A32::PackedBlock& block) {
- CodePtr AddressSpace::CopyShared(IR::LocationDescriptor descriptor) {
-     const auto t0 = Clock::now();
-     CodePtr copied = nullptr;
--    if (shared->WithBlock(descriptor.Value(), [&](const A32::PackedBlock& block) { copied = CopyBlock(block); })) {
--        CountCopy(Ns(Clock::now() - t0), false);
-+    A32::PackedBlock::Ptr taken;  // a block made ahead that this Jit is the first to take
-+    bool changed = false;         // made ahead, of code that is not there any more
-+    shared->WithBlock(descriptor.Value(), [&](A32::PackedBlock& block) {
-+        if ((block.flags & A32::PackedBlock::kAhead) != 0) {
-+            if (GuestCodeHash(descriptor, IR::LocationDescriptor{block.end_descriptor}) != block.guest_hash) {
-+                changed = true;
-+                return;
-+            }
-+            block.flags &= static_cast<u16>(~A32::PackedBlock::kAhead);
-+            taken = block.Copy();
-+        }
-+        copied = CopyBlock(block);
-+    });
-+    if (copied == nullptr) {
-+        if (changed && shared->DropAhead(descriptor.Value())) {
-+            TranslationStatsCounters::ahead_stale.fetch_add(1, std::memory_order_relaxed);
-+        }
-+        return nullptr;
-+    }
-+    if (taken != nullptr) {
-+        TranslationStatsCounters::ahead_taken.fetch_add(1, std::memory_order_relaxed);
-+        A32::SavedCode* const saved = shared->saved.load(std::memory_order_acquire);
-+        if (saved != nullptr && !saved->verify && (taken->flags & A32::PackedBlock::kProcessOnly) == 0) {
-+            Save(*saved, *taken);
-+        }
-+        shared->LookAhead({taken->Links(), taken->links}, 0);
-     }
-+    CountCopy(Ns(Clock::now() - t0), false);
+@@ -426,6 +495,30 @@ CodePtr AddressSpace::CopyShared(IR::LocationDescriptor descriptor) {
      return copied;
  }
  
-@@ -482,6 +574,20 @@ void AddressSpace::VerifySaved(IR::LocationDescriptor descriptor, const A32::Sha
++CodePtr AddressSpace::TakeAhead(IR::LocationDescriptor descriptor) {
++    namespace Stats = TranslationStatsCounters;
++    const auto t0 = Clock::now();
++    const u64 started_epoch = shared->Epoch();  // before the hash, as before a translation
++    A32::PackedBlock::Ptr block = shared->TakeAhead(descriptor.Value());
++    if (block == nullptr) {
++        return nullptr;
++    }
++    if (GuestCodeHash(descriptor, IR::LocationDescriptor{block->end_descriptor}) != block->guest_hash) {
++        Stats::ahead_stale.fetch_add(1, std::memory_order_relaxed);
++        return nullptr;
++    }
++    Stats::ahead_taken.fetch_add(1, std::memory_order_relaxed);
++    const CodePtr copied = CopyBlock(*block);
++    shared->LookAhead({block->Links(), block->links}, 0);
++    A32::SavedCode* const saved = shared->saved.load(std::memory_order_acquire);
++    if (saved != nullptr && !saved->verify && (block->flags & A32::PackedBlock::kProcessOnly) == 0) {
++        Save(*saved, *block);
++    }
++    shared->Publish(std::move(block), started_epoch);
++    CountCopy(Ns(Clock::now() - t0), false);
++    return copied;
++}
++
+ CodePtr AddressSpace::LoadSaved(IR::LocationDescriptor descriptor) {
+     namespace Stats = TranslationStatsCounters;
+     A32::SavedCode* const saved = shared->saved.load(std::memory_order_acquire);
+@@ -482,6 +575,20 @@ void AddressSpace::VerifySaved(IR::LocationDescriptor descriptor, const A32::Sha
      }
  }
  
@@ -310,7 +336,7 @@ index fffd09e..e6d7779 100644
  void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
                                  const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text) {
      namespace Stats = TranslationStatsCounters;
-@@ -571,16 +677,7 @@ void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationD
+@@ -571,16 +678,7 @@ void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationD
          return;
      }
      if (save) {
@@ -328,7 +354,7 @@ index fffd09e..e6d7779 100644
      }
      if (!shared->Publish(std::move(packed), started_epoch)) {
          Stats::shared_stale.fetch_add(1, std::memory_order_relaxed);
-@@ -717,7 +814,8 @@ bool AddressSpace::IsDoor(CodePtr entry) {
+@@ -717,7 +815,8 @@ bool AddressSpace::IsDoor(CodePtr entry) {
  
  void AddressSpace::OpenDoors(std::span<const A32::PackedBlock::Link> block_links, CodeSync& sync) {
      CodeImage* const image = Image();
@@ -339,7 +365,7 @@ index fffd09e..e6d7779 100644
      }
      const auto guest_code = [this](u32 start, size_t size) { return GuestCode(start, size); };
 diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
-index 9ecf0f5..d3829e7 100644
+index 9ecf0f5..b016449 100644
 --- a/src/dynarmic/backend/arm64/address_space.h
 +++ b/src/dynarmic/backend/arm64/address_space.h
 @@ -46,6 +46,10 @@ public:
@@ -353,16 +379,19 @@ index 9ecf0f5..d3829e7 100644
      void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
  
      void ClearCache();
-@@ -72,6 +76,8 @@ protected:
+@@ -72,6 +76,11 @@ protected:
      // still hashes the same.
      CodePtr LoadSaved(IR::LocationDescriptor descriptor);
      CodePtr CopyBlock(const A32::PackedBlock& block);
++    // A block that was made ahead (Jit::TranslateAhead), when its guest code
++    // still hashes the same: from here on as if this Jit had made it.
++    CodePtr TakeAhead(IR::LocationDescriptor descriptor);
 +    // Adds a block to the saved file.
 +    static void Save(A32::SavedCode& saved, const A32::PackedBlock& block);
      void ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
                        const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text);
      // Verify mode of the saved file: compares a fresh translation with the
-@@ -79,6 +85,14 @@ protected:
+@@ -79,6 +88,14 @@ protected:
      void VerifySaved(IR::LocationDescriptor descriptor, const A32::SharedBlock& block);
      A32::SharedCode::Impl* shared = nullptr;
  
@@ -377,6 +406,46 @@ index 9ecf0f5..d3829e7 100644
      // The code image of the saved file, or null.
      CodeImage* Image() const {
          return shared != nullptr ? static_cast<CodeImage*>(shared->image.load(std::memory_order_acquire)) : nullptr;
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+index fe43a4b..30a9912 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+@@ -593,7 +593,8 @@ void EmitIR<IR::Opcode::FPVectorRoundInt16>(oaknut::CodeGenerator& code, EmitCon
+         mp::lift_value<FP::RoundingMode::ToNearest_TieAwayFromZero>>;
+     using exact_list = mp::list<std::true_type, std::false_type>;
+ 
+-    static const auto lut = Common::GenerateLookupTableFromList(
++    // Throwback32: never freed. Threads still translate while the process exits.
++    static const auto& lut = *new auto(Common::GenerateLookupTableFromList(
+         []<typename I>(I) {
+             using FPT = u16;
+             return std::pair{
+@@ -608,7 +609,7 @@ void EmitIR<IR::Opcode::FPVectorRoundInt16>(oaknut::CodeGenerator& code, EmitCon
+                         }
+                     })};
+         },
+-        mp::cartesian_product<rounding_list, exact_list>{});
++        mp::cartesian_product<rounding_list, exact_list>{}));
+ 
+     EmitTwoOpFallback<3>(code, ctx, inst, lut.at(std::make_tuple(rounding, exact)));
+ }
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+index 7f568ea..1e03d17 100644
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -75,8 +75,10 @@ private:
+     static void SigAction(int sig, siginfo_t* info, void* raw_context);
+ };
+ 
+-std::mutex handler_lock;
+-std::optional<SigHandler> sig_handler;
++// Throwback32: never freed. Threads still translate while the process exits,
++// and Android ends a process that locks a destroyed mutex.
++std::mutex& handler_lock = *new std::mutex;
++auto& sig_handler = *new std::optional<SigHandler>;
+ 
+ void RegisterHandler() {
+     std::lock_guard<std::mutex> guard(handler_lock);
 diff --git a/src/dynarmic/backend/riscv64/a32_interface.cpp b/src/dynarmic/backend/riscv64/a32_interface.cpp
 index dac4d2d..24b3119 100644
 --- a/src/dynarmic/backend/riscv64/a32_interface.cpp
@@ -407,51 +476,48 @@ index 1ffcef2..97a05f7 100644
  void Jit::DumpDisassembly() const {
      impl->DumpDisassembly();
  }
-diff --git a/src/dynarmic/common/packed_block.h b/src/dynarmic/common/packed_block.h
-index 24b4eac..4d3b79c 100644
---- a/src/dynarmic/common/packed_block.h
-+++ b/src/dynarmic/common/packed_block.h
-@@ -4,7 +4,7 @@
-  * the relocations, the fastmem patches and the code. It is what the shared
-  * store holds and, byte for byte, what the saved file holds (compressed), so a
-  * block goes from the file to a Jit's code cache with one copy. The code words
-- * a copy links itself are 0. Never changed once it is made.
-+ * a copy links itself are 0. Never changed once it is made, but for kAhead.
-  *
-  * A change to any struct here is a change of the file format: raise kFormat
-  * (saved_code.cpp).
-@@ -14,6 +14,7 @@
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+index a9deb89..39c1c99 100644
+--- a/src/dynarmic/common/saved_code.cpp
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -256,7 +256,7 @@ void SavedCode::StartUnpacking() {
+     ::pthread_sigmask(SIG_SETMASK, &before, nullptr);
+ }
  
- #include <cstddef>
- #include <cstdlib>
-+#include <cstring>
- #include <memory>
- #include <type_traits>
- #include <vector>
-@@ -57,6 +58,9 @@ struct PackedBlock {
-     static constexpr u16 kFastmemMarked = 1;
-     // It holds a host address of this process: never saved.
-     static constexpr u16 kProcessOnly = 2;
-+    // Made ahead, and no Jit has taken it (SharedCode::Impl::LookAhead). Never
-+    // in a file.
-+    static constexpr u16 kAhead = 4;
- 
-     u64 descriptor;
-     u64 end_descriptor;
-@@ -84,6 +88,11 @@ struct PackedBlock {
-         void operator()(PackedBlock* block) const { std::free(block); }
-     };
-     using Ptr = std::unique_ptr<PackedBlock, Free>;
-+    Ptr Copy() const {
-+        Ptr copy{static_cast<PackedBlock*>(std::malloc(bytes))};
-+        std::memcpy(static_cast<void*>(copy.get()), this, bytes);
-+        return copy;
+-SavedCode::~SavedCode() {
++void SavedCode::Finish() {
+     if (unpacker.joinable()) {
+         stop = true;
+         may_unpack.release();
+@@ -264,6 +264,12 @@ SavedCode::~SavedCode() {
+     }
+     if (fd >= 0) {
+         Flush();
 +    }
++}
++
++SavedCode::~SavedCode() {
++    Finish();
++    if (fd >= 0) {
+         ::close(fd);
+     }
+     for (std::size_t i = 0; i < region_count; ++i) {
+diff --git a/src/dynarmic/common/saved_code.h b/src/dynarmic/common/saved_code.h
+index 43e3933..5ee93e7 100644
+--- a/src/dynarmic/common/saved_code.h
++++ b/src/dynarmic/common/saved_code.h
+@@ -138,6 +138,9 @@ public:
+     /// Appends a block made in this run (guest_hash set).
+     SaveResult Save(const PackedBlock& block);
+     void Flush();
++    /// What the destructor does for the file, for a process that ends while a
++    /// thread that never does still reads this. Nothing is unpacked ahead after it.
++    void Finish();
  
-     /// The block packed, or null when a number in it does not fit. `linked`:
-     /// the code words a copy links itself.
+ private:
+     // State: generation << 2 | flags. No flag: the guest code is not checked.
 diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
-index f577e26..e7a6e13 100644
+index f577e26..d2663c6 100644
 --- a/src/dynarmic/common/shared_code.cpp
 +++ b/src/dynarmic/common/shared_code.cpp
 @@ -4,6 +4,8 @@
@@ -463,19 +529,50 @@ index f577e26..e7a6e13 100644
  
  #include <unistd.h>
  
-@@ -233,6 +235,98 @@ bool SharedCode::Impl::Publish(PackedBlock::Ptr block, u64 started_epoch) {
+@@ -147,6 +149,14 @@ bool SharedCode::SaveTo(const std::string& path, std::uint64_t key, std::size_t
+     return true;
+ }
+ 
++void SharedCode::Finish() {
++    for (SavedCode* const file : {impl->saved.load(), impl->older.load()}) {
++        if (file != nullptr) {
++            file->Finish();
++        }
++    }
++}
++
+ SharedCode::ImageUpdate SharedCode::UpdateImage(const GuestCode& guest_code) {
+     const std::lock_guard lock{impl->saved_mutex};
+     SavedCode* const saved = impl->saved.load();
+@@ -190,6 +200,9 @@ SharedCode::Impl::Claim SharedCode::Impl::ClaimOrWait(u64 descriptor, std::chron
+             return Claim::Copy;
+         }
+         in_flight.insert(descriptor);
++        if (Ahead* const store = ahead.load(std::memory_order_acquire)) {
++            store->Note(descriptor);
++        }
+         return Claim::Mine;
+     }
+     const auto t0 = std::chrono::steady_clock::now();
+@@ -233,6 +246,99 @@ bool SharedCode::Impl::Publish(PackedBlock::Ptr block, u64 started_epoch) {
      return true;
  }
  
 +void SharedCode::Impl::LookAhead(std::span<const PackedBlock::Link> links, std::size_t depth) {
-+    if (depth >= kAheadDepth || !ahead.load(std::memory_order_relaxed)) {
++    Ahead* const store = ahead.load(std::memory_order_acquire);
++    if (depth >= kAheadDepth || store == nullptr) {
 +        return;
 +    }
 +    for (const PackedBlock::Link& link : links) {
-+        if (Has(link.target)) {
++        if (store->Knows(link.target)) {
 +            continue;
 +        }
-+        const std::lock_guard lock{ahead_mutex};
++        std::unique_lock lock{ahead_mutex, std::defer_lock};
++        if (depth != 0) {
++            lock.lock();
++        } else if (!lock.try_lock()) {
++            return;
++        }
 +        Newest& list = wanted[depth];
 +        list.descriptors[list.next] = link.target;
 +        list.next = (list.next + 1) % list.descriptors.size();
@@ -491,7 +588,10 @@ index f577e26..e7a6e13 100644
 +
 +SharedCode::Impl::Wanted SharedCode::Impl::NextAhead() {
 +    std::unique_lock lock{ahead_mutex};
-+    ahead.store(true, std::memory_order_relaxed);
++    if (ahead_store == nullptr) {
++        ahead_store = std::make_unique<Ahead>();
++        ahead.store(ahead_store.get(), std::memory_order_release);
++    }
 +    for (;;) {
 +        for (std::size_t depth = 0; depth < kAheadDepth; ++depth) {
 +            Newest& list = wanted[depth];
@@ -519,63 +619,56 @@ index f577e26..e7a6e13 100644
 +    }
 +}
 +
-+bool SharedCode::Impl::PublishAhead(PackedBlock::Ptr block, u64 started_epoch) {
-+    const u64 descriptor = block->descriptor;
-+    {
-+        Stripe& stripe = StripeOf(PageOf(descriptor));
-+        const std::lock_guard lock{stripe.mutex};
-+        if (!StillCurrent(static_cast<u32>(descriptor), static_cast<u32>(block->end_descriptor), started_epoch)
-+            || !stripe.blocks.try_emplace(descriptor, std::move(block)).second) {
-+            return false;
-+        }
-+        stripe.by_page[PageOf(descriptor)].push_back(descriptor);
-+    }
-+    u64 oldest;
-+    {
-+        const std::lock_guard lock{ahead_mutex};
-+        ahead_unused.resize(kAheadUnused, kNoBlock);
-+        oldest = std::exchange(ahead_unused[ahead_oldest], descriptor);
-+        ahead_oldest = (ahead_oldest + 1) % kAheadUnused;
-+    }
-+    if (oldest != kNoBlock) {
-+        DropAhead(oldest);
-+    }
-+    return true;
++void SharedCode::Impl::PutAhead(PackedBlock::Ptr block) {
++    std::atomic<PackedBlock*>& place = ahead.load(std::memory_order_acquire)->PlaceOf(block->descriptor);
++    PackedBlock::Ptr{place.exchange(block.release(), std::memory_order_acq_rel)};
 +}
 +
-+bool SharedCode::Impl::DropAhead(u64 descriptor) {
-+    Stripe& stripe = StripeOf(PageOf(descriptor));
-+    const std::lock_guard lock{stripe.mutex};
-+    const auto iter = stripe.blocks.find(descriptor);
-+    if (iter == stripe.blocks.end() || (iter->second->flags & PackedBlock::kAhead) == 0) {
-+        return false;
++PackedBlock::Ptr SharedCode::Impl::TakeAhead(u64 descriptor) {
++    Ahead* const store = ahead.load(std::memory_order_acquire);
++    if (store == nullptr) {
++        return nullptr;
 +    }
-+    stripe.blocks.erase(iter);
-+    const auto page = stripe.by_page.find(PageOf(descriptor));
-+    std::erase(page->second, descriptor);
-+    if (page->second.empty()) {
-+        stripe.by_page.erase(page);
++    std::atomic<PackedBlock*>& place = store->PlaceOf(descriptor);
++    if (place.load(std::memory_order_relaxed) == nullptr) {
++        return nullptr;
 +    }
-+    return true;
++    // Only what is taken out is safe to look at: another thread may drop it.
++    PackedBlock::Ptr block{place.exchange(nullptr, std::memory_order_acq_rel)};
++    if (block != nullptr && block->descriptor != descriptor) {
++        PackedBlock* empty = nullptr;
++        if (place.compare_exchange_strong(empty, block.get(), std::memory_order_acq_rel)) {
++            block.release();
++        }
++        return nullptr;
++    }
++    return block;
++}
++
++SharedCode::Impl::Ahead::~Ahead() {
++    for (std::atomic<PackedBlock*>& place : blocks) {
++        PackedBlock::Ptr{place.load(std::memory_order_relaxed)};
++    }
 +}
 +
  bool SharedCode::Impl::PublishToVerify(u64 descriptor, SharedBlock block, u64 started_epoch) {
      const std::lock_guard lock{verify_mutex};
      if (!StillCurrent(static_cast<u32>(descriptor), static_cast<u32>(block.end_descriptor), started_epoch)) {
 diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
-index 7288c83..1c099c6 100644
+index 7288c83..0eaf701 100644
 --- a/src/dynarmic/common/shared_code.h
 +++ b/src/dynarmic/common/shared_code.h
-@@ -19,6 +19,8 @@
+@@ -19,6 +19,9 @@
   *    epoch before it takes any stripe's lock, so either Publish() reads the new
   *    epoch, or its block is in the stripe before Invalidate() gets there and
   *    goes again. For a saved block the exchange in SavedCode::Take fails.
-+ *    The hash of a block made ahead is taken under its stripe's lock: one of
-+ *    the old code is over before Invalidate() gets there and drops the block.
++ *    A block made ahead is in no stripe until a Jit takes it: that Jit reads
++ *    the epoch, then hashes the guest code, then publishes, as if it had made
++ *    the block at that moment.
   */
  
  #pragma once
-@@ -31,6 +33,7 @@
+@@ -31,6 +34,7 @@
  #include <functional>
  #include <map>
  #include <mutex>
@@ -583,41 +676,7 @@ index 7288c83..1c099c6 100644
  #include <string>
  #include <unordered_map>
  #include <unordered_set>
-@@ -175,7 +178,7 @@ struct SharedCode::Impl {
-     static u32 PageOf(u64 descriptor) { return static_cast<u32>(descriptor) >> 12; }
-     Stripe& StripeOf(u32 page) { return stripes[(page * 0x9e3779b1u) >> 26]; }
- 
--    /// Calls use(const PackedBlock&) on the published block, under its stripe's
-+    /// Calls use(PackedBlock&) on the published block, under its stripe's
-     /// lock. False when there is none.
-     template<typename Use>
-     bool WithBlock(u64 descriptor, Use&& use) {
-@@ -185,9 +188,12 @@ struct SharedCode::Impl {
-         if (iter == stripe.blocks.end()) {
-             return false;
-         }
--        use(static_cast<const PackedBlock&>(*iter->second));
-+        use(*iter->second);
-         return true;
-     }
-+    bool Has(u64 descriptor) {
-+        return WithBlock(descriptor, [](const PackedBlock&) {});
-+    }
- 
-     enum class Claim {
-         Copy,       // published now (or the maker gave up): try the copy again
-@@ -199,6 +205,10 @@ struct SharedCode::Impl {
-     /// waiting on this thread) only costs the time it would take to translate.
-     Claim ClaimOrWait(u64 descriptor, std::chrono::microseconds limit, u64& waited_ns);
-     void Release(u64 descriptor);
-+    bool IsClaimed(u64 descriptor) {
-+        const std::lock_guard lock{claims_mutex};
-+        return in_flight.contains(descriptor);
-+    }
- 
-     /// False when an invalidation came in after `started_epoch` was read.
-     bool Publish(PackedBlock::Ptr block, u64 started_epoch);
-@@ -206,6 +216,34 @@ struct SharedCode::Impl {
+@@ -206,6 +210,56 @@ struct SharedCode::Impl {
  
      void Invalidate(u32 start, std::size_t length);
  
@@ -627,35 +686,59 @@ index 7288c83..1c099c6 100644
 +    /// what a new block names, and what that names, kAheadDepth steps away,
 +    /// before a Jit asks. About half of it is asked for.
 +    ///
-+    /// Such a block is published with PackedBlock::kAhead. The first Jit that
-+    /// takes it hashes the guest code, like that of a block from the saved
-+    /// file: until then none of it had run, so nobody had to say that it
-+    /// changed. From then on it is a block like the others, and only then is
-+    /// it saved.
++    /// Those threads run only when no other wants the core, so one can lose it at
++    /// any point, for over 20 ms as measured. A guest thread therefore never
++    /// waits for one: they take no lock that it takes, but for that of the list
++    /// of what to make, which it only tries. What they made goes from hand to
++    /// hand by an atomic exchange. The Jit that takes it hashes the guest code,
++    /// like that of a block from the saved file: until then none of it had run,
++    /// so nobody had to say that it changed. Then it publishes and saves the
++    /// block as if it had made it.
 +    static constexpr std::size_t kAheadDepth = 4;
-+    /// Blocks that no Jit has taken, at most (some 25 MB); the oldest go.
-+    static constexpr std::size_t kAheadUnused = 1 << 16;
++    struct Ahead {
++        ~Ahead();
++        static u64 Mix(u64 descriptor) { return descriptor * 0x9e3779b97f4a7c15u; }
++        /// Blocks that no Jit has taken (some 25 MB at most), each in the one
++        /// place it can be in. A new one drops what is there.
++        std::array<std::atomic<PackedBlock*>, 1 << 16> blocks{};
++        std::atomic<PackedBlock*>& PlaceOf(u64 descriptor) { return blocks[Mix(descriptor) >> 48]; }
++        /// Which blocks a guest thread or one of these has made or begun to
++        /// make, as far as there is room: a hint. One that is missing here is
++        /// made for nothing, one too many is left to the guest thread.
++        std::array<std::atomic<u32>, 1 << 20> known{};
++        std::atomic<u32>& KnownOf(u64 descriptor) { return known[Mix(descriptor) >> 44]; }
++        static u32 TagOf(u64 descriptor) { return static_cast<u32>(Mix(descriptor) >> 12); }
++        bool Knows(u64 descriptor) { return KnownOf(descriptor).load(std::memory_order_relaxed) == TagOf(descriptor); }
++        /// True when it was known.
++        bool Note(u64 descriptor) {
++            return KnownOf(descriptor).exchange(TagOf(descriptor), std::memory_order_relaxed) == TagOf(descriptor);
++        }
++    };
 +    struct Wanted {
 +        u64 descriptor;
 +        std::size_t depth;  // from 0
 +    };
-+    /// Whether anybody makes blocks ahead.
-+    std::atomic<bool> ahead{false};
++    /// Null as long as nobody makes blocks ahead.
++    std::atomic<Ahead*> ahead{nullptr};
++    /// To be made ahead. `depth` 0: a guest thread says so, which may be lost.
 +    void LookAhead(std::span<const PackedBlock::Link> links, std::size_t depth);
 +    /// What to make next, the nearest first and the newest of those. Waits for it.
 +    Wanted NextAhead();
-+    /// Publish() for a block made ahead: one that is there already stays.
-+    bool PublishAhead(PackedBlock::Ptr block, u64 started_epoch);
-+    /// Drops the block if it was made ahead and no Jit has taken it.
-+    bool DropAhead(u64 descriptor);
++    void PutAhead(PackedBlock::Ptr block);
++    /// The block when it was made ahead. The caller has its claim, and checks
++    /// that the guest code is still the same.
++    PackedBlock::Ptr TakeAhead(u64 descriptor);
 +
++    std::atomic<SavedCode*> older{nullptr};  // Older() opens it
      std::string saved_path;
      u64 saved_key = 0;
      bool make_images = false;
-@@ -215,6 +253,19 @@ struct SharedCode::Impl {
+@@ -214,7 +268,17 @@ struct SharedCode::Impl {
+ 
  private:
      std::once_flag older_once;
-     std::atomic<SavedCode*> older{nullptr};
+-    std::atomic<SavedCode*> older{nullptr};
++    std::unique_ptr<Ahead> ahead_store;
 +    std::mutex ahead_mutex;
 +    std::condition_variable ahead_wake;
 +    unsigned ahead_waiting = 0;
@@ -666,12 +749,107 @@ index 7288c83..1c099c6 100644
 +        std::size_t count = 0;
 +    };
 +    std::array<Newest, kAheadDepth> wanted;
-+    static constexpr u64 kNoBlock = ~u64{0};
-+    std::vector<u64> ahead_unused;  // the last kAheadUnused made, in a ring
-+    std::size_t ahead_oldest = 0;
      /// Under the lock the block goes in with. False when the epoch has moved on.
      bool StillCurrent(u32 pc, u32 end, u64 started_epoch);
  };
+diff --git a/src/dynarmic/common/spin_lock_arm64.cpp b/src/dynarmic/common/spin_lock_arm64.cpp
+index ccf807e..47f99c0 100644
+--- a/src/dynarmic/common/spin_lock_arm64.cpp
++++ b/src/dynarmic/common/spin_lock_arm64.cpp
+@@ -50,7 +50,8 @@ struct SpinLockImpl {
+ };
+ 
+ std::once_flag flag;
+-SpinLockImpl impl;
++// Throwback32: never freed. Threads still translate while the process exits.
++SpinLockImpl& impl = *new SpinLockImpl;
+ 
+ SpinLockImpl::SpinLockImpl()
+         : mem{4096}
+diff --git a/src/dynarmic/frontend/A32/decoder/arm.h b/src/dynarmic/frontend/A32/decoder/arm.h
+index 2fc8b02..19d131a 100644
+--- a/src/dynarmic/frontend/A32/decoder/arm.h
++++ b/src/dynarmic/frontend/A32/decoder/arm.h
+@@ -86,7 +86,8 @@ ArmDecodeTable<V> GetArmDecodeTable() {
+ 
+ template<typename V>
+ std::optional<std::reference_wrapper<const ArmMatcher<V>>> DecodeArm(u32 instruction) {
+-    static const auto table = GetArmDecodeTable<V>();
++    // Throwback32: never freed. Threads still translate while the process exits.
++    static const auto& table = *new auto(GetArmDecodeTable<V>());
+ 
+     const size_t index = detail::ToFastLookupIndexArm(instruction);
+     for (u32 at = table.first[index]; at < table.first[index + 1]; ++at) {
+diff --git a/src/dynarmic/frontend/A32/decoder/asimd.h b/src/dynarmic/frontend/A32/decoder/asimd.h
+index cfcd28c..24ef156 100644
+--- a/src/dynarmic/frontend/A32/decoder/asimd.h
++++ b/src/dynarmic/frontend/A32/decoder/asimd.h
+@@ -67,7 +67,8 @@ std::vector<ASIMDMatcher<V>> GetASIMDDecodeTable() {
+ 
+ template<typename V>
+ std::optional<std::reference_wrapper<const ASIMDMatcher<V>>> DecodeASIMD(u32 instruction) {
+-    static const auto table = GetASIMDDecodeTable<V>();
++    // Throwback32: never freed. Threads still translate while the process exits.
++    static const auto& table = *new auto(GetASIMDDecodeTable<V>());
+ 
+     const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
+ 
+diff --git a/src/dynarmic/frontend/A32/decoder/thumb16.h b/src/dynarmic/frontend/A32/decoder/thumb16.h
+index 6a4275f..0ea5387 100644
+--- a/src/dynarmic/frontend/A32/decoder/thumb16.h
++++ b/src/dynarmic/frontend/A32/decoder/thumb16.h
+@@ -22,7 +22,8 @@ using Thumb16Matcher = Decoder::Matcher<Visitor, u16>;
+ 
+ template<typename V>
+ std::optional<std::reference_wrapper<const Thumb16Matcher<V>>> DecodeThumb16(u16 instruction) {
+-    static const std::vector<Thumb16Matcher<V>> table = {
++    // Throwback32: never freed. Threads still translate while the process exits.
++    static const auto& table = *new std::vector<Thumb16Matcher<V>>{
+ 
+ #define INST(fn, name, bitstring) DYNARMIC_DECODER_GET_MATCHER(Thumb16Matcher, fn, name, Decoder::detail::StringToArray<16>(bitstring)),
+ #include "./thumb16.inc"
+diff --git a/src/dynarmic/frontend/A32/decoder/thumb32.h b/src/dynarmic/frontend/A32/decoder/thumb32.h
+index f3f4b3b..6437177 100644
+--- a/src/dynarmic/frontend/A32/decoder/thumb32.h
++++ b/src/dynarmic/frontend/A32/decoder/thumb32.h
+@@ -21,7 +21,8 @@ using Thumb32Matcher = Decoder::Matcher<Visitor, u32>;
+ 
+ template<typename V>
+ std::optional<std::reference_wrapper<const Thumb32Matcher<V>>> DecodeThumb32(u32 instruction) {
+-    static const std::vector<Thumb32Matcher<V>> table = {
++    // Throwback32: never freed. Threads still translate while the process exits.
++    static const auto& table = *new std::vector<Thumb32Matcher<V>>{
+ 
+ #define INST(fn, name, bitstring) DYNARMIC_DECODER_GET_MATCHER(Thumb32Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)),
+ #include "./thumb32.inc"
+diff --git a/src/dynarmic/frontend/A32/decoder/vfp.h b/src/dynarmic/frontend/A32/decoder/vfp.h
+index f79a859..ea6c214 100644
+--- a/src/dynarmic/frontend/A32/decoder/vfp.h
++++ b/src/dynarmic/frontend/A32/decoder/vfp.h
+@@ -24,10 +24,12 @@ template<typename V>
+ std::optional<std::reference_wrapper<const VFPMatcher<V>>> DecodeVFP(u32 instruction) {
+     using Table = std::vector<VFPMatcher<V>>;
+ 
+-    static const struct Tables {
++    struct Tables {
+         Table unconditional;
+         Table conditional;
+-    } tables = [] {
++    };
++    // Throwback32: never freed. Threads still translate while the process exits.
++    static const auto& tables = *new Tables([] {
+         Table list = {
+ 
+ #define INST(fn, name, bitstring) DYNARMIC_DECODER_GET_MATCHER(VFPMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)),
+@@ -44,7 +46,7 @@ std::optional<std::reference_wrapper<const VFPMatcher<V>>> DecodeVFP(u32 instruc
+             Table{list.begin(), division},
+             Table{division, list.end()},
+         };
+-    }();
++    }());
+ 
+     const bool is_unconditional = (instruction & 0xF0000000) == 0xF0000000;
+     const Table& table = is_unconditional ? tables.unconditional : tables.conditional;
 diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
 index e1c5b40..02d8d0e 100644
 --- a/src/dynarmic/interface/A32/a32.h
@@ -694,6 +872,22 @@ index e1c5b40..02d8d0e 100644
      /**
       * Returns true if Jit::Run was called but hasn't returned yet.
       * i.e.: We're in a callback.
+diff --git a/src/dynarmic/interface/A32/shared_code.h b/src/dynarmic/interface/A32/shared_code.h
+index f82f3f6..08a8981 100644
+--- a/src/dynarmic/interface/A32/shared_code.h
++++ b/src/dynarmic/interface/A32/shared_code.h
+@@ -55,6 +55,11 @@ public:
+     /// `image`: whether an image of the file is used and made.
+     bool SaveTo(const std::string& path, std::uint64_t key, std::size_t cap_bytes, bool verify, bool image = true);
+ 
++    /// For a process that ends: writes what is not in the file yet. A Jit that
++    /// translates ahead never ends (Jit::TranslateAhead), so the destructor
++    /// may not get to run.
++    void Finish();
++
+     /// Where the guest bytes from `start` on lie, or null (UserCallbacks::GuestCode).
+     using GuestCode = std::function<const std::uint8_t*(std::uint32_t start, std::size_t size)>;
+     enum class ImageUpdate {
 diff --git a/src/dynarmic/interface/translation_stats.h b/src/dynarmic/interface/translation_stats.h
 index 5d76306..201f1f0 100644
 --- a/src/dynarmic/interface/translation_stats.h
@@ -732,3 +926,17 @@ index 5d76306..201f1f0 100644
  }
  
  }  // namespace Dynarmic
+diff --git a/src/dynarmic/ir/opcodes.cpp b/src/dynarmic/ir/opcodes.cpp
+index 88a52d4..5397a55 100644
+--- a/src/dynarmic/ir/opcodes.cpp
++++ b/src/dynarmic/ir/opcodes.cpp
+@@ -40,7 +40,8 @@ constexpr Type Cond = Type::Cond;
+ constexpr Type Table = Type::Table;
+ constexpr Type AccType = Type::AccType;
+ 
+-static const std::array opcode_info{
++// Throwback32: never freed. Threads still translate while the process exits.
++static const auto& opcode_info = *new const std::array{
+ #define OPCODE(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+ #define A32OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+ #define A64OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},

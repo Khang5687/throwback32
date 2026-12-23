@@ -6,6 +6,7 @@
 #include "property.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,12 +28,14 @@
 #include "armbat/guest_apk.h"
 
 // The most one call may ask for: a damaged size must not cost 4 GB.
-static std::size_t g_most_allowed = 0;
-static std::size_t g_most_asked = 0;
+// Atomic, as libraries are stamped on a thread of their own.
+static std::atomic<std::size_t> g_most_allowed{0};
+static std::atomic<std::size_t> g_most_asked{0};
 
 void* operator new(std::size_t size) {
-    if (g_most_allowed != 0 && size > g_most_allowed) {
-        g_most_asked = std::max(g_most_asked, size);
+    const std::size_t allowed = g_most_allowed.load(std::memory_order_relaxed);
+    if (allowed != 0 && size > allowed) {
+        g_most_asked = std::max(g_most_asked.load(std::memory_order_relaxed), size);
         throw std::bad_alloc();
     }
     if (void* const memory = std::malloc(size != 0 ? size : 1)) {

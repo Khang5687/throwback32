@@ -71,8 +71,10 @@ struct ProbeSpec {
     std::vector<std::uint32_t> offsets;
 };
 
-std::mutex g_probe_mutex;
-std::vector<Probe> g_probes;
+// Never freed: threads still translate while the process exits, and Android ends
+// a process that locks a destroyed mutex.
+std::mutex& g_probe_mutex = *new std::mutex;
+std::vector<Probe>& g_probes = *new std::vector<Probe>;
 std::atomic<std::size_t> g_armed_probes{0};
 
 // Read once, at the first file mapping: the log (and its switches directory)

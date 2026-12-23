@@ -118,7 +118,8 @@ again), as in `soak.sh`.
   (`ahead_made`, `ahead_ms`; `ahead_taken`: how many it then needed). A block is
   only used when its guest code hashes the same at that moment (`ahead_stale`
   when it did not), and only saved when it is used. The switch file
-  `debug.armbat.ahead` sets the number of threads (`0` for none).
+  `debug.armbat.ahead` sets the number of threads (`0` for none; an empty file or
+  `1` leaves the usual number).
 - Shader time: the HLE dispatch (`runtime/src/hle/hle.cpp`) times
   `glCompileShader`, `glLinkProgram` and `glProgramBinary` (container mode only).
 - Frame histogram: `eglSwapBuffers` gaps per thread (container mode only), a

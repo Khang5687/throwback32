@@ -33,9 +33,11 @@ public:
     }
     ~AheadThreads() {
         stop_ = true;
-        // They wait for work; a block where nothing is mapped wakes them.
-        const A32::PackedBlock::Link nowhere{0xfffff000, 0, 0};
+        // They wait for work; a block where nothing is mapped wakes them, a
+        // new one each time.
+        A32::PackedBlock::Link nowhere{0xfffff000, 0, 0};
         while (stopped_ != static_cast<int>(threads_.size())) {
+            nowhere.target += u64{1} << 32;
             store_->impl->LookAhead({&nowhere, 1}, 0);
             std::this_thread::yield();
         }
@@ -50,6 +52,18 @@ private:
     std::atomic<int> stopped_{0};
     std::vector<std::thread> threads_;
 };
+
+// What no Jit has taken. Looks into the blocks, so not while a thread is ahead
+// that could drop one.
+std::vector<u64> LeftAhead(A32::SharedCode& store) {
+    std::vector<u64> left;
+    for (std::atomic<A32::PackedBlock*>& place : store.impl->ahead.load()->blocks) {
+        if (const A32::PackedBlock* const block = place.load()) {
+            left.push_back(block->descriptor);
+        }
+    }
+    return left;
+}
 
 // How long the guest thread stands still for blocks, in ms.
 double FirstLaunch(const std::vector<u64>& trace, int helpers, double run_us) {
@@ -106,17 +120,18 @@ void CheckAheadIsRight(const std::string& file, const std::vector<u64>& trace) {
         store->SaveTo(file, 1, 256u << 20, false, false);
         Thread guest{store};
         Thread other{store};
-        AheadThreads ahead{store, 2};
-        GetAll(guest, trace);
-        GetAll(other, trace);
+        {
+            AheadThreads ahead{store, 2};
+            GetAll(guest, trace);
+            GetAll(other, trace);
+        }
         checker.Check(guest, trace, "a first launch with threads ahead");
         checker.Check(other, trace, "its second thread");
-        for (auto& stripe : store->impl->stripes) {
-            const std::lock_guard lock{stripe.mutex};
-            for (const auto& [descriptor, block] : stripe.blocks) {
-                if ((block->flags & A32::PackedBlock::kAhead) != 0) {
-                    unused.push_back(descriptor);
-                }
+        // A block that a guest thread made at the same moment is left too.
+        const std::unordered_set<u64> asked{trace.begin(), trace.end()};
+        for (const u64 value : LeftAhead(*store)) {
+            if (!asked.contains(value)) {
+                unused.push_back(value);
             }
         }
     }
@@ -277,11 +292,7 @@ void CheckGarbage(double seconds) {
                 }
             }
         }
-        for (auto& stripe : store->impl->stripes) {
-            for (const auto& [descriptor, block] : stripe.blocks) {
-                made.push_back(descriptor);
-            }
-        }
+        made = LeftAhead(*store);
         Checker checker;
         Thread guest{store};
         GetAll(guest, made);

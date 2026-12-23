@@ -812,7 +812,16 @@ std::uint64_t CodeFlags(const Dynarmic::A32::UserConfig& config) {
 
 // The shared block stores (SharedCodeFor), one per Jit settings.
 std::mutex g_stores_mutex;
-std::map<JitSettings, std::shared_ptr<Dynarmic::A32::SharedCode>> g_stores;  // under g_stores_mutex
+struct Stores : std::map<JitSettings, std::shared_ptr<Dynarmic::A32::SharedCode>> {
+    // At exit(). A thread that translates ahead has the store too and does not
+    // give it back, so the store does not write its last blocks by itself.
+    ~Stores() {
+        for (const auto& [settings, store] : *this) {
+            store->Finish();
+        }
+    }
+};
+Stores g_stores;  // under g_stores_mutex
 
 // SaveTranslations: where the files go once the container names the game, and
 // the Jit settings that already have a file (one store per file).
@@ -1115,17 +1124,20 @@ private:
 // Starts the threads that translate ahead of the guest's (dynarmic
 // Jit::TranslateAhead), once for each store of shared blocks. They sleep while
 // the guest meets no new code. In a first start they make two thirds of the
-// blocks that a guest thread would have stopped for.
+// blocks that a guest thread would have stopped for. Nothing that goes wrong
+// here is worth the game: it runs without them. They live until the process
+// ends, so they hold nothing that a machine owns.
 void StartAhead(const Dynarmic::A32::UserConfig& user_config) {
     // The x64 backend has no shared blocks.
 #if defined(__aarch64__)
     static const int threads = [] {
+        // An empty switch file reads as "1": on, as without the file.
         const std::string value = LogSwitch("debug.armbat.ahead");
         const unsigned cores = std::thread::hardware_concurrency();
-        const int chosen = !value.empty() ? std::clamp(std::atoi(value.c_str()), 0, 4)
-                           : cores >= 6   ? 2
-                           : cores >= 4   ? 1
-                                          : 0;
+        const int chosen = !value.empty() && value != "1" ? std::clamp(std::atoi(value.c_str()), 0, 4)
+                           : cores >= 6                   ? 2
+                           : cores >= 4                   ? 1
+                                                          : 0;
         ARMBAT_LOG_INFO("Armbat", "jit: %d threads translate ahead", chosen);
         return chosen;
     }();
@@ -1140,7 +1152,7 @@ void StartAhead(const Dynarmic::A32::UserConfig& user_config) {
         }
     }
     for (int i = 0; i < threads; ++i) {
-        std::thread([config = user_config]() mutable {
+        auto translate = [config = user_config]() mutable {
             ::pthread_setname_np(::pthread_self(), "tb32-ahead");
             // The guest's own threads come first.
             ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), 10);
@@ -1148,6 +1160,8 @@ void StartAhead(const Dynarmic::A32::UserConfig& user_config) {
             std::uint32_t tls = 0;
             const auto cp15 = std::make_shared<Cp15>(&tls);
             config.callbacks = &callbacks;
+            // The first machine's, which may be gone by now. No code runs here.
+            config.global_monitor = nullptr;
             config.coprocessors[15] = cp15;
             config.coprocessor_words = cp15->Words();
             config.code_cache_size = 4 * 1024 * 1024;
@@ -1155,7 +1169,19 @@ void StartAhead(const Dynarmic::A32::UserConfig& user_config) {
             while (jit.TranslateAhead()) {
                 callbacks.Forget();
             }
-        }).detach();
+        };
+        try {
+            std::thread([translate]() mutable {
+                try {
+                    translate();
+                } catch (...) {
+                    ARMBAT_LOG_WARN("Armbat", "jit: a thread that translates ahead ended");
+                }
+            }).detach();
+        } catch (const std::system_error&) {
+            ARMBAT_LOG_WARN("Armbat", "jit: no thread to translate ahead");
+            return;
+        }
     }
 #else
     static_cast<void>(user_config);
