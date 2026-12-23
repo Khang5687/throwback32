@@ -2393,6 +2393,8 @@ void GuestKernel::DropCode(std::uint32_t address, std::uint32_t length) {
         std::min<std::uint64_t>(pages, (std::uint64_t{1} << 32) - 1 - address));
     if (memory_.HeldCode(address, bytes)) {
         CallingMachine(machine_).InvalidateCacheRange(address, bytes);
+    } else {
+        ForgetCodeImage(address, bytes);
     }
 }
 

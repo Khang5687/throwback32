@@ -59,6 +59,7 @@ jobs:
           cmake="$ANDROID_HOME/cmake/3.31.6/bin/cmake"
           "$cmake" --preset host-x64-plain
           "$cmake" --build --preset host-x64-plain --target tb32_guest_bundle
+          cp "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so" build/
 
       - name: Upload the guest files
         uses: actions/upload-artifact@v4
@@ -89,6 +90,13 @@ jobs:
           path: tb32-guest-old.tar.gz
           if-no-files-found: error
           compression-level: 0
+
+      - name: Upload a 32-bit library for the loader's test
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-library
+          path: build/libc++_shared.so
+          if-no-files-found: error
 
   plain:
     needs: guest
@@ -127,6 +135,36 @@ jobs:
         if: ${{ !cancelled() }}
         run: build/host-arm64-plain/tests/tb32-a32-blocktest --expect tests/difftest/a32_blocktest.x64
 
+      - name: Block test from a code image
+        # Runs the programs from the image an earlier run made: alone, on four
+        # threads while their code changes, and after it changed between runs.
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p images
+          build/host-arm64-plain/tests/tb32-a32-blocktest --code-images images 1024
+
+      - name: Download the library for the loader's test
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-library
+          path: guest-library
+
+      - name: Loading saved translations
+        # Correctness first, then the times: a second launch with the loader
+        # and with the code image, taking turns.
+        if: ${{ !cancelled() }}
+        run: |
+          cmake -S tools/host/jitload-bench -B build/jitload -G Ninja
+          cmake --build build/jitload --target jitload-bench
+          mkdir -p jitload
+          bench() { build/jitload/jitload-bench "$@" 2>&1 | tee -a jitload/report.txt; }
+          bench image-check jitload/check.tb32code 20000 guest-library/libc++_shared.so
+          bench image-races jitload/races.tb32code 30
+          bench image jitload/image.tb32code 20000 guest-library/libc++_shared.so
+          bench hole 96 arm
+        shell: bash
+
       - name: Pack the programs for the next jobs
         if: ${{ !cancelled() }}
         # With Dynarmic's instruction tables, which the patches change and the
@@ -155,6 +193,7 @@ jobs:
             build/*.configure.log
             build/host-arm64-plain/host-build.log
             build/host-arm64-plain/host-tests/*.log
+            jitload/report.txt
 
   sanitize:
     needs: guest

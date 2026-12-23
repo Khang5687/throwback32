@@ -2,6 +2,7 @@
 // Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 // Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id; it first drops other games' files, least recently played first, to keep the folder under 1 GB.
+// Also: a code image is made of the saved translations while the game runs, and the next run runs it in place (KeepImages, switch debug.armbat.codeimage); cp15's words are named to dynarmic, so blocks that read the thread pointer are shared and saved too.
 // Also: GuestCode gives dynarmic a block's guest code in one piece, for the hash a saved or shared block is checked with; the switches inside dynarmic that change its code (CodeFlags) are part of the store's settings and of the file's key.
 // Also: a memory fault over a page edge reports the first byte that is not mapped, not the start of the access.
 #include "armbat/a32_machine.h"
@@ -39,6 +40,10 @@
 #include <dynarmic/interface/translation_stats.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <array>
+#include <chrono>
+#include <thread>
 #include <link.h>
 #include <map>
 #include <memory>
@@ -128,6 +133,13 @@ constexpr std::uint32_t kHaltSvc = 0x00FFFFFFu;
 class Cp15 final : public Dynarmic::A32::Coprocessor {
 public:
     explicit Cp15(std::uint32_t* tls_base) : tls_base_(tls_base) {}
+
+    // Every word handed out below that code may reach through the Jit state
+    // (UserConfig::coprocessor_words) instead of by its address. A block with
+    // an address of its own in it is this thread's alone.
+    std::array<std::uint32_t*, 4> Words() const {
+        return {tls_base_, &scratch_[0], &scratch_[1], &scratch_[2]};
+    }
 
     std::optional<Callback> CompileInternalOperation(bool /*two*/, unsigned /*opc1*/,
                                                      CoprocReg /*CRd*/, CoprocReg /*CRn*/,
@@ -810,10 +822,22 @@ std::set<std::tuple<bool, bool, bool, bool>> g_saved_settings;
 // folder (the container's: every game it runs) stay under kSavedTotal.
 constexpr std::size_t kSavedCap = 256u << 20;
 constexpr std::uint64_t kSavedTotal = 1ull << 30;
+// The most a code image beside it takes (dynarmic code_image.cpp).
+constexpr std::uint64_t kImageCap = 128u << 20;
+
+// The switch debug.armbat.codeimage: "0" makes and uses no code images.
+bool CodeImages() {
+    static const bool on = [] {
+        const bool chosen = LogSwitch("debug.armbat.codeimage") != "0";
+        ARMBAT_LOG_INFO("Armbat", "jit: code image %s", chosen ? "on" : "off");
+        return chosen;
+    }();
+    return on;
+}
 
 // Deletes other games' saved translations in `directory`, least recently
 // played first (a file's time is set when its game opens it), until they and
-// a full file of `game` fit in kSavedTotal. A file a running game holds
+// a full file and image of `game` fit in kSavedTotal. A file a running game holds
 // (flock) stays. Under the root module the folder is the game's own, so
 // there is nothing of other games to drop here; module/ksu/savedtrim.sh
 // trims across games there.
@@ -824,7 +848,7 @@ void TrimSavedTranslations(const std::string& directory, const std::string& game
         std::int64_t played_ns;
     };
     std::vector<File> others;
-    std::uint64_t total = kSavedCap;
+    std::uint64_t total = kSavedCap + (CodeImages() ? kImageCap : 0);
     DIR* dir = ::opendir(directory.c_str());
     if (dir == nullptr) {
         return;
@@ -923,6 +947,42 @@ std::uint64_t RuntimeBuildKey() {
     return search.hash;
 }
 
+// Makes the code images for the next run (dynarmic SharedCode::UpdateImage),
+// on a thread of its own at the lowest priority: first when the game has had
+// a minute to load, then every few minutes while it still meets new code.
+void KeepImages() {
+    ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), 19);
+    for (std::chrono::seconds pause{60};; pause = std::chrono::seconds{180}) {
+        std::this_thread::sleep_for(pause);
+        std::vector<std::pair<std::uint64_t, std::shared_ptr<Dynarmic::A32::SharedCode>>> stores;
+        {
+            const std::lock_guard lock(g_stores_mutex);
+            for (const auto& [settings, store] : g_stores) {
+                stores.push_back({std::get<0>(settings), store});
+            }
+        }
+        for (const auto& [arena, store] : stores) {
+            if (arena == 0) {
+                continue;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            // The image's writer reads through the kernel, so an address where
+            // nothing is mapped (any more) is an answer to it, not a crash.
+            const auto made = store->UpdateImage([arena](std::uint32_t at, std::size_t) {
+                return reinterpret_cast<const std::uint8_t*>(arena + at);
+            });
+            using Update = Dynarmic::A32::SharedCode::ImageUpdate;
+            if (made == Update::Written || made == Update::Failed) {
+                ARMBAT_LOG_INFO("Armbat", "jit: code image for the next run %s in %lld ms",
+                                made == Update::Written ? "made" : "could not be made,",
+                                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now() - start)
+                                                           .count()));
+            }
+        }
+    }
+}
+
 // Gives `store` the saved-translations file for its settings. Called with
 // g_stores_mutex held, once the game is known.
 void AttachSavedCode(const JitSettings& settings, Dynarmic::A32::SharedCode& store) {
@@ -956,12 +1016,13 @@ void AttachSavedCode(const JitSettings& settings, Dynarmic::A32::SharedCode& sto
     // Most settings are in the name; the key adds the build that made the code
     // and the code flags, so a file made with others is started over.
     const std::uint64_t key = (build ^ code_flags) * 0x9e3779b97f4a7c15ull;
-    if (!store.SaveTo(path, key, kSavedCap, mode == 2)) {
+    if (!store.SaveTo(path, key, kSavedCap, mode == 2, CodeImages())) {
         ARMBAT_LOG_WARN("Armbat", "jit: saved translations: can't use %s", path.c_str());
         return;
     }
     const Dynarmic::TranslationStats stats = Dynarmic::GetTranslationStats();
-    ARMBAT_LOG_INFO("Armbat", "jit: saved translations in %s: %llu blocks, opened in %.1f ms", path.c_str(),
+    ARMBAT_LOG_INFO("Armbat", "jit: saved translations in %s: %llu blocks in the code image, %llu beside it, opened in %.1f ms",
+                    path.c_str(), static_cast<unsigned long long>(stats.image_blocks),
                     static_cast<unsigned long long>(stats.saved_indexed), stats.saved_open_ns / 1e6);
 }
 
@@ -1062,7 +1123,9 @@ struct A32Machine::Impl {
         }
         // cp15 must be installed before the Jit is built: the coprocessor table is
         // read when blocks are compiled, and `mrc p15` appears in ordinary code.
-        user_config.coprocessors[15] = std::make_shared<Cp15>(&tls_base);
+        const auto cp15 = std::make_shared<Cp15>(&tls_base);
+        user_config.coprocessors[15] = cp15;
+        user_config.coprocessor_words = cp15->Words();
         // debug.armbat.jitoff: hex mask of dynarmic's arm64 code-quality switches
         // to leave out (HostFlags 0x40 to PinSingles 0x4000), 0 or unset for none.
         // 0x4000 falls back to PinLowVectors: an int to float loop then takes 3.8
@@ -1688,6 +1751,16 @@ void SaveTranslations(const std::string& directory, const std::string& game) {
     g_saved_game = game;
     for (const auto& [settings, store] : g_stores) {
         AttachSavedCode(settings, *store);
+    }
+    if (CodeImages()) {
+        std::thread(KeepImages).detach();
+    }
+}
+
+void ForgetCodeImage(std::uint32_t address, std::size_t length) {
+    const std::lock_guard lock(g_stores_mutex);
+    for (const auto& [settings, store] : g_stores) {
+        store->ForgetImage(address, length);
     }
 }
 

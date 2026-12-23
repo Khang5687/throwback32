@@ -9,6 +9,10 @@
  *   jitload-bench bench  <file.tb32code> <blocks> <lib.so> [lib.so ...]
  *   jitload-bench check  <file.tb32code> <blocks> <lib.so> [lib.so ...]
  *   jitload-bench races  <file.tb32code> <seconds>
+ *   jitload-bench image  <file.tb32code> <blocks> <lib.so> [lib.so ...]
+ *   jitload-bench image-check  <file.tb32code> <blocks> <lib.so> [lib.so ...]
+ *   jitload-bench image-races  <file.tb32code> <seconds>
+ *   jitload-bench hole   <threads> <arm|thumb>
  *
  * bench: times a first launch (translate, publish, save), a second launch
  * (load), and more threads (copy). check: every block of a loaded and of a
@@ -16,10 +20,16 @@
  * also after random invalidations. races: threads copy blocks while guest code
  * changes under them; a block made from code older than the last invalidation
  * its thread has seen fails the run (build it with -DJITLOAD_SANITIZE=thread).
+ *
+ * image, image-check, image-races: the same for the code image of the saved file
+ * (image_modes.h); image times it beside the loader without one, in one run.
+ * hole: threads that all translate their first block at once, one that reads
+ * the thread pointer, and what translate_ir_ms makes of it.
  */
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,8 +43,11 @@
 #include <vector>
 
 #include <elf.h>
+#include <fcntl.h>
 #include <malloc.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <boost/icl/interval_set.hpp>
@@ -42,6 +55,10 @@
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/backend/arm64/a32_address_space.h"
+#include "dynarmic/backend/arm64/a32_jitstate.h"
+#ifndef JITLOAD_BASE
+#    include "dynarmic/backend/arm64/code_image.h"
+#endif
 #include "dynarmic/backend/exception_handler.h"
 #include "dynarmic/common/saved_code.h"
 #include "dynarmic/common/shared_code.h"
@@ -65,6 +82,9 @@ struct ExceptionHandler::Impl final {};
 ExceptionHandler::ExceptionHandler() = default;
 ExceptionHandler::~ExceptionHandler() = default;
 void ExceptionHandler::Register(oaknut::CodeBlock&, std::size_t) {}
+#ifndef JITLOAD_BASE
+void ExceptionHandler::Register(void*, std::size_t) {}
+#endif
 bool ExceptionHandler::SupportsFastmem() const noexcept { return true; }
 void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)>) {}
 }  // namespace Dynarmic::Backend
@@ -82,6 +102,8 @@ public:
     static std::ptrdiff_t PreludeEnd(A32AddressSpace& space) { return space.prelude_info.end_of_prelude; }
     static void* Dispatcher(A32AddressSpace& space) { return space.prelude_info.return_to_dispatcher; }
     static FakeCall Fault(A32AddressSpace& space, CodePtr at) { return space.FastmemCallback(reinterpret_cast<u64>(at)); }
+    static void* Prelude(A32AddressSpace& space, LinkTarget target) { return space.PreludeTarget(target); }
+    static bool IsDoor(CodePtr entry) { return A32AddressSpace::IsDoor(entry); }
     static bool Marked(A32AddressSpace& space, IR::LocationDescriptor d) { return space.fastmem_manager.HasMarkerIn(d); }
     static std::optional<u64> Hash(const A32AddressSpace& space, u64 start, u64 end) {
         return space.GuestCodeHash(IR::LocationDescriptor{start}, IR::LocationDescriptor{end});
@@ -193,7 +215,11 @@ struct Thread {
         conf.code_cache_size = 128 * 1024 * 1024;
         conf.check_halt_on_memory_access = true;
         conf.fastmem_pointer = reinterpret_cast<std::uintptr_t>(g_arena);
-        conf.coprocessors[15] = std::make_shared<Cp15>();
+        const auto cp15 = std::make_shared<Cp15>();
+        conf.coprocessors[15] = cp15;
+#ifndef JITLOAD_BASE
+        conf.coprocessor_words[0] = &cp15->word;
+#endif
         conf.shared_code = std::move(store);
         space = std::make_unique<A32AddressSpace>(conf);
     }
@@ -606,7 +632,7 @@ public:
         size_t held = 0;
         for (const u64 value : trace) {
             const CodePtr entry = space.Get(IR::LocationDescriptor{value});
-            if (entry == nullptr || A32Core::Marked(space, IR::LocationDescriptor{value})) {
+            if (entry == nullptr || A32Core::IsDoor(entry) || A32Core::Marked(space, IR::LocationDescriptor{value})) {
                 continue;
             }
             ++held;
@@ -659,6 +685,30 @@ public:
         }
         return held;
     }
+
+    // Doors go to the block they stand for. Returns how many there are.
+    size_t CheckDoors(Thread& thread, const Backend::Arm64::CodeImage& image, const std::vector<u64>& trace) {
+        std::unordered_map<u64, CodePtr> entries;
+        for (u32 i = 0; i < image.Blocks(); ++i) {
+            entries[image.At(i).descriptor] = image.At(i).entry;
+        }
+        size_t doors = 0;
+        for (const u64 value : trace) {
+            const CodePtr entry = thread.space->Get(IR::LocationDescriptor{value});
+            if (entry == nullptr || !A32Core::IsDoor(entry)) {
+                continue;
+            }
+            CodePtr target;
+            std::memcpy(&target, entry + 8, sizeof(target));
+            if (target != entries[value]) {
+                Wrong("a door does not go to the block in the image", value);
+            }
+            ++doors;
+        }
+        return doors;
+    }
+
+    A32AddressSpace* ReferenceSpace() { return reference_->space.get(); }
 
     const Reference& Of(u64 value) {
         auto [it, fresh] = blocks_.try_emplace(value);
@@ -715,6 +765,24 @@ private:
 };
 
 using Ranges = boost::icl::interval_set<u32>;
+
+// Changes a bit or two in `count` guest words of the trace's blocks. Returns
+// where, and what was there.
+std::vector<std::pair<u32, u32>> ChangeWords(const std::vector<u64>& trace, std::mt19937& random, int count, std::unordered_set<u32>& changed) {
+    std::vector<std::pair<u32, u32>> before;
+    for (int i = 0; i < count; ++i) {
+        const u32 at = static_cast<u32>(trace[random() % trace.size()]) & ~3u;
+        if (!changed.insert(at).second) {
+            continue;
+        }
+        u32 word;
+        std::memcpy(&word, g_arena + at, 4);
+        before.push_back({at, word});
+        word ^= 0x00010001u << (random() % 8);
+        std::memcpy(g_arena + at, &word, 4);
+    }
+    return before;
+}
 
 int Check(const std::string& file, const std::vector<u64>& trace) {
     ::unlink(file.c_str());
@@ -847,14 +915,7 @@ int Check(const std::string& file, const std::vector<u64>& trace) {
     }
     {
         // An update of the game: some code is different at the next launch.
-        for (int i = 0; i < 300; ++i) {
-            const u32 at = static_cast<u32>(trace[random() % trace.size()]) & ~3u;
-            u32 word;
-            std::memcpy(&word, g_arena + at, 4);
-            word ^= 0x00010001u << (random() % 8);
-            std::memcpy(g_arena + at, &word, 4);
-            checker.changed.insert(at);
-        }
+        ChangeWords(trace, random, 300, checker.changed);
         checker.Forget();
         const TranslationStats a = GetTranslationStats();
         auto changed = std::make_shared<A32::SharedCode>();
@@ -1009,7 +1070,7 @@ void ChangeDuringTranslation(const std::string& file) {
     std::remove(own.c_str());
 }
 
-int Races(const std::string& file, double seconds) {
+std::vector<u64> MakeRaceCode() {
     for (u32 page = kFunctionBase >> 12; page <= PcOf(kFunctions + 1) >> 12; ++page) {
         g_pages[page] = 1;
     }
@@ -1022,6 +1083,11 @@ int Races(const std::string& file, double seconds) {
     }
     const u32 last = 0x47704770;  // bx lr
     std::memcpy(g_arena + PcOf(kFunctions), &last, 4);
+    return all;
+}
+
+int Races(const std::string& file, double seconds) {
+    const std::vector<u64> all = MakeRaceCode();
     ::unlink(file.c_str());
     {
         auto store = std::make_shared<A32::SharedCode>();
@@ -1155,7 +1221,87 @@ int Races(const std::string& file, double seconds) {
     return 0;
 }
 
+#include "image_modes.h"
+
 #endif  // JITLOAD_BASE
+
+// ---- hole ----
+
+// Each round is a program of its own, because what the threads wait for is made
+// once in a program. Every thread has its translator ready and then translates
+// one block, `mrc p15, 0, r0, c13, c0, 3; bx lr`, all at the same moment.
+int Hole(unsigned threads, bool thumb) {
+    constexpr int kRounds = 9;
+    constexpr u32 kCode = 0x40000000;
+    for (u32 page = kCode >> 12; page <= (kCode + threads * 16) >> 12; ++page) {
+        g_pages[page] = 1;
+    }
+    for (u32 i = 0; i < threads; ++i) {
+        const u32 arm[]{0xee1d0f70, 0xe12fff1e};
+        const u16 half[]{0xee1d, 0x0f70, 0x4770, 0x4770};
+        std::memcpy(g_arena + kCode + i * 16, thumb ? static_cast<const void*>(half) : arm, 8);
+    }
+    struct Numbers {
+        double wall_ms;
+        double ir_ms;
+        double emit_ms;
+    };
+    std::vector<Numbers> all;
+    for (int round = 0; round < kRounds; ++round) {
+        int ends[2];
+        if (::pipe(ends) != 0) {
+            return 1;
+        }
+        const pid_t child = ::fork();
+        if (child == 0) {
+            const auto store = std::make_shared<A32::SharedCode>();
+            std::vector<std::unique_ptr<Thread>> translators;
+            for (unsigned i = 0; i < threads; ++i) {
+                translators.push_back(std::make_unique<Thread>(store));
+            }
+            std::barrier start{static_cast<std::ptrdiff_t>(threads) + 1};
+            std::vector<std::thread> running;
+            // From when the first of them begins to when the last is done.
+            std::vector<Clock::time_point> begun(threads), done(threads);
+            for (unsigned i = 0; i < threads; ++i) {
+                running.emplace_back([&, i] {
+                    start.arrive_and_wait();
+                    begun[i] = Clock::now();
+                    translators[i]->space->GetOrEmit(A32::LocationDescriptor{kCode + i * 16, A32::PSR{thumb ? 0x30u : 0x10u}, A32::FPSCR{}});
+                    done[i] = Clock::now();
+                });
+            }
+            start.arrive_and_wait();
+            for (auto& thread : running) {
+                thread.join();
+            }
+            const double wall_ms = Ns(*std::max_element(done.begin(), done.end()) - *std::min_element(begun.begin(), begun.end())) / 1e6;
+            const Numbers numbers{wall_ms, static_cast<double>(GetTranslationStats().ir_ns) / 1e6, static_cast<double>(GetTranslationStats().emit_ns) / 1e6};
+            (void)!::write(ends[1], &numbers, sizeof(numbers));
+            ::_exit(0);
+        }
+        ::close(ends[1]);
+        Numbers numbers{};
+        const bool got = ::read(ends[0], &numbers, sizeof(numbers)) == sizeof(numbers);
+        ::close(ends[0]);
+        ::waitpid(child, nullptr, 0);
+        if (!got) {
+            std::printf("a round failed\n");
+            return 1;
+        }
+        all.push_back(numbers);
+    }
+    std::sort(all.begin(), all.end(), [](const Numbers& a, const Numbers& b) { return a.ir_ms < b.ir_ms; });
+    std::vector<double> clock;
+    for (const Numbers& numbers : all) {
+        clock.push_back(numbers.wall_ms);
+    }
+    std::sort(clock.begin(), clock.end());
+    std::printf("%u threads, first block of each (%s), %d rounds: translate_ir_ms %.2f (middle %.2f, most %.2f), translate_emit_ms %.2f, on the clock %.2f ms (middle %.2f)\n",
+                threads, thumb ? "Thumb" : "ARM", kRounds, all.front().ir_ms, all[kRounds / 2].ir_ms, all.back().ir_ms, all.front().emit_ms, clock.front(),
+                clock[kRounds / 2]);
+    return 0;
+}
 
 }  // namespace
 
@@ -1165,11 +1311,18 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const std::string mode = argc > 1 ? argv[1] : "";
 #ifndef JITLOAD_BASE
+    A32::SharedCode::Impl::image_maker = &kImageMaker;
     if (mode == "races" && argc == 4) {
         return Races(argv[2], std::atof(argv[3]));
     }
+    if (mode == "image-races" && argc == 4) {
+        return ImageRaces(argv[2], std::atof(argv[3]));
+    }
 #endif
-    if ((mode == "bench" || mode == "check") && argc > 4) {
+    if (mode == "hole" && argc == 4) {
+        return Hole(static_cast<unsigned>(std::atoi(argv[2])), std::string(argv[3]) == "thumb");
+    }
+    if ((mode == "bench" || mode == "check" || mode == "image" || mode == "image-check") && argc > 4) {
         u32 base = 0xa0000000;
         for (int i = 4; i < argc; ++i) {
             base = LoadLibrary(argv[i], base);
@@ -1179,6 +1332,12 @@ int main(int argc, char** argv) {
 #ifndef JITLOAD_BASE
         if (mode == "check") {
             return Check(argv[2], trace);
+        }
+        if (mode == "image") {
+            return ImageBench(argv[2], trace, 30);
+        }
+        if (mode == "image-check") {
+            return ImageCheck(argv[2], trace);
         }
 #endif
         return Bench(argv[2], trace);

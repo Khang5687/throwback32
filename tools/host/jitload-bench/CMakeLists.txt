@@ -21,7 +21,7 @@ set(src "${DYNARMIC_DIR}/src/dynarmic")
 # The files under test, built into the program; everything else goes into a
 # library, so a second tree (JITLOAD_BASE_DIR, a copy of src/ from before a
 # change) needs only these again: jitload-bench-base, for before and after.
-set(tested backend/arm64/address_space.cpp backend/arm64/a32_address_space.cpp
+set(tested backend/arm64/address_space.cpp backend/arm64/a32_address_space.cpp backend/arm64/code_image.cpp
     common/shared_code.cpp common/saved_code.cpp)
 set(JITLOAD_BASE_DIR "" CACHE PATH "Older Dynarmic tree to compare with (optional)")
 
@@ -29,7 +29,7 @@ file(GLOB_RECURSE sources CONFIGURE_DEPENDS
     "${src}/common/*.cpp" "${src}/ir/*.cpp" "${src}/frontend/A32/*.cpp" "${src}/backend/arm64/*.cpp"
     "${src}/frontend/*.cpp")
 list(FILTER sources EXCLUDE REGEX "/frontend/A64/translate/")
-list(FILTER sources EXCLUDE REGEX "x64_|_x64|_interface|address_space|shared_code|saved_code|/a64_.*_pass")
+list(FILTER sources EXCLUDE REGEX "x64_|_x64|_interface|address_space|code_image|shared_code|saved_code|/a64_.*_pass")
 add_library(translator STATIC ${sources} "${root}/third_party/lz4/lz4.c"
     "${DYNARMIC_DIR}/externals/fmt/src/format.cc" "${DYNARMIC_DIR}/externals/mcl/src/assert.cpp")
 
@@ -48,7 +48,12 @@ function(jitload_setup target dir)
     endif()
 endfunction()
 function(jitload_program name dir)
-    list(TRANSFORM tested PREPEND "${dir}/src/dynarmic/" OUTPUT_VARIABLE files)
+    set(files)
+    foreach(file IN LISTS tested)
+        if(EXISTS "${dir}/src/dynarmic/${file}")  # an older tree may not have it
+            list(APPEND files "${dir}/src/dynarmic/${file}")
+        endif()
+    endforeach()
     add_executable(${name} jitload_bench.cpp ${files} "${dir}/src/dynarmic/backend/block_range_information.cpp")
     jitload_setup(${name} "${dir}")
     target_link_libraries(${name} PRIVATE translator z Threads::Threads)

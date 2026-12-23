@@ -449,6 +449,14 @@ A32Machine* CurrentGuestMachine();
 // (dynarmic SharedCode::SaveTo). The switch debug.armbat.savedcode: "0" turns
 // it off, "verify" loads nothing and compares each translation with the saved
 // copy instead. Off whenever shared code is off.
+//
+// From those files a code image is made while the game runs: linked code that
+// the next run maps and runs in place, with no copy per block or per thread.
+// The switch debug.armbat.codeimage: "0" makes and uses none.
 void SaveTranslations(const std::string& directory, const std::string& game);
+
+// Guest memory that no Jit has run code from changes. The code image may have
+// been checked against it already, for its neighbours' sake.
+void ForgetCodeImage(std::uint32_t address, std::size_t length);
 
 }  // namespace armbat

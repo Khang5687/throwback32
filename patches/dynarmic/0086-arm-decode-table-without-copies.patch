@@ -1,0 +1,97 @@
+Build the ARM decode table without the copies
+
+The table is built when the first ARM block is translated, and every other
+thread that comes to its first ARM block meanwhile waits for that. It held a
+copy of each matcher in every list it belongs to, which took tens of
+milliseconds to make; 96 threads that start together each counted the wait as
+translation time. Now each matcher is there once and the lists hold places.
+The table is still built on first use, only much faster.
+
+diff --git a/src/dynarmic/frontend/A32/decoder/arm.h b/src/dynarmic/frontend/A32/decoder/arm.h
+--- a/src/dynarmic/frontend/A32/decoder/arm.h
++++ b/src/dynarmic/frontend/A32/decoder/arm.h
+@@ -8,8 +8,10 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <functional>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
+ #include <mcl/bit/bit_count.hpp>
+@@ -23,8 +25,16 @@ namespace Dynarmic::A32 {
+ template<typename Visitor>
+ using ArmMatcher = Decoder::Matcher<Visitor, u32>;
+ 
++/// Throwback32: every matcher once, and for each value of the lookup bits the
++/// places of those that can match. With a copy of the matcher in every one of
++/// the 4096 lists, building the table took tens of milliseconds, and every
++/// thread that translated its first block meanwhile waited for all of it.
+ template<typename Visitor>
+-using ArmDecodeTable = std::array<std::vector<ArmMatcher<Visitor>>, 0x1000>;
++struct ArmDecodeTable {
++    std::vector<ArmMatcher<Visitor>> matchers;  // the most specific first
++    std::vector<u16> places;                    // in `matchers`
++    std::array<u32, 0x1001> first{};            // in `places`, by lookup bits; the next one's is the end
++};
+ 
+ namespace detail {
+ inline size_t ToFastLookupIndexArm(u32 instruction) {
+@@ -48,15 +58,29 @@ ArmDecodeTable<V> GetArmDecodeTable() {
+     });
+ 
+     ArmDecodeTable<V> table{};
+-    for (size_t i = 0; i < table.size(); ++i) {
+-        for (auto matcher : list) {
+-            const auto expect = detail::ToFastLookupIndexArm(matcher.GetExpected());
+-            const auto mask = detail::ToFastLookupIndexArm(matcher.GetMask());
+-            if ((i & mask) == expect) {
+-                table[i].push_back(matcher);
++    // Calls use(i) for each value i of the lookup bits that `matcher` can match.
++    const auto for_each_index = [](const ArmMatcher<V>& matcher, auto&& use) {
++        const size_t expect = detail::ToFastLookupIndexArm(matcher.GetExpected());
++        const size_t open = ~detail::ToFastLookupIndexArm(matcher.GetMask()) & 0xFFF;
++        for (size_t bits = open;; bits = (bits - 1) & open) {
++            use(expect | bits);
++            if (bits == 0) {
++                break;
+             }
+         }
++    };
++    for (const auto& matcher : list) {
++        for_each_index(matcher, [&](size_t i) { ++table.first[i + 1]; });
++    }
++    for (size_t i = 0; i < 0x1000; ++i) {
++        table.first[i + 1] += table.first[i];
++    }
++    table.places.resize(table.first[0x1000]);
++    std::array<u32, 0x1001> next = table.first;
++    for (size_t place = 0; place < list.size(); ++place) {
++        for_each_index(list[place], [&](size_t i) { table.places[next[i]++] = static_cast<u16>(place); });
+     }
++    table.matchers = std::move(list);
+     return table;
+ }
+ 
+@@ -64,11 +88,14 @@ template<typename V>
+ std::optional<std::reference_wrapper<const ArmMatcher<V>>> DecodeArm(u32 instruction) {
+     static const auto table = GetArmDecodeTable<V>();
+ 
+-    const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
+-
+-    const auto& subtable = table[detail::ToFastLookupIndexArm(instruction)];
+-    auto iter = std::find_if(subtable.begin(), subtable.end(), matches_instruction);
+-    return iter != subtable.end() ? std::optional<std::reference_wrapper<const ArmMatcher<V>>>(*iter) : std::nullopt;
++    const size_t index = detail::ToFastLookupIndexArm(instruction);
++    for (u32 at = table.first[index]; at < table.first[index + 1]; ++at) {
++        const ArmMatcher<V>& matcher = table.matchers[table.places[at]];
++        if (matcher.Matches(instruction)) {
++            return matcher;
++        }
++    }
++    return std::nullopt;
+ }
+ 
+ }  // namespace Dynarmic::A32

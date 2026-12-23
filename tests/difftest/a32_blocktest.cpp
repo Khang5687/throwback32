@@ -11,6 +11,7 @@
 //
 //   tb32-a32-blocktest [--seeds <first> <count>] [--expect <file>]
 //                      [--record <file>] [--image <file>] [--show <seed>]
+//   tb32-a32-blocktest --code-images <folder> [<programs>]
 //
 // --seeds   which programs to run (default 0 4096). A seed is one program.
 // --expect  also compares the reference runs with results recorded on another
@@ -20,6 +21,10 @@
 //           x64 backend).
 // --image   writes the guest programs for codedump --programs and runs nothing.
 // --show    prints the words of one program and every run's result.
+// --code-images runs programs from a code image (dynarmic SharedCode::UpdateImage)
+//           made of an earlier run's saved blocks, in <folder>: alone, on four
+//           threads, while their code changes, and after it changed between two
+//           runs. A machine that keeps nothing is the reference.
 //
 // Exit status: 0 when every run of every program agrees and the fixed cases and
 // the halt checks work, 1 when not. It needs no guest files and no root, and runs on arm64
@@ -49,7 +54,10 @@
 
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
+#include "dynarmic/interface/A32/coprocessor.h"
+#include "dynarmic/interface/A32/shared_code.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/interface/translation_stats.h"
 
 namespace {
 
@@ -720,9 +728,15 @@ public:
     uint64_t budget = 0;
     uint64_t ticks_left = 0;
     bool guard_open = false;  // the page after the data is mapped as well
+    uint32_t code_addr = kCodeAddr;
+    uint32_t code_slots = kSlots;
+    uint32_t data_addr = kDataAddr;
 
+    const uint8_t* GuestCode(uint32_t a, std::size_t n) override {
+        return a >= code_addr && a + n <= code_addr + code_slots * kSlotSize ? base_ + a : nullptr;
+    }
     std::optional<uint32_t> MemoryReadCode(uint32_t a) override {
-        if (a < kCodeAddr || a >= kCodeAddr + kSlots * kSlotSize) {
+        if (a < code_addr || a >= code_addr + code_slots * kSlotSize) {
             return std::nullopt;
         }
         uint32_t value;
@@ -772,7 +786,7 @@ public:
 
 private:
     bool Mapped(uint32_t a, std::size_t n) const {
-        return (a >= kDataAddr && a + n <= kGuardAddr + (guard_open ? kGuardSize : 0)) || (a >= kCodeAddr && a + n <= kCodeAddr + kSlots * kSlotSize);
+        return (a >= data_addr && a + n <= data_addr + kDataSize + (guard_open ? kGuardSize : 0)) || (a >= code_addr && a + n <= code_addr + code_slots * kSlotSize);
     }
     template<typename T>
     T Read(uint32_t a) {
@@ -786,7 +800,7 @@ private:
     }
     template<typename T>
     bool Write(uint32_t a, T value) {
-        if (!Mapped(a, sizeof(T)) || a < kDataAddr) {
+        if (!Mapped(a, sizeof(T)) || (a >= code_addr && a < code_addr + code_slots * kSlotSize)) {
             Abort(a, sizeof(T));
             return false;
         }
@@ -836,9 +850,28 @@ struct Variant {
     bool step = false;
 };
 
+// cp15's thread pointer, one word of a machine.
+class ThreadPointer final : public Dynarmic::A32::Coprocessor {
+public:
+    uint32_t word = 0;
+
+    using Reg = Dynarmic::A32::CoprocReg;
+    std::optional<Callback> CompileInternalOperation(bool, unsigned, Reg, Reg, Reg, unsigned) override { return std::nullopt; }
+    CallbackOrAccessOneWord CompileSendOneWord(bool, unsigned, Reg, Reg, unsigned) override { return &word; }
+    CallbackOrAccessTwoWords CompileSendTwoWords(bool, unsigned, Reg) override { return {}; }
+    CallbackOrAccessOneWord CompileGetOneWord(bool, unsigned, Reg, Reg, unsigned) override { return &word; }
+    CallbackOrAccessTwoWords CompileGetTwoWords(bool, unsigned, Reg) override { return {}; }
+    std::optional<Callback> CompileLoadWords(bool, bool, Reg, std::optional<uint8_t>) override { return std::nullopt; }
+    std::optional<Callback> CompileStoreWords(bool, bool, Reg, std::optional<uint8_t>) override { return std::nullopt; }
+};
+
 struct Machine {
-    Machine(uint8_t* base, const Variant& v, bool strict_neon) : variant(v), env(base), monitor(1) {
+    Machine(uint8_t* base, const Variant& v, bool strict_neon, std::shared_ptr<Dynarmic::A32::SharedCode> shared = nullptr)
+            : variant(v), env(base), monitor(1), cp15(std::make_shared<ThreadPointer>()) {
         Dynarmic::A32::UserConfig config{};
+        config.shared_code = std::move(shared);
+        config.coprocessors[15] = cp15;
+        config.coprocessor_words[0] = &cp15->word;
         config.callbacks = &env;
         config.global_monitor = &monitor;
         config.arch_version = Dynarmic::A32::ArchVersion::v7;
@@ -861,26 +894,31 @@ struct Machine {
     Variant variant;
     Env env;
     Dynarmic::ExclusiveMonitor monitor;
+    std::shared_ptr<ThreadPointer> cp15;
     std::unique_ptr<Dynarmic::A32::Jit> jit;
 };
 
-void ResetData(uint8_t* base, uint64_t seed) {
+void ResetData(uint8_t* data, uint64_t seed) {
     for (uint32_t off = 0; off < kDataSize; off += 4) {
         // Small numbers as floats, so that sums and products stay finite.
         const uint64_t word = SplitMix(seed);
         const uint32_t value = (static_cast<uint32_t>(word) & 0x807FFFFFu) | (110 + static_cast<uint32_t>(word >> 32) % 35) << 23;
-        std::memcpy(base + kDataAddr + off, &value, 4);
+        std::memcpy(data + off, &value, 4);
     }
 }
 
 Result RunProgram(uint8_t* base, Machine& machine, const Program& program) {
     using Dynarmic::HaltReason;
-    ResetData(base, program.seed);
     auto& jit = *machine.jit;
     auto& env = machine.env;
+    uint8_t* const data = base + env.data_addr;
+    ResetData(data, program.seed);
     env.result = {};
     env.done = false;
     jit.Regs() = program.regs;
+    if (env.data_addr != kDataAddr) {
+        std::replace(jit.Regs().begin(), jit.Regs().end(), kDataAddr + kDataSize / 2, env.data_addr + kDataSize / 2);
+    }
     jit.ExtRegs() = program.ext;
     jit.SetCpsr(program.cpsr);
     jit.SetFpscr(program.fpscr);
@@ -901,7 +939,7 @@ Result RunProgram(uint8_t* base, Machine& machine, const Program& program) {
     result.cpsr = jit.Cpsr();
     result.fpscr = jit.Fpscr();
     result.ext = jit.ExtRegs();
-    result.memory = Hash(base + kDataAddr, kDataSize);
+    result.memory = Hash(data, kDataSize);
     return result;
 }
 
@@ -1316,6 +1354,177 @@ int TestKnown(uint8_t* base, const std::vector<Variant>& variants) {
     return failures;
 }
 
+// --- Code images --------------------------------------------------------------
+
+constexpr uint32_t kImageCodeAddr = 0x01000000;
+
+// A guest address space of its own with `slots` programs in it, of which every
+// 64th only reads the thread pointer. Read-only code, as in RunProgram's others.
+struct Guest {
+    Guest(uint32_t slots, uint64_t seed) : programs(slots) {
+        void* const space = ::mmap(nullptr, 1ull << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (space == MAP_FAILED) {
+            std::perror("mmap");
+            std::exit(2);
+        }
+        base = static_cast<uint8_t*>(space);
+        for (uint32_t thread = 0; thread < kThreads; ++thread) {
+            ::mprotect(base + DataOf(thread), kDataSize, PROT_READ | PROT_WRITE);
+        }
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            Put(slot, seed + slot);
+        }
+    }
+    ~Guest() { ::munmap(base, 1ull << 32); }
+
+    void Put(uint32_t slot, uint64_t seed) {
+        const uint32_t at = kImageCodeAddr + slot * kSlotSize;
+        Program& program = programs[slot];
+        program = Generator(seed, at).Make();
+        program.strict_neon = false;
+        if (slot % 64 == 63) {
+            // mrc p15, 0, r0, c13, c0, 3; add r1, r0, #seed; mcr p15, 0, r1, c13, c0, 2; mrc p15, 0, r2, c13, c0, 2
+            program.code = {0xEE1D0F70, 0xE2801000 | static_cast<uint32_t>(seed & 0xFF), 0xEE0D1F50, 0xEE1D2F50, 0xEF000000u | kEndSvc, 0xEAFFFFFEu};
+        }
+        ::mprotect(base + at, kSlotSize, PROT_READ | PROT_WRITE);
+        std::memset(base + at, 0, kSlotSize);
+        std::memcpy(base + at, program.code.data(), program.code.size() * 4);
+        ::mprotect(base + at, kSlotSize, PROT_READ);
+    }
+
+    // Every thread has data of its own.
+    static constexpr uint32_t kThreads = 4;
+    static uint32_t DataOf(uint32_t thread) { return kDataAddr + thread * 0x10000; }
+
+    uint8_t* base;
+    std::vector<Program> programs;
+};
+
+int TestImages(const std::string& folder, uint32_t slots) {
+#ifndef __aarch64__
+    std::printf("code images: the arm64 backend makes them, so there is nothing to test here (%s, %u)\n", folder.c_str(), slots);
+    return 0;
+#else
+    using Dynarmic::A32::SharedCode;
+    std::atomic<int> failures{0};
+    const Variant variants[] = {
+        {"all on"}, {"cycle counting", 0, true, true}, {"no block exits", 0x80}, {"no host flags", 0x40}, {"memory through callbacks", 0, false},
+    };
+    for (const Variant& variant : variants) {
+        g_variant = variant.name.c_str();
+        const std::string file = folder + "/blocktest-" + std::to_string(::getpid()) + ".tb32code";
+        const std::string image_file = folder + "/blocktest-" + std::to_string(::getpid()) + "-image.tb32code";
+        const auto open = [&] {
+            auto store = std::make_shared<SharedCode>();
+            if (!store->SaveTo(file, 1, 256u << 20, false)) {
+                std::printf("FAIL code images: can't use %s\n", file.c_str());
+                std::exit(1);
+            }
+            return store;
+        };
+        const auto machine = [&](Guest& guest, std::shared_ptr<SharedCode> store, uint32_t pointer) {
+            auto made = std::make_unique<Machine>(guest.base, variant, false, std::move(store));
+            made->env.code_addr = kImageCodeAddr;
+            made->env.code_slots = slots;
+            made->cp15->word = pointer;
+            return made;
+        };
+        const auto same = [&](Guest& guest, Machine& reference, Machine& tested, uint32_t slot, const char* when) {
+            const Program& program = guest.programs[slot];
+            g_seed = program.seed;
+            const Result want = RunProgram(guest.base, reference, program);
+            const Result got = RunProgram(guest.base, tested, program);
+            if (got != want || reference.cp15->word != tested.cp15->word) {
+                std::printf("FAIL code images: slot %u, seed %llu %s, %s\n", slot, static_cast<unsigned long long>(program.seed), when, variant.name.c_str());
+                PrintDifference(want, got);
+                ++failures;
+            }
+        };
+        // Everything once, then again: links are set, faults have been met.
+        const auto all_twice = [&](Guest& guest, const std::shared_ptr<SharedCode>& store, uint32_t pointer, const char* when) {
+            const auto reference = machine(guest, nullptr, pointer);
+            const auto tested = machine(guest, store, pointer);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (uint32_t slot = 0; slot < slots; ++slot) {
+                    ::alarm(120);
+                    same(guest, *reference, *tested, slot, when);
+                }
+            }
+            ::alarm(0);
+        };
+        // What of it was translated, not counting the reference's blocks.
+        const auto stats = [] { return Dynarmic::GetTranslationStats(); };
+
+        Guest guest(slots, 0);
+        {
+            const auto store = open();
+            all_twice(guest, store, 0x1000, "with no image yet");
+            const auto made = store->UpdateImage([&](uint32_t at, std::size_t) { return guest.base + at; });
+            if (made != SharedCode::ImageUpdate::Written) {
+                std::printf("FAIL code images: none was made, %s\n", variant.name.c_str());
+                return 1;
+            }
+        }
+        const auto before = stats();
+        all_twice(guest, open(), 0x2000, "from the image");
+        const auto after = stats();
+        std::printf("code images, %s: %llu blocks in the image; from it, %u programs twice: %llu blocks saved anew, %llu copied, %llu loaded, %llu killed by faults\n",
+                    variant.name.c_str(), static_cast<unsigned long long>(after.image_blocks - before.image_blocks), slots,
+                    static_cast<unsigned long long>(after.saved_written - before.saved_written), static_cast<unsigned long long>(after.shared_copied - before.shared_copied),
+                    static_cast<unsigned long long>(after.saved_loaded - before.saved_loaded), static_cast<unsigned long long>(after.image_killed - before.image_killed));
+
+        // Four threads on one image. Half of the programs all of them run; of
+        // the rest each thread has its own, which it changes as it goes.
+        {
+            const auto store = open();
+            Guest shared(slots, 0);
+            const auto killed = stats().image_killed;
+            std::vector<std::thread> threads;
+            for (uint32_t t = 0; t < Guest::kThreads; ++t) {
+                threads.emplace_back([&, t] {
+                    const auto reference = machine(shared, nullptr, 0x3000 + t);
+                    const auto tested = machine(shared, store, 0x3000 + t);
+                    reference->env.data_addr = tested->env.data_addr = Guest::DataOf(t);
+                    uint64_t random = t;
+                    for (uint32_t i = 0; i < slots * 2; ++i) {
+                        ::alarm(120);
+                        uint32_t slot = static_cast<uint32_t>(SplitMix(random) % slots);
+                        if (slot % 2 == 0) {
+                            slot = slot / (2 * Guest::kThreads) * (2 * Guest::kThreads) + 2 * t;
+                        }
+                        if (slot % 2 == 0 && SplitMix(random) % 4 == 0) {
+                            shared.Put(slot, 100000 + SplitMix(random) % 1000);
+                            reference->jit->InvalidateCacheRange(kImageCodeAddr + slot * kSlotSize, kSlotSize);
+                            tested->jit->InvalidateCacheRange(kImageCodeAddr + slot * kSlotSize, kSlotSize);
+                        }
+                        same(shared, *reference, *tested, slot, "on four threads with code that changes");
+                    }
+                });
+            }
+            for (auto& thread : threads) {
+                thread.join();
+            }
+            ::alarm(0);
+            std::printf("code images, %s: four threads done, %llu blocks of the image killed\n", variant.name.c_str(),
+                        static_cast<unsigned long long>(stats().image_killed - killed));
+        }
+
+        // An update of the game: some programs are others at the next start.
+        for (uint32_t slot = 5; slot < slots; slot += 23) {
+            guest.Put(slot, 200000 + slot);
+        }
+        const auto stale = stats().image_killed;
+        all_twice(guest, open(), 0x4000, "after the code changed between runs");
+        std::printf("code images, %s: changed between runs, %llu blocks of the image not used\n", variant.name.c_str(),
+                    static_cast<unsigned long long>(stats().image_killed - stale));
+        ::unlink(file.c_str());
+        ::unlink(image_file.c_str());
+    }
+    std::printf("code images: %d wrong\n", failures.load());
+    return failures;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1336,6 +1545,10 @@ int main(int argc, char** argv) {
             record_path = argv[++i];
         } else if (arg == "--image" && left >= 1) {
             image_path = argv[++i];
+        } else if (arg == "--code-images" && left >= 1) {
+            std::setvbuf(stdout, nullptr, _IOLBF, 0);
+            std::signal(SIGALRM, OnAlarm);
+            return TestImages(argv[i + 1], left >= 2 ? static_cast<uint32_t>(std::atoi(argv[i + 2])) : 1024) != 0 ? 1 : 0;
         } else if (arg == "--show" && left >= 1) {
             show = true;
             first = std::strtoull(argv[++i], nullptr, 0);
