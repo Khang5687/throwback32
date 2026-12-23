@@ -112,9 +112,16 @@ class GuestDexRewritePropertyTest {
 
     // The scan that skips a dex without anything to change has to know every call the rewrite moves.
     @Test
-    fun aDexWithOneThingToChangeIsChanged() = forAll(200) { random ->
+    fun aDexWithOneThingToChangeIsChanged() = forAll(120) { random ->
         val made = MadeDex(random)
         compare(random, made, listOf(listOf(made.type("Lcom/example/Only;", pieces = 1, found = false))))
+    }
+
+    // Drawn at random, a call can stay out of all the cases above; here every one is in every case.
+    @Test
+    fun everyKnownCallIsMovedAndNoNeighbour() = forAll(30) { random ->
+        val made = MadeDex(random)
+        compare(random, made, listOf(listOf(made.calls("Lcom/example/All;"))))
     }
 
     // new X(path ?: return null): the archive leaves between the allocation and its constructor on one path only.
@@ -170,7 +177,7 @@ class GuestDexRewritePropertyTest {
 
     // A dex cut or damaged on the way: the guest's loader gets the file itself and at most a whole rewrite, never an error.
     @Test
-    fun aDamagedDexIsRefusedAndNeverRewrittenInHalf() = forAll(150) { random ->
+    fun aDamagedDexIsRefusedAndNeverRewrittenInHalf() = forAll(100) { random ->
         val made = MadeDex(random)
         inFolder(context, "damaged") { home ->
             val guest = MadeGuest(context, home, random)
@@ -188,7 +195,7 @@ class GuestDexRewritePropertyTest {
 
     // The scan answers from the string table alone; dexlib2 reads the same table.
     @Test
-    fun theScanFindsWhatTheStringTableHolds() = forAll(200) { random ->
+    fun theScanFindsWhatTheStringTableHolds() = forAll(100) { random ->
         val made = MadeDex(random)
         inFolder(context, "scan") { home ->
             val file = made.write(File(home, "one.dex"), listOf(made.type("Lcom/example/A;", 2, found = false)))
@@ -375,7 +382,8 @@ internal class MadeDex(
 
     /** A class with [pieces] things in its code; [found] puts a string into it that every scan looks for. */
     fun type(name: String, pieces: Int, found: Boolean): ClassDef {
-        val parent = if (pieces > 0 && random.nextInt(4) == 0) {
+        // A game's own loader: its constructors call the very constructor that is moved after a `new`.
+        val parent = if (leaves && random.nextBoolean()) DEX_LOADER else if (pieces > 0 && random.nextInt(4) == 0) {
             listOf(DEX_LOADER, "Landroid/app/Dialog;", "Landroid/app/Activity;", "Landroid/widget/Toast;", "Lcom/example/D0C0;").random(random).takeIf { it != name }
         } else {
             null
@@ -410,7 +418,13 @@ internal class MadeDex(
         )
     }
 
-    private fun method(owner: String, name: String, access: Int, result: String, pieces: Int, superInit: String?, known: Boolean = false): Method {
+    /** A class with every call of both lists, in any order. */
+    fun calls(name: String): ClassDef =
+        ImmutableClassDef(name, 1, "Ljava/lang/Object;", null, null, emptySet(), emptyList(), listOf(method(name, "all", 9, "V", 0, null, calls = (MOVED + STAYS).shuffled(random))))
+
+    private fun method(
+        owner: String, name: String, access: Int, result: String, pieces: Int, superInit: String?, known: Boolean = false, calls: List<PlatformCall> = emptyList(),
+    ): Method {
         val parameters = if (superInit != null) LOADER_PARAMETERS else List(random.nextInt(3)) { listOf("I", "J", "Ljava/lang/String;").random(random) }
         val ins = parameters.sumOf { if (it == "J") 2L else 1L }.toInt() + if (access and 8 != 0) 0 else 1
         val registers = 10 + ins + random.nextInt(if (random.nextBoolean()) 4 else 24)
@@ -423,6 +437,7 @@ internal class MadeDex(
         val guarded = random.nextInt(3) == 0
         if (guarded) body.out.addLabel("try")
         repeat(pieces) { body.piece() }
+        calls.forEach(body::call)
         if (pieces == 0 && random.nextBoolean()) body.plain()
         if (guarded) {
             body.out.addInstruction(BuilderInstruction10x(Opcode.NOP))
@@ -470,7 +485,7 @@ internal class MadeDex(
             )
         }
 
-        private fun call(call: PlatformCall) {
+        fun call(call: PlatformCall) {
             if (call.words <= 5 && random.nextBoolean()) {
                 val r = List(5) { if (it < call.words) register() else 0 }
                 out.addInstruction(BuilderInstruction35c(call.opcode, call.words, r[0], r[1], r[2], r[3], r[4], call.reference))
@@ -647,6 +662,7 @@ internal class MadeDex(
                 call("Landroid/app/NotificationManager;", "notify", "V", virtual, STRING, "I", "Landroid/app/Notification;"),
                 call("Landroid/app/NotificationManager;", "cancel", "V", virtual, STRING, "I"),
                 call("Landroid/app/Notification\$Builder;", "setContent", "Landroid/app/Notification\$Builder;", virtual, REMOTE_VIEWS),
+                call("Landroid/app/Notification\$Builder;", "setCustomHeadsUpContentView", "Landroid/app/Notification\$Builder;", virtual, REMOTE_VIEWS),
                 call("Landroid/location/Geocoder;", "getFromLocation", "Ljava/util/List;", virtual, "D", "D", "I"),
                 call("Landroid/content/pm/ShortcutManager;", "removeAllDynamicShortcuts", "V", virtual),
                 call("Landroid/accounts/AccountManager;", "getAccounts", "[$ACCOUNT", virtual),

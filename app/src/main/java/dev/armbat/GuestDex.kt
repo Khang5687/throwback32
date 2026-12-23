@@ -32,6 +32,7 @@ import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodRefere
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference
 import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
+import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
 import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
 import com.android.tools.smali.dexlib2.immutable.ImmutableField
 import com.android.tools.smali.dexlib2.immutable.value.ImmutableStringEncodedValue
@@ -619,9 +620,11 @@ object GuestDex {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
             return null
         }
-        // `extending`: for classes that extend a substituted one, whose own
-        // super(...) call names the same constructor and has to stay.
-        fun rewriter(substitutes: Map<String, String>, extending: Boolean) = DexRewriter(object : RewriterModule() {
+        // `parent`: for the constructors of a class that extends a substituted
+        // one, whose super(...) call names the same constructor and has to stay.
+        fun rewriter(substitutes: Map<String, String>, parent: String?) = DexRewriter(object : RewriterModule() {
+            private val always = if (parent == null) substitutes else substitutes - parent
+
             override fun getFieldRewriter(rewriters: Rewriters) = firstValues(rewriters) { rewritePath(it, rules) }
 
             override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
@@ -650,9 +653,7 @@ object GuestDex {
 
                         // Everywhere else such a constructor call belongs to a `new`,
                         // whatever path of the code it is on.
-                        if (!extending) {
-                            rewriteDexLoaderConstructor(instruction, substitutes)?.let { return it }
-                        }
+                        rewriteDexLoaderConstructor(instruction, always)?.let { return it }
 
                         val move = when (instruction) {
                             is Instruction12x -> if (instruction.opcode == Opcode.MOVE_OBJECT) {
@@ -720,8 +721,17 @@ object GuestDex {
         // keeps the platform's: the verifier would reject it otherwise.
         val (keepsInMemory, rest) = changed.partition(::namesInMemoryLoader)
         fun rewriteAll(types: List<ClassDef>, substitutes: Map<String, String>) =
-            types.groupBy { it.superclass in substitutes }.flatMap { (extending, some) ->
-                rewriter(substitutes, extending).dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, some)).classes
+            types.map { type ->
+                val moved = rewriter(substitutes, null).classDefRewriter.rewrite(type)
+                if (type.superclass !in substitutes) {
+                    return@map moved
+                }
+                val constructors = rewriter(substitutes, type.superclass).classDefRewriter.rewrite(type).methods
+                    .filter { it.name == "<init>" }
+                ImmutableClassDef(
+                    moved.type, moved.accessFlags, moved.superclass, moved.interfaces, moved.sourceFile,
+                    moved.annotations, moved.fields, moved.methods.filter { it.name != "<init>" } + constructors,
+                )
             }
         val rewritten = ImmutableDexFile(
             dex.opcodes,

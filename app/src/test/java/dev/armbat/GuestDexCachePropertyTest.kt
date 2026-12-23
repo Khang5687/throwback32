@@ -3,9 +3,15 @@ package dev.armbat
 
 import android.net.Uri
 import android.os.Build
+import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
 import com.android.tools.smali.dexlib2.immutable.ImmutableField
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.value.ImmutableIntEncodedValue
 import java.io.File
 import java.io.FileInputStream
@@ -35,6 +41,20 @@ class GuestDexCachePropertyTest {
         List(1 + random.nextInt(2)) { made.type("Lcom/example/D${dex}C$it;", pieces = 1 + random.nextInt(2), found = true) }
     }
 
+    /** A path inside one tree the container uses: with that tree it stays, with the other it is moved. */
+    private fun inside(random: Random): ClassDef {
+        val path = listOf("/storage/emulated/0/armbat", "/storage/emulated/0/Android/data/dev.armbat.debug/files/armbat").random(random) + "/save"
+        val code = listOf(
+            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(path)),
+            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0),
+        )
+        val folder = ImmutableMethod(
+            "Lcom/example/Inside;", "folder", emptyList(), "Ljava/lang/String;", 9, emptySet(), emptySet(),
+            ImmutableMethodImplementation(1, code, emptyList(), emptyList()),
+        )
+        return ImmutableClassDef("Lcom/example/Inside;", 1, "Ljava/lang/Object;", emptyList(), null, emptySet(), emptyList(), listOf(folder))
+    }
+
     /** An archive as a small update leaves it: every name and every size as before, one number in the code another. */
     private class Version(made: MadeDex, code: List<List<ClassDef>>, home: File, val number: Int) {
         val dexes = code.mapIndexed { dex, types -> made.write(File(home, "v$number-$dex.dex"), types.map(::numbered)) }
@@ -57,7 +77,7 @@ class GuestDexCachePropertyTest {
     fun aKeptRewriteAnswersOnlyForWhatItWasMadeFrom() = forAll(30) { random ->
         inFolder(context, "kept") { home ->
             val made = MadeDex(random)
-            val code = game(random, made)
+            val code = game(random, made).let { listOf(it.first() + inside(random)) + it.drop(1) }
             val versions = List(2) { Version(made, code, home, it) }
             val folders = HashMap<List<Any>, String>()
             repeat(5) {
