@@ -12,6 +12,8 @@
  *   jitload-bench image  <file.tb32code> <blocks> <lib.so> [lib.so ...]
  *   jitload-bench image-check  <file.tb32code> <blocks> <lib.so> [lib.so ...]
  *   jitload-bench image-races  <file.tb32code> <seconds>
+ *   jitload-bench ahead  <us> <blocks> <lib.so> [lib.so ...]
+ *   jitload-bench ahead-check  <file.tb32code> <blocks> <seconds> <lib.so> [lib.so ...]
  *   jitload-bench hole   <threads> <arm|thumb>
  *
  * bench: times a first launch (translate, publish, save), a second launch
@@ -23,6 +25,8 @@
  *
  * image, image-check, image-races: the same for the code image of the saved file
  * (image_modes.h); image times it beside the loader without one, in one run.
+ * ahead, ahead-check: threads that translate what a new block leads to
+ * (ahead_modes.h); <us> is how long the guest runs between two new blocks.
  * hole: threads that all translate their first block at once, one that reads
  * the thread pointer, and what translate_ir_ms makes of it.
  */
@@ -155,6 +159,9 @@ struct Callbacks final : A32::UserCallbacks {
         return value;
     }
     std::optional<u32> MemoryReadCode(u32 a) override {
+        if (g_pages[a >> 12].load(std::memory_order_acquire) == 0) {
+            return std::nullopt;
+        }
         const u32 word = __atomic_load_n(reinterpret_cast<u32*>(g_arena + (a & ~3u)), __ATOMIC_RELAXED);
         if (after_code_read) {
             after_code_read(a);
@@ -204,7 +211,7 @@ struct Thread {
     Callbacks callbacks;
     std::unique_ptr<A32AddressSpace> space;
 
-    explicit Thread(std::shared_ptr<A32::SharedCode> store) {
+    explicit Thread(std::shared_ptr<A32::SharedCode> store, size_t code_cache_size = 128 * 1024 * 1024) {
         static ExclusiveMonitor monitor{512};
         A32::UserConfig conf{};
         conf.callbacks = &callbacks;
@@ -212,7 +219,7 @@ struct Thread {
         conf.arch_version = A32::ArchVersion::v7;
         conf.enable_cycle_counting = true;
         conf.always_little_endian = true;
-        conf.code_cache_size = 128 * 1024 * 1024;
+        conf.code_cache_size = code_cache_size;
         conf.check_halt_on_memory_access = true;
         conf.fastmem_pointer = reinterpret_cast<std::uintptr_t>(g_arena);
         const auto cp15 = std::make_shared<Cp15>();
@@ -1086,6 +1093,8 @@ std::vector<u64> MakeRaceCode() {
     return all;
 }
 
+#include "ahead_modes.h"
+
 int Races(const std::string& file, double seconds) {
     const std::vector<u64> all = MakeRaceCode();
     ::unlink(file.c_str());
@@ -1130,6 +1139,8 @@ int Races(const std::string& file, double seconds) {
             runners.back()->thread = std::make_unique<Thread>(store);
         }
         store->SaveTo(file, 1, 256u << 20, false);
+        // Every second launch with a thread that translates ahead.
+        AheadThreads ahead{store, static_cast<int>(rounds % 2)};
         std::vector<std::thread> threads;
         for (int i = 0; i < 4; ++i) {
             threads.emplace_back([&, i] {
@@ -1317,6 +1328,16 @@ int main(int argc, char** argv) {
     }
     if (mode == "image-races" && argc == 4) {
         return ImageRaces(argv[2], std::atof(argv[3]));
+    }
+#endif
+#ifndef JITLOAD_BASE
+    if ((mode == "ahead" && argc > 4) || (mode == "ahead-check" && argc > 5)) {
+        u32 base = 0xa0000000;
+        for (int i = mode == "ahead" ? 4 : 5; i < argc; ++i) {
+            base = LoadLibrary(argv[i], base);
+        }
+        const std::vector<u64> trace = MakeTrace(std::strtoull(argv[3], nullptr, 10));
+        return mode == "ahead" ? AheadBench(trace, std::atof(argv[2])) : AheadCheck(argv[2], trace, std::atof(argv[4]));
     }
 #endif
     if (mode == "hole" && argc == 4) {

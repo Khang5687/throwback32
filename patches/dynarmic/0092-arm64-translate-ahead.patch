@@ -1,0 +1,734 @@
+Translate ahead of the guest
+
+Nearly every block that a guest runs for the first time was named by the end of
+one that ran before it: 96% of them in the starts of two Unity games. Yet the
+guest thread that got there stood still while the block was made.
+
+Jit::TranslateAhead makes one of the blocks that a new one names, or that one
+of those names, four steps deep, and is for threads that do nothing else, on a
+Jit of their own that never runs. Such a block goes to the store that all Jits
+share, marked. The first Jit that takes it hashes its guest code, like that of a
+block from the saved file, as nobody has to report a change of code that never
+ran. Only then is it a block like the others, and saved. 65536 of them that
+nobody took are kept, the oldest go.
+
+These threads also meet bytes that are no code: the literals behind a call that
+never returns. An ASSERT that fails on such a thread throws, and the thread
+drops the block; on every other thread it ends the process as before.
+
+diff --git a/externals/mcl/include/mcl/assert.hpp b/externals/mcl/include/mcl/assert.hpp
+index 751dcfe..852a58e 100644
+--- a/externals/mcl/include/mcl/assert.hpp
++++ b/externals/mcl/include/mcl/assert.hpp
+@@ -11,6 +11,17 @@
+ 
+ #include "mcl/hint/assume.hpp"
+ 
++namespace mcl {
++
++/// Throwback32: what a failed ASSERT throws on a thread that asked for it.
++struct assertion_failed {};
++
++/// Throwback32: from now on a failed ASSERT on this thread throws instead of
++/// ending the process. For a thread that can drop what it was doing.
++void throw_on_failed_assert();
++
++}  // namespace mcl
++
+ namespace mcl::detail {
+ 
+ [[noreturn]] void assert_terminate_impl(const char* expr_str, fmt::string_view msg, fmt::format_args args);
+diff --git a/externals/mcl/src/assert.cpp b/externals/mcl/src/assert.cpp
+index 8772439..3f95e23 100644
+--- a/externals/mcl/src/assert.cpp
++++ b/externals/mcl/src/assert.cpp
+@@ -9,10 +9,24 @@
+ 
+ #include <fmt/format.h>
+ 
++namespace mcl {
++
++static thread_local bool throws = false;
++
++void throw_on_failed_assert()
++{
++    throws = true;
++}
++
++}  // namespace mcl
++
+ namespace mcl::detail {
+ 
+ [[noreturn]] void assert_terminate_impl(const char* expr_str, fmt::string_view msg, fmt::format_args args)
+ {
++    if (throws) {
++        throw assertion_failed{};
++    }
+     fmt::print(stderr, "assertion failed: {}\nMessage:", expr_str);
+     fmt::vprint(stderr, msg, args);
+     std::fflush(stderr);
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index afcb0a8..8c19829 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -204,8 +204,8 @@ namespace {
+ // hash the block is saved with. A word is read once: both halves of it come from
+ // the same moment, whatever other threads write.
+ struct CodeReader final : A32::TranslateCallbacks {
+-    CodeReader(A32::UserCallbacks* callbacks, u32 pc, std::vector<u32>& words)
+-            : callbacks(callbacks), first(pc & ~3u), words(words) {
++    CodeReader(A32::UserCallbacks* callbacks, u32 pc, std::vector<u32>& words, size_t most_words)
++            : callbacks(callbacks), first(pc & ~3u), words(words), most_words(most_words) {
+         words.clear();
+     }
+ 
+@@ -214,7 +214,8 @@ struct CodeReader final : A32::TranslateCallbacks {
+         if (index < words.size()) {
+             return words[index];
+         }
+-        const std::optional<u32> word = callbacks->MemoryReadCode(vaddr);
++        const std::optional<u32> word = index < most_words ? callbacks->MemoryReadCode(vaddr) : std::nullopt;
++        missing = missing || !word;
+         if (word && index == words.size()) {
+             words.push_back(*word);
+         }
+@@ -227,6 +228,8 @@ struct CodeReader final : A32::TranslateCallbacks {
+     A32::UserCallbacks* const callbacks;
+     const u32 first;
+     std::vector<u32>& words;
++    const size_t most_words;
++    bool missing = false;  // a word that was asked for could not be read
+ };
+ 
+ }  // namespace
+@@ -239,9 +242,14 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         }
+     }
+     const bool host_flags = conf.HasOptimization(OptimizationFlag::HostFlags);
+-    CodeReader reader{conf.callbacks, A32::LocationDescriptor{descriptor}.PC(), read_words};
++    CodeReader reader{conf.callbacks, A32::LocationDescriptor{descriptor}.PC(), read_words, most_read_words};
+     IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, &reader, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors, host_flags, conf.HasOptimization(OptimizationFlag::VectorMemory)});
+ 
++    read_all = !reader.missing;
++    if (only_ahead && !read_all) {
++        return ir_block;  // it is thrown away
++    }
++
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+     if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+index 14332f2..7a259a2 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -50,6 +50,7 @@ protected:
+     const u8* GuestCode(u32 start, size_t size) const override;
+     std::optional<u64> GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
+     std::optional<u64> TranslatedCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
++    bool ReadAll() const override { return read_all; }
+     // Throwback32: the current blocks made from guest code in `ranges`. The
+     // blocks are sorted into pages here, at an invalidation, and not when they
+     // are placed: most caches never see one.
+@@ -65,6 +66,7 @@ protected:
+     // Throwback32: the guest code the last GenerateIR() read, from the word its
+     // block starts in.
+     mutable std::vector<u32> read_words;
++    mutable bool read_all = false;  // and that it could read what it asked for
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+index 59df6b8..7094e29 100644
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -184,6 +184,10 @@ struct Jit::Impl final {
+         current_state.exclusive_state = false;
+     }
+ 
++    bool TranslateAhead() {
++        return current_address_space.TranslateAhead();
++    }
++
+     void DumpDisassembly() const {
+         ASSERT_FALSE("Unimplemented");
+     }
+@@ -294,6 +298,10 @@ void Jit::ClearExclusiveState() {
+     impl->ClearExclusiveState();
+ }
+ 
++bool Jit::TranslateAhead() {
++    return impl->TranslateAhead();
++}
++
+ void Jit::DumpDisassembly() const {
+     impl->DumpDisassembly();
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index fffd09e..e6d7779 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -15,6 +15,7 @@
+ #    include <sys/mman.h>
+ #endif
+ 
++#include <mcl/assert.hpp>
+ #include <mcl/bit_cast.hpp>
+ 
+ #include "dynarmic/backend/arm64/a64_address_space.h"
+@@ -342,10 +343,76 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+         } else {
+             Stats::shared_private.fetch_add(1, std::memory_order_relaxed);
+         }
++        shared->LookAhead(emitted_links, 0);
+     }
+     return block_info.entry_point;
+ }
+ 
++bool AddressSpace::TranslateAhead() {
++    if (shared == nullptr || shared->verify) {
++        return false;
++    }
++    if (!only_ahead) {
++        only_ahead = true;
++        most_read_words = kMostAheadWords;
++        mcl::throw_on_failed_assert();
++    }
++    A32::SharedCode::Impl::Wanted next = shared->NextAhead();
++    A32::SavedCode* const saved = shared->saved.load(std::memory_order_acquire);
++    if (saved != nullptr && saved->verify) {
++        return false;
++    }
++    const CodeImage* const image = Image();
++    if (shared->Has(next.descriptor) || (saved != nullptr && saved->Has(next.descriptor))
++        || (image != nullptr && image->Names(next.descriptor))
++        // The newest is often the one that the guest is at by now. It has no
++        // claim here in turn: a guest thread never waits for one that only
++        // gets a core when no other wants it.
++        || shared->IsClaimed(next.descriptor)) {
++        return true;
++    }
++    try {
++        MakeAhead(next);
++    } catch (const mcl::assertion_failed&) {
++        // Bytes that are no code: a literal behind a call that never returns.
++        ClearCache();
++    }
++    return true;
++}
++
++void AddressSpace::MakeAhead(const A32::SharedCode::Impl::Wanted& next) {
++    const IR::LocationDescriptor descriptor{next.descriptor};
++    const u64 started_epoch = shared->Epoch();
++    const auto t0 = Clock::now();
++    IR::Block ir_block = GenerateIR(descriptor);
++    const IR::LocationDescriptor end_location = ir_block.EndLocation();
++    const std::optional<u64> guest_hash = TranslatedCodeHash(descriptor, end_location);
++    if (!ReadAll() || !guest_hash) {
++        return;
++    }
++    if (Get(descriptor) != nullptr) {
++        InvalidateBasicBlocks({descriptor});
++    }
++    dropped_here.clear();
++    const EmittedBlockInfo block_info = Emit(std::move(ir_block));
++    if (block_info.jit_pointer) {
++        return;
++    }
++    A32::SharedBlock block = Snapshot(block_info, end_location, false);
++    block.guest_hash = *guest_hash;
++    A32::PackedBlock::Ptr packed = A32::PackedBlock::Pack(descriptor.Value(), block, LinkedWords(block));
++    if (packed == nullptr) {
++        return;
++    }
++    packed->flags |= A32::PackedBlock::kAhead;
++    if (shared->PublishAhead(std::move(packed), started_epoch)) {
++        namespace Stats = TranslationStatsCounters;
++        Stats::ahead_made.fetch_add(1, std::memory_order_relaxed);
++        Stats::ahead_ns.fetch_add(Ns(Clock::now() - t0), std::memory_order_relaxed);
++        shared->LookAhead(emitted_links, next.depth + 1);
++    }
++}
++
+ void AddressSpace::CountCopy(u64 ns, bool first_load) {
+     ++copy_counts.copied;
+     copy_counts.copy_ns += ns;
+@@ -420,9 +487,34 @@ CodePtr AddressSpace::CopyBlock(const A32::PackedBlock& block) {
+ CodePtr AddressSpace::CopyShared(IR::LocationDescriptor descriptor) {
+     const auto t0 = Clock::now();
+     CodePtr copied = nullptr;
+-    if (shared->WithBlock(descriptor.Value(), [&](const A32::PackedBlock& block) { copied = CopyBlock(block); })) {
+-        CountCopy(Ns(Clock::now() - t0), false);
++    A32::PackedBlock::Ptr taken;  // a block made ahead that this Jit is the first to take
++    bool changed = false;         // made ahead, of code that is not there any more
++    shared->WithBlock(descriptor.Value(), [&](A32::PackedBlock& block) {
++        if ((block.flags & A32::PackedBlock::kAhead) != 0) {
++            if (GuestCodeHash(descriptor, IR::LocationDescriptor{block.end_descriptor}) != block.guest_hash) {
++                changed = true;
++                return;
++            }
++            block.flags &= static_cast<u16>(~A32::PackedBlock::kAhead);
++            taken = block.Copy();
++        }
++        copied = CopyBlock(block);
++    });
++    if (copied == nullptr) {
++        if (changed && shared->DropAhead(descriptor.Value())) {
++            TranslationStatsCounters::ahead_stale.fetch_add(1, std::memory_order_relaxed);
++        }
++        return nullptr;
++    }
++    if (taken != nullptr) {
++        TranslationStatsCounters::ahead_taken.fetch_add(1, std::memory_order_relaxed);
++        A32::SavedCode* const saved = shared->saved.load(std::memory_order_acquire);
++        if (saved != nullptr && !saved->verify && (taken->flags & A32::PackedBlock::kProcessOnly) == 0) {
++            Save(*saved, *taken);
++        }
++        shared->LookAhead({taken->Links(), taken->links}, 0);
+     }
++    CountCopy(Ns(Clock::now() - t0), false);
+     return copied;
+ }
+ 
+@@ -482,6 +574,20 @@ void AddressSpace::VerifySaved(IR::LocationDescriptor descriptor, const A32::Sha
+     }
+ }
+ 
++void AddressSpace::Save(A32::SavedCode& saved, const A32::PackedBlock& block) {
++    namespace Stats = TranslationStatsCounters;
++    switch (saved.Save(block)) {
++    case A32::SavedCode::SaveResult::Written:
++        Stats::saved_written.fetch_add(1, std::memory_order_relaxed);
++        break;
++    case A32::SavedCode::SaveResult::Dropped:
++        Stats::saved_dropped.fetch_add(1, std::memory_order_relaxed);
++        break;
++    case A32::SavedCode::SaveResult::Known:
++        break;
++    }
++}
++
+ void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
+                                 const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text) {
+     namespace Stats = TranslationStatsCounters;
+@@ -571,16 +677,7 @@ void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationD
+         return;
+     }
+     if (save) {
+-        switch (saved->Save(*packed)) {
+-        case A32::SavedCode::SaveResult::Written:
+-            Stats::saved_written.fetch_add(1, std::memory_order_relaxed);
+-            break;
+-        case A32::SavedCode::SaveResult::Dropped:
+-            Stats::saved_dropped.fetch_add(1, std::memory_order_relaxed);
+-            break;
+-        case A32::SavedCode::SaveResult::Known:
+-            break;
+-        }
++        Save(*saved, *packed);
+     }
+     if (!shared->Publish(std::move(packed), started_epoch)) {
+         Stats::shared_stale.fetch_add(1, std::memory_order_relaxed);
+@@ -717,7 +814,8 @@ bool AddressSpace::IsDoor(CodePtr entry) {
+ 
+ void AddressSpace::OpenDoors(std::span<const A32::PackedBlock::Link> block_links, CodeSync& sync) {
+     CodeImage* const image = Image();
+-    if (image == nullptr) {
++    // Looking for a block in the image checks its guest code.
++    if (image == nullptr || only_ahead) {
+         return;
+     }
+     const auto guest_code = [this](u32 start, size_t size) { return GuestCode(start, size); };
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 9ecf0f5..d3829e7 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -46,6 +46,10 @@ public:
+ 
+     CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+ 
++    // Throwback32: Jit::TranslateAhead. The cache is only the place where the
++    // code is written then; nothing in it runs.
++    bool TranslateAhead();
++
+     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+ 
+     void ClearCache();
+@@ -72,6 +76,8 @@ protected:
+     // still hashes the same.
+     CodePtr LoadSaved(IR::LocationDescriptor descriptor);
+     CodePtr CopyBlock(const A32::PackedBlock& block);
++    // Adds a block to the saved file.
++    static void Save(A32::SavedCode& saved, const A32::PackedBlock& block);
+     void ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location,
+                       const EmittedBlockInfo& block_info, u64 started_epoch, std::string ir_text);
+     // Verify mode of the saved file: compares a fresh translation with the
+@@ -79,6 +85,14 @@ protected:
+     void VerifySaved(IR::LocationDescriptor descriptor, const A32::SharedBlock& block);
+     A32::SharedCode::Impl* shared = nullptr;
+ 
++    // TranslateAhead() may come upon anything, a megabyte of zeros too: how far
++    // GenerateIR() reads, and whether it read all that it wanted to.
++    static constexpr size_t kMostAheadWords = 512;
++    size_t most_read_words = ~size_t{0};
++    virtual bool ReadAll() const { return false; }
++    bool only_ahead = false;
++    void MakeAhead(const A32::SharedCode::Impl::Wanted& next);
++
+     // The code image of the saved file, or null.
+     CodeImage* Image() const {
+         return shared != nullptr ? static_cast<CodeImage*>(shared->image.load(std::memory_order_acquire)) : nullptr;
+diff --git a/src/dynarmic/backend/riscv64/a32_interface.cpp b/src/dynarmic/backend/riscv64/a32_interface.cpp
+index dac4d2d..24b3119 100644
+--- a/src/dynarmic/backend/riscv64/a32_interface.cpp
++++ b/src/dynarmic/backend/riscv64/a32_interface.cpp
+@@ -210,6 +210,10 @@ void Jit::ClearExclusiveState() {
+     impl->ClearExclusiveState();
+ }
+ 
++bool Jit::TranslateAhead() {
++    return false;
++}
++
+ void Jit::DumpDisassembly() const {
+     impl->DumpDisassembly();
+ }
+diff --git a/src/dynarmic/backend/x64/a32_interface.cpp b/src/dynarmic/backend/x64/a32_interface.cpp
+index 1ffcef2..97a05f7 100644
+--- a/src/dynarmic/backend/x64/a32_interface.cpp
++++ b/src/dynarmic/backend/x64/a32_interface.cpp
+@@ -344,6 +344,10 @@ void Jit::ClearExclusiveState() {
+     impl->ClearExclusiveState();
+ }
+ 
++bool Jit::TranslateAhead() {
++    return false;
++}
++
+ void Jit::DumpDisassembly() const {
+     impl->DumpDisassembly();
+ }
+diff --git a/src/dynarmic/common/packed_block.h b/src/dynarmic/common/packed_block.h
+index 24b4eac..4d3b79c 100644
+--- a/src/dynarmic/common/packed_block.h
++++ b/src/dynarmic/common/packed_block.h
+@@ -4,7 +4,7 @@
+  * the relocations, the fastmem patches and the code. It is what the shared
+  * store holds and, byte for byte, what the saved file holds (compressed), so a
+  * block goes from the file to a Jit's code cache with one copy. The code words
+- * a copy links itself are 0. Never changed once it is made.
++ * a copy links itself are 0. Never changed once it is made, but for kAhead.
+  *
+  * A change to any struct here is a change of the file format: raise kFormat
+  * (saved_code.cpp).
+@@ -14,6 +14,7 @@
+ 
+ #include <cstddef>
+ #include <cstdlib>
++#include <cstring>
+ #include <memory>
+ #include <type_traits>
+ #include <vector>
+@@ -57,6 +58,9 @@ struct PackedBlock {
+     static constexpr u16 kFastmemMarked = 1;
+     // It holds a host address of this process: never saved.
+     static constexpr u16 kProcessOnly = 2;
++    // Made ahead, and no Jit has taken it (SharedCode::Impl::LookAhead). Never
++    // in a file.
++    static constexpr u16 kAhead = 4;
+ 
+     u64 descriptor;
+     u64 end_descriptor;
+@@ -84,6 +88,11 @@ struct PackedBlock {
+         void operator()(PackedBlock* block) const { std::free(block); }
+     };
+     using Ptr = std::unique_ptr<PackedBlock, Free>;
++    Ptr Copy() const {
++        Ptr copy{static_cast<PackedBlock*>(std::malloc(bytes))};
++        std::memcpy(static_cast<void*>(copy.get()), this, bytes);
++        return copy;
++    }
+ 
+     /// The block packed, or null when a number in it does not fit. `linked`:
+     /// the code words a copy links itself.
+diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
+index f577e26..e7a6e13 100644
+--- a/src/dynarmic/common/shared_code.cpp
++++ b/src/dynarmic/common/shared_code.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <algorithm>
+ #include <new>
++#include <thread>
++#include <utility>
+ 
+ #include <unistd.h>
+ 
+@@ -233,6 +235,98 @@ bool SharedCode::Impl::Publish(PackedBlock::Ptr block, u64 started_epoch) {
+     return true;
+ }
+ 
++void SharedCode::Impl::LookAhead(std::span<const PackedBlock::Link> links, std::size_t depth) {
++    if (depth >= kAheadDepth || !ahead.load(std::memory_order_relaxed)) {
++        return;
++    }
++    for (const PackedBlock::Link& link : links) {
++        if (Has(link.target)) {
++            continue;
++        }
++        const std::lock_guard lock{ahead_mutex};
++        Newest& list = wanted[depth];
++        list.descriptors[list.next] = link.target;
++        list.next = (list.next + 1) % list.descriptors.size();
++        if (list.count < list.descriptors.size()) {
++            ++list.count;
++            ahead_queued.fetch_add(1, std::memory_order_relaxed);
++        }
++        if (ahead_waiting != 0) {
++            ahead_wake.notify_one();
++        }
++    }
++}
++
++SharedCode::Impl::Wanted SharedCode::Impl::NextAhead() {
++    std::unique_lock lock{ahead_mutex};
++    ahead.store(true, std::memory_order_relaxed);
++    for (;;) {
++        for (std::size_t depth = 0; depth < kAheadDepth; ++depth) {
++            Newest& list = wanted[depth];
++            if (list.count != 0) {
++                --list.count;
++                ahead_queued.fetch_sub(1, std::memory_order_relaxed);
++                list.next = (list.next + list.descriptors.size() - 1) % list.descriptors.size();
++                return {list.descriptors[list.next], depth};
++            }
++        }
++        // New code comes in bursts, and a thread that sleeps takes longer to
++        // come back than a guest thread to make the block: it looks for a
++        // moment longer before it sleeps.
++        lock.unlock();
++        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{200};
++        while (ahead_queued.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < until) {
++            std::this_thread::yield();
++        }
++        lock.lock();
++        if (ahead_queued.load(std::memory_order_relaxed) == 0) {
++            ++ahead_waiting;
++            ahead_wake.wait(lock);
++            --ahead_waiting;
++        }
++    }
++}
++
++bool SharedCode::Impl::PublishAhead(PackedBlock::Ptr block, u64 started_epoch) {
++    const u64 descriptor = block->descriptor;
++    {
++        Stripe& stripe = StripeOf(PageOf(descriptor));
++        const std::lock_guard lock{stripe.mutex};
++        if (!StillCurrent(static_cast<u32>(descriptor), static_cast<u32>(block->end_descriptor), started_epoch)
++            || !stripe.blocks.try_emplace(descriptor, std::move(block)).second) {
++            return false;
++        }
++        stripe.by_page[PageOf(descriptor)].push_back(descriptor);
++    }
++    u64 oldest;
++    {
++        const std::lock_guard lock{ahead_mutex};
++        ahead_unused.resize(kAheadUnused, kNoBlock);
++        oldest = std::exchange(ahead_unused[ahead_oldest], descriptor);
++        ahead_oldest = (ahead_oldest + 1) % kAheadUnused;
++    }
++    if (oldest != kNoBlock) {
++        DropAhead(oldest);
++    }
++    return true;
++}
++
++bool SharedCode::Impl::DropAhead(u64 descriptor) {
++    Stripe& stripe = StripeOf(PageOf(descriptor));
++    const std::lock_guard lock{stripe.mutex};
++    const auto iter = stripe.blocks.find(descriptor);
++    if (iter == stripe.blocks.end() || (iter->second->flags & PackedBlock::kAhead) == 0) {
++        return false;
++    }
++    stripe.blocks.erase(iter);
++    const auto page = stripe.by_page.find(PageOf(descriptor));
++    std::erase(page->second, descriptor);
++    if (page->second.empty()) {
++        stripe.by_page.erase(page);
++    }
++    return true;
++}
++
+ bool SharedCode::Impl::PublishToVerify(u64 descriptor, SharedBlock block, u64 started_epoch) {
+     const std::lock_guard lock{verify_mutex};
+     if (!StillCurrent(static_cast<u32>(descriptor), static_cast<u32>(block.end_descriptor), started_epoch)) {
+diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
+index 7288c83..1c099c6 100644
+--- a/src/dynarmic/common/shared_code.h
++++ b/src/dynarmic/common/shared_code.h
+@@ -19,6 +19,8 @@
+  *    epoch before it takes any stripe's lock, so either Publish() reads the new
+  *    epoch, or its block is in the stripe before Invalidate() gets there and
+  *    goes again. For a saved block the exchange in SavedCode::Take fails.
++ *    The hash of a block made ahead is taken under its stripe's lock: one of
++ *    the old code is over before Invalidate() gets there and drops the block.
+  */
+ 
+ #pragma once
+@@ -31,6 +33,7 @@
+ #include <functional>
+ #include <map>
+ #include <mutex>
++#include <span>
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -175,7 +178,7 @@ struct SharedCode::Impl {
+     static u32 PageOf(u64 descriptor) { return static_cast<u32>(descriptor) >> 12; }
+     Stripe& StripeOf(u32 page) { return stripes[(page * 0x9e3779b1u) >> 26]; }
+ 
+-    /// Calls use(const PackedBlock&) on the published block, under its stripe's
++    /// Calls use(PackedBlock&) on the published block, under its stripe's
+     /// lock. False when there is none.
+     template<typename Use>
+     bool WithBlock(u64 descriptor, Use&& use) {
+@@ -185,9 +188,12 @@ struct SharedCode::Impl {
+         if (iter == stripe.blocks.end()) {
+             return false;
+         }
+-        use(static_cast<const PackedBlock&>(*iter->second));
++        use(*iter->second);
+         return true;
+     }
++    bool Has(u64 descriptor) {
++        return WithBlock(descriptor, [](const PackedBlock&) {});
++    }
+ 
+     enum class Claim {
+         Copy,       // published now (or the maker gave up): try the copy again
+@@ -199,6 +205,10 @@ struct SharedCode::Impl {
+     /// waiting on this thread) only costs the time it would take to translate.
+     Claim ClaimOrWait(u64 descriptor, std::chrono::microseconds limit, u64& waited_ns);
+     void Release(u64 descriptor);
++    bool IsClaimed(u64 descriptor) {
++        const std::lock_guard lock{claims_mutex};
++        return in_flight.contains(descriptor);
++    }
+ 
+     /// False when an invalidation came in after `started_epoch` was read.
+     bool Publish(PackedBlock::Ptr block, u64 started_epoch);
+@@ -206,6 +216,34 @@ struct SharedCode::Impl {
+ 
+     void Invalidate(u32 start, std::size_t length);
+ 
++    /// Translating ahead (Jit::TranslateAhead). Nearly every block that a
++    /// guest runs for the first time was named by the end of one that ran
++    /// before it (96% in the starts of two Unity games). So other threads make
++    /// what a new block names, and what that names, kAheadDepth steps away,
++    /// before a Jit asks. About half of it is asked for.
++    ///
++    /// Such a block is published with PackedBlock::kAhead. The first Jit that
++    /// takes it hashes the guest code, like that of a block from the saved
++    /// file: until then none of it had run, so nobody had to say that it
++    /// changed. From then on it is a block like the others, and only then is
++    /// it saved.
++    static constexpr std::size_t kAheadDepth = 4;
++    /// Blocks that no Jit has taken, at most (some 25 MB); the oldest go.
++    static constexpr std::size_t kAheadUnused = 1 << 16;
++    struct Wanted {
++        u64 descriptor;
++        std::size_t depth;  // from 0
++    };
++    /// Whether anybody makes blocks ahead.
++    std::atomic<bool> ahead{false};
++    void LookAhead(std::span<const PackedBlock::Link> links, std::size_t depth);
++    /// What to make next, the nearest first and the newest of those. Waits for it.
++    Wanted NextAhead();
++    /// Publish() for a block made ahead: one that is there already stays.
++    bool PublishAhead(PackedBlock::Ptr block, u64 started_epoch);
++    /// Drops the block if it was made ahead and no Jit has taken it.
++    bool DropAhead(u64 descriptor);
++
+     std::string saved_path;
+     u64 saved_key = 0;
+     bool make_images = false;
+@@ -215,6 +253,19 @@ struct SharedCode::Impl {
+ private:
+     std::once_flag older_once;
+     std::atomic<SavedCode*> older{nullptr};
++    std::mutex ahead_mutex;
++    std::condition_variable ahead_wake;
++    unsigned ahead_waiting = 0;
++    std::atomic<u32> ahead_queued{0};  // in all of `wanted`; written under ahead_mutex
++    struct Newest {
++        std::array<u64, 256> descriptors;
++        std::size_t next = 0;
++        std::size_t count = 0;
++    };
++    std::array<Newest, kAheadDepth> wanted;
++    static constexpr u64 kNoBlock = ~u64{0};
++    std::vector<u64> ahead_unused;  // the last kAheadUnused made, in a ring
++    std::size_t ahead_oldest = 0;
+     /// Under the lock the block goes in with. False when the epoch has moved on.
+     bool StillCurrent(u32 pc, u32 end, u64 started_epoch);
+ };
+diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
+index e1c5b40..02d8d0e 100644
+--- a/src/dynarmic/interface/A32/a32.h
++++ b/src/dynarmic/interface/A32/a32.h
+@@ -81,6 +81,17 @@ public:
+     /// Clears exclusive state for this core.
+     void ClearExclusiveState();
+ 
++    /**
++     * Throwback32: makes one of the blocks that the other Jits of this one's
++     * SharedCode are likely to ask for next, and waits until there is one. For
++     * a thread that does nothing else, on a Jit of its own that never runs. It
++     * reads guest code that nobody may ever have run: MemoryReadCode() must
++     * answer for any address, with nothing where it can't be read. No other
++     * callback is made.
++     * @return False when there is nothing to do, now or later.
++     */
++    bool TranslateAhead();
++
+     /**
+      * Returns true if Jit::Run was called but hasn't returned yet.
+      * i.e.: We're in a callback.
+diff --git a/src/dynarmic/interface/translation_stats.h b/src/dynarmic/interface/translation_stats.h
+index 5d76306..201f1f0 100644
+--- a/src/dynarmic/interface/translation_stats.h
++++ b/src/dynarmic/interface/translation_stats.h
+@@ -68,6 +68,12 @@ struct TranslationStats {
+     std::uint64_t image_blocks = 0;    // in the image this run started with
+     std::uint64_t image_check_ns = 0;  // time comparing it with the guest code, over all threads
+     std::uint64_t image_killed = 0;    // of its blocks: their guest code was not or is no longer the same
++    // Blocks made ahead (Jit::TranslateAhead). They are in none of the counts
++    // above when they are made, and in shared_copied when they are taken.
++    std::uint64_t ahead_made = 0;
++    std::uint64_t ahead_ns = 0;
++    std::uint64_t ahead_taken = 0;  // by a Jit that would have made them
++    std::uint64_t ahead_stale = 0;  // asked for, but their guest code hashed otherwise by then
+ };
+ 
+ namespace TranslationStatsCounters {
+@@ -109,6 +115,10 @@ inline std::atomic<std::uint64_t> saved_verify_mismatch{0};
+ inline std::atomic<std::uint64_t> image_blocks{0};
+ inline std::atomic<std::uint64_t> image_check_ns{0};
+ inline std::atomic<std::uint64_t> image_killed{0};
++inline std::atomic<std::uint64_t> ahead_made{0};
++inline std::atomic<std::uint64_t> ahead_ns{0};
++inline std::atomic<std::uint64_t> ahead_taken{0};
++inline std::atomic<std::uint64_t> ahead_stale{0};
+ }  // namespace TranslationStatsCounters
+ 
+ inline TranslationStats GetTranslationStats() {
+@@ -125,7 +135,8 @@ inline TranslationStats GetTranslationStats() {
+             saved_indexed.load(r), saved_open_ns.load(r), saved_loaded.load(r), saved_load_ns.load(r),
+             saved_stale.load(r), saved_bad.load(r), saved_written.load(r), saved_dropped.load(r),
+             saved_verify_checked.load(r), saved_verify_mismatch.load(r),
+-            image_blocks.load(r), image_check_ns.load(r), image_killed.load(r)};
++            image_blocks.load(r), image_check_ns.load(r), image_killed.load(r),
++            ahead_made.load(r), ahead_ns.load(r), ahead_taken.load(r), ahead_stale.load(r)};
+ }
+ 
+ }  // namespace Dynarmic

@@ -3,6 +3,7 @@
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 // Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id; it first drops other games' files, least recently played first, to keep the folder under 1 GB.
 // Also: a code image is made of the saved translations while the game runs, and the next run runs it in place (KeepImages, switch debug.armbat.codeimage); cp15's words are named to dynarmic, so blocks that read the thread pointer are shared and saved too.
+// Also: two threads of their own translate the blocks that guest threads are about to need (StartAhead, switch debug.armbat.ahead).
 // Also: GuestCode gives dynarmic a block's guest code in one piece, for the hash a saved or shared block is checked with; the switches inside dynarmic that change its code (CodeFlags) are part of the store's settings and of the file's key.
 // Also: a memory fault over a page edge reports the first byte that is not mapped, not the start of the access.
 #include "armbat/a32_machine.h"
@@ -51,6 +52,7 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <tuple>
 #include "armbat/bench.h"
 
@@ -1059,6 +1061,105 @@ std::shared_ptr<Dynarmic::A32::SharedCode> SharedCodeFor(const Dynarmic::A32::Us
     return store;
 }
 
+// The guest as a thread sees it that translates ahead: code only, and nothing
+// at an address where nothing is mapped. It reads through the kernel, as the
+// guest may take a page away at any moment.
+class AheadCallbacks final : public Dynarmic::A32::UserCallbacks {
+public:
+    using VAddr = Dynarmic::A32::VAddr;
+
+    explicit AheadCallbacks(const std::byte* arena) : arena_(arena) {}
+
+    // Reads anew from here on.
+    void Forget() { have_ = false; }
+
+    std::optional<std::uint32_t> MemoryReadCode(VAddr addr) override {
+        const VAddr from = addr & ~static_cast<VAddr>(sizeof(bytes_) - 1);
+        if (!have_ || from != from_) {
+            const iovec here{bytes_, sizeof(bytes_)};
+            const iovec there{const_cast<std::byte*>(arena_ + from), sizeof(bytes_)};
+            have_ = ::process_vm_readv(::getpid(), &here, 1, &there, 1, 0) == sizeof(bytes_);
+            from_ = from;
+        }
+        if (!have_) {
+            return std::nullopt;
+        }
+        std::uint32_t value;
+        std::memcpy(&value, bytes_ + (addr - from), sizeof(value));
+        return ApplyGuestProbes(addr, value);
+    }
+
+    std::uint8_t MemoryRead8(VAddr) override { return 0; }
+    std::uint16_t MemoryRead16(VAddr) override { return 0; }
+    std::uint32_t MemoryRead32(VAddr) override { return 0; }
+    std::uint64_t MemoryRead64(VAddr) override { return 0; }
+    void MemoryWrite8(VAddr, std::uint8_t) override {}
+    void MemoryWrite16(VAddr, std::uint16_t) override {}
+    void MemoryWrite32(VAddr, std::uint32_t) override {}
+    void MemoryWrite64(VAddr, std::uint64_t) override {}
+    void InterpreterFallback(VAddr, std::size_t) override {}
+    void CallSVC(std::uint32_t) override {}
+    void ExceptionRaised(VAddr, Dynarmic::A32::Exception) override {}
+    void AddTicks(std::uint64_t) override {}
+    std::uint64_t GetTicksRemaining() override { return 0; }
+
+private:
+    const std::byte* const arena_;
+    alignas(4) std::byte bytes_[256];  // never over the edge of a page
+    VAddr from_ = 0;
+    bool have_ = false;
+};
+
+// Starts the threads that translate ahead of the guest's (dynarmic
+// Jit::TranslateAhead), once for each store of shared blocks. They sleep while
+// the guest meets no new code. In a first start they make two thirds of the
+// blocks that a guest thread would have stopped for.
+void StartAhead(const Dynarmic::A32::UserConfig& user_config) {
+    // The x64 backend has no shared blocks.
+#if defined(__aarch64__)
+    static const int threads = [] {
+        const std::string value = LogSwitch("debug.armbat.ahead");
+        const unsigned cores = std::thread::hardware_concurrency();
+        const int chosen = !value.empty() ? std::clamp(std::atoi(value.c_str()), 0, 4)
+                           : cores >= 6   ? 2
+                           : cores >= 4   ? 1
+                                          : 0;
+        ARMBAT_LOG_INFO("Armbat", "jit: %d threads translate ahead", chosen);
+        return chosen;
+    }();
+    if (threads == 0 || user_config.shared_code == nullptr || !user_config.fastmem_pointer) {
+        return;
+    }
+    {
+        static std::set<const Dynarmic::A32::SharedCode*> started;  // under g_stores_mutex
+        const std::lock_guard lock(g_stores_mutex);
+        if (!started.insert(user_config.shared_code.get()).second) {
+            return;
+        }
+    }
+    for (int i = 0; i < threads; ++i) {
+        std::thread([config = user_config]() mutable {
+            ::pthread_setname_np(::pthread_self(), "tb32-ahead");
+            // The guest's own threads come first.
+            ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), 10);
+            AheadCallbacks callbacks(reinterpret_cast<const std::byte*>(*config.fastmem_pointer));
+            std::uint32_t tls = 0;
+            const auto cp15 = std::make_shared<Cp15>(&tls);
+            config.callbacks = &callbacks;
+            config.coprocessors[15] = cp15;
+            config.coprocessor_words = cp15->Words();
+            config.code_cache_size = 4 * 1024 * 1024;
+            Dynarmic::A32::Jit jit(config);
+            while (jit.TranslateAhead()) {
+                callbacks.Forget();
+            }
+        }).detach();
+    }
+#else
+    static_cast<void>(user_config);
+#endif
+}
+
 }  // namespace
 
 struct A32Machine::Impl {
@@ -1136,6 +1237,7 @@ struct A32Machine::Impl {
         }();
         user_config.optimizations &= ~static_cast<Dynarmic::OptimizationFlag>(jit_off);
         user_config.shared_code = SharedCodeFor(user_config, config);
+        StartAhead(user_config);
         auto jit = std::make_unique<Dynarmic::A32::Jit>(user_config);
         jit->SetCpsr(kUserModeCpsr);
         callbacks->Attach(jit.get());
