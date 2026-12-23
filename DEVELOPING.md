@@ -209,8 +209,8 @@ the game; a JIT that needs one sooner unpacks it itself. A region that fills
 slowly is written after 1 s, a tiny one after 10 s, so a killed game loses only
 the last blocks. A file of another format version or key is started over.
 
-Limits: a file stops growing at 256 MB, and all games' files together stay
-under 1 GB, least recently played dropped first (a file's time is set when
+Limits: a file stops growing at 256 MB, a game's code image (same folder and
+suffix) at 128 MB, and all games' files together stay under 1 GB, least recently played dropped first (a file's time is set when
 its game opens it; a file a running game holds stays).
 - Container: every game's file sits in the app's own folder. When a game
   starts, the runtime deletes other games' files there until they and a full

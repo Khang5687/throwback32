@@ -195,9 +195,9 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
   and stop. Throwback32 does not fake Google Play.
 - Saved translations (they make a game's next start faster) can take up to
   256 MB per game. The game's page shows the size and can clear them. The
-  release after 0.1.3 makes them about a third of the size and keeps all
-  games together under 1 GB. It deletes the least recently played game's
-  first.
+  release after 0.1.3 makes them about a third of the size, adds a file of up
+  to 128 MB per game that saves memory, and keeps all games together under
+  1 GB. It deletes the least recently played game's first.
 
 ## Install
 
