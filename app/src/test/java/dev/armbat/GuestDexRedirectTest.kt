@@ -310,6 +310,7 @@ class GuestDexRedirectTest {
                 listOf("Ljava/lang/String;", "I", "Landroid/app/Notification;"),
             ) to "V",
             Triple("Landroid/app/NotificationManager;", "cancel", listOf("I")) to "V",
+            Triple("Landroid/app/NotificationManager;", "cancel", listOf("Ljava/lang/String;", "I")) to "V",
         )
         for ((call, returnType) in calls) {
             assertReachesStaticHelper(call, returnType)

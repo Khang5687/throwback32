@@ -645,6 +645,7 @@ internal class MadeDex(
                 call("Landroid/app/AlarmManager;", "cancel", "V", virtual, PENDING),
                 call("Landroid/app/AlarmManager;", "setExact", "V", virtual, "I", "J", PENDING),
                 call("Landroid/app/NotificationManager;", "notify", "V", virtual, STRING, "I", "Landroid/app/Notification;"),
+                call("Landroid/app/NotificationManager;", "cancel", "V", virtual, STRING, "I"),
                 call("Landroid/app/Notification\$Builder;", "setContent", "Landroid/app/Notification\$Builder;", virtual, REMOTE_VIEWS),
                 call("Landroid/location/Geocoder;", "getFromLocation", "Ljava/util/List;", virtual, "D", "D", "I"),
                 call("Landroid/content/pm/ShortcutManager;", "removeAllDynamicShortcuts", "V", virtual),
@@ -667,7 +668,7 @@ internal class MadeDex(
             call("Landroid/widget/VideoView;", "setVideoPath", "V", Opcode.INVOKE_SUPER, STRING),
             call("Landroid/webkit/WebChromeClient;", "onConsoleMessage", "Z", Opcode.INVOKE_VIRTUAL, "Landroid/webkit/ConsoleMessage;"),
             call("Ljava/net/URL;", "openConnection", "Ljava/net/URLConnection;", Opcode.INVOKE_VIRTUAL, "Ljava/net/Proxy;"),
-            call("Landroid/app/NotificationManager;", "cancel", "V", Opcode.INVOKE_VIRTUAL, STRING, "I"),
+            call("Landroid/app/NotificationManager;", "cancelAll", "V", Opcode.INVOKE_VIRTUAL),
             call("Lcom/example/Other;", "exit", "V", Opcode.INVOKE_STATIC, "I"),
         )
     }
