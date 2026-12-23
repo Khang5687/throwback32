@@ -122,26 +122,19 @@ private:
 };
 
 // The machine's own kernel through its interface for 32-bit programs, with x86
-// call numbers.
+// call numbers. Build with TB32_NO_KERNEL32 to be a machine that has none.
+#if defined(__x86_64__) && !defined(TB32_NO_KERNEL32)
+#define TB32_HAS_KERNEL32 1
+#else
+#define TB32_HAS_KERNEL32 0
+#endif
+
 class Kernel32 {
 public:
     Kernel32() {
-#if defined(__x86_64__)
-        for (const auto& [start, size] : {std::pair{kData, kDataSize}, std::pair{kAfter, kAfterSize}}) {
-            void* const want = reinterpret_cast<void*>(static_cast<std::uintptr_t>(start));
-            if (::mmap(want, size, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != want) {
-                return;
-            }
+        if (!Attach()) {
+            Anywhere();
         }
-        // A kernel built without it kills the caller, so a child asks first.
-        const pid_t child = ::fork();
-        if (child == 0) {
-            ::_exit(Call(20 /* getpid */, {}) == ::getpid() ? 0 : 1);
-        }
-        int status = 1;
-        ready_ = child > 0 && ::waitpid(child, &status, 0) == child && status == 0;
-#endif
     }
 
     // False on another machine, or a kernel without it: such a property has no
@@ -155,7 +148,7 @@ public:
             a[used++] = value;
         }
         std::int32_t result = -ENOSYS;
-#if defined(__x86_64__)
+#if TB32_HAS_KERNEL32
         register std::uint64_t base __asm__("r12") = a[5];
         __asm__ volatile(
             "xchgq %%rbp, %%r12\n\t"
@@ -164,13 +157,51 @@ public:
             : "=a"(result), "+r"(base)
             : "a"(number), "b"(a[0]), "c"(a[1]), "d"(a[2]), "S"(a[3]), "D"(a[4])
             : "memory", "cc", "r8", "r9", "r10", "r11");
+#else
+        static_cast<void>(number);
 #endif
         return result;
     }
 
-    void* At(std::uint32_t address) { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)); }
+    void* At(std::uint32_t address) { return reinterpret_cast<void*>(shift_ + address); }
 
 private:
+    // The memory at the guest's own addresses, and a kernel that answers.
+    bool Attach() {
+#if TB32_HAS_KERNEL32
+        for (const auto& [start, size] : {std::pair{kData, kDataSize}, std::pair{kAfter, kAfterSize}}) {
+            void* const want = reinterpret_cast<void*>(static_cast<std::uintptr_t>(start));
+            if (::mmap(want, size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != want) {
+                return false;
+            }
+        }
+        // A kernel built without it kills the caller, so a child asks first.
+        const pid_t child = ::fork();
+        if (child == 0) {
+            ::_exit(Call(20 /* getpid */, {}) == ::getpid() ? 0 : 1);
+        }
+        int status = 1;
+        ready_ = child > 0 && ::waitpid(child, &status, 0) == child && status == 0;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // Both::Fill and Both::Put write this side too, in the properties that ask
+    // no reference: without a kernel its memory lies wherever there is room.
+    void Anywhere() {
+        void* const memory = ::mmap(nullptr, kAfter + kAfterSize - kData, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (memory == MAP_FAILED) {
+            std::printf("FAIL the reference has no memory\n");
+            std::exit(1);
+        }
+        shift_ = reinterpret_cast<std::uintptr_t>(memory) - kData;
+    }
+
+    std::uintptr_t shift_ = 0;
     bool ready_ = false;
 };
 

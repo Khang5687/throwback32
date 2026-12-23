@@ -188,7 +188,7 @@ std::string OneSetOfSettings(prop::Random& random) {
 std::string OneFullFolder(prop::Random& random) {
     const fs::path folder = Fresh("trim");
     constexpr std::uint64_t kMegabyte = 1u << 20;
-    constexpr std::uint64_t kRoom = (1024 - 256) * kMegabyte;  // beside a full file of this game
+    constexpr std::uint64_t kRoom = (1024 - 256 - 128) * kMegabyte;  // beside a full file and code image of this game
     struct File {
         std::string name;
         std::uint64_t bytes;

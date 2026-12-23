@@ -614,23 +614,12 @@ struct GuestContainer::Impl {
         // stack and TLS.
         kernel->SetThreadSpawner([this](const GuestKernel::CloneStart& start) -> std::uint32_t {
             A32Machine::Config config = machine->Settings();
-            std::uint32_t processor = 0;
-            {
-                const std::lock_guard lock(processor_mutex);
-                if (!free_processors.empty()) {
-                    processor = free_processors.back();
-                    free_processors.pop_back();
-                } else {
-                    processor = next_processor_id.fetch_add(1);
-                    if (processor >= A32Machine::Config::kProcessorLimit) {
-                        ARMBAT_LOG_ERROR("Armbat",
-                                            "clone: refused, %u guest threads already exist",
-                                            processor);
-                        return 0;
-                    }
-                }
+            config.processor_id = TakeProcessor();
+            if (config.processor_id == 0) {
+                ARMBAT_LOG_ERROR("Armbat", "clone: refused, all %zu guest threads exist",
+                                 A32Machine::Config::kProcessorLimit - 1);
+                return 0;
             }
-            config.processor_id = processor;
             const auto building = std::chrono::steady_clock::now();
             auto child = std::make_shared<A32Machine>(arena, config);
             const std::int64_t built_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -704,10 +693,7 @@ struct GuestContainer::Impl {
                             }
                         }
                     }
-                    {
-                        const std::lock_guard lock(processor_mutex);
-                        free_processors.push_back(processor);
-                    }
+                    ReturnProcessor(processor);
                 }
                 // The thread may have called into the framework, which attaches
                 // it to the Java runtime on first use.
@@ -852,19 +838,31 @@ struct GuestContainer::Impl {
     }
 
     // A distinct exclusive-monitor slot per guest thread. Threads that exit hand
-    // theirs back, so a game that re-creates workers does not exhaust them.
+    // theirs back, so a game that re-creates workers does not exhaust them. The
+    // slot comes back at the end of a thread's exit: when short threads start
+    // faster than old ones finish exiting, the new one waits for a slot. 0 (the
+    // main machine's) when none comes; the monitor does not check its bounds.
     std::uint32_t TakeProcessor() {
-        const std::lock_guard lock(processor_mutex);
-        if (!free_processors.empty()) {
-            const std::uint32_t processor = free_processors.back();
-            free_processors.pop_back();
-            return processor;
+        std::unique_lock lock(processor_mutex);
+        if (free_processors.empty()) {
+            if (next_processor_id < A32Machine::Config::kProcessorLimit) {
+                return next_processor_id++;
+            }
+            if (!processor_cv.wait_for(lock, std::chrono::seconds(2),
+                                       [this] { return !free_processors.empty(); })) {
+                return 0;
+            }
         }
-        const std::uint32_t processor = next_processor_id.fetch_add(1);
-        if (processor >= A32Machine::Config::kProcessorLimit) {
-            return A32Machine::Config::kProcessorLimit;
-        }
+        const std::uint32_t processor = free_processors.back();
+        free_processors.pop_back();
         return processor;
+    }
+
+    void ReturnProcessor(std::uint32_t processor) {
+        // Notified under the lock: teardown may follow the last exit at once.
+        const std::lock_guard lock(processor_mutex);
+        free_processors.push_back(processor);
+        processor_cv.notify_one();
     }
 
     // Makes the Thumb function at `from`, which no guest code has run yet, a jump
@@ -1007,10 +1005,14 @@ struct GuestContainer::Impl {
 
     // A machine for a platform thread, built on a lent context. Its own machine
     // is what keeps two platform threads from re-entering one, and the lent
-    // stack and TLS are what make its ARM frames legal.
+    // stack and TLS are what make its ARM frames legal. Null when every
+    // exclusive-monitor slot is taken.
     A32Machine* AttachMachine(std::uint32_t tls, std::uint32_t sp) {
         A32Machine::Config config = machine->Settings();
         config.processor_id = TakeProcessor();
+        if (config.processor_id == 0) {
+            return nullptr;
+        }
         auto attached_machine = std::make_shared<A32Machine>(arena, config);
         attached_machine->SetTickBudget(kUnlimitedTicks);
         attached_machine->CopySvcHandlersFrom(*machine);
@@ -1059,6 +1061,13 @@ struct GuestContainer::Impl {
         }
         const WorkerContext& context = contexts[index];
         A32Machine* attached_machine = AttachMachine(context.tls, context.sp);
+        if (attached_machine == nullptr) {
+            ARMBAT_LOG_ERROR("Armbat", "contexts: tid=%d refused, all %zu guest threads exist",
+                             ::gettid(), A32Machine::Config::kProcessorLimit - 1);
+            const std::lock_guard lock(context_mutex);
+            free_contexts.push_back(index);
+            return nullptr;
+        }
         *slot = index;
         ARMBAT_LOG_INFO("Armbat",
                             "contexts: tid=%d took slot %d tls=0x%08x sp=0x%08x", ::gettid(),
@@ -1095,12 +1104,7 @@ struct GuestContainer::Impl {
                 }
             }
         }
-        {
-            const std::lock_guard lock(processor_mutex);
-            if (processor < A32Machine::Config::kProcessorLimit) {
-                free_processors.push_back(processor);
-            }
-        }
+        ReturnProcessor(processor);
         if (index >= 0 && index < context_count && RetireLender(index)) {
             const std::lock_guard lock(context_mutex);
             free_contexts.push_back(index);
@@ -1536,11 +1540,12 @@ struct GuestContainer::Impl {
     // it.
     std::mutex spawned_mutex;
     std::vector<std::shared_ptr<A32Machine>> spawned;
-    std::atomic<std::uint32_t> next_processor_id{1};
     // Exclusive-monitor slots of threads that have exited. Every guest thread
     // needs a slot of its own, and a game that re-creates worker threads would
     // run out of them in a long session; they are handed back here instead.
     std::mutex processor_mutex;
+    std::condition_variable processor_cv;
+    std::uint32_t next_processor_id = 1;
     std::vector<std::uint32_t> free_processors;
     // Time spent building guest threads' machines, for the contexts line.
     std::atomic<std::int64_t> machine_build_us{0};

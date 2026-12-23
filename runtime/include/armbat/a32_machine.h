@@ -63,7 +63,7 @@ public:
         // monitor and each takes its own processor id. The monitor holds one
         // slot per id and indexes it without bounds checks, so it has to be
         // sized for every thread the container can ever hand out.
-        static constexpr std::size_t kProcessorLimit = 256;
+        static constexpr std::size_t kProcessorLimit = 1024;
         std::shared_ptr<Dynarmic::ExclusiveMonitor> exclusive_monitor;
         std::size_t processor_id = 0;
     };
