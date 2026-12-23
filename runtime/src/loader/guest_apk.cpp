@@ -37,17 +37,6 @@ std::string AssetRelative(const std::string& name) {
     return relative;
 }
 
-std::string AssetEntryName(const std::string& name) {
-    std::string relative = AssetRelative(name);
-    if (relative.empty()) {
-        return {};
-    }
-    if (relative.rfind("assets/", 0) != 0) {
-        relative.insert(0, "assets/");
-    }
-    return relative;
-}
-
 constexpr std::uint32_t kEndOfCentralDirectory = 0x06054b50;
 constexpr std::uint32_t kCentralHeader = 0x02014b50;
 constexpr std::uint32_t kLocalHeader = 0x04034b50;
@@ -68,6 +57,13 @@ std::uint32_t Read32(const std::uint8_t* bytes, std::size_t offset) {
 bool EndsWith(const std::string& text, const char* suffix) {
     const std::size_t length = std::strlen(suffix);
     return text.size() >= length && text.compare(text.size() - length, length, suffix) == 0;
+}
+
+// Whether `entry` is a library right in `directory`, the only place Android
+// installs libraries from.
+bool IsLibraryIn(const std::string& directory, const std::string& entry) {
+    return entry.rfind(directory, 0) == 0 && EndsWith(entry, ".so") &&
+           entry.find('/', directory.size()) == std::string::npos;
 }
 
 // The entry that holds the code of one library name.
@@ -132,6 +128,12 @@ bool GuestApk::ExtractEntry(const Entry& entry, const std::string& name,
         entry.local_offset + 30 + name_length + extra_length;
     if (data_offset + entry.compressed_size > size_) {
         if (error) *error = "data for '" + name + "' lies outside the file";
+        return false;
+    }
+
+    if (entry.method == 0 ? entry.size != entry.compressed_size
+                          : entry.size / 1032 > entry.compressed_size) {
+        if (error) *error = "the sizes of '" + name + "' cannot be right";
         return false;
     }
 
@@ -306,9 +308,8 @@ bool GuestApk::Open(const std::string& path, std::string* error) {
     // archive that carries an empty armeabi-v7a directory is an archive without
     // v7a libraries.
     for (const char* candidate : {"lib/armeabi-v7a/", "lib/armeabi/"}) {
-        const std::size_t length = std::strlen(candidate);
         const bool found = std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
-            return entry.name.compare(0, length, candidate) == 0 && EndsWith(entry.name, ".so");
+            return IsLibraryIn(candidate, entry.name);
         });
         if (found) {
             abi_directory_ = candidate;
@@ -349,10 +350,7 @@ std::vector<std::string> GuestApk::NativeLibraries() const {
         return names;
     }
     for (const Entry& entry : entries_) {
-        if (entry.name.rfind(abi_directory_, 0) != 0) {
-            continue;
-        }
-        if (!EndsWith(entry.name, ".so")) {
+        if (!IsLibraryIn(abi_directory_, entry.name)) {
             continue;
         }
         names.push_back(entry.name.substr(abi_directory_.size()));
@@ -368,6 +366,20 @@ bool GuestApk::Read(const std::string& name, std::vector<std::uint8_t>* out,
         return false;
     }
     return ExtractEntry(*entry, name, out, error);
+}
+
+std::string GuestApk::AssetEntryName(const std::string& name) const {
+    std::string relative = AssetRelative(name);
+    if (relative.empty()) {
+        return {};
+    }
+    std::string entry = "assets/" + relative;
+    if (relative.rfind("assets/", 0) != 0 || Find(entry) != nullptr ||
+        std::any_of(splits_.begin(), splits_.end(),
+                    [&](const auto& split) { return split->Find(entry) != nullptr; })) {
+        return entry;
+    }
+    return relative;
 }
 
 bool GuestApk::ReadAsset(const std::string& name, std::vector<std::uint8_t>* out,
@@ -475,12 +487,15 @@ int GuestApk::OpenAssetFileDescriptor(const std::string& name, std::uint64_t* st
 }
 
 std::vector<std::string> GuestApk::ListAssets(const std::string& directory) const {
-    std::string prefix = AssetRelative(directory);
-    if (prefix.rfind("assets/", 0) != 0) {
-        prefix.insert(0, "assets/");
+    std::string relative = AssetRelative(directory);
+    while (!relative.empty() && relative.back() == '/') {
+        relative.pop_back();
     }
-    while (!prefix.empty() && prefix.back() == '/') {
-        prefix.pop_back();
+    std::string prefix = relative.empty() ? "assets" : "assets/" + relative;
+    const auto has_folder = [&](const auto& apk) { return apk->directories_.count(prefix) != 0; };
+    if ((relative == "assets" || relative.rfind("assets/", 0) == 0) && !has_folder(this) &&
+        std::none_of(splits_.begin(), splits_.end(), has_folder)) {
+        prefix = relative;
     }
     // One directory may be spread over several APKs of a split install (an
     // asset pack per folder of assets/); the listing is their union.

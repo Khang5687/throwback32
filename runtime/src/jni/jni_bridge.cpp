@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -132,6 +133,10 @@ struct DeferredReturn {
 };
 
 thread_local DeferredReturn g_deferred_return;
+
+// The last time this thread made mirrored buffers equal on both sides
+// (SyncDirectBuffers), 0 once it made another env call since.
+thread_local std::uint64_t t_last_pass = 0;
 
 // Handles this thread made on the guest's behalf. A guest thread that runs its
 // own native loop never enters Java, so no frame ever returns to release them,
@@ -248,7 +253,7 @@ private:
 
 std::string ArgString(HleCall& call, std::uint32_t address) {
     std::string text;
-    call.ReadCString(address, text, 8192);
+    call.ReadCString(address, text, 0xffffffffu);
     return text;
 }
 
@@ -420,8 +425,9 @@ std::string DecodeMangled(const std::string& text) {
 // Splits a Java_* symbol into its package segments, the method name and, when the
 // method is overloaded, the mangled signature. `_0xxxx`, `_1`, `_2` and `_3` are
 // escapes, a plain `_` separates names and `__` introduces the signature.
+// `signature` stays unset without a `__`; `foo__` names the foo without parameters.
 bool SplitJavaSymbol(const std::string& symbol, std::vector<std::string>* segments,
-                     std::string* signature) {
+                     std::optional<std::string>* signature) {
     if (symbol.rfind("Java_", 0) != 0) {
         return false;
     }
@@ -721,12 +727,17 @@ struct JniBridge::Impl {
     std::atomic<std::size_t> local_ref_count{0};
     std::atomic<std::size_t> local_ref_history{0};
     std::atomic<std::size_t> local_ref_bytes{0};
+    // What the last pass left alive, or less since: the next one waits until
+    // a slack more was made.
+    std::atomic<std::size_t> local_ref_kept{0};
+    std::atomic<std::size_t> local_ref_kept_bytes{0};
     StableTable<MethodRef> method_refs;  // appended to under refs_mutex
     // Real JNI answers the same jmethodID for the same method for the life of the
     // VM. Callers key their own caches by it (Unity's proxy bridge does), so a
     // fresh index per call turns a cached method into an unknown one.
     std::unordered_map<jmethodID, std::uint32_t> method_ids;
     StableTable<FieldRef> field_refs;  // appended to under refs_mutex
+    std::unordered_map<jfieldID, std::uint32_t> field_ids;  // as method_ids
 
     jobject loader = nullptr;
     jmethodID loader_load_class = nullptr;
@@ -772,7 +783,9 @@ struct JniBridge::Impl {
         std::byte* host = nullptr;
         std::uint32_t guest = 0;
         std::uint64_t capacity = 0;
-        jweak buffer = nullptr;  // the buffer whose memory `host` is
+        // The buffers whose memory `host` is: a duplicate and its original are
+        // one memory, and the guest may keep the address of either.
+        std::vector<jweak> buffers;
         // The memory is not a Java array (Buffer.hasArray() is false): native
         // code lent it to Java and takes it back on its own schedule. A camera
         // Image plane is the case: after Image.close() the camera fills the same
@@ -784,9 +797,14 @@ struct JniBridge::Impl {
         // Refreshed from Java's memory since its last write-back: the guest may
         // still be working on these bytes.
         bool unsynced = false;
+        // For a Java array: the bytes both sides had when they were last found
+        // different and made equal. Tells who changed a byte.
+        std::vector<std::byte> synced;
+        std::uint64_t asked_in = 0;  // see t_last_pass
     };
     std::vector<DirectMirror> mirrors;
     std::mutex mirrors_mutex;
+    std::uint64_t passes = 0;  // SyncDirectBuffers calls; under mirrors_mutex
     // Read without the lock on every JNI call: the answer to "is there anything
     // to write back" is no nearly always, and a lock there would sit on the path
     // every guest JNI call takes.
@@ -1135,7 +1153,7 @@ struct JniBridge::Impl {
         if (!g_local_frames.empty()) {
             // The frame owns it: ReleaseLocalFrame hands it back when the native
             // call that made it returns.
-            g_local_frames.back().push_back(made);
+            AddToFrame(made);
         } else {
             // Nothing else will hand it back: the guest runs its own loop and
             // never returns to Java, so only the thread's exit can release it.
@@ -1148,6 +1166,21 @@ struct JniBridge::Impl {
             ReleaseIfLocal(env, object);
         }
         return handle;
+    }
+
+    // Caller holds refs_mutex. A native method that runs an engine's whole loop
+    // never returns, so its frame drops the released references itself before it
+    // grows: the list is never longer than twice what is alive.
+    void AddToFrame(const PendingRef& ref) {
+        std::vector<PendingRef>& frame = g_local_frames.back();
+        if (frame.size() >= 1024 && frame.size() == frame.capacity()) {
+            std::erase_if(frame, [this](const PendingRef& made) {
+                const Ref& entry = refs[made.handle - 1];
+                return entry.object == nullptr || entry.generation != made.generation;
+            });
+            frame.reserve(frame.size() * 2);
+        }
+        frame.push_back(ref);
     }
 
     // A handle the guest keeps for the life of the process. The reference is
@@ -1270,7 +1303,7 @@ struct JniBridge::Impl {
         ref_ids.erase(entry.object);
         if (!g_local_frames.empty()) {
             const PendingRef pending{handle, entry.generation, guest_owned};
-            g_local_frames.back().push_back(pending);
+            AddToFrame(pending);
             g_recent_deletes.push_back(pending);
             if (g_recent_deletes.size() > kDeferredDeletes) {
                 // Released now; the frame's later release finds the slot empty
@@ -1314,11 +1347,19 @@ struct JniBridge::Impl {
         static constexpr std::size_t kSlack = 4096;
         static constexpr std::size_t kListLimit = 65536;
         const std::size_t live_now = local_ref_count.load(std::memory_order_relaxed);
-        const bool over_budget = live_now > kLocalRefBudget + kSlack;
+        const std::size_t kept_before = local_ref_kept.load(std::memory_order_relaxed);
+        if (live_now < kept_before) {
+            local_ref_kept.store(live_now, std::memory_order_relaxed);
+        }
+        const bool over_budget = live_now > std::max(kLocalRefBudget, kept_before) + kSlack;
         // Memory, not the count, is what an image-sized array spends: a thousand
         // of them sit far below the count budget and still fill the heap.
-        const bool over_bytes =
-            local_ref_bytes.load(std::memory_order_relaxed) > kLocalRefBytes;
+        const std::size_t bytes_now = local_ref_bytes.load(std::memory_order_relaxed);
+        const std::size_t bytes_before = local_ref_kept_bytes.load(std::memory_order_relaxed);
+        if (bytes_now < bytes_before) {
+            local_ref_kept_bytes.store(bytes_now, std::memory_order_relaxed);
+        }
+        const bool over_bytes = bytes_now > kLocalRefBytes && bytes_now > bytes_before + kLocalRefBytes / 4;
         if (!over_budget && !over_bytes &&
             local_ref_history.load(std::memory_order_relaxed) <= kListLimit) {
             return;
@@ -1353,7 +1394,9 @@ struct JniBridge::Impl {
                                            ? TakeUnused(entry)
                                            : nullptr;
                 if (unused == nullptr) {
-                    entry.touched = false;
+                    if (over_budget || over_bytes) {
+                        entry.touched = false;
+                    }
                     local_refs[write++] = made;
                 } else {
                     FreeRefLocked(env, handle, unused);
@@ -1364,6 +1407,9 @@ struct JniBridge::Impl {
             kept_count = local_refs.size();
             local_ref_count.store(kept_count, std::memory_order_relaxed);
             local_ref_history.store(kept_count, std::memory_order_relaxed);
+            local_ref_kept.store(kept_count, std::memory_order_relaxed);
+            local_ref_kept_bytes.store(local_ref_bytes.load(std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
             // A reference the guest released itself leaves a dead handle in this
             // thread's exit list. Compact it so a long session does not keep a
             // word per handle it ever made.
@@ -1427,22 +1473,24 @@ struct JniBridge::Impl {
     // Takes the returned handle out of the call's frame: it must stay valid one
     // step longer than everything else this call created, because ART turns it
     // into a Java value after the call returns.
-    void DeferReturn(std::uint32_t handle) {
-        if (handle == 0 || g_local_frames.empty()) {
-            return;
-        }
-        std::vector<PendingRef>& frame = g_local_frames.back();
-        bool found = false;
-        for (auto it = frame.begin(); it != frame.end();) {
-            if (it->handle == handle) {
+    // `base` is the call's own frame; the guest may have pushed more on it.
+    void DeferReturn(std::uint32_t handle, std::size_t base) {
+        for (std::size_t i = base; i < g_local_frames.size(); ++i) {
+            std::vector<PendingRef>& frame = g_local_frames[i];
+            for (auto it = frame.begin(); it != frame.end();) {
+                if (it->handle != handle) {
+                    ++it;
+                    continue;
+                }
+                // A native method called inside this one left its answer here;
+                // Java has had that object since.
+                if (const PendingRef inner = g_deferred_return.pending.ref; inner.handle != handle) {
+                    ReleaseRef(inner.handle, inner.guest_owned, inner.generation);
+                }
                 g_deferred_return.pending = OwnedRef{*it, this};
                 it = frame.erase(it);
-                found = true;
-                continue;
             }
-            ++it;
         }
-        (void)found;
     }
 
     // Releases the returns of threads that exited after their last native call
@@ -1592,23 +1640,27 @@ struct JniBridge::Impl {
             if (it->host != host || it->capacity != bytes_needed) {
                 continue;
             }
-            if (env->IsSameObject(it->buffer, nullptr)) {
-                // Its buffer is gone and this one took over the memory.
+            const jobject alive = AliveBuffer(env, *it);
+            if (alive == nullptr) {
+                // Its buffers are gone and this one took over the memory.
                 DropMirror(env, *it);
                 mirrors.erase(it);
                 break;
             }
+            env->DeleteLocalRef(alive);
+            KeepWithBuffer(env, *it, buffer);
             if (it->external && !it->unsynced) {
                 // Written back already: what the owner put there since is newer.
                 std::memcpy(arena.Ptr(it->guest), host, it->capacity);
                 it->unsynced = true;
                 NoteExternalRefresh(host, it->capacity);
-            } else {
-                // The guest's copy may hold writes no boundary has carried over
-                // yet. When every env call flushed, the flush in front of this
-                // call wrote them back and the refresh read them again: the
-                // guest's copy is what both sides ended up with, and still is.
-                std::memcpy(host, arena.Ptr(it->guest), it->capacity);
+            } else if (!it->external) {
+                // Right after a crossing the two are equal already, the first
+                // time a native method asks.
+                if (t_last_pass == 0 || it->asked_in == t_last_pass) {
+                    SyncMirror(*it);
+                }
+                it->asked_in = t_last_pass;
             }
             return it->guest;
         }
@@ -1625,9 +1677,19 @@ struct JniBridge::Impl {
             }
             return 0;
         }
+        for (DirectMirror& other : mirrors) {
+            // A slice and its whole are the same memory: the guest's writes
+            // through the one are in the copy for the other.
+            if (!other.external && Overlap(other, host, bytes_needed)) {
+                SyncMirror(other);
+            }
+        }
         std::memcpy(arena.Ptr(guest), host, static_cast<std::size_t>(bytes_needed));
-        mirrors.push_back(DirectMirror{host, guest, bytes_needed, env->NewWeakGlobalRef(buffer),
-                                       external, external});
+        mirrors.push_back(DirectMirror{host, guest, bytes_needed, {env->NewWeakGlobalRef(buffer)},
+                                       external, external, {}, t_last_pass});
+        if (!external) {
+            mirrors.back().synced.assign(host, host + bytes_needed);
+        }
         mirror_count.store(mirrors.size(), std::memory_order_release);
         // Every live mirror is visited at every Java boundary, so a count that
         // keeps doubling is time and memory a session loses.
@@ -1683,13 +1745,91 @@ struct JniBridge::Impl {
         return has_array == JNI_FALSE;
     }
 
+    // Makes the two sides equal again: a byte one of them changed goes to the
+    // other, and the guest's wins when both did. Mostly nobody wrote anything,
+    // and looking at the two costs less than the copy that used to be made here.
+    // True when Java's memory changed. Caller holds mirrors_mutex.
+    bool SyncMirror(DirectMirror& mirror) {
+        constexpr std::size_t kBlock = 4096;
+        auto* const guest = reinterpret_cast<std::byte*>(arena.Ptr(mirror.guest));
+        std::byte* const synced = mirror.synced.data();
+        bool changed_java = false;
+        const auto meet = [&]<typename Unit>(std::size_t at, Unit) {
+            Unit ours;
+            Unit java;
+            Unit last;
+            std::memcpy(&ours, guest + at, sizeof(Unit));
+            std::memcpy(&java, mirror.host + at, sizeof(Unit));
+            std::memcpy(&last, synced + at, sizeof(Unit));
+            if (sizeof(Unit) > 1 && ours != java && ours != last && java != last) {
+                return false;  // both wrote here: byte by byte
+            }
+            if (ours != java && ours == last) {
+                std::memcpy(guest + at, &java, sizeof(Unit));
+                ours = java;
+            } else if (ours != java) {
+                std::memcpy(mirror.host + at, &ours, sizeof(Unit));
+                changed_java = true;
+            }
+            std::memcpy(synced + at, &ours, sizeof(Unit));
+            return true;
+        };
+        for (std::size_t block = 0; block < mirror.capacity; block += kBlock) {
+            const std::size_t end = std::min<std::size_t>(block + kBlock, mirror.capacity);
+            if (std::memcmp(guest + block, mirror.host + block, end - block) == 0) {
+                continue;
+            }
+            for (std::size_t at = block; at < end;) {
+                if (end - at >= 8 && meet(at, std::uint64_t{})) {
+                    at += 8;
+                    continue;
+                }
+                for (const std::size_t stop = std::min(at + 8, end); at < stop; ++at) {
+                    meet(at, std::uint8_t{});
+                }
+            }
+        }
+        return changed_java;
+    }
+
     // Caller holds mirrors_mutex.
     void DropMirror(JNIEnv* env, DirectMirror& mirror) {
         container.Heap().Release(mirror.guest);
-        if (mirror.buffer != nullptr) {
-            env->DeleteWeakGlobalRef(mirror.buffer);
+        for (const jweak buffer : mirror.buffers) {
+            env->DeleteWeakGlobalRef(buffer);
         }
         mirror = DirectMirror{};
+    }
+
+    static bool Overlap(const DirectMirror& mirror, const std::byte* host, std::uint64_t size) {
+        return mirror.host < host + size && host < mirror.host + mirror.capacity;
+    }
+
+    // A local reference to a buffer of the mirror's memory, null when all were
+    // collected. Caller holds mirrors_mutex.
+    static jobject AliveBuffer(JNIEnv* env, const DirectMirror& mirror) {
+        for (const jweak buffer : mirror.buffers) {
+            if (jobject alive = env->NewLocalRef(buffer); alive != nullptr) {
+                return alive;
+            }
+        }
+        return nullptr;
+    }
+
+    // The mirror lives as long as `buffer` does, too. Caller holds mirrors_mutex.
+    static void KeepWithBuffer(JNIEnv* env, DirectMirror& mirror, jobject buffer) {
+        bool known = false;
+        std::erase_if(mirror.buffers, [&](jweak other) {
+            if (env->IsSameObject(other, nullptr)) {
+                env->DeleteWeakGlobalRef(other);
+                return true;
+            }
+            known = known || env->IsSameObject(other, buffer);
+            return false;
+        });
+        if (!known) {
+            mirror.buffers.push_back(env->NewWeakGlobalRef(buffer));
+        }
     }
 
     // JNI counts a direct buffer's capacity in elements, not bytes: an IntBuffer
@@ -1720,18 +1860,19 @@ struct JniBridge::Impl {
         return elements * width;
     }
 
-    // Writes the mirrored buffers back into Java's memory. Called where control
-    // passes to Java: at the end of a native method Java called and before an
-    // env call that can run Java code. Without a boundary the guest's writes
-    // would stay in the arena copy and Java would read the data from before
-    // them. A mirror of memory Java does not own is written only if it was
-    // refreshed since its last write-back.
+    // Carries what the guest and Java wrote into mirrored buffers to the other
+    // side. Called where control passes between the two: at both ends of a
+    // native method, and around an env call that can run Java code (`to_java`:
+    // Java is next). Without it the guest's writes would stay in the arena copy
+    // and Java's in its own memory. Memory Java does not own is only written,
+    // once after each refresh.
     //
     // Each buffer is held by a local reference while its bytes are written, so
     // the collector cannot free it under the copy; a buffer already collected
     // loses its mirror instead of being written. A pending exception is set
     // aside meanwhile: NewLocalRef is not one of the calls JNI allows with one.
-    void FlushDirectBuffers() {
+    void SyncDirectBuffers(bool to_java) {
+        t_last_pass = 0;
         if (mirror_count.load(std::memory_order_acquire) == 0) {
             return;
         }
@@ -1748,20 +1889,33 @@ struct JniBridge::Impl {
             std::size_t keep = 0;
             for (std::size_t i = 0; i < mirrors.size(); ++i) {
                 DirectMirror& mirror = mirrors[i];
-                jobject alive = env->NewLocalRef(mirror.buffer);
+                jobject alive = AliveBuffer(env, mirror);
                 if (alive == nullptr) {
                     DropMirror(env, mirror);
                     continue;
                 }
-                if (!mirror.external || mirror.unsynced) {
+                if (!mirror.external) {
+                    if (SyncMirror(mirror)) {
+                        // The copies of a slice and its whole meet here, too.
+                        for (std::size_t j = 0; j < keep; ++j) {
+                            if (!mirrors[j].external && Overlap(mirrors[j], mirror.host, mirror.capacity)) {
+                                SyncMirror(mirrors[j]);
+                            }
+                        }
+                    }
+                } else if (to_java && mirror.unsynced) {
                     std::memcpy(mirror.host, arena.Ptr(mirror.guest), mirror.capacity);
                     mirror.unsynced = false;
                 }
                 env->DeleteLocalRef(alive);
-                mirrors[keep++] = mirror;
+                if (keep != i) {
+                    mirrors[keep] = std::move(mirror);
+                }
+                ++keep;
             }
             mirrors.resize(keep);
             mirror_count.store(keep, std::memory_order_release);
+            t_last_pass = ++passes;
         }
         if (pending != nullptr) {
             env->Throw(pending);
@@ -2027,6 +2181,10 @@ struct JniBridge::Impl {
 
         add(JNI_IDX(NewStringUTF), [this](HleCall& call) {
             JNIEnv* env = HostEnv();
+            if (call.Arg(1) == 0) {
+                call.Return(0);  // as ART answers it
+                return;
+            }
             call.Return(Handle(env, env->NewStringUTF(ArgString(call, call.Arg(1)).c_str())));
         });
 
@@ -2086,6 +2244,10 @@ struct JniBridge::Impl {
                                     "jni: no room for a %zu byte string", length);
             } else {
                 std::memcpy(arena.Ptr(cell), chars, length);
+                if (call.Arg(2) != 0) {
+                    const std::uint8_t is_copy = 1;
+                    call.CopyOut(call.Arg(2), &is_copy, 1);
+                }
             }
             env->ReleaseStringUTFChars(static_cast<jstring>(Resolve(call.Arg(1))), chars);
             call.Return(cell);
@@ -2685,11 +2847,16 @@ struct JniBridge::Impl {
 
     std::uint32_t AddField(jfieldID field, const std::string& signature, bool is_static) {
         const std::lock_guard lock(refs_mutex);
-        return field_refs.Append([&](FieldRef& ref) {
+        if (const auto found = field_ids.find(field); found != field_ids.end()) {
+            return found->second;
+        }
+        const std::uint32_t id = field_refs.Append([&](FieldRef& ref) {
             ref.field = field;
             ref.signature = signature;
             ref.is_static = is_static;
         });
+        field_ids.emplace(field, id);
+        return id;
     }
 
     static MethodRef::Paced PacedKind(const std::string& name, const std::string& signature) {
@@ -4108,10 +4275,24 @@ struct JniBridge::Impl {
         if (index < jni_calls.size() && jni_calls[index]) {
             // The guest may be about to hand control to Java: what it wrote into
             // a mirrored direct buffer has to be there before Java reads it.
-            if (EntersJava(index)) {
-                FlushDirectBuffers();
+            // What Java wrote has to be in the mirror before the guest reads on.
+            // A static field runs nothing of Java's, but threads tell each other
+            // by one that a buffer is ready: one look, on the right side of it.
+            const bool enters = EntersJava(index);
+            const bool reads_static =
+                index >= JNI_IDX(GetStaticObjectField) && index <= JNI_IDX(GetStaticDoubleField);
+            const bool writes_static =
+                index >= JNI_IDX(SetStaticObjectField) && index <= JNI_IDX(SetStaticDoubleField);
+            if (enters && !reads_static) {
+                SyncDirectBuffers(true);
             }
             jni_calls[index](call);
+            if (index != JNI_IDX(GetDirectBufferAddress)) {
+                t_last_pass = 0;
+            }
+            if (enters && !writes_static) {
+                SyncDirectBuffers(reads_static);
+            }
         } else {
             if (!warned[index].exchange(true)) {
                 // The entry answers 0 to everything the guest asks, which looks
@@ -4215,7 +4396,7 @@ struct JniBridge::Impl {
                 return;
             }
             std::vector<std::string> segments;
-            std::string wanted_signature;
+            std::optional<std::string> wanted_signature;
             if (!SplitJavaSymbol(symbol, &segments, &wanted_signature)) {
                 return;
             }
@@ -4281,7 +4462,7 @@ struct JniBridge::Impl {
                 methods = nullptr;
                 for (std::string& found : dex_signatures(type_name, native_name)) {
                     const std::size_t close = found.find(')');
-                    if (wanted_signature.empty() ||
+                    if (!wanted_signature ||
                         found.substr(1, close == std::string::npos ? 0 : close - 1) ==
                             wanted_signature) {
                         signatures.push_back(std::move(found));
@@ -4312,7 +4493,7 @@ struct JniBridge::Impl {
                     SignatureOf(env, item, method_return, method_params, class_name);
                 env->DeleteLocalRef(item);
                 const std::size_t close = found.find(')');
-                if (!wanted_signature.empty() &&
+                if (wanted_signature &&
                     found.substr(1, close == std::string::npos ? 0 : close - 1) !=
                         wanted_signature) {
                     continue;
@@ -4606,6 +4787,7 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
 
     std::uint32_t r0 = 0;
     std::uint32_t r1 = 0;
+    SyncDirectBuffers(false);
     if (!RunGuestHere(container, entry, args, &r0, &r1)) {
         // Every context is lent to a live platform thread. The engine's own
         // machine is not an alternative: a second thread inside one Jit is what
@@ -4623,7 +4805,7 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
 
     // Java reads a direct buffer as soon as this method returns, so anything the
     // guest wrote into the arena copy has to be in Java's own memory by then.
-    FlushDirectBuffers();
+    SyncDirectBuffers(true);
 
     // The guest answered in its own ABI: int in r0, long/double in r0:r1, an
     // object as one of our handles. ART, on the other side, wants a host jobject
@@ -4643,12 +4825,12 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
                                         entry, signature.c_str(), r0);
                 }
             } else {
-                DeferReturn(r0);
+                DeferReturn(r0, frame_base);
             }
             return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(result));
         }
         case 'Z':
-            return r0 & 1u;
+            return (r0 & 0xFFu) != 0 ? 1 : 0;
         case 'J':
         case 'D':
             return (static_cast<std::uint64_t>(r1) << 32) | r0;

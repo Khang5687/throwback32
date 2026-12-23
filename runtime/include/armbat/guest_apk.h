@@ -134,6 +134,10 @@ public:
                                 std::string* error) const;
 
 private:
+    // The entry an asset name stands for: assets/<name>, or <name> itself when
+    // it already starts with assets/ and no such entry exists.
+    std::string AssetEntryName(const std::string& name) const;
+
     // Reads exactly `length` bytes at an absolute offset. pread rather than a
     // shared stream: assets are extracted from several guest threads, and a
     // shared file position would make one thread's read land in another's

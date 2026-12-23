@@ -174,8 +174,10 @@ bool ApplyRelocations(const RelocationContext& ctx, bool is_plt, std::uint32_t* 
                     }
                 }
             } else {
-                symbol_value =
-                    sym->st_shndx == SHN_ABS ? sym->st_value : ctx.base + sym->st_value;
+                // A thread variable's value is its place in the library's
+                // thread block, not an address.
+                const bool address = sym->st_shndx != SHN_ABS && ELF32_ST_TYPE(sym->st_info) != STT_TLS;
+                symbol_value = address ? ctx.base + sym->st_value : sym->st_value;
             }
         }
 

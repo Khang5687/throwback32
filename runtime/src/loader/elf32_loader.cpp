@@ -558,7 +558,8 @@ bool ReadImageIdentity(const void* image, std::size_t size, ImageIdentity* out) 
             if (!RangeOk(offset, 1, size)) {
                 return {};
             }
-            return {reinterpret_cast<const char*>(bytes + offset), ph.p_filesz - delta};
+            return {reinterpret_cast<const char*>(bytes + offset),
+                    std::min<std::uint64_t>(ph.p_filesz - delta, size - offset)};
         }
         return {};
     };
