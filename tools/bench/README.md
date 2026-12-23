@@ -98,6 +98,17 @@ again), as in `soak.sh`.
   `saved_verify_mismatch` must stay 0, the first 12 are logged as
   `saved verify mismatch:` lines). Measure a second launch: the first one
   after an install fills the file.
+- The code image: patch `0091-arm64-code-image.patch` has a running game make a
+  second file beside the saved translations, `...-image.tb32code` (up to 128 MB),
+  first after 60 seconds and then every 3 minutes while it still meets new code.
+  Its code is already linked, and the next launch runs it in place on all
+  threads: no block is loaded, copied or indexed (`image_blocks`: how many it
+  holds). The guest code under a part of it is hashed when a thread first gets
+  there (`image_check_ms`); `image_killed` counts blocks taken out because their
+  guest code changed or an access faulted. The switch file
+  `debug.armbat.codeimage` turns it off (`0`). It needs one launch of more than a
+  minute, so measure the third: the first fills the file, the second makes the
+  image (or the first does, if it is played for longer).
 - Shader time: the HLE dispatch (`runtime/src/hle/hle.cpp`) times
   `glCompileShader`, `glLinkProgram` and `glProgramBinary` (container mode only).
 - Frame histogram: `eglSwapBuffers` gaps per thread (container mode only), a

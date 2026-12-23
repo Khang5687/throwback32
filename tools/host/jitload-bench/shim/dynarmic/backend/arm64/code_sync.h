@@ -16,6 +16,7 @@ namespace Dynarmic::Backend::Arm64 {
 
 class CodeSync final {
 public:
+    CodeSync() = default;
     explicit CodeSync(oaknut::CodeBlock&) {}
     void Add(u32* start, std::size_t size) {
         const std::uintptr_t from = reinterpret_cast<std::uintptr_t>(start);

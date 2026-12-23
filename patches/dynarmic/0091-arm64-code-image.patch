@@ -1,0 +1,3015 @@
+Run saved translations in place on arm64
+
+A second launch loaded each saved block into a shared store, and each thread
+copied each block from there into its own code cache and linked it. Now a
+running game makes an image of the saved file (SharedCode::UpdateImage): the
+blocks as finished code, linked to each other, with a ready table. The next
+launch maps it once and every Jit runs from it. backend/arm64/code_image.h says
+how the code can be the same for all, and what happens when guest code changes.
+
+What a coprocessor hands out as an address the emitter now reaches through the
+Jit's state when the embedder names it (UserConfig::coprocessor_words). Blocks
+that read the thread pointer had the address of one thread's word in them, so
+each thread translated its own; now they are shared, saved and in the image.
+
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -358,6 +358,8 @@ if ("arm64" IN_LIST ARCHITECTURE)
+         backend/arm64/abi.h
+         backend/arm64/address_space.cpp
+         backend/arm64/address_space.h
++        backend/arm64/code_image.cpp
++        backend/arm64/code_image.h
+         backend/arm64/devirtualize.h
+         backend/arm64/emit_arm64.cpp
+         backend/arm64/emit_arm64.h
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -12,6 +12,8 @@
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/devirtualize.h"
+ #include "dynarmic/backend/arm64/emit_arm64.h"
++#include "dynarmic/backend/arm64/fast_dispatch.h"
++#include "dynarmic/backend/arm64/guest_hash.h"
+ #include "dynarmic/backend/arm64/stack_layout.h"
+ #include "dynarmic/common/cast_util.h"
+ #include "dynarmic/common/fp/fpcr.h"
+@@ -185,6 +187,7 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+         , conf(conf) {
+     if (conf.shared_code) {
+         shared = conf.shared_code->impl.get();
++        shared->image_config.store({conf.enable_cycle_counting, HasFastDispatch()}, std::memory_order_relaxed);
+     }
+     EmitPrelude();
+ }
+@@ -257,6 +260,26 @@ void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>&
+     if (!blocks.empty()) {
+         InvalidateBasicBlocks(blocks);
+     }
++    if (Image() != nullptr) {
++        // Its blocks in the range are killed already (SharedCode::Impl), by
++        // whichever thread asked. This one may still hold their first
++        // instructions as they were.
++        fast_dispatch_clear();
++#if defined(__aarch64__)
++        __asm__ volatile("isb" : : : "memory");
++#endif
++    }
++}
++
++void A32AddressSpace::FillState(A32JitState& state) const {
++    state.coprocessor_words = conf.coprocessor_words;
++    for (std::size_t i = 0; i <= static_cast<std::size_t>(LinkTarget::ReturnFromRunCodeSynced); ++i) {
++        state.prelude[i] = PreludeTarget(static_cast<LinkTarget>(i));
++    }
++    for (std::size_t i = 0; i < wrapped_writes_from_image.size(); ++i) {
++        state.prelude[static_cast<std::size_t>(LinkTarget::WrappedWriteMemory8) + i] = wrapped_writes_from_image[i];
++    }
++    state.fast_dispatch_table = fast_dispatch_table.get();
+ }
+ 
+ tsl::robin_set<IR::LocationDescriptor> A32AddressSpace::BlocksIn(const boost::icl::interval_set<u32>& ranges) {
+@@ -337,6 +360,13 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks, pins);
+     prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks, pins);
+     prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks, pins);
++    for (std::size_t i = 0; i < wrapped_writes_from_image.size(); ++i) {
++        void* const targets[]{prelude_info.wrapped_write_memory_8, prelude_info.wrapped_write_memory_16,
++                              prelude_info.wrapped_write_memory_32, prelude_info.wrapped_write_memory_64};
++        wrapped_writes_from_image[i] = code.xptr<void*>();
++        code.LDR(X0, SP, POST_INDEXED, 16);
++        code.B(targets[i]);
++    }
+     prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
+     prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
+     prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
+@@ -512,8 +542,7 @@ void A32AddressSpace::EmitPrelude() {
+     }
+ 
+     prelude_info.fast_dispatcher = prelude_info.return_to_dispatcher;
+-    if (conf.HasOptimization(OptimizationFlag::BlockExits) && conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+-        static_assert(sizeof(FastDispatchEntry) == 16 && offsetof(FastDispatchEntry, code_ptr) == 8);
++    if (HasFastDispatch()) {
+         fast_dispatch_table = std::make_unique<FastDispatchEntry[]>(size_t{1} << fast_dispatch_bits);
+         fast_dispatch_clear();
+ 
+@@ -521,20 +550,7 @@ void A32AddressSpace::EmitPrelude() {
+ 
+         code.align(16);
+         prelude_info.fast_dispatcher = code.xptr<void*>();
+-        code.LDR(W0, Xhalt);
+-        code.CBNZ(W0, return_from_run_code);
+-        if (conf.enable_cycle_counting) {
+-            code.CMP(Xticks, 0);
+-            code.B(LE, return_from_run_code);
+-        }
+-        // FastDispatchIndex
+-        code.EOR(Wscratch1, Wscratch0, Wscratch0, LSR, fast_dispatch_bits);
+-        code.UBFX(Wscratch1, Wscratch1, 1, fast_dispatch_bits);
+-        code.LDR(X0, l_table);
+-        code.ADD(X0, X0, Xscratch1, LSL, 4);
+-        code.LDP(X1, X2, X0);
+-        code.CMP(X1, Xscratch0);
+-        code.B(NE, miss);
++        EmitFastDispatchLookup(code, conf.enable_cycle_counting, [&] { code.LDR(X0, l_table); }, return_from_run_code, miss);
+         code.BR(X2);
+         code.l(miss);
+         code.B(prelude_info.return_to_dispatcher);
+@@ -600,37 +616,20 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+         .state_exclusive_state_offset = offsetof(A32JitState, exclusive_state),
+ 
+         .coprocessors = conf.coprocessors,
++        .coprocessor_words = conf.coprocessor_words,
++        .state_coprocessor_words_offset = offsetof(A32JitState, coprocessor_words),
+         .pins = GetPins(),
+ 
+         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
+     };
+ }
+ 
+-// The guest words from `start` to `end`; 0 when there is nothing to hash: an end
+-// that wrapped past 4 GiB, and code no compiler makes in one piece.
+ static std::size_t GuestWords(IR::LocationDescriptor start, IR::LocationDescriptor end) {
+-    const u32 first = A32::LocationDescriptor{start}.PC() & ~3u;
+-    const u32 last = A32::LocationDescriptor{end}.PC();
+-    return last <= first || last - first > 0x10000 ? 0 : (last - first + 3) / 4;
++    return GuestWords(A32::LocationDescriptor{start}.PC(), A32::LocationDescriptor{end}.PC());
+ }
+ 
+-static u64 HashWords(const u32* at, std::size_t words) {
+-    // Other guest threads may be writing here: every word is read once.
+-    const auto word = [](const u32* from) { return u64{__atomic_load_n(from, __ATOMIC_RELAXED)}; };
+-    // Every step can be undone given the word, so two pieces of code that
+-    // differ in one step only never hash alike; else it is one in 2^64.
+-    u64 hash = 0xcbf29ce484222325 ^ words;
+-    const auto mix = [&](u64 value) {
+-        hash = (hash ^ value) * 0x9e3779b97f4a7c15;
+-        hash ^= hash >> 32;
+-    };
+-    for (; words >= 2; words -= 2, at += 2) {
+-        mix(word(at) | word(at + 1) << 32);
+-    }
+-    if (words != 0) {
+-        mix(word(at));
+-    }
+-    return hash;
++const u8* A32AddressSpace::GuestCode(u32 start, size_t size) const {
++    return conf.callbacks->GuestCode(start, size);
+ }
+ 
+ std::optional<u64> A32AddressSpace::GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const {
+@@ -638,11 +637,11 @@ std::optional<u64> A32AddressSpace::GuestCodeHash(IR::LocationDescriptor start,
+     if (words == 0) {
+         return std::nullopt;
+     }
+-    const auto* const at = reinterpret_cast<const u32*>(conf.callbacks->GuestCode(A32::LocationDescriptor{start}.PC() & ~3u, words * 4));
++    const auto* const at = reinterpret_cast<const u32*>(GuestCode(A32::LocationDescriptor{start}.PC() & ~3u, words * 4));
+     if (at == nullptr) {
+         return std::nullopt;
+     }
+-    return HashWords(at, words);
++    return HashGuestWords(at, words);
+ }
+ 
+ std::optional<u64> A32AddressSpace::TranslatedCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const {
+@@ -650,7 +649,7 @@ std::optional<u64> A32AddressSpace::TranslatedCodeHash(IR::LocationDescriptor st
+     if (words == 0 || words > read_words.size()) {
+         return std::nullopt;
+     }
+-    return HashWords(read_words.data(), words);
++    return HashGuestWords(read_words.data(), words);
+ }
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <vector>
+ 
+ #include <boost/icl/interval_set.hpp>
+@@ -15,6 +16,7 @@
+ 
+ namespace Dynarmic::Backend::Arm64 {
+ 
++struct A32JitState;
+ struct EmittedBlockInfo;
+ 
+ class A32AddressSpace final : public AddressSpace {
+@@ -23,6 +25,9 @@ public:
+ 
+     IR::Block GenerateIR(IR::LocationDescriptor) const override;
+ 
++    // Throwback32: what code that is the same for every Jit finds in the state.
++    void FillState(A32JitState& state) const;
++
+     void InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges);
+ 
+ protected:
+@@ -40,7 +45,9 @@ protected:
+                                                                                                              : Pins::Low::InState,
+         };
+     }
++    bool HasFastDispatch() const { return conf.HasOptimization(OptimizationFlag::BlockExits) && conf.HasOptimization(OptimizationFlag::FastDispatch); }
+     EmitConfig GetEmitConfig() override;
++    const u8* GuestCode(u32 start, size_t size) const override;
+     std::optional<u64> GuestCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
+     std::optional<u64> TranslatedCodeHash(IR::LocationDescriptor start, IR::LocationDescriptor end) const override;
+     // Throwback32: the current blocks made from guest code in `ranges`. The
+@@ -50,6 +57,10 @@ protected:
+ 
+     const A32::UserConfig conf;
+ 
++    // Throwback32: the wrapped writes as a code image enters them (EmitStub in
++    // code_image.cpp): X0 is on the stack. For 8, 16, 32 and 64 bits.
++    std::array<void*, 4> wrapped_writes_from_image{};
++
+     // Throwback32: the guest code the last GenerateIR() read, from the word its
+     // block starts in.
+     mutable std::vector<u32> read_words;
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -24,6 +24,15 @@ using namespace Backend::Arm64;
+ 
+ namespace {
+ 
++// Throwback32: SharedCode can make and use code images (code_image.h).
++constexpr SharedCode::Impl::ImageMaker kImageMaker{
++    .open = [](const std::string& path, u64 key) -> std::unique_ptr<CodeImageBase> { return CodeImage::Open(path, key); },
++    .write = [](const std::string& path, u64 key, ImageConfig config, const SavedReader& journal, const SharedCode::GuestCode& guest_code) {
++        return CodeImage::Write(path, key, config, journal, guest_code);
++    },
++};
++[[maybe_unused]] const bool has_image_maker = (SharedCode::Impl::image_maker = &kImageMaker, true);
++
+ // Guest FP flag bits (QC and the cumulative exception flags) live in the host
+ // FPSR for the whole run; FpsrManager defers spilling them to the run
+ // boundaries so that FP-heavy blocks do not pay a system-register round trip.
+@@ -52,7 +61,9 @@ struct Jit::Impl final {
+             : jit_interface(jit_interface)
+             , conf(conf)
+             , current_address_space(conf)
+-            , core(conf) {}
++            , core(conf) {
++        current_address_space.FillState(current_state);
++    }
+ 
+     HaltReason Run() {
+         ASSERT(!jit_interface->is_executing);
+@@ -122,6 +133,7 @@ struct Jit::Impl final {
+ 
+     void Reset() {
+         current_state = {};
++        current_address_space.FillState(current_state);
+     }
+ 
+     void HaltExecution(HaltReason hr) {
+diff --git a/src/dynarmic/backend/arm64/a32_jitstate.h b/src/dynarmic/backend/arm64/a32_jitstate.h
+--- a/src/dynarmic/backend/arm64/a32_jitstate.h
++++ b/src/dynarmic/backend/arm64/a32_jitstate.h
+@@ -31,6 +31,16 @@ struct A32JitState {
+ 
+     u32 exclusive_state = 0;
+ 
++    // Throwback32: addresses that differ from Jit to Jit, for code that does
++    // not (A32AddressSpace::FillState writes them, nothing else does).
++    //
++    // A32::UserConfig::coprocessor_words.
++    std::array<u32*, 4> coprocessor_words{};
++    // For blocks in a code image (code_image.h): where this Jit's prelude has
++    // each LinkTarget, and its table of recent indirect branch targets.
++    std::array<const void*, 48> prelude{};
++    const void* fast_dispatch_table = nullptr;
++
+     u32 Cpsr() const;
+     void SetCpsr(u32 cpsr);
+ 
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -48,27 +48,6 @@ u64 Ns(Clock::duration d) {
+     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+ }
+ 
+-// A coprocessor access bakes the coprocessor's own pointers into the block
+-// (emit_arm64_a32_coprocessor.cpp), and each Jit has its own (cp15 holds the
+-// thread's TLS pointer), so such a block stays in the cache that made it.
+-bool UsesCoprocessor(const IR::Block& block) {
+-    for (const auto& inst : block) {
+-        switch (inst.GetOpcode()) {
+-        case IR::Opcode::A32CoprocInternalOperation:
+-        case IR::Opcode::A32CoprocSendOneWord:
+-        case IR::Opcode::A32CoprocSendTwoWords:
+-        case IR::Opcode::A32CoprocGetOneWord:
+-        case IR::Opcode::A32CoprocGetTwoWords:
+-        case IR::Opcode::A32CoprocLoadWords:
+-        case IR::Opcode::A32CoprocStoreWords:
+-            return true;
+-        default:
+-            break;
+-        }
+-    }
+-    return false;
+-}
+-
+ A32::SharedBlock Snapshot(const EmittedBlockInfo& info, IR::LocationDescriptor end_location, bool fastmem_marked) {
+     A32::SharedBlock block;
+     block.end_descriptor = end_location.Value();
+@@ -261,8 +240,18 @@ CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
+ }
+ 
+ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+-    if (CodePtr block_entry = Get(descriptor)) {
+-        return block_entry;
++    CodeImage* const image = Image();
++    // First, as this Jit has no block of its own where the image has one that
++    // may run. A door is only for links.
++    if (image != nullptr && !translate_after_flush) {
++        const auto guest_code = [this](u32 start, size_t size) { return GuestCode(start, size); };
++        if (const CodePtr entry = image->Enter(descriptor.Value(), guest_code)) {
++            return entry;
++        }
++    }
++    const CodePtr own = Get(descriptor);
++    if (own != nullptr && (image == nullptr || !IsDoor(own))) {
++        return own;
+     }
+ 
+     namespace Stats = TranslationStatsCounters;
+@@ -283,6 +272,14 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     // After a flush the next block is translated, not copied: the runtime's
+     // sampler flushes a Jit and names the block it fetches code for next.
+     const bool translate_next = std::exchange(translate_after_flush, false);
++    if (image != nullptr && !translate_next) {
++        for (const unsigned marker : image->FaultedIn(descriptor.Value())) {
++            fastmem_manager.MarkDoNotFastmem({descriptor, marker});
++        }
++    }
++    if (own != nullptr) {
++        InvalidateBasicBlocks({descriptor});  // a door to a block that is no more
++    }
+     if (shared != nullptr && !shared->verify && !translate_next && !fastmem_manager.HasMarkerIn(descriptor)) {
+         if (CodePtr loaded = LoadSaved(descriptor)) {
+             return loaded;
+@@ -314,10 +311,9 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     const auto t0 = Clock::now();
+     IR::Block ir_block = GenerateIR(descriptor);
+     const auto t1 = Clock::now();
+-    const bool shareable = shared != nullptr && !UsesCoprocessor(ir_block);
+     const IR::LocationDescriptor end_location = ir_block.EndLocation();
+     std::string ir_text;
+-    if (shareable && shared->verify) {
++    if (shared != nullptr && shared->verify) {
+         ir_text = IR::DumpBlock(ir_block);
+     }
+     const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+@@ -341,7 +337,7 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+         }
+     }
+     if (shared != nullptr) {
+-        if (shareable) {
++        if (!block_info.jit_pointer) {
+             ShareEmitted(descriptor, end_location, block_info, started_epoch, std::move(ir_text));
+         } else {
+             Stats::shared_private.fetch_add(1, std::memory_order_relaxed);
+@@ -414,6 +410,7 @@ CodePtr AddressSpace::CopyBlock(const A32::PackedBlock& block) {
+     CodeSync sync{mem};
+     Place(IR::LocationDescriptor{block.descriptor}, static_cast<u32>(block.end_descriptor), entry,
+           {block.Links(), block.links}, {block.Patches(), block.patches}, sync);
++    OpenDoors({block.Links(), block.links}, sync);
+     sync.Add(words, size);
+     sync.Finish();
+     ProtectCodeMemory();
+@@ -437,10 +434,16 @@ CodePtr AddressSpace::LoadSaved(IR::LocationDescriptor descriptor) {
+     }
+     const auto t0 = Clock::now();
+     A32::SavedCode::Found found;
+-    const A32::PackedBlock* const block = saved->Take(
+-        descriptor.Value(),
+-        [&](const A32::PackedBlock& candidate) { return GuestCodeHash(descriptor, IR::LocationDescriptor{candidate.end_descriptor}); },
+-        found);
++    const auto take_from = [&](A32::SavedCode& file) {
++        return file.Take(
++            descriptor.Value(),
++            [&](const A32::PackedBlock& candidate) { return GuestCodeHash(descriptor, IR::LocationDescriptor{candidate.end_descriptor}); },
++            found);
++    };
++    const A32::PackedBlock* block = take_from(*saved);
++    if (const CodeImage* const image = Image(); block == nullptr && image != nullptr && image->Names(descriptor.Value())) {
++        block = take_from(*shared->Older());
++    }
+     if (block == nullptr) {
+         if (found == A32::SavedCode::Found::Stale) {
+             Stats::saved_stale.fetch_add(1, std::memory_order_relaxed);
+@@ -499,6 +502,10 @@ void AddressSpace::ShareEmitted(IR::LocationDescriptor descriptor, IR::LocationD
+         block.guest_hash = guest_hash.value_or(0);
+         // An invalidation that overtook the translation: it may hold old code.
+         save = save && guest_hash.has_value() && shared->Epoch() == started_epoch;
++        // The part of the file that only the image was opened for has it.
++        if (const CodeImage* const image = Image(); save && image != nullptr && image->Names(descriptor.Value())) {
++            save = !shared->Older()->HasOf(descriptor.Value(), block.guest_hash);
++        }
+     }
+     if (save && saved->verify) {
+         VerifySaved(descriptor, block);
+@@ -673,6 +680,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+     CodeSync sync{mem};
+     Place(block.Location(), static_cast<u32>(block.EndLocation().Value()), static_cast<u32>(block_info.entry_point - At(0)),
+           emitted_links, emitted_patches, sync);
++    OpenDoors(emitted_links, sync);
+     sync.Add(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+     sync.Finish();
+     ProtectCodeMemory();
+@@ -701,6 +709,36 @@ void AddressSpace::Place(IR::LocationDescriptor descriptor, u32 end_pc, u32 entr
+     }
+ }
+ 
++bool AddressSpace::IsDoor(CodePtr entry) {
++    u32 words[2];
++    std::memcpy(words, entry, sizeof(words));
++    return words[0] == 0x58000050 && words[1] == 0xd61f0200;
++}
++
++void AddressSpace::OpenDoors(std::span<const A32::PackedBlock::Link> block_links, CodeSync& sync) {
++    CodeImage* const image = Image();
++    if (image == nullptr) {
++        return;
++    }
++    const auto guest_code = [this](u32 start, size_t size) { return GuestCode(start, size); };
++    for (const A32::PackedBlock::Link& link : block_links) {
++        if (Get(IR::LocationDescriptor{link.target}) != nullptr) {
++            continue;
++        }
++        const CodePtr target = image->Enter(link.target, guest_code);
++        if (target == nullptr) {
++            continue;
++        }
++        u32* const door = code.xptr<u32*>();
++        const u32 entry = static_cast<u32>(code.offset());
++        code.dw(0x58000050);  // LDR X16, the address below
++        code.dw(0xd61f0200);  // BR X16
++        code.dx(mcl::bit_cast<u64>(target));
++        Place(IR::LocationDescriptor{link.target}, image->EndPc(link.target), entry, {}, {}, sync);
++        sync.Add(door, 4 * sizeof(u32));
++    }
++}
++
+ void AddressSpace::Relink(u32 first, CodePtr target_ptr, CodeSync& sync) {
+     for (u32 at = first; at != 0; at = links[at - 1].next) {
+         const WaitingLink& link = links[at - 1];
+@@ -727,143 +765,106 @@ void AddressSpace::LinkPrelude(u32* site, LinkTarget target) {
+     }
+ }
+ 
++void* AddressSpace::PreludeTarget(LinkTarget target) const {
++    switch (target) {
++    case LinkTarget::ReturnToDispatcher:
++        return prelude_info.return_to_dispatcher;
++    case LinkTarget::FastDispatcher:
++        return prelude_info.fast_dispatcher;
++    case LinkTarget::ReturnFromRunCodeSynced:
++        return prelude_info.return_from_run_code_synced;
++    case LinkTarget::ReturnFromRunCode:
++        return prelude_info.return_from_run_code;
++    case LinkTarget::ReadMemory8:
++        return prelude_info.read_memory_8;
++    case LinkTarget::ReadMemory16:
++        return prelude_info.read_memory_16;
++    case LinkTarget::ReadMemory32:
++        return prelude_info.read_memory_32;
++    case LinkTarget::ReadMemory64:
++        return prelude_info.read_memory_64;
++    case LinkTarget::ReadMemory128:
++        return prelude_info.read_memory_128;
++    case LinkTarget::WrappedReadMemory8:
++        return prelude_info.wrapped_read_memory_8;
++    case LinkTarget::WrappedReadMemory16:
++        return prelude_info.wrapped_read_memory_16;
++    case LinkTarget::WrappedReadMemory32:
++        return prelude_info.wrapped_read_memory_32;
++    case LinkTarget::WrappedReadMemory64:
++        return prelude_info.wrapped_read_memory_64;
++    case LinkTarget::WrappedReadMemory128:
++        return prelude_info.wrapped_read_memory_128;
++    case LinkTarget::ExclusiveReadMemory8:
++        return prelude_info.exclusive_read_memory_8;
++    case LinkTarget::ExclusiveReadMemory16:
++        return prelude_info.exclusive_read_memory_16;
++    case LinkTarget::ExclusiveReadMemory32:
++        return prelude_info.exclusive_read_memory_32;
++    case LinkTarget::ExclusiveReadMemory64:
++        return prelude_info.exclusive_read_memory_64;
++    case LinkTarget::ExclusiveReadMemory128:
++        return prelude_info.exclusive_read_memory_128;
++    case LinkTarget::WriteMemory8:
++        return prelude_info.write_memory_8;
++    case LinkTarget::WriteMemory16:
++        return prelude_info.write_memory_16;
++    case LinkTarget::WriteMemory32:
++        return prelude_info.write_memory_32;
++    case LinkTarget::WriteMemory64:
++        return prelude_info.write_memory_64;
++    case LinkTarget::WriteMemory128:
++        return prelude_info.write_memory_128;
++    case LinkTarget::WrappedWriteMemory8:
++        return prelude_info.wrapped_write_memory_8;
++    case LinkTarget::WrappedWriteMemory16:
++        return prelude_info.wrapped_write_memory_16;
++    case LinkTarget::WrappedWriteMemory32:
++        return prelude_info.wrapped_write_memory_32;
++    case LinkTarget::WrappedWriteMemory64:
++        return prelude_info.wrapped_write_memory_64;
++    case LinkTarget::WrappedWriteMemory128:
++        return prelude_info.wrapped_write_memory_128;
++    case LinkTarget::ExclusiveWriteMemory8:
++        return prelude_info.exclusive_write_memory_8;
++    case LinkTarget::ExclusiveWriteMemory16:
++        return prelude_info.exclusive_write_memory_16;
++    case LinkTarget::ExclusiveWriteMemory32:
++        return prelude_info.exclusive_write_memory_32;
++    case LinkTarget::ExclusiveWriteMemory64:
++        return prelude_info.exclusive_write_memory_64;
++    case LinkTarget::ExclusiveWriteMemory128:
++        return prelude_info.exclusive_write_memory_128;
++    case LinkTarget::CallSVC:
++        return prelude_info.call_svc;
++    case LinkTarget::ExceptionRaised:
++        return prelude_info.exception_raised;
++    case LinkTarget::InstructionSynchronizationBarrierRaised:
++        return prelude_info.isb_raised;
++    case LinkTarget::InstructionCacheOperationRaised:
++        return prelude_info.ic_raised;
++    case LinkTarget::DataCacheOperationRaised:
++        return prelude_info.dc_raised;
++    case LinkTarget::GetCNTPCT:
++        return prelude_info.get_cntpct;
++    case LinkTarget::AddTicks:
++        return prelude_info.add_ticks;
++    case LinkTarget::GetTicksRemaining:
++        return prelude_info.get_ticks_remaining;
++    }
++    ASSERT_FALSE("Invalid relocation target");
++}
++
+ void AddressSpace::Link(const CodePtr entry_point, std::span<const Relocation> relocations) {
+     using namespace oaknut;
+-    using namespace oaknut::util;
+ 
+     for (auto [ptr_offset, target] : relocations) {
+         CodeGenerator c{mem.ptr(), mem.ptr()};
+         c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
+-
+-        switch (target) {
+-        case LinkTarget::ReturnToDispatcher:
+-            c.B(prelude_info.return_to_dispatcher);
+-            break;
+-        case LinkTarget::FastDispatcher:
+-            c.B(prelude_info.fast_dispatcher);
+-            break;
+-        case LinkTarget::ReturnFromRunCodeSynced:
+-            c.B(prelude_info.return_from_run_code_synced);
+-            break;
+-        case LinkTarget::ReturnFromRunCode:
+-            c.B(prelude_info.return_from_run_code);
+-            break;
+-        case LinkTarget::ReadMemory8:
+-            c.BL(prelude_info.read_memory_8);
+-            break;
+-        case LinkTarget::ReadMemory16:
+-            c.BL(prelude_info.read_memory_16);
+-            break;
+-        case LinkTarget::ReadMemory32:
+-            c.BL(prelude_info.read_memory_32);
+-            break;
+-        case LinkTarget::ReadMemory64:
+-            c.BL(prelude_info.read_memory_64);
+-            break;
+-        case LinkTarget::ReadMemory128:
+-            c.BL(prelude_info.read_memory_128);
+-            break;
+-        case LinkTarget::WrappedReadMemory8:
+-            c.BL(prelude_info.wrapped_read_memory_8);
+-            break;
+-        case LinkTarget::WrappedReadMemory16:
+-            c.BL(prelude_info.wrapped_read_memory_16);
+-            break;
+-        case LinkTarget::WrappedReadMemory32:
+-            c.BL(prelude_info.wrapped_read_memory_32);
+-            break;
+-        case LinkTarget::WrappedReadMemory64:
+-            c.BL(prelude_info.wrapped_read_memory_64);
+-            break;
+-        case LinkTarget::WrappedReadMemory128:
+-            c.BL(prelude_info.wrapped_read_memory_128);
+-            break;
+-        case LinkTarget::ExclusiveReadMemory8:
+-            c.BL(prelude_info.exclusive_read_memory_8);
+-            break;
+-        case LinkTarget::ExclusiveReadMemory16:
+-            c.BL(prelude_info.exclusive_read_memory_16);
+-            break;
+-        case LinkTarget::ExclusiveReadMemory32:
+-            c.BL(prelude_info.exclusive_read_memory_32);
+-            break;
+-        case LinkTarget::ExclusiveReadMemory64:
+-            c.BL(prelude_info.exclusive_read_memory_64);
+-            break;
+-        case LinkTarget::ExclusiveReadMemory128:
+-            c.BL(prelude_info.exclusive_read_memory_128);
+-            break;
+-        case LinkTarget::WriteMemory8:
+-            c.BL(prelude_info.write_memory_8);
+-            break;
+-        case LinkTarget::WriteMemory16:
+-            c.BL(prelude_info.write_memory_16);
+-            break;
+-        case LinkTarget::WriteMemory32:
+-            c.BL(prelude_info.write_memory_32);
+-            break;
+-        case LinkTarget::WriteMemory64:
+-            c.BL(prelude_info.write_memory_64);
+-            break;
+-        case LinkTarget::WriteMemory128:
+-            c.BL(prelude_info.write_memory_128);
+-            break;
+-        case LinkTarget::WrappedWriteMemory8:
+-            c.BL(prelude_info.wrapped_write_memory_8);
+-            break;
+-        case LinkTarget::WrappedWriteMemory16:
+-            c.BL(prelude_info.wrapped_write_memory_16);
+-            break;
+-        case LinkTarget::WrappedWriteMemory32:
+-            c.BL(prelude_info.wrapped_write_memory_32);
+-            break;
+-        case LinkTarget::WrappedWriteMemory64:
+-            c.BL(prelude_info.wrapped_write_memory_64);
+-            break;
+-        case LinkTarget::WrappedWriteMemory128:
+-            c.BL(prelude_info.wrapped_write_memory_128);
+-            break;
+-        case LinkTarget::ExclusiveWriteMemory8:
+-            c.BL(prelude_info.exclusive_write_memory_8);
+-            break;
+-        case LinkTarget::ExclusiveWriteMemory16:
+-            c.BL(prelude_info.exclusive_write_memory_16);
+-            break;
+-        case LinkTarget::ExclusiveWriteMemory32:
+-            c.BL(prelude_info.exclusive_write_memory_32);
+-            break;
+-        case LinkTarget::ExclusiveWriteMemory64:
+-            c.BL(prelude_info.exclusive_write_memory_64);
+-            break;
+-        case LinkTarget::ExclusiveWriteMemory128:
+-            c.BL(prelude_info.exclusive_write_memory_128);
+-            break;
+-        case LinkTarget::CallSVC:
+-            c.BL(prelude_info.call_svc);
+-            break;
+-        case LinkTarget::ExceptionRaised:
+-            c.BL(prelude_info.exception_raised);
+-            break;
+-        case LinkTarget::InstructionSynchronizationBarrierRaised:
+-            c.BL(prelude_info.isb_raised);
+-            break;
+-        case LinkTarget::InstructionCacheOperationRaised:
+-            c.BL(prelude_info.ic_raised);
+-            break;
+-        case LinkTarget::DataCacheOperationRaised:
+-            c.BL(prelude_info.dc_raised);
+-            break;
+-        case LinkTarget::GetCNTPCT:
+-            c.BL(prelude_info.get_cntpct);
+-            break;
+-        case LinkTarget::AddTicks:
+-            c.BL(prelude_info.add_ticks);
+-            break;
+-        case LinkTarget::GetTicksRemaining:
+-            c.BL(prelude_info.get_ticks_remaining);
+-            break;
+-        default:
+-            ASSERT_FALSE("Invalid relocation target");
++        if (EndsBlock(target)) {
++            c.B(PreludeTarget(target));
++        } else {
++            c.BL(PreludeTarget(target));
+         }
+     }
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -17,7 +17,9 @@
+ #include <tsl/robin_set.h>
+ 
+ #include "dynarmic/backend/arm64/code_sync.h"
++#include "dynarmic/backend/arm64/code_image.h"
+ #include "dynarmic/backend/arm64/emit_arm64.h"
++#include "dynarmic/backend/arm64/fast_dispatch.h"
+ #include "dynarmic/backend/arm64/fastmem.h"
+ #include "dynarmic/common/block_table.h"
+ #include "dynarmic/common/shared_code.h"
+@@ -59,6 +61,7 @@ protected:
+     //
+     // Verify mode and saved blocks: a hash of the guest code from `start` to
+     // `end`, or nothing when it can't all be read.
++    virtual const u8* GuestCode(u32 /*start*/, size_t /*size*/) const { return nullptr; }
+     virtual std::optional<u64> GuestCodeHash(IR::LocationDescriptor /*start*/, IR::LocationDescriptor /*end*/) const { return std::nullopt; }
+     // The same hash, of the words the last GenerateIR() read. A block is saved
+     // with this one: another thread may have changed the code since, and not
+@@ -75,6 +78,18 @@ protected:
+     // saved copy.
+     void VerifySaved(IR::LocationDescriptor descriptor, const A32::SharedBlock& block);
+     A32::SharedCode::Impl* shared = nullptr;
++
++    // The code image of the saved file, or null.
++    CodeImage* Image() const {
++        return shared != nullptr ? static_cast<CodeImage*>(shared->image.load(std::memory_order_acquire)) : nullptr;
++    }
++    // A door: four words here that go to a block in the image, which can be too
++    // far for a branch. For this cache it is the block, linked and dropped like
++    // any other.
++    static bool IsDoor(CodePtr entry);
++    // Doors for the blocks that a block here links to and only the image has.
++    void OpenDoors(std::span<const A32::PackedBlock::Link> block_links, CodeSync& sync);
++
+     bool translate_after_flush = false;
+     // How often ClearCache() ran. The dispatcher compares it to see that a full
+     // cache was started over in the middle of a run.
+@@ -106,6 +121,7 @@ protected:
+ 
+     size_t GetRemainingSize();
+     EmittedBlockInfo Emit(IR::Block ir_block);
++    void* PreludeTarget(LinkTarget target) const;
+     void Link(const CodePtr entry_point, std::span<const Relocation> relocations);
+     // Link() for one spot, from the branch it wrote for the same target before.
+     void LinkPrelude(u32* site, LinkTarget target);
+@@ -172,19 +188,8 @@ protected:
+     // (translation_stats.h again_same_cache).
+     tsl::robin_set<IR::LocationDescriptor> dropped_here;
+ 
+-    // Throwback32: recent indirect branch targets, read by the FastDispatcher
+-    // stub in the prelude. Null when the Jit does not use it. An entry matches
+-    // on the whole descriptor; empty ones hold 0, which only the first entry
+-    // could match, so that one holds ~0 instead.
+-    struct FastDispatchEntry {
+-        u64 location;
+-        CodePtr code_ptr;
+-    };
+-    static constexpr size_t fast_dispatch_bits = 11;
+-    static constexpr size_t FastDispatchIndex(u64 location) {
+-        const u32 pc = static_cast<u32>(location);
+-        return ((pc ^ (pc >> fast_dispatch_bits)) >> 1) & ((size_t{1} << fast_dispatch_bits) - 1);
+-    }
++    // Throwback32: recent indirect branch targets (fast_dispatch.h). Null when
++    // the Jit does not use it.
+     std::unique_ptr<FastDispatchEntry[]> fast_dispatch_table;
+     bool fast_dispatch_used = true;
+     void fast_dispatch_clear();
+@@ -243,7 +248,7 @@ protected:
+         void* get_cntpct;
+         void* add_ticks;
+         void* get_ticks_remaining;
+-    } prelude_info;
++    } prelude_info{};
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/code_image.cpp b/src/dynarmic/backend/arm64/code_image.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/dynarmic/backend/arm64/code_image.cpp
+@@ -0,0 +1,1024 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE. See code_image.h.
++ *
++ * The file, in this order:
++ *   the head;
++ *   the tables: slots, records, units, pages, ranges, end pcs, records by pc,
++ *     first patches, patches, ways out of blocks that are not here;
++ *   from a 16 KiB boundary on, the code: the stubs, the blocks unit by unit in
++ *     the order they first ran in, and those ways out.
++ * Behind it, in memory only, a way out for each block that may be killed.
++ *
++ * Damage: the head has a checksum of its own, looked at every time, and one over
++ * the rest. Summing 30 MB takes as long as everything else at a start, so that
++ * is done only when the file may have been touched since it was last known to be
++ * good: the head holds the file's time of change, which Write() and Open() set,
++ * and any write to the file moves the one and not the other. What no write did,
++ * flash that lost a bit, Sound() finds while the game runs.
++ */
++
++#include "dynarmic/backend/arm64/code_image.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <numeric>
++#include <span>
++#include <utility>
++
++#include <fcntl.h>
++#include <fmt/format.h>
++#include <mcl/assert.hpp>
++#include <mcl/bit_cast.hpp>
++#include <mcl/scope_exit.hpp>
++#include <oaknut/oaknut.hpp>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "dynarmic/backend/arm64/a32_jitstate.h"
++#include "dynarmic/backend/arm64/abi.h"
++#include "dynarmic/backend/arm64/code_sync.h"
++#include "dynarmic/backend/arm64/fast_dispatch.h"
++#include "dynarmic/backend/arm64/guest_hash.h"
++#include "dynarmic/common/block_table.h"
++#include "dynarmic/interface/translation_stats.h"
++
++namespace Dynarmic::Backend::Arm64 {
++
++namespace {
++
++constexpr u64 kMagic = 0x31474d4943323354;  // "T32CIMG1"
++// Raise it for every change of the file or of the code in it.
++constexpr u32 kFormat = 1;
++constexpr std::size_t kCodeAlign = 16 * 1024;
++constexpr std::size_t kStubBytes = 4 * 1024;
++constexpr std::size_t kWayOutBytes = 6 * sizeof(u32);
++constexpr std::size_t kLinkTargets = static_cast<std::size_t>(LinkTarget::ReturnFromRunCodeSynced) + 1;
++static_assert(kLinkTargets <= std::tuple_size_v<decltype(A32JitState::prelude)>);
++// Descriptor bits: big-endian data, single step.
++constexpr u64 kNeverHere = u64{2 | 4} << 32;
++
++struct Head {
++    u64 magic;
++    u64 stamp;  // the file's time of change when it was known to be good
++    u64 hash;   // of this head with 0 here and for the stamp
++    u64 key;
++    u64 file_bytes;
++    u64 body_hash;  // of all that follows the head
++    A32::SavedMark journal;
++    u32 format;
++    std::array<bool, 4> config;  // ImageConfig's two
++    u32 slot_bits;
++    u32 blocks;
++    u32 named;
++    u32 units;
++    u32 pages;
++    u32 ranges;
++    u32 patches;
++    u32 ways;
++    u32 longest;
++    u32 leave;
++    u32 code_begin;
++    u32 blocks_begin;
++    u32 blocks_end;
++    u32 code_end;
++    std::array<u32, kLinkTargets> stubs;
++};
++static_assert(std::is_trivially_copyable_v<Head> && std::has_unique_object_representations_v<Head>);
++
++/// Where each table starts, from the head's counts.
++struct Tables {
++    explicit Tables(const Head& head) {
++        slots = Take<CodeImage::Slot>(std::size_t{1} << head.slot_bits);
++        records = Take<CodeImage::Record>(head.named);
++        units = Take<CodeImage::Unit>(std::size_t{head.units} + 1);
++        pages = Take<CodeImage::Page>(std::size_t{head.pages} + 1);
++        ways = Take<CodeImage::Way>(head.ways);
++        ranges = Take<CodeImage::Range>(head.ranges);
++        end_pcs = Take<u32>(head.blocks);
++        by_pc = Take<u32>(head.blocks);
++        first_patches = Take<u32>(std::size_t{head.blocks} + 1);
++        patches = Take<CodeImage::Patch>(head.patches);
++    }
++    template<typename T>
++    std::size_t Take(std::size_t count) {
++        const std::size_t at = (end + 7) & ~std::size_t{7};
++        end = at + count * sizeof(T);
++        return at;
++    }
++    std::size_t end = sizeof(Head);
++    std::size_t slots, records, units, pages, ways, ranges, end_pcs, by_pc, first_patches, patches;
++};
++
++std::size_t RoundUp(std::size_t value, std::size_t to) {
++    return (value + to - 1) & ~(to - 1);
++}
++
++/// For finding damage, at the speed of memory: four lanes side by side, each a
++/// chain of multiplications to 128 bits whose halves are folded together.
++u64 Checksum(const u8* at, std::size_t size) {
++    static constexpr std::array<u64, 4> kSecret{0x2d358dccaa6c78a5, 0x8bb84b93962eacc9, 0x4b33a62ed433d4a3, 0x4d5a2da51de1aa47};
++    const auto fold = [](u64 a, u64 b) {
++        const unsigned __int128 product = static_cast<unsigned __int128>(a) * b;
++        return static_cast<u64>(product) ^ static_cast<u64>(product >> 64);
++    };
++    std::array<u64, 4> lanes = kSecret;
++    const auto piece = [&](const u8* from) {
++        std::array<u64, 8> words;
++        std::memcpy(words.data(), from, sizeof(words));
++        for (std::size_t i = 0; i < 4; ++i) {
++            lanes[i] = fold(words[2 * i] ^ kSecret[i], words[2 * i + 1] ^ lanes[i]);
++        }
++    };
++    std::size_t left = size;
++    for (; left >= 64; left -= 64, at += 64) {
++        piece(at);
++    }
++    if (left != 0) {
++        std::array<u8, 64> last{};
++        std::memcpy(last.data(), at, left);
++        piece(last.data());
++    }
++    u64 hash = size;
++    for (const u64 lane : lanes) {
++        hash = fold(hash ^ lane, 0x9e3779b97f4a7c15);
++    }
++    return hash;
++}
++
++u64 HeadHash(Head head) {
++    head.hash = 0;
++    head.stamp = 0;
++    return Checksum(reinterpret_cast<const u8*>(&head), sizeof(head));
++}
++
++u64 BodyHash(const u8* file, const Head& head) {
++    return Checksum(file + sizeof(Head), head.file_bytes - sizeof(Head));
++}
++
++/// The file's time of change, and to set it to now.
++u64 ChangedAt(const struct stat& about) {
++    return static_cast<u64>(about.st_mtim.tv_sec) * 1'000'000'000 + static_cast<u64>(about.st_mtim.tv_nsec);
++}
++timespec Now() {
++    timespec now{};
++    ::clock_gettime(CLOCK_REALTIME, &now);
++    return now;
++}
++bool Stamp(int fd, const timespec& now) {
++    const std::array<timespec, 2> times{now, now};
++    return ::futimens(fd, times.data()) == 0;
++}
++u64 StampOf(const timespec& now) {
++    return static_cast<u64>(now.tv_sec) * 1'000'000'000 + static_cast<u64>(now.tv_nsec);
++}
++
++/// The hash of the guest words of a page that a unit's blocks were made from.
++/// `words`: the page.
++u64 PageHash(const u32* words, std::span<const CodeImage::Range> ranges) {
++    // Two chains: the words of a page are in few pieces, and one chain would
++    // wait for its multiplication most of the time.
++    u64 a = 0xcbf29ce484222325;
++    u64 b = 0x84222325cbf29ce4;
++    const auto word = [](const u32* from) { return u64{__atomic_load_n(from, __ATOMIC_RELAXED)}; };
++    const auto mix = [](u64 hash, u64 value) {
++        hash = (hash ^ value) * 0x9e3779b97f4a7c15;
++        return hash ^ (hash >> 32);
++    };
++    for (const CodeImage::Range& range : ranges) {
++        const u32* at = words + range.first_word;
++        std::size_t left = range.words;
++        a = mix(a, u64{range.first_word} << 32 | range.words);
++        for (; left >= 4; left -= 4, at += 4) {
++            a = mix(a, word(at) | word(at + 1) << 32);
++            b = mix(b, word(at + 2) | word(at + 3) << 32);
++        }
++        for (; left != 0; --left, ++at) {
++            b = mix(b, word(at));
++        }
++    }
++    return mix(a, b);
++}
++
++/// A stub that goes to this Jit's `target`. Which registers it may use: the
++/// blocks count on the wrapped accesses to change nothing but the address (and
++/// value) registers and the link register.
++void EmitStub(oaknut::CodeGenerator& code, LinkTarget target) {
++    using namespace oaknut::util;
++    const std::size_t at = offsetof(A32JitState, prelude) + static_cast<std::size_t>(target) * sizeof(void*);
++    if (target >= LinkTarget::WrappedWriteMemory8 && target <= LinkTarget::WrappedWriteMemory128) {
++        // Address and value are in the scratch registers. The prelude's entry
++        // for this (A32AddressSpace::EmitPrelude) takes X0 back.
++        code.STR(X0, SP, PRE_INDEXED, -16);
++        code.LDR(X0, Xstate, at);
++        code.BR(X0);
++    } else if (EndsBlock(target) || (target >= LinkTarget::WrappedReadMemory8 && target <= LinkTarget::WrappedReadMemory128)) {
++        code.LDR(Xscratch1, Xstate, at);
++        code.BR(Xscratch1);
++    } else {
++        code.LDR(Xscratch0, Xstate, at);
++        code.BR(Xscratch0);
++    }
++}
++
++/// Six words: ask the dispatcher for the block again. The upper half of the
++/// descriptor is in the state wherever a block starts.
++void PutWayOut(u32* at, u64 descriptor, const u32* leave) {
++    static_assert(offsetof(A32JitState, regs) % 4 == 0);
++    constexpr u32 kPcOffset = (offsetof(A32JitState, regs) + 15 * sizeof(u32)) / 4;
++    static_assert(Xstate.index() == 28 && Xscratch0.index() == 16);
++    const auto half = [&](unsigned n) { return static_cast<u32>(descriptor >> (n * 16) & 0xffff) << 5 | n << 21 | 16; };
++    const std::array<u32, 6> words{
++        0xd2800000 | half(0),                       // MOVZ X16, pc
++        0xf2800000 | half(1),                       // MOVK X16, pc, LSL 16
++        0xb9000000 | kPcOffset << 10 | 28 << 5 | 16,  // STR W16, [Xstate, pc]
++        0xf2800000 | half(2),                       // MOVK X16, upper, LSL 32
++        0xf2800000 | half(3),                       // MOVK X16, upper, LSL 48
++        0x14000000 | (static_cast<u32>(leave - (at + 5)) & 0x03ffffff),
++    };
++    std::memcpy(at, words.data(), sizeof(words));
++}
++static_assert(kWayOutBytes == 24);
++
++constexpr u32 kNop = 0xd503201f;
++
++u32 BranchTo(const void* from, const void* to, bool link) {
++    const std::ptrdiff_t words = static_cast<const u32*>(to) - static_cast<const u32*>(from);
++    return (link ? 0x94000000 : 0x14000000) | (static_cast<u32>(words) & 0x03ffffff);
++}
++
++struct File {
++    explicit File(int fd) : fd(fd) {}
++    ~File() {
++        if (fd >= 0) {
++            ::close(fd);
++        }
++    }
++    File(const File&) = delete;
++    File& operator=(const File&) = delete;
++    const int fd;
++};
++
++bool ReadAll(int fd, u8* to, std::size_t size, std::size_t at) {
++    while (size != 0) {
++        const ssize_t got = ::pread(fd, to, size, static_cast<off_t>(at));
++        if (got <= 0) {
++            return false;
++        }
++        to += got;
++        at += static_cast<std::size_t>(got);
++        size -= static_cast<std::size_t>(got);
++    }
++    return true;
++}
++
++}  // namespace
++
++// Reading.
++
++std::unique_ptr<CodeImage> CodeImage::Open(const std::string& path, u64 key) {
++    std::unique_ptr<CodeImage> image{new CodeImage};
++    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        return nullptr;
++    }
++    // Open and locked as long as the process runs from it: who tidies the
++    // folder leaves files alone that somebody holds. Any number of processes
++    // may, nobody writes to an image that is in its place.
++    image->mapping.fd = fd;
++    ::flock(fd, LOCK_SH | LOCK_NB);
++    struct stat about {};
++    Head head;
++    if (::fstat(fd, &about) != 0 || static_cast<std::size_t>(about.st_size) < sizeof(Head)
++        || !ReadAll(fd, reinterpret_cast<u8*>(&head), sizeof(head), 0)) {
++        return nullptr;
++    }
++    if (head.magic != kMagic || head.format != kFormat || head.key != key
++        || head.hash != HeadHash(head) || head.file_bytes != static_cast<u64>(about.st_size)) {
++        return nullptr;
++    }
++    // The head is as it was written, so what it says fits together.
++    const std::size_t ways_out = RoundUp(head.file_bytes, 64 * 1024);
++    const std::size_t reserved = ways_out + RoundUp(std::size_t{head.blocks} * kWayOutBytes, 64 * 1024);
++
++#if defined(__aarch64__)
++    constexpr int kProtection = PROT_READ | PROT_WRITE | PROT_EXEC;
++#else
++    constexpr int kProtection = PROT_READ | PROT_WRITE;  // jitload-bench
++#endif
++    void* const memory = ::mmap(nullptr, reserved, kProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    if (memory == MAP_FAILED) {
++        return nullptr;
++    }
++    image->mapping.memory = memory;
++    image->mapping.size = reserved;
++    image->base = static_cast<CodePtr>(memory);
++    // Private: a kill changes this process's copy of one page. The kernel makes
++    // the pages of a file fit to run when it maps them.
++    if (::mmap(memory, head.file_bytes, kProtection, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
++        // No running from this file here: run from a copy of it.
++        if (::mmap(memory, reserved, kProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED
++            || !ReadAll(fd, static_cast<u8*>(memory), head.file_bytes, 0)) {
++            return nullptr;
++        }
++        __builtin___clear_cache(static_cast<char*>(memory) + head.code_begin, static_cast<char*>(memory) + head.code_end);
++    } else {
++        ::madvise(memory, head.file_bytes, MADV_WILLNEED);
++    }
++
++    const u8* const bytes = static_cast<const u8*>(memory);
++    image->trusted = head.stamp == ChangedAt(about);
++    if (!image->trusted && BodyHash(bytes, head) != head.body_hash) {
++        return nullptr;
++    }
++    // Good as of now, which is also when it was last used (who tidies the
++    // folder goes by that). If only one of the two gets done, or another
++    // process does the same, it is summed again: they are not equal then.
++    const timespec now = Now();
++    const u64 stamp = StampOf(now);
++    if (::pwrite(fd, &stamp, sizeof(stamp), offsetof(Head, stamp)) == sizeof(stamp)) {
++        Stamp(fd, now);
++    }
++    const Tables at{head};
++    const auto table = [&]<typename T>(const T*& to, std::size_t offset) { to = reinterpret_cast<const T*>(bytes + offset); };
++    table(image->slots, at.slots);
++    table(image->records, at.records);
++    table(image->unit_list, at.units);
++    table(image->pages, at.pages);
++    table(image->ranges, at.ranges);
++    table(image->end_pcs, at.end_pcs);
++    table(image->by_pc, at.by_pc);
++    table(image->first_patches, at.first_patches);
++    table(image->patches, at.patches);
++    table(image->ways, at.ways);
++    image->file_bytes = head.file_bytes;
++    image->ways_out = ways_out;
++    image->blocks = head.blocks;
++    image->named = head.named;
++    image->units = head.units;
++    image->slot_mask = (u32{1} << head.slot_bits) - 1;
++    image->way_count = head.ways;
++    image->code_begin = head.code_begin;
++    image->code_end = head.code_end;
++    image->leave = head.leave;
++    image->longest = head.longest;
++    image->config = {head.config[0], head.config[1]};
++    image->journal = head.journal;
++    image->stubs = {head.stubs.begin(), head.stubs.end()};
++    image->unit_states = std::make_unique<std::atomic<u8>[]>(head.units);
++    image->alive = std::make_unique<std::atomic<u32>[]>(head.blocks / 32 + 1);
++    image->exception_handler.Register(memory, reserved);
++    image->exception_handler.SetFastmemCallback([self = image.get()](u64 host_pc) { return self->OnFault(host_pc); });
++    return image;
++}
++
++CodeImage::Mapping::~Mapping() {
++    if (memory != nullptr) {
++        ::munmap(memory, size);
++    }
++    if (fd >= 0) {
++        ::close(fd);
++    }
++}
++
++void CodeImage::Check(u32 n, GuestCodeRef guest_code, void* context) {
++    const std::lock_guard lock{mutex};
++    if (unit_states[n].load(std::memory_order_relaxed) != kUnchecked) {
++        return;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    SCOPE_EXIT {
++        TranslationStatsCounters::image_check_ns.fetch_add(
++            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
++            std::memory_order_relaxed);
++    };
++    const Unit& unit = unit_list[n];
++    std::vector<u32> changed;
++    const u32 last = unit_list[n + 1].first_page;
++    for (u32 p = unit.first_page; p < last; ++p) {
++        const Page& page = pages[p];
++        const std::span<const Range> list{ranges + page.first_range, ranges + pages[p + 1].first_range};
++        const u32 first_word = list.front().first_word;
++        const u32 end_word = u32{list.back().first_word} + list.back().words;
++        const u8* const code = guest_code(context, page.page << 12 | first_word * 4, (end_word - first_word) * sizeof(u32));
++        if (code == nullptr || PageHash(reinterpret_cast<const u32*>(code) - first_word, list) != page.hash) {
++            changed.push_back(page.page);
++        }
++    }
++    // Another library, or another version of it.
++    if (changed.size() * 4 > last - unit.first_page) {
++        unit_states[n].store(kBad, std::memory_order_release);
++        return;
++    }
++    // Nobody can be in a block of the unit before its bit is set.
++    const u32 first = unit.first_block;
++    const u32 end = unit_list[n + 1].first_block;
++    std::vector<u32> good_ones(end / 32 + 1 - first / 32, ~u32{0});
++    good_ones.front() &= ~u32{0} << (first % 32);
++    good_ones.back() &= (u32{1} << (end % 32)) - 1;
++    for (const u32 page : changed) {
++        ForEachIn(u64{page} << 12, (u64{page} + 1) << 12, [&](u32 block) {
++            u32& bits = good_ones[block / 32 - first / 32];
++            if (records[block].unit == n && (bits >> (block % 32) & 1) != 0) {
++                bits &= ~(u32{1} << (block % 32));
++                Kill(block);
++            }
++        });
++    }
++    for (std::size_t i = 0; i < good_ones.size(); ++i) {
++        alive[first / 32 + i].fetch_or(good_ones[i], std::memory_order_acq_rel);
++    }
++    ++good;
++    in_use.fetch_add(end - first, std::memory_order_relaxed);
++    unit_states[n].store(kGood, std::memory_order_release);
++}
++
++template<typename Use>
++void CodeImage::ForEachIn(u64 start, u64 end, Use&& use) {
++    const u32 from = start > longest ? static_cast<u32>(start - longest) : 0;
++    const u32* at = std::lower_bound(by_pc, by_pc + blocks, from, [this](u32 n, u32 pc) { return static_cast<u32>(records[n].descriptor) < pc; });
++    for (; at != by_pc + blocks && static_cast<u32>(records[*at].descriptor) < end; ++at) {
++        if (end_pcs[*at] > start) {
++            use(*at);
++        }
++    }
++}
++
++void CodeImage::Kill(u32 n) {
++    u32* const way_out = reinterpret_cast<u32*>(base + ways_out + n * kWayOutBytes);
++    PutWayOut(way_out, records[n].descriptor, reinterpret_cast<const u32*>(base + leave));
++    CodeSync sync;
++    sync.Add(way_out, kWayOutBytes);
++    sync.Finish();
++    u32* const entry = reinterpret_cast<u32*>(base + records[n].entry);
++    __atomic_store_n(entry, BranchTo(entry, way_out, false), __ATOMIC_RELEASE);
++    sync.Add(entry, sizeof(u32));
++    sync.Finish();
++    alive[n / 32].fetch_and(~(u32{1} << (n % 32)), std::memory_order_acq_rel);
++    TranslationStatsCounters::image_killed.fetch_add(1, std::memory_order_relaxed);
++}
++
++void CodeImage::Invalidate(u32 start, std::size_t length) {
++    if (length == 0) {
++        return;
++    }
++    const std::lock_guard lock{mutex};
++    if (start == last_start && length == last_length && good == last_good) {
++        return;
++    }
++    ForEachIn(start, u64{start} + length, [&](u32 n) {
++        // A unit nobody entered is checked when somebody does.
++        if (IsAlive(n)) {
++            Kill(n);
++        }
++    });
++    last_start = start;
++    last_length = length;
++    last_good = good;
++}
++
++FakeCall CodeImage::OnFault(u64 host_pc) {
++    const u32 at = static_cast<u32>(host_pc - mcl::bit_cast<u64>(base));
++    const Record* const next = std::upper_bound(records, records + blocks, at, [](u32 offset, const Record& record) { return offset < record.entry; });
++    if (next != records) {
++        const u32 n = static_cast<u32>(next - records) - 1;
++        const Patch* const end = patches + first_patches[n + 1];
++        const Patch* const patch = std::find_if(patches + first_patches[n], end, [&](const Patch& p) { return p.site == at; });
++        if (patch != end) {
++            const A32::PackedBlock::Patch what{0, 0, patch->packed};
++            if (what.Recompile()) {
++                const std::lock_guard lock{mutex};
++                std::vector<unsigned>& list = faulted[records[n].descriptor];
++                if (std::find(list.begin(), list.end(), what.MarkerIndex()) == list.end()) {
++                    list.push_back(what.MarkerIndex());
++                }
++                any_faulted.store(true, std::memory_order_release);
++                if (IsAlive(n)) {
++                    Kill(n);
++                }
++            }
++            return FakeCall{.call_pc = mcl::bit_cast<u64>(base + patch->call)};
++        }
++    }
++    fmt::print("dynarmic: Segfault in a code image at host_pc = {:016x}, not at a fastmem patch location\n", host_pc);
++    ASSERT_FALSE("segfault");
++}
++
++bool CodeImage::Sound() const {
++    // The file, not the mapping: kills changed that.
++    void* const file = ::mmap(nullptr, file_bytes, PROT_READ, MAP_SHARED, mapping.fd, 0);
++    if (file == MAP_FAILED) {
++        return true;
++    }
++    SCOPE_EXIT { ::munmap(file, file_bytes); };
++    Head head;
++    std::memcpy(&head, file, sizeof(head));
++    return head.hash == HeadHash(head) && head.file_bytes == file_bytes && BodyHash(static_cast<const u8*>(file), head) == head.body_hash;
++}
++
++std::vector<unsigned> CodeImage::FaultedIn(u64 descriptor) {
++    if (!any_faulted.load(std::memory_order_acquire)) {
++        return {};
++    }
++    const std::lock_guard lock{mutex};
++    const auto iter = faulted.find(descriptor);
++    return iter != faulted.end() ? iter->second : std::vector<unsigned>{};
++}
++
++CodePtr CodeImage::WayOut(u64 descriptor) const {
++    const Way* const way = std::lower_bound(ways, ways + way_count, descriptor, [](const Way& a, u64 wanted) { return a.descriptor < wanted; });
++    return way != ways + way_count && way->descriptor == descriptor ? base + way->at : nullptr;
++}
++
++// Writing.
++
++namespace {
++
++/// Guest pages read for the writer. Through the kernel (in and out of a pipe):
++/// another thread may take a library away meanwhile, and that must not end the
++/// program.
++class PageReader {
++public:
++    explicit PageReader(const A32::SharedCode::GuestCode& guest_code) : guest_code(guest_code) {
++        if (::pipe2(pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
++            pipe[0] = pipe[1] = -1;
++        }
++    }
++    PageReader(const PageReader&) = delete;
++    PageReader& operator=(const PageReader&) = delete;
++    ~PageReader() {
++        if (pipe[0] >= 0) {
++            ::close(pipe[0]);
++            ::close(pipe[1]);
++        }
++    }
++    struct Page {
++        u32 page;
++        bool readable = false;
++        std::array<u32, 1024> words;
++    };
++    /// Pages are asked for in ascending order; those before `first` are let go.
++    const Page& Get(u32 page) {
++        for (const std::unique_ptr<Page>& known : pages) {
++            if (known->page == page) {
++                return *known;
++            }
++        }
++        auto fresh = std::make_unique<Page>();
++        fresh->page = page;
++        const u8* const from = guest_code(page << 12, 4096);
++        if (from != nullptr) {
++            const ssize_t in = ::write(pipe[1], from, 4096);
++            fresh->readable = in > 0 && ::read(pipe[0], fresh->words.data(), 4096) == 4096;
++        }
++        pages.push_back(std::move(fresh));
++        return *pages.back();
++    }
++    template<typename Use>
++    void DropBefore(u32 page, Use&& use) {
++        std::erase_if(pages, [&](const std::unique_ptr<Page>& known) {
++            if (known->page >= page) {
++                return false;
++            }
++            use(*known);
++            return true;
++        });
++    }
++
++private:
++    int pipe[2];
++    const A32::SharedCode::GuestCode& guest_code;
++    std::vector<std::unique_ptr<Page>> pages;
++};
++
++struct Union {
++    explicit Union(std::size_t count) : parent(count) { std::iota(parent.begin(), parent.end(), 0u); }
++    u32 Root(u32 n) {
++        while (parent[n] != n) {
++            n = parent[n] = parent[parent[n]];
++        }
++        return n;
++    }
++    void Join(u32 a, u32 b) {
++        a = Root(a);
++        b = Root(b);
++        parent[std::max(a, b)] = std::min(a, b);
++    }
++    std::vector<u32> parent;
++};
++
++}  // namespace
++
++bool CodeImage::Write(const std::string& path, u64 key, A32::ImageConfig config, const A32::SavedReader& journal,
++                      const A32::SharedCode::GuestCode& guest_code, std::size_t most_code) {
++    struct Info {
++        u64 descriptor;
++        u64 guest_hash;
++        u32 end_pc;
++        u32 region;
++        u32 at;  // in the region
++        u32 code_words;
++        u32 first_link;
++        u32 patches;
++        u32 unit = 0;
++        u32 entry = 0;  // 0: no code
++        bool same = false;
++    };
++
++    // The newest of each block. In the file's order, which is that of their
++    // first run: what runs together lies together.
++    BlockTable by_name;  // first: in `list`, + 1
++    std::vector<Info> list;
++    for (std::size_t region = 0; region < journal.Regions(); ++region) {
++        journal.ForEachName(region, [&](u64 descriptor, u32 at) {
++            BlockTable::Slot& slot = by_name[descriptor];
++            if (slot.first == 0) {
++                list.push_back({});
++                slot.first = static_cast<u32>(list.size());
++            }
++            Info& info = list[slot.first - 1];
++            info.descriptor = descriptor;
++            info.region = static_cast<u32>(region);
++            info.at = at;
++        });
++    }
++    if (list.empty()) {
++        return false;
++    }
++    /// use(Info&, const PackedBlock&) for all of them, region by region.
++    std::vector<u32> by_region(list.size());
++    std::iota(by_region.begin(), by_region.end(), 0u);
++    std::stable_sort(by_region.begin(), by_region.end(), [&](u32 a, u32 b) { return list[a].region < list[b].region; });
++    const auto for_each_block = [&](auto&& use) {
++        std::unique_ptr<u8, A32::SavedReader::Free> unpacked;
++        u32 open = ~u32{0};
++        for (const u32 n : by_region) {
++            if (list[n].region != open) {
++                open = list[n].region;
++                unpacked = journal.Unpack(open);
++            }
++            if (unpacked != nullptr) {
++                use(n, list[n], A32::SavedReader::At(unpacked, list[n].at));
++            }
++        }
++    };
++
++    Union groups{list.size()};
++    for_each_block([&](u32 n, Info& info, const A32::PackedBlock& block) {
++        if ((info.descriptor & kNeverHere) != 0 || block.flags != 0) {
++            return;
++        }
++        info.guest_hash = block.guest_hash;
++        info.end_pc = static_cast<u32>(block.end_descriptor);
++        info.code_words = block.code_words;
++        info.patches = block.patches;
++        for (u32 i = 0; i < block.links; ++i) {
++            if (const BlockTable::Slot* const target = std::as_const(by_name).Find(block.Links()[i].target)) {
++                groups.Join(n, target->first - 1);
++            }
++        }
++    });
++
++    // Compare with the guest code of now, page after page, and hash that.
++    std::vector<u32> by_pc;
++    for (u32 n = 0; n < list.size(); ++n) {
++        if (list[n].code_words != 0 && GuestWords(static_cast<u32>(list[n].descriptor), list[n].end_pc) != 0) {
++            by_pc.push_back(n);
++        }
++    }
++    const auto pc_of = [&](u32 n) { return static_cast<u32>(list[n].descriptor); };
++    std::sort(by_pc.begin(), by_pc.end(), [&](u32 a, u32 b) { return pc_of(a) != pc_of(b) ? pc_of(a) < pc_of(b) : a < b; });
++    for (std::size_t i = 1; i < by_pc.size(); ++i) {
++        if (pc_of(by_pc[i]) >> 12 == pc_of(by_pc[i - 1]) >> 12) {
++            groups.Join(by_pc[i], by_pc[i - 1]);
++        }
++    }
++
++    struct Piece {
++        u32 group;
++        u32 page;
++        u32 first_word;
++        u32 words;
++    };
++    struct PageOut {
++        u32 group;
++        u32 page;
++        u64 hash;
++        std::vector<Range> ranges;
++    };
++    std::vector<Piece> pieces;
++    std::vector<PageOut> page_list;
++    const auto finish_page = [&](const PageReader::Page& page) {
++        std::vector<Piece> mine;
++        std::erase_if(pieces, [&](const Piece& piece) {
++            if (piece.page != page.page) {
++                return false;
++            }
++            mine.push_back(piece);
++            return true;
++        });
++        std::sort(mine.begin(), mine.end(), [](const Piece& a, const Piece& b) { return std::pair{a.group, a.first_word} < std::pair{b.group, b.first_word}; });
++        for (const Piece& piece : mine) {
++            if (page_list.empty() || page_list.back().page != page.page || page_list.back().group != piece.group) {
++                page_list.push_back({piece.group, page.page, 0, {}});
++            }
++            std::vector<Range>& ranges = page_list.back().ranges;
++            const u32 end = piece.first_word + piece.words;
++            if (!ranges.empty() && u32{ranges.back().first_word} + ranges.back().words >= piece.first_word) {
++                const u32 first = ranges.back().first_word;
++                ranges.back().words = static_cast<u16>(std::max(first + ranges.back().words, end) - first);
++            } else {
++                ranges.push_back({static_cast<u16>(piece.first_word), static_cast<u16>(piece.words)});
++            }
++        }
++        for (auto out = page_list.rbegin(); out != page_list.rend() && out->page == page.page; ++out) {
++            out->hash = PageHash(page.words.data(), out->ranges);
++        }
++    };
++    PageReader reader{guest_code};
++    std::vector<u32> words;
++    for (const u32 n : by_pc) {
++        Info& info = list[n];
++        const u32 first = pc_of(n) & ~3u;
++        const u32 count = static_cast<u32>(GuestWords(pc_of(n), info.end_pc));
++        reader.DropBefore(first >> 12, finish_page);
++        words.clear();
++        bool readable = true;
++        const auto for_each_page = [&](auto&& use) {
++            for (u32 at = first, left = count; left != 0;) {
++                const u32 take = std::min(left, 1024 - (at >> 2 & 1023));
++                use(at >> 12, at >> 2 & 1023, take);
++                at += take * 4;
++                left -= take;
++            }
++        };
++        for_each_page([&](u32 page, u32 word, u32 take) {
++            const PageReader::Page& now = reader.Get(page);
++            readable = readable && now.readable;
++            words.insert(words.end(), now.words.begin() + word, now.words.begin() + word + take);
++        });
++        if (!readable || HashGuestWords(words.data(), words.size()) != info.guest_hash) {
++            continue;
++        }
++        info.same = true;
++        for_each_page([&](u32 page, u32 word, u32 take) { pieces.push_back({groups.Root(n), page, word, take}); });
++    }
++    reader.DropBefore(~u32{0}, finish_page);
++
++    // The order of the code: unit by unit, in each by first run.
++    std::vector<u32> order;
++    for (u32 n = 0; n < list.size(); ++n) {
++        if (list[n].same) {
++            order.push_back(n);
++        }
++    }
++    std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return groups.Root(a) < groups.Root(b); });
++    std::size_t code_bytes = 0;
++    std::size_t kept = 0;
++    for (; kept < order.size(); ++kept) {
++        code_bytes += (std::size_t{list[order[kept]].code_words} + 1) * sizeof(u32);
++        if (code_bytes + (kept + 1) * kWayOutBytes > most_code) {
++            break;
++        }
++    }
++    order.resize(kept);
++    if (order.empty()) {
++        return false;
++    }
++
++    Head head{};
++    head.magic = kMagic;
++    head.format = kFormat;
++    head.config = {config.cycle_counting, config.fast_dispatch};
++    head.key = key;
++    head.journal = journal.Mark();
++    head.blocks = static_cast<u32>(order.size());
++    std::vector<Unit> unit_out;
++    std::vector<Page> page_out;
++    std::vector<Range> range_out;
++    std::stable_sort(page_list.begin(), page_list.end(), [](const PageOut& a, const PageOut& b) { return a.group < b.group; });
++    std::size_t blocks_at = 0;  // from the first block
++    for (u32 i = 0; i < order.size(); ++i) {
++        Info& info = list[order[i]];
++        const u32 group = groups.Root(order[i]);
++        if (i == 0 || group != groups.Root(order[i - 1])) {
++            unit_out.push_back({static_cast<u32>(page_out.size()), i});
++            auto page = std::lower_bound(page_list.begin(), page_list.end(), group, [](const PageOut& a, u32 wanted) { return a.group < wanted; });
++            for (; page != page_list.end() && page->group == group; ++page) {
++                page_out.push_back({page->hash, page->page, static_cast<u32>(range_out.size())});
++                range_out.insert(range_out.end(), page->ranges.begin(), page->ranges.end());
++            }
++        }
++        info.unit = static_cast<u32>(unit_out.size() - 1);
++        info.entry = static_cast<u32>(blocks_at);  // + where the blocks begin, below
++        blocks_at += (std::size_t{info.code_words} + 1) * sizeof(u32);
++        head.patches += info.patches;
++        head.longest = std::max(head.longest, A32::GuestEnd(static_cast<u32>(info.descriptor), info.end_pc) - static_cast<u32>(info.descriptor));
++    }
++    head.units = static_cast<u32>(unit_out.size());
++    head.pages = static_cast<u32>(page_out.size());
++    head.ranges = static_cast<u32>(range_out.size());
++    unit_out.push_back({head.pages, head.blocks});
++    page_out.push_back({0, 0, head.ranges});
++
++    // Those without code here are named only: the saved file has them.
++    for (Info& info : list) {
++        info.same = false;
++    }
++    for (const u32 n : order) {
++        list[n].same = true;
++    }
++    std::vector<u32> named_only;
++    for (u32 n = 0; n < list.size(); ++n) {
++        if (!list[n].same) {
++            named_only.push_back(n);
++        }
++    }
++    head.named = static_cast<u32>(order.size() + named_only.size());
++
++    // Links to blocks without code here go to a way out of their own.
++    std::vector<Way> way_list;
++    for_each_block([&](u32, const Info& info, const A32::PackedBlock& block) {
++        for (u32 i = 0; info.same && i < block.links; ++i) {
++            const u64 target = block.Links()[i].target;
++            const BlockTable::Slot* const slot = std::as_const(by_name).Find(target);
++            if (slot == nullptr || !list[slot->first - 1].same) {
++                way_list.push_back({target, 0, 0});
++            }
++        }
++    });
++    std::sort(way_list.begin(), way_list.end(), [](const Way& a, const Way& b) { return a.descriptor < b.descriptor; });
++    way_list.erase(std::unique(way_list.begin(), way_list.end(), [](const Way& a, const Way& b) { return a.descriptor == b.descriptor; }), way_list.end());
++    head.ways = static_cast<u32>(way_list.size());
++
++    head.slot_bits = static_cast<u32>(std::bit_width(std::size_t{head.named} + head.named / 4));
++    const Tables at{head};
++    head.code_begin = static_cast<u32>(RoundUp(at.end, kCodeAlign));
++    head.blocks_begin = head.code_begin + static_cast<u32>(kStubBytes);
++    head.blocks_end = head.blocks_begin + static_cast<u32>(blocks_at);
++    head.code_end = head.blocks_end + static_cast<u32>(way_list.size() * kWayOutBytes);
++    head.file_bytes = RoundUp(head.code_end, 4096);
++    if (head.file_bytes - head.code_begin + 64 * 1024 + std::size_t{head.blocks} * kWayOutBytes >= 128 * 1024 * 1024) {
++        return false;
++    }
++
++    // A new file, put in the place of the old one when it is whole.
++    const std::string fresh = path + ".new";
++    ::unlink(fresh.c_str());
++    const File file{::open(fresh.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
++    if (file.fd < 0) {
++        return false;
++    }
++    // The space first: writing into a mapping of a full disk is a SIGBUS.
++    void* const mapped = ::posix_fallocate(file.fd, 0, static_cast<off_t>(head.file_bytes)) == 0
++                           ? ::mmap(nullptr, head.file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, file.fd, 0)
++                           : MAP_FAILED;
++    if (mapped == MAP_FAILED) {
++        ::unlink(fresh.c_str());
++        return false;
++    }
++    u8* const out = static_cast<u8*>(mapped);
++    const auto put = [&](std::size_t offset, const auto& from) { std::memcpy(out + offset, from.data(), from.size() * sizeof(from[0])); };
++
++    // The stubs.
++    oaknut::CodeGenerator code{reinterpret_cast<u32*>(out), reinterpret_cast<u32*>(out)};
++    code.set_offset(head.code_begin);
++    const auto stub = [&](LinkTarget target) { return out + head.stubs[static_cast<std::size_t>(target)]; };
++    for (std::size_t target = 0; target < kLinkTargets; ++target) {
++        head.stubs[target] = static_cast<u32>(code.offset());
++        EmitStub(code, static_cast<LinkTarget>(target));
++    }
++    head.leave = head.stubs[static_cast<std::size_t>(LinkTarget::ReturnToDispatcher)];
++    if (config.fast_dispatch) {
++        using namespace oaknut::util;
++        const auto emit = [&](bool ways_out) {
++            const u32 start = static_cast<u32>(code.offset());
++            oaknut::Label miss, leave;
++            EmitFastDispatchLookup(code, config.cycle_counting, [&] { code.LDR(X0, Xstate, offsetof(A32JitState, fast_dispatch_table)); }, leave, miss);
++            if (ways_out) {
++                // Whoever comes from a way out must not be sent back to the
++                // block it is the way out of.
++                code.ADRP(X0, out + head.code_begin);
++                code.SUB(X0, X2, X0);
++                code.MOV(X1, u64{head.code_end - head.code_begin});
++                code.CMP(X0, X1);
++                code.B(LO, miss);
++            }
++            code.BR(X2);
++            code.l(leave);
++            code.B(stub(LinkTarget::ReturnFromRunCode));
++            code.l(miss);
++            code.B(stub(LinkTarget::ReturnToDispatcher));
++            return start;
++        };
++        head.stubs[static_cast<std::size_t>(LinkTarget::FastDispatcher)] = emit(false);
++        head.leave = emit(true);
++    }
++    ASSERT(static_cast<std::size_t>(code.offset()) <= head.blocks_begin);
++
++    // The ways out.
++    for (std::size_t i = 0; i < way_list.size(); ++i) {
++        way_list[i].at = head.blocks_end + static_cast<u32>(i * kWayOutBytes);
++        PutWayOut(reinterpret_cast<u32*>(out + way_list[i].at), way_list[i].descriptor, reinterpret_cast<const u32*>(out + head.leave));
++    }
++
++    // The blocks, and the tables that have something for each.
++    std::vector<Record> record_out;
++    std::vector<u32> end_out;
++    std::vector<u32> first_patch{0};
++    std::vector<Slot> slot_out(std::size_t{1} << head.slot_bits);
++    const auto name = [&](u64 descriptor) {
++        std::size_t slot = BlockTableStart(descriptor) & (slot_out.size() - 1);
++        while (slot_out[slot].record != 0) {
++            slot = (slot + 1) & (slot_out.size() - 1);
++        }
++        slot_out[slot] = {descriptor, record_out.back().entry, static_cast<u32>(record_out.size())};
++    };
++    std::vector<u32> place(list.size());  // in `record_out`
++    for (const u32 n : order) {
++        Info& info = list[n];
++        info.entry += head.blocks_begin;
++        place[n] = static_cast<u32>(record_out.size());
++        record_out.push_back({info.descriptor, info.entry, info.unit});
++        name(info.descriptor);
++        end_out.push_back(A32::GuestEnd(static_cast<u32>(info.descriptor), info.end_pc));
++        first_patch.push_back(first_patch.back() + info.patches);
++    }
++    for (const u32 n : named_only) {
++        record_out.push_back({list[n].descriptor, 0, 0});
++        name(list[n].descriptor);
++    }
++    std::vector<u32> pc_out;
++    for (const u32 n : by_pc) {
++        if (list[n].same) {
++            pc_out.push_back(place[n]);
++        }
++    }
++    std::vector<Patch> patch_out(head.patches);
++    for_each_block([&](u32 n, const Info& info, const A32::PackedBlock& block) {
++        if (!info.same) {
++            return;
++        }
++        u32* const entry = reinterpret_cast<u32*>(out + info.entry);
++        u32* const body = entry + 1;
++        *entry = kNop;
++        std::memcpy(body, block.Code(), std::size_t{block.code_words} * sizeof(u32));
++        for (u32 i = 0; i < block.relocations; ++i) {
++            const LinkTarget target = static_cast<LinkTarget>(block.Relocations()[i].Target());
++            u32* const site = body + block.Relocations()[i].Word();
++            *site = BranchTo(site, stub(target), !EndsBlock(target));
++        }
++        for (u32 i = 0; i < block.links; ++i) {
++            const A32::PackedBlock::Link& link = block.Links()[i];
++            const BlockTable::Slot* const known = std::as_const(by_name).Find(link.target);
++            const u8* target;
++            if (known != nullptr && list[known->first - 1].same) {
++                target = out + list[known->first - 1].entry;
++            } else {
++                target = out + std::lower_bound(way_list.begin(), way_list.end(), link.target, [](const Way& a, u64 wanted) { return a.descriptor < wanted; })->at;
++            }
++            u32* const site = body + link.offset / sizeof(u32);
++            if (static_cast<BlockRelocationType>(link.type) == BlockRelocationType::Branch) {
++                *site = BranchTo(site, target, false);
++            } else {
++                code.set_xptr(site);
++                code.ADRL(Xscratch1, target);
++            }
++        }
++        const u32 start = info.entry + static_cast<u32>(sizeof(u32));
++        for (u32 i = 0; i < block.patches; ++i) {
++            const A32::PackedBlock::Patch& patch = block.Patches()[i];
++            patch_out[first_patch[place[n]] + i] = {start + patch.offset, start + patch.call_offset, patch.packed};
++        }
++    });
++    put(at.slots, slot_out);
++    put(at.records, record_out);
++    put(at.units, unit_out);
++    put(at.pages, page_out);
++    put(at.ways, way_list);
++    put(at.ranges, range_out);
++    put(at.end_pcs, end_out);
++    put(at.by_pc, pc_out);
++    put(at.first_patches, first_patch);
++    put(at.patches, patch_out);
++    head.body_hash = BodyHash(out, head);
++    const timespec now = Now();
++    head.stamp = StampOf(now);
++    head.hash = HeadHash(head);
++    std::memcpy(out, &head, sizeof(head));
++
++    const bool written = ::msync(out, head.file_bytes, MS_SYNC) == 0;
++    ::munmap(out, head.file_bytes);
++    if (!written || !Stamp(file.fd, now) || ::fsync(file.fd) != 0 || ::rename(fresh.c_str(), path.c_str()) != 0) {
++        ::unlink(fresh.c_str());
++        return false;
++    }
++    return true;
++}
++
++}  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/code_image.h b/src/dynarmic/backend/arm64/code_image.h
+new file mode 100644
+--- /dev/null
++++ b/src/dynarmic/backend/arm64/code_image.h
+@@ -0,0 +1,243 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
++ *
++ * A code image: the blocks of a saved file (common/saved_code.h) as one piece
++ * of finished code, linked to each other, with the table to find them. A start
++ * maps the file and runs from it: every Jit runs the same bytes, and no block
++ * is copied or linked again.
++ *
++ * How the code can be the same for every Jit and every run. It holds no
++ * address. Blocks reach each other by distance. What differs from Jit to Jit
++ * they reach through the Jit's state (A32JitState::prelude): a branch into the
++ * prelude goes to a stub in the image, and the stub jumps to where this Jit's
++ * prelude has the thing.
++ *
++ * Guest code that is not what it was. The image is cut into units, pieces of
++ * guest code with no link from one to another (mostly: a unit is a library).
++ * The first time the dispatcher enters a unit, all guest code its blocks were
++ * made from is hashed, page by page. Blocks from a page that differs are
++ * killed. An invalidation kills the blocks it hits, in units entered already;
++ * the others have yet to be looked at.
++ *
++ * Killing a block. Every block starts with a NOP, and every way into a block
++ * goes there. A kill turns the NOP into a branch to the block's way out, code
++ * that asks the dispatcher for the same guest address. A NOP and a branch are
++ * instructions Arm allows to be exchanged while another core runs them. Nobody
++ * needs to know who links to the block. The dispatcher finds it dead and the
++ * Jit makes one for itself, as without an image.
++ *
++ * What is never in an image: blocks for single steps and for big-endian data.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstddef>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <mcl/stdint.hpp>
++
++#include "dynarmic/backend/arm64/emit_arm64.h"
++#include "dynarmic/backend/exception_handler.h"
++#include "dynarmic/common/block_table.h"
++#include "dynarmic/common/saved_code.h"
++#include "dynarmic/common/shared_code.h"
++#include "dynarmic/ir/location_descriptor.h"
++
++namespace Dynarmic::Backend::Arm64 {
++
++class CodeImage final : public A32::CodeImageBase {
++public:
++    /// Null when there is no usable image written with this `key` in `path`.
++    static std::unique_ptr<CodeImage> Open(const std::string& path, u64 key);
++    /// Makes an image of the blocks in `journal` whose guest code is what it
++    /// was, and puts it in the place of `path`. False when that failed.
++    static bool Write(const std::string& path, u64 key, A32::ImageConfig config, const A32::SavedReader& journal,
++                      const A32::SharedCode::GuestCode& guest_code, std::size_t most_code = kMostCode);
++
++    /// Only for Jits that are configured like this.
++    A32::ImageConfig Config() const { return config; }
++    A32::SavedMark Journal() const override { return journal; }
++    std::size_t Blocks() const override { return blocks; }
++    std::size_t InUse() const override { return in_use.load(std::memory_order_relaxed); }
++    bool Sound() const override;
++    void Invalidate(u32 start, std::size_t length) override;
++
++    /// The block's code, or null when there is none to run. The guest code of
++    /// its unit is checked first, through guest_code(u32 start, size_t size)
++    /// (A32::UserCallbacks::GuestCode).
++    template<typename GuestCode>
++    CodePtr Enter(u64 descriptor, GuestCode&& guest_code) {
++        const Slot* const slot = Find(descriptor);
++        if (slot == nullptr || slot->entry == 0) {
++            return nullptr;
++        }
++        const u32 n = slot->record - 1;
++        if (!IsAlive(n)) {
++            if (unit_states[records[n].unit].load(std::memory_order_acquire) == kUnchecked) {
++                Check(records[n].unit, guest_code);
++            }
++            if (!IsAlive(n)) {
++                return nullptr;
++            }
++        }
++        return base + slot->entry;
++    }
++
++    /// Whether the saved file has the block before Journal(), so that it need
++    /// not be saved again, even if there is no code to run for it here.
++    bool Names(u64 descriptor) const { return Find(descriptor) != nullptr; }
++    /// Whether Enter() gave this code, or could have.
++    bool Holds(CodePtr code) const { return code >= base + code_begin && code < base + code_end; }
++    /// Of a block Enter() gives: where its guest code ends.
++    u32 EndPc(u64 descriptor) const { return end_pcs[Find(descriptor)->record - 1]; }
++    /// The accesses in the block that faulted here and that code must go
++    /// through the callbacks for (DoNotFastmemMarker).
++    std::vector<unsigned> FaultedIn(u64 descriptor);
++
++    // For tests and measurements.
++    struct Block {
++        u64 descriptor;
++        CodePtr entry;  // null: only named here
++        u32 end_pc;
++        u32 unit;
++    };
++    Block At(u32 n) const { return {records[n].descriptor, records[n].entry != 0 ? base + records[n].entry : nullptr, end_pcs[n], records[n].unit}; }
++    u32 Named() const { return named; }
++    u32 Units() const { return units; }
++    bool Trusted() const { return trusted; }  // not summed when it was opened
++    std::size_t Bytes() const { return file_bytes; }
++    CodePtr Stub(LinkTarget target) const { return base + stubs[static_cast<std::size_t>(target)]; }
++    CodePtr WayOut(u64 descriptor) const;  // of a block that is linked to and not here
++    CodePtr Base() const { return base; }
++    FakeCall OnFault(u64 host_pc);
++
++    // 128 MiB is as far as a branch goes; the ways out follow the code.
++    static constexpr std::size_t kMostCode = 112 * 1024 * 1024;
++
++    struct Record {
++        u64 descriptor;
++        u32 entry;  // from the file's start; 0: the saved file has it, there is no code here
++        u32 unit;
++    };
++    struct Unit {
++        u32 first_page;   // the next one's is the end
++        u32 first_block;  // and here
++    };
++    struct Page {
++        u64 hash;  // of the words in its ranges
++        u32 page;
++        u32 first_range;  // the next one's is the end
++    };
++    struct Range {
++        u16 first_word;
++        u16 words;
++    };
++    struct Patch {
++        u32 site;
++        u32 call;
++        u32 packed;  // PackedBlock::Patch
++    };
++    struct Slot {
++        u64 descriptor;
++        u32 entry;   // as in the record
++        u32 record;  // + 1; 0: free
++    };
++    struct Way {
++        u64 descriptor;
++        u32 at;
++        u32 unused;
++    };
++
++private:
++    CodeImage() = default;
++
++    struct Mapping {
++        ~Mapping();
++        void* memory = nullptr;
++        std::size_t size = 0;
++        int fd = -1;
++    };
++
++    enum : u8 { kUnchecked,
++                kGood,
++                kBad };
++
++    const Slot* Find(u64 descriptor) const {
++        for (std::size_t at = BlockTableStart(descriptor) & slot_mask; slots[at].record != 0; at = (at + 1) & slot_mask) {
++            if (slots[at].descriptor == descriptor) {
++                return &slots[at];
++            }
++        }
++        return nullptr;
++    }
++    bool IsAlive(u32 n) const { return (alive[n / 32].load(std::memory_order_acquire) >> (n % 32) & 1) != 0; }
++
++    using GuestCodeRef = const u8* (*)(void* context, u32 start, std::size_t size);
++    template<typename GuestCode>
++    void Check(u32 unit, GuestCode& guest_code) {
++        Check(unit, [](void* context, u32 start, std::size_t size) -> const u8* { return (*static_cast<GuestCode*>(context))(start, size); },
++              const_cast<void*>(static_cast<const void*>(&guest_code)));
++    }
++    void Check(u32 unit, GuestCodeRef guest_code, void* context);
++
++    // Under `mutex`.
++    void Kill(u32 n);
++    template<typename Use>
++    void ForEachIn(u64 start, u64 end, Use&& use);
++
++    Mapping mapping;  // first: it goes last, after the exception handler
++    CodePtr base = nullptr;
++    std::size_t file_bytes = 0;
++    std::size_t ways_out = 0;  // of the killed ones: from `base`
++    u32 blocks = 0;            // with code
++    u32 named = 0;             // all records
++    u32 units = 0;
++    u32 slot_mask = 0;
++    u32 way_count = 0;
++    u32 code_begin = 0;
++    u32 code_end = 0;
++    u32 leave = 0;  // where a way out goes
++    u32 longest = 0;
++    bool trusted = false;
++    A32::ImageConfig config;
++    A32::SavedMark journal;
++    std::vector<u32> stubs;  // by LinkTarget
++
++    // In the mapping.
++    const Slot* slots = nullptr;
++    const Record* records = nullptr;  // first those with code, in the order of `entry`
++    const Unit* unit_list = nullptr;
++    const Page* pages = nullptr;
++    const Range* ranges = nullptr;
++    const u32* end_pcs = nullptr;
++    const u32* by_pc = nullptr;  // records with code, by the pc they start at
++    const u32* first_patches = nullptr;
++    const Patch* patches = nullptr;
++    const Way* ways = nullptr;  // sorted
++
++    std::unique_ptr<std::atomic<u8>[]> unit_states;
++    // A bit for each block that may run: its unit was checked, and it is not
++    // killed.
++    std::unique_ptr<std::atomic<u32>[]> alive;
++
++    std::mutex mutex;
++    // The last range invalidated, and how many units were good then: each Jit
++    // of the program asks for the same range.
++    u32 last_start = 0;
++    std::size_t last_length = 0;
++    u32 last_good = 0;
++    u32 good = 0;
++    std::atomic<u32> in_use{0};  // blocks in the good units
++    std::unordered_map<u64, std::vector<unsigned>> faulted;
++    std::atomic<bool> any_faulted{false};
++
++    ExceptionHandler exception_handler;
++};
++
++}  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/code_sync.h b/src/dynarmic/backend/arm64/code_sync.h
+--- a/src/dynarmic/backend/arm64/code_sync.h
++++ b/src/dynarmic/backend/arm64/code_sync.h
+@@ -35,6 +35,7 @@ private:
+ 
+ class CodeSync final {
+ public:
++    CodeSync() = default;
+     explicit CodeSync(oaknut::CodeBlock&) {}
+ 
+     void Add(u32* start, std::size_t size) {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -89,6 +89,12 @@ enum class LinkTarget {
+     ReturnFromRunCodeSynced,
+ };
+ 
++/// Throwback32: a block branches to these and is done; it calls the others.
++constexpr bool EndsBlock(LinkTarget target) {
++    return target == LinkTarget::ReturnToDispatcher || target == LinkTarget::ReturnFromRunCode
++        || target == LinkTarget::ReturnFromRunCodeSynced || target == LinkTarget::FastDispatcher;
++}
++
+ struct Relocation {
+     std::ptrdiff_t code_offset;
+     LinkTarget target;
+@@ -113,6 +119,9 @@ struct EmittedBlockInfo {
+     // Throwback32: the code holds a host address that only this process
+     // knows (a float fallback's function); such a block is never saved.
+     bool host_pointer = false;
++    // Throwback32: the code holds an address that only this Jit has (a
++    // coprocessor's callback or word); such a block stays in its cache.
++    bool jit_pointer = false;
+ };
+ 
+ struct EmitConfig {
+@@ -167,6 +176,8 @@ struct EmitConfig {
+ 
+     // A32 specific
+     std::array<std::shared_ptr<A32::Coprocessor>, 16> coprocessors{};
++    std::array<u32*, 4> coprocessor_words{};  // Throwback32: A32::UserConfig; the state holds them too
++    size_t state_coprocessor_words_offset{};
+     Pins pins{};  // Throwback32: see a32_pins.h
+ 
+     // Debugging
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+@@ -23,7 +23,21 @@ static void EmitCoprocessorException() {
+     ASSERT_FALSE("Should raise coproc exception here");
+ }
+ 
++// Throwback32: the address of a word a coprocessor handed out. One the Jit's
++// state has too is read from there, and the code is the same for every Jit.
++static void WordAddress(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg to, u32* word) {
++    const auto& words = ctx.conf.coprocessor_words;
++    const auto iter = std::find(words.begin(), words.end(), word);
++    if (word != nullptr && iter != words.end()) {
++        code.LDR(to, Xstate, ctx.conf.state_coprocessor_words_offset + sizeof(u32*) * static_cast<size_t>(iter - words.begin()));
++        return;
++    }
++    ctx.ebi.jit_pointer = true;
++    code.MOV(to, reinterpret_cast<u64>(word));
++}
++
+ static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A32::Coprocessor::Callback callback, IR::Inst* inst = nullptr, std::optional<Argument::copyable_reference> arg0 = {}, std::optional<Argument::copyable_reference> arg1 = {}) {
++    ctx.ebi.jit_pointer = true;
+     ctx.reg_alloc.PrepareForCall({}, arg0, arg1);
+ 
+     if (callback.user_arg) {
+@@ -97,7 +111,7 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
+         auto Wvalue = ctx.reg_alloc.ReadW(args[1]);
+         RegAlloc::Realize(Wvalue);
+ 
+-        code.MOV(Xscratch0, reinterpret_cast<u64>(*destination_ptr));
++        WordAddress(code, ctx, Xscratch0, *destination_ptr);
+         code.STR(Wvalue, Xscratch0);
+ 
+         return;
+@@ -139,8 +153,8 @@ void EmitIR<IR::Opcode::A32CoprocSendTwoWords>(oaknut::CodeGenerator& code, Emit
+         auto Wvalue2 = ctx.reg_alloc.ReadW(args[2]);
+         RegAlloc::Realize(Wvalue1, Wvalue2);
+ 
+-        code.MOV(Xscratch0, reinterpret_cast<u64>((*destination_ptrs)[0]));
+-        code.MOV(Xscratch1, reinterpret_cast<u64>((*destination_ptrs)[1]));
++        WordAddress(code, ctx, Xscratch0, (*destination_ptrs)[0]);
++        WordAddress(code, ctx, Xscratch1, (*destination_ptrs)[1]);
+         code.STR(Wvalue1, Xscratch0);
+         code.STR(Wvalue2, Xscratch1);
+ 
+@@ -183,7 +197,7 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
+         auto Wvalue = ctx.reg_alloc.WriteW(inst);
+         RegAlloc::Realize(Wvalue);
+ 
+-        code.MOV(Xscratch0, reinterpret_cast<u64>(*source_ptr));
++        WordAddress(code, ctx, Xscratch0, *source_ptr);
+         code.LDR(Wvalue, Xscratch0);
+ 
+         return;
+@@ -222,8 +236,8 @@ void EmitIR<IR::Opcode::A32CoprocGetTwoWords>(oaknut::CodeGenerator& code, EmitC
+         auto Xvalue = ctx.reg_alloc.WriteX(inst);
+         RegAlloc::Realize(Xvalue);
+ 
+-        code.MOV(Xscratch0, reinterpret_cast<u64>((*source_ptrs)[0]));
+-        code.MOV(Xscratch1, reinterpret_cast<u64>((*source_ptrs)[1]));
++        WordAddress(code, ctx, Xscratch0, (*source_ptrs)[0]);
++        WordAddress(code, ctx, Xscratch1, (*source_ptrs)[1]);
+         code.LDR(Xvalue, Xscratch0);
+         code.LDR(Wscratch1, Xscratch1);
+         code.BFI(Xvalue, Xscratch1, 32, 32);
+diff --git a/src/dynarmic/backend/arm64/fast_dispatch.h b/src/dynarmic/backend/arm64/fast_dispatch.h
+new file mode 100644
+--- /dev/null
++++ b/src/dynarmic/backend/arm64/fast_dispatch.h
+@@ -0,0 +1,58 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
++ *
++ * A Jit's table of recent indirect branch targets, and the code that looks one
++ * up: in the Jit's prelude, and in a code image (code_image.h).
++ */
++
++#pragma once
++
++#include <cstddef>
++
++#include <mcl/stdint.hpp>
++#include <oaknut/oaknut.hpp>
++
++#include "dynarmic/backend/arm64/abi.h"
++#include "dynarmic/backend/arm64/emit_arm64.h"
++
++namespace Dynarmic::Backend::Arm64 {
++
++/// An entry matches on the whole descriptor; empty ones hold 0, which only the
++/// first entry could match, so that one holds ~0 instead.
++struct FastDispatchEntry {
++    u64 location;
++    CodePtr code_ptr;
++};
++static_assert(sizeof(FastDispatchEntry) == 16 && offsetof(FastDispatchEntry, code_ptr) == 8);
++
++constexpr std::size_t fast_dispatch_bits = 11;
++
++constexpr std::size_t FastDispatchIndex(u64 location) {
++    const u32 pc = static_cast<u32>(location);
++    return ((pc ^ (pc >> fast_dispatch_bits)) >> 1) & ((std::size_t{1} << fast_dispatch_bits) - 1);
++}
++
++/// Looks the descriptor in Xscratch0 up and leaves its code in X2. Goes to
++/// `leave` when the Jit has to stop, and to `miss` when it is not there.
++/// `load_table` puts the table's address in X0.
++template<typename LoadTable>
++void EmitFastDispatchLookup(oaknut::CodeGenerator& code, bool cycle_counting, LoadTable&& load_table,
++                            oaknut::Label& leave, oaknut::Label& miss) {
++    using namespace oaknut::util;
++
++    code.LDR(W0, Xhalt);
++    code.CBNZ(W0, leave);
++    if (cycle_counting) {
++        code.CMP(Xticks, 0);
++        code.B(LE, leave);
++    }
++    // FastDispatchIndex
++    code.EOR(Wscratch1, Wscratch0, Wscratch0, LSR, fast_dispatch_bits);
++    code.UBFX(Wscratch1, Wscratch1, 1, fast_dispatch_bits);
++    load_table();
++    code.ADD(X0, X0, Xscratch1, LSL, 4);
++    code.LDP(X1, X2, X0);
++    code.CMP(X1, Xscratch0);
++    code.B(NE, miss);
++}
++
++}  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/guest_hash.h b/src/dynarmic/backend/arm64/guest_hash.h
+new file mode 100644
+--- /dev/null
++++ b/src/dynarmic/backend/arm64/guest_hash.h
+@@ -0,0 +1,40 @@
++/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
++ *
++ * The hash of the guest code a block was made from (PackedBlock::guest_hash).
++ */
++
++#pragma once
++
++#include <cstddef>
++
++#include <mcl/stdint.hpp>
++
++namespace Dynarmic::Backend::Arm64 {
++
++/// The guest words from `pc` to `end_pc`; 0 when there is nothing to hash: an
++/// end that wrapped past 4 GiB, and code no compiler makes in one piece.
++inline std::size_t GuestWords(u32 pc, u32 end_pc) {
++    const u32 first = pc & ~3u;
++    return end_pc <= first || end_pc - first > 0x10000 ? 0 : (end_pc - first + 3) / 4;
++}
++
++inline u64 HashGuestWords(const u32* at, std::size_t words) {
++    // Other guest threads may be writing here: every word is read once.
++    const auto word = [](const u32* from) { return u64{__atomic_load_n(from, __ATOMIC_RELAXED)}; };
++    // Every step can be undone given the word, so two pieces of code that
++    // differ in one step only never hash alike; else it is one in 2^64.
++    u64 hash = 0xcbf29ce484222325 ^ words;
++    const auto mix = [&](u64 value) {
++        hash = (hash ^ value) * 0x9e3779b97f4a7c15;
++        hash ^= hash >> 32;
++    };
++    for (; words >= 2; words -= 2, at += 2) {
++        mix(word(at) | word(at + 1) << 32);
++    }
++    if (words != 0) {
++        mix(word(at));
++    }
++    return hash;
++}
++
++}  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/exception_handler.h b/src/dynarmic/backend/exception_handler.h
+--- a/src/dynarmic/backend/exception_handler.h
++++ b/src/dynarmic/backend/exception_handler.h
+@@ -55,6 +55,7 @@ public:
+     void Register(X64::BlockOfCode& code);
+ #elif defined(MCL_ARCHITECTURE_ARM64)
+     void Register(oaknut::CodeBlock& mem, std::size_t mem_size);
++    void Register(void* code, std::size_t size);  // Throwback32: a code image
+ #elif defined(MCL_ARCHITECTURE_RISCV)
+     void Register(RV64::CodeBlock& mem, std::size_t mem_size);
+ #else
+diff --git a/src/dynarmic/backend/exception_handler_generic.cpp b/src/dynarmic/backend/exception_handler_generic.cpp
+--- a/src/dynarmic/backend/exception_handler_generic.cpp
++++ b/src/dynarmic/backend/exception_handler_generic.cpp
+@@ -21,6 +21,9 @@ void ExceptionHandler::Register(X64::BlockOfCode&) {
+ void ExceptionHandler::Register(oaknut::CodeBlock&, std::size_t) {
+     // Do nothing
+ }
++void ExceptionHandler::Register(void*, std::size_t) {
++    // Do nothing
++}
+ #elif defined(MCL_ARCHITECTURE_RISCV)
+ void ExceptionHandler::Register(RV64::CodeBlock&, std::size_t) {
+     // Do nothing
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -308,7 +308,10 @@ void ExceptionHandler::Register(X64::BlockOfCode& code) {
+ }
+ #elif defined(MCL_ARCHITECTURE_ARM64)
+ void ExceptionHandler::Register(oaknut::CodeBlock& mem, std::size_t size) {
+-    const u64 code_begin = mcl::bit_cast<u64>(mem.ptr());
++    Register(mem.ptr(), size);
++}
++void ExceptionHandler::Register(void* code, std::size_t size) {
++    const u64 code_begin = mcl::bit_cast<u64>(code);
+     const u64 code_end = code_begin + size;
+     impl = std::make_unique<Impl>(code_begin, code_end);
+ }
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+--- a/src/dynarmic/common/saved_code.cpp
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -82,6 +82,82 @@ u32 HeadCrc(RegionHead head, const u8* table) {
+     return Crc(table, head.count * sizeof(TableEntry), Crc(&head, sizeof(head)));
+ }
+ 
++std::vector<u8> FileHeader(u64 key) {
++    std::vector<u8> header;
++    Put(header, kFileMagic);
++    Put(header, kFormat);
++    Put(header, u32{0});
++    Put(header, key);
++    Put(header, u64{0});
++    return header;
++}
++
++bool HasHeader(int fd, std::size_t size, const std::vector<u8>& wanted) {
++    u8 header[kHeaderSize] = {};
++    return size >= kHeaderSize && ::pread(fd, header, kHeaderSize, 0) == static_cast<ssize_t>(kHeaderSize)
++        && std::memcmp(header, wanted.data(), kHeaderSize) == 0;
++}
++
++// Adds where the good regions from `at` on start to `heads`; returns where they
++// end. `size`: how much of the file is mapped at `map`.
++u64 WalkRegions(const u8* map, std::size_t size, u64 at, std::size_t most, std::vector<const u8*>& heads) {
++    while (heads.size() < most && size - at >= sizeof(RegionHead)) {
++        const RegionHead head = Read<RegionHead>(map + at);
++        const u64 table_size = u64{head.count} * sizeof(TableEntry);
++        if (head.magic != kRegionMagic || head.raw > kLastStart + kMaxBlockBytes || head.packed > head.raw
++            || size - at - sizeof(RegionHead) < table_size + head.packed
++            || HeadCrc(head, map + at + sizeof(RegionHead)) != head.head_crc) {
++            break;
++        }
++        heads.push_back(map + at);
++        at += sizeof(RegionHead) + table_size + head.packed;
++    }
++    return at;
++}
++
++// Whether the region a mark names is there, whole.
++bool Holds(const u8* map, std::size_t size, const SavedMark& mark) {
++    if (mark.regions == 0 || mark.end > size || mark.last < kHeaderSize || mark.last >= mark.end
++        || mark.end - mark.last < sizeof(RegionHead)) {
++        return false;
++    }
++    std::vector<const u8*> head;
++    return WalkRegions(map, mark.end, mark.last, 1, head) == mark.end
++        && Read<RegionHead>(map + mark.last).head_crc == mark.last_crc;
++}
++
++// The blocks of the region at `head_at`, to be freed; null when it is damaged.
++u8* UnpackRegion(const u8* head_at) {
++    const RegionHead head = Read<RegionHead>(head_at);
++    const u8* const table_at = head_at + sizeof(RegionHead);
++    const u8* const packed = table_at + std::size_t{head.count} * sizeof(TableEntry);
++    u8* const blocks = static_cast<u8*>(std::malloc(std::max<std::size_t>(head.raw, 1)));
++    bool good = blocks != nullptr && Crc(packed, head.packed) == head.body_crc;
++    if (good && head.packed == head.raw) {
++        std::memcpy(blocks, packed, head.raw);
++    } else if (good) {
++        good = ::LZ4_decompress_safe(reinterpret_cast<const char*>(packed), reinterpret_cast<char*>(blocks),
++                                     static_cast<int>(head.packed), static_cast<int>(head.raw))
++            == static_cast<int>(head.raw);
++    }
++    for (u32 n = 0; good && n < head.count; ++n) {
++        const TableEntry entry = Read<TableEntry>(table_at + std::size_t{n} * sizeof(TableEntry));
++        const std::size_t at = std::size_t{entry.at} * 8;
++        if (at + sizeof(PackedBlock) > head.raw) {
++            good = false;
++            break;
++        }
++        const auto& block = *reinterpret_cast<const PackedBlock*>(blocks + at);
++        good = block.descriptor == (u64{entry.descriptor_high} << 32 | entry.descriptor_low)
++            && block.bytes == block.Size() && block.bytes <= head.raw - at;
++    }
++    if (!good) {
++        std::free(blocks);
++        return nullptr;
++    }
++    return blocks;
++}
++
+ bool WriteAll(int fd, const u8* data, std::size_t size, u64 offset) {
+     while (size != 0) {
+         const ssize_t wrote = ::pwrite(fd, data, size, static_cast<off_t>(offset));
+@@ -99,7 +175,7 @@ bool WriteAll(int fd, const u8* data, std::size_t size, u64 offset) {
+ 
+ const u8 SavedCode::kDamaged = 0;
+ 
+-SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bool verify)
++SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bool verify, const SavedMark& from)
+         : verify(verify), cap(cap_bytes), last_write(std::chrono::steady_clock::now()) {
+     fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+     if (fd < 0) {
+@@ -124,15 +200,8 @@ SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bo
+     // (the runtime drops the least recently played files first).
+     ::futimens(fd, nullptr);
+     const std::size_t size = static_cast<std::size_t>(about.st_size);
+-    std::vector<u8> fresh;
+-    Put(fresh, kFileMagic);
+-    Put(fresh, kFormat);
+-    Put(fresh, u32{0});
+-    Put(fresh, key);
+-    Put(fresh, u64{0});
+-    u8 header[kHeaderSize] = {};
+-    if (size < kHeaderSize || ::pread(fd, header, kHeaderSize, 0) != static_cast<ssize_t>(kHeaderSize)
+-        || std::memcmp(header, fresh.data(), kHeaderSize) != 0) {
++    const std::vector<u8> fresh = FileHeader(key);
++    if (!HasHeader(fd, size, fresh)) {
+         if (::ftruncate(fd, 0) != 0 || !WriteAll(fd, fresh.data(), fresh.size(), 0)) {
+             ::close(fd);
+             fd = -1;
+@@ -143,12 +212,35 @@ SavedCode::SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bo
+     }
+     file_end = kHeaderSize;
+     if (size > kHeaderSize) {
+-        Index(size);
++        Index(size, size, from);
+         if (file_end < size && ::ftruncate(fd, static_cast<off_t>(file_end.load())) != 0) {
+             full = true;  // a region cut off when the process was killed could not be cut away
+         }
+     }
+-    if (indexed == 0 || verify) {
++    if (!verify) {
++        StartUnpacking();
++    }
++}
++
++SavedCode::SavedCode(const std::string& path, u64 key, const SavedMark& to)
++        : verify(false), cap(0) {
++    full = true;
++    const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    struct stat about {};
++    if (file >= 0 && ::fstat(file, &about) == 0 && static_cast<u64>(about.st_size) >= to.end
++        && HasHeader(file, static_cast<std::size_t>(about.st_size), FileHeader(key))) {
++        fd = file;
++        Index(to.end, to.end, {});
++        fd = -1;  // the mapping keeps the file
++    }
++    if (file >= 0) {
++        ::close(file);
++    }
++    StartUnpacking();
++}
++
++void SavedCode::StartUnpacking() {
++    if (indexed == 0) {
+         return;
+     }
+     // The guest's signals are not for this thread.
+@@ -184,33 +276,36 @@ SavedCode::~SavedCode() {
+     }
+ }
+ 
+-void SavedCode::Index(std::size_t size) {
++std::size_t SavedCode::Written() {
++    const std::lock_guard lock{append_mutex};
++    return written.size();
++}
++
++bool SavedCode::HasOf(u64 descriptor, u64 guest_hash) {
++    const Entry* const entry = Lookup(descriptor);
++    const PackedBlock* const block = entry != nullptr ? BlockOf(*entry) : nullptr;
++    return block != nullptr && block->guest_hash == guest_hash;
++}
++
++void SavedCode::Index(std::size_t size, std::size_t file_size, const SavedMark& from) {
+     void* const mapped = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+     if (mapped == MAP_FAILED) {
+         full = true;  // nothing can be added after regions that were not read
+-        file_end = size;
++        file_end = file_size;
+         return;
+     }
+     map = static_cast<const u8*>(mapped);
+     map_size = size;
+ 
+     std::vector<const u8*> heads;
++    const bool after = Holds(map, size, from);
++    regions_in_file = after ? from.regions : 0;
++    file_end = WalkRegions(map, size, after ? from.end : kHeaderSize, kMaxRegions - regions_in_file, heads);
++    regions_in_file += heads.size();
+     std::size_t blocks = 0;
+-    u64 at = kHeaderSize;
+-    while (heads.size() < kMaxRegions && size - at >= sizeof(RegionHead)) {
+-        const RegionHead head = Read<RegionHead>(map + at);
+-        const u64 table_size = u64{head.count} * sizeof(TableEntry);
+-        if (head.magic != kRegionMagic || head.raw > kLastStart + kMaxBlockBytes || head.packed > head.raw
+-            || size - at - sizeof(RegionHead) < table_size + head.packed
+-            || HeadCrc(head, map + at + sizeof(RegionHead)) != head.head_crc) {
+-            break;
+-        }
+-        heads.push_back(map + at);
+-        blocks += head.count;
+-        at += sizeof(RegionHead) + table_size + head.packed;
++    for (const u8* const head : heads) {
++        blocks += Read<RegionHead>(head).count;
+     }
+-    file_end = at;
+-    regions_in_file = heads.size();
+     if (blocks == 0) {
+         return;
+     }
+@@ -244,31 +339,8 @@ void SavedCode::Index(std::size_t size) {
+ }
+ 
+ bool SavedCode::Unpack(Region& region) {
+-    const RegionHead head = Read<RegionHead>(region.head);
+-    const u8* const table_at = region.head + sizeof(RegionHead);
+-    const u8* const packed = table_at + std::size_t{head.count} * sizeof(TableEntry);
+-    u8* blocks = static_cast<u8*>(std::malloc(std::max<std::size_t>(head.raw, 1)));
+-    bool good = blocks != nullptr && Crc(packed, head.packed) == head.body_crc;
+-    if (good && head.packed == head.raw) {
+-        std::memcpy(blocks, packed, head.raw);
+-    } else if (good) {
+-        good = ::LZ4_decompress_safe(reinterpret_cast<const char*>(packed), reinterpret_cast<char*>(blocks),
+-                                     static_cast<int>(head.packed), static_cast<int>(head.raw))
+-            == static_cast<int>(head.raw);
+-    }
+-    for (u32 n = 0; good && n < head.count; ++n) {
+-        const TableEntry entry = Read<TableEntry>(table_at + std::size_t{n} * sizeof(TableEntry));
+-        const std::size_t at = std::size_t{entry.at} * 8;
+-        if (at + sizeof(PackedBlock) > head.raw) {
+-            good = false;
+-            break;
+-        }
+-        const auto& block = *reinterpret_cast<const PackedBlock*>(blocks + at);
+-        good = block.descriptor == (u64{entry.descriptor_high} << 32 | entry.descriptor_low)
+-            && block.bytes == block.Size() && block.bytes <= head.raw - at;
+-    }
+-    if (!good) {
+-        std::free(blocks);
++    u8* blocks = UnpackRegion(region.head);
++    if (blocks == nullptr) {
+         blocks = const_cast<u8*>(&kDamaged);
+     }
+     const u8* first = nullptr;
+@@ -444,4 +516,48 @@ void SavedCode::WriteRegion() {
+     }
+ }
+ 
++SavedReader::SavedReader(const std::string& path, u64 key) {
++    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return;
++    }
++    struct stat about {};
++    if (::fstat(fd, &about) == 0 && HasHeader(fd, static_cast<std::size_t>(about.st_size), FileHeader(key))) {
++        const std::size_t size = static_cast<std::size_t>(about.st_size);
++        void* const mapped = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
++        if (mapped != MAP_FAILED) {
++            map = static_cast<const u8*>(mapped);
++            map_size = size;
++            end = WalkRegions(map, size, kHeaderSize, kMaxRegions, heads);
++        }
++    }
++    ::close(fd);
++}
++
++SavedReader::~SavedReader() {
++    if (map != nullptr) {
++        ::munmap(const_cast<u8*>(map), map_size);
++    }
++}
++
++SavedMark SavedReader::Mark() const {
++    if (heads.empty()) {
++        return {};
++    }
++    return {end, static_cast<u64>(heads.back() - map), Read<RegionHead>(heads.back()).head_crc, static_cast<u32>(heads.size())};
++}
++
++std::pair<u32, const u8*> SavedReader::Table(std::size_t region) const {
++    return {Read<RegionHead>(heads[region]).count, heads[region] + sizeof(RegionHead)};
++}
++
++std::pair<u64, u32> SavedReader::Name(const u8* table, u32 n) {
++    const TableEntry entry = Read<TableEntry>(table + std::size_t{n} * sizeof(TableEntry));
++    return {u64{entry.descriptor_high} << 32 | entry.descriptor_low, entry.at};
++}
++
++std::unique_ptr<u8, SavedReader::Free> SavedReader::Unpack(std::size_t region) const {
++    return std::unique_ptr<u8, Free>{UnpackRegion(heads[region])};
++}
++
+ }  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/common/saved_code.h b/src/dynarmic/common/saved_code.h
+--- a/src/dynarmic/common/saved_code.h
++++ b/src/dynarmic/common/saved_code.h
+@@ -45,9 +45,22 @@
+ 
+ namespace Dynarmic::A32 {
+ 
++/// A place between two regions of a saved file: a code image (CodeImageBase)
++/// holds what comes before it. Good for the file it was taken from only.
++struct SavedMark {
++    u64 end = 0;       // the regions before it take this many bytes of the file
++    u64 last = 0;      // where the last of them starts
++    u32 last_crc = 0;  // and its checksum
++    u32 regions = 0;
++};
++
+ class SavedCode final {
+ public:
+-    SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bool verify);
++    /// `from`: only what comes after it is indexed; {} is the whole file.
++    SavedCode(const std::string& path, u64 key, std::size_t cap_bytes, bool verify, const SavedMark& from = {});
++    /// What comes before `to`, read only, in a file that this process has open
++    /// for writing.
++    SavedCode(const std::string& path, u64 key, const SavedMark& to);
+     ~SavedCode();
+ 
+     SavedCode(const SavedCode&) = delete;
+@@ -58,6 +71,8 @@ public:
+     bool Usable() const { return fd >= 0; }
+     /// Blocks indexed when the file was opened.
+     std::size_t Indexed() const { return indexed; }
++    /// Blocks added to the file in this run.
++    std::size_t Written();
+ 
+     enum class Found {
+         Good,   // use it
+@@ -109,6 +124,8 @@ public:
+     void Invalidate(u32 start, std::size_t length);
+ 
+     bool Has(u64 descriptor) const { return const_cast<SavedCode*>(this)->Lookup(descriptor) != nullptr; }
++    /// Whether it has the block as it is made of guest code that hashes so.
++    bool HasOf(u64 descriptor, u64 guest_hash);
+     /// Verify mode: the saved block, whatever the guest code is now. Nothing
+     /// when it is not saved or its region is damaged.
+     std::optional<SharedBlock> Find(u64 descriptor);
+@@ -172,7 +189,8 @@ private:
+         return blocks == &kDamaged ? nullptr
+                                    : reinterpret_cast<const PackedBlock*>(blocks + std::size_t{entry.where & 0xffff} * 8);
+     }
+-    void Index(std::size_t size);
++    void Index(std::size_t size, std::size_t file_size, const SavedMark& from);
++    void StartUnpacking();
+     bool Unpack(Region& region);  // false when another thread was faster
+     void UnpackAhead();
+     void SortByPc();
+@@ -211,4 +229,43 @@ private:
+     std::atomic<bool> full{false};
+ };
+ 
++/// All blocks of a saved file, one region at a time, for whoever makes
++/// something else of them. Another thread may be adding to the file.
++class SavedReader final {
++public:
++    SavedReader(const std::string& path, u64 key);
++    ~SavedReader();
++    SavedReader(const SavedReader&) = delete;
++    SavedReader& operator=(const SavedReader&) = delete;
++
++    std::size_t Regions() const { return heads.size(); }
++    SavedMark Mark() const;
++    /// use(u64 descriptor, u32 at): the blocks of a region, `at` names one in it.
++    template<typename Use>
++    void ForEachName(std::size_t region, Use&& use) const {
++        const auto [count, table] = Table(region);
++        for (u32 n = 0; n < count; ++n) {
++            const auto [descriptor, at] = Name(table, n);
++            use(descriptor, at);
++        }
++    }
++    struct Free {
++        void operator()(u8* memory) const { std::free(memory); }
++    };
++    /// The blocks of a region unpacked: At(unpacked, at). Null when it is damaged.
++    std::unique_ptr<u8, Free> Unpack(std::size_t region) const;
++    static const PackedBlock& At(const std::unique_ptr<u8, Free>& unpacked, u32 at) {
++        return *reinterpret_cast<const PackedBlock*>(unpacked.get() + std::size_t{at} * 8);
++    }
++
++private:
++    std::pair<u32, const u8*> Table(std::size_t region) const;
++    static std::pair<u64, u32> Name(const u8* table, u32 n);
++
++    const u8* map = nullptr;
++    std::size_t map_size = 0;
++    std::size_t end = 0;
++    std::vector<const u8*> heads;
++};
++
+ }  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
+--- a/src/dynarmic/common/shared_code.cpp
++++ b/src/dynarmic/common/shared_code.cpp
+@@ -5,6 +5,8 @@
+ #include <algorithm>
+ #include <new>
+ 
++#include <unistd.h>
++
+ #include "dynarmic/common/saved_code.h"
+ #include "dynarmic/interface/translation_stats.h"
+ 
+@@ -88,15 +90,44 @@ SharedCode::~SharedCode() = default;
+ 
+ SharedCode::Impl::~Impl() {
+     delete saved.load();
++    delete older.load();
++    delete image.load();
++}
++
++namespace {
++
++// Beside the saved file and named like it, so that whoever tidies or empties
++// the folder treats the two alike.
++std::string ImagePath(const std::string& path) {
++    const std::size_t slash = path.rfind('/');
++    const std::size_t dot = path.rfind('.');
++    const bool ending = dot != std::string::npos && (slash == std::string::npos || dot > slash);
++    return ending ? path.substr(0, dot) + "-image" + path.substr(dot) : path + "-image";
++}
++
++}  // namespace
++
++SavedCode* SharedCode::Impl::Older() {
++    CodeImageBase* const now = image.load(std::memory_order_acquire);
++    if (now == nullptr) {
++        return nullptr;
++    }
++    std::call_once(older_once, [&] {
++        older.store(new SavedCode(saved_path, saved_key, now->Journal()), std::memory_order_release);
++    });
++    return older.load(std::memory_order_acquire);
+ }
+ 
+-bool SharedCode::SaveTo(const std::string& path, std::uint64_t key, std::size_t cap_bytes, bool verify) {
++bool SharedCode::SaveTo(const std::string& path, std::uint64_t key, std::size_t cap_bytes, bool verify, bool image) {
+     const std::lock_guard lock{impl->saved_mutex};
+     if (impl->saved.load() != nullptr) {
+         return true;
+     }
+     const auto t0 = std::chrono::steady_clock::now();
+-    auto saved = std::make_unique<SavedCode>(path, key, cap_bytes, verify);
++    const Impl::ImageMaker* const maker = Impl::image_maker.load();
++    image = image && maker != nullptr && !verify && !impl->verify;
++    std::unique_ptr<CodeImageBase> mapped = image ? maker->open(ImagePath(path), key) : nullptr;
++    auto saved = std::make_unique<SavedCode>(path, key, cap_bytes, verify, mapped != nullptr ? mapped->Journal() : SavedMark{});
+     if (!saved->Usable()) {
+         return false;
+     }
+@@ -106,10 +137,48 @@ bool SharedCode::SaveTo(const std::string& path, std::uint64_t key, std::size_t
+                                                     std::chrono::steady_clock::now() - t0)
+                                                     .count()),
+                                std::memory_order_relaxed);
++    Stats::image_blocks.store(mapped != nullptr ? mapped->Blocks() : 0, std::memory_order_relaxed);
++    impl->saved_path = path;
++    impl->saved_key = key;
++    impl->make_images = image;
++    impl->image.store(mapped.release(), std::memory_order_release);
+     impl->saved.store(saved.release(), std::memory_order_release);
+     return true;
+ }
+ 
++SharedCode::ImageUpdate SharedCode::UpdateImage(const GuestCode& guest_code) {
++    const std::lock_guard lock{impl->saved_mutex};
++    SavedCode* const saved = impl->saved.load();
++    if (saved == nullptr || !impl->make_images) {
++        return ImageUpdate::Current;
++    }
++    saved->Flush();
++    const CodeImageBase* const image = impl->image.load();
++    if (image != nullptr && !impl->image_looked_at) {
++        impl->image_looked_at = true;
++        if (!image->Sound()) {
++            // This run has taken its chances; the next one starts without.
++            ::unlink(ImagePath(impl->saved_path).c_str());
++            return ImageUpdate::Failed;
++        }
++    }
++    const std::size_t have = image != nullptr ? image->InUse() : 0;
++    const std::size_t fresh = saved->Indexed() + saved->Written();
++    if (fresh < impl->image_tried + std::max<std::size_t>(1000, have / 10)) {
++        return ImageUpdate::Current;
++    }
++    impl->image_tried = fresh;
++    const SavedReader journal{impl->saved_path, impl->saved_key};
++    const bool written = Impl::image_maker.load()->write(ImagePath(impl->saved_path), impl->saved_key, impl->image_config.load(), journal, guest_code);
++    return written ? ImageUpdate::Written : ImageUpdate::Failed;
++}
++
++void SharedCode::ForgetImage(std::uint32_t start, std::size_t length) {
++    if (CodeImageBase* const image = impl->image.load(std::memory_order_acquire)) {
++        image->Invalidate(start, length);
++    }
++}
++
+ SharedCode::Impl::Claim SharedCode::Impl::ClaimOrWait(u64 descriptor, std::chrono::microseconds limit,
+                                                       u64& waited_ns) {
+     std::unique_lock lock{claims_mutex};
+@@ -180,6 +249,12 @@ void SharedCode::Impl::Invalidate(u32 start, std::size_t length) {
+     if (SavedCode* const from_file = saved.load(std::memory_order_acquire)) {
+         from_file->Invalidate(start, length);
+     }
++    if (SavedCode* const from_file = older.load(std::memory_order_acquire)) {
++        from_file->Invalidate(start, length);
++    }
++    if (CodeImageBase* const from_file = image.load(std::memory_order_acquire)) {
++        from_file->Invalidate(start, length);
++    }
+     const u64 end = std::min(u64{start} + length, u64{1} << 32);
+     const u32 back = longest.load(std::memory_order_seq_cst);
+     const u32 lowest = start > back ? start - back : 0;
+diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
+--- a/src/dynarmic/common/shared_code.h
++++ b/src/dynarmic/common/shared_code.h
+@@ -84,6 +84,29 @@ struct SharedBlock {
+ };
+ 
+ class SavedCode;
++struct SavedMark;
++class SavedReader;
++
++/// What the code in an image depends on that the image's maker writes itself.
++struct ImageConfig {
++    bool cycle_counting = false;
++    bool fast_dispatch = false;
++    bool operator==(const ImageConfig&) const = default;
++};
++
++/// A code image (backend/arm64/code_image.h) as the store sees it.
++class CodeImageBase {
++public:
++    virtual ~CodeImageBase() = default;
++    /// The part of the saved file whose blocks it has or names.
++    virtual SavedMark Journal() const = 0;
++    virtual std::size_t Blocks() const = 0;
++    /// Those in parts that this run got to and could use.
++    virtual std::size_t InUse() const = 0;
++    /// Sums the whole file and says if it is what was written.
++    virtual bool Sound() const = 0;
++    virtual void Invalidate(u32 start, std::size_t length) = 0;
++};
+ 
+ struct SharedCode::Impl {
+     Impl(bool verify, std::function<void(const std::string&)> report)
+@@ -97,7 +120,25 @@ struct SharedCode::Impl {
+ 
+     /// Saved translations (SaveTo), set once and owned here; null until then.
+     std::atomic<SavedCode*> saved{nullptr};
+-    std::mutex saved_mutex;  // SaveTo only
++    std::mutex saved_mutex;  // SaveTo and UpdateImage only
++
++    /// The image of the saved file, set before `saved` and owned here; null
++    /// when there is none.
++    std::atomic<CodeImageBase*> image{nullptr};
++    /// With an image, `saved` has only what was added to the file after it was
++    /// made. This is the rest, opened when somebody asks for a block that the
++    /// image names and has no code for: its guest code changed, or it was not
++    /// there when the image was made. Null when there is no image.
++    SavedCode* Older();
++
++    /// The backend that can make images registers here, and its Jits say how
++    /// they are configured (all of a store the same).
++    struct ImageMaker {
++        std::unique_ptr<CodeImageBase> (*open)(const std::string& path, u64 key);
++        bool (*write)(const std::string& path, u64 key, ImageConfig config, const SavedReader& journal, const GuestCode& guest_code);
++    };
++    static inline std::atomic<const ImageMaker*> image_maker{nullptr};
++    std::atomic<ImageConfig> image_config{};
+ 
+     /// Bumped by every invalidation. A block translated across a bump may hold
+     /// code from before it and is not published.
+@@ -162,7 +203,15 @@ struct SharedCode::Impl {
+ 
+     void Invalidate(u32 start, std::size_t length);
+ 
++    std::string saved_path;
++    u64 saved_key = 0;
++    bool make_images = false;
++    bool image_looked_at = false;  // UpdateImage: that it is sound
++    std::size_t image_tried = 0;  // UpdateImage: how many new blocks there were the last time
++
+ private:
++    std::once_flag older_once;
++    std::atomic<SavedCode*> older{nullptr};
+     /// Under the lock the block goes in with. False when the epoch has moved on.
+     bool StillCurrent(u32 pc, u32 end, u64 started_epoch);
+ };
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -208,6 +208,13 @@ struct UserConfig {
+     // Coprocessors
+     std::array<std::shared_ptr<Coprocessor>, 16> coprocessors{};
+ 
++    /// Throwback32: words the coprocessors above hand out the address of that
++    /// other Jits, or another run of the program, have elsewhere (the thread's
++    /// TLS pointer). Code reads such an address from the Jit's state, so that a
++    /// block that uses one can be shared and saved (shared_code). Each Jit of
++    /// one shared_code gives the same words in the same places. AArch64 only.
++    std::array<std::uint32_t*, 4> coprocessor_words{};
++
+     /// Throwback32: blocks shared with other Jits (interface/A32/shared_code.h).
+     std::shared_ptr<SharedCode> shared_code;
+ 
+diff --git a/src/dynarmic/interface/A32/shared_code.h b/src/dynarmic/interface/A32/shared_code.h
+--- a/src/dynarmic/interface/A32/shared_code.h
++++ b/src/dynarmic/interface/A32/shared_code.h
+@@ -7,8 +7,9 @@
+  * and links it to its own prelude and blocks instead of translating it.
+  *
+  * Every Jit that holds the same SharedCode must have the same configuration,
+- * apart from callbacks, processor_id, code_cache_size and coprocessors (blocks
+- * that use a coprocessor bake its pointers into the code and are never shared).
++ * apart from callbacks, processor_id, code_cache_size and coprocessors (a block
++ * that needs a pointer of a coprocessor's is only shared when it is one of
++ * UserConfig::coprocessor_words).
+  * Invalidating a range in any of them drops the published blocks there too.
+  * Clearing one Jit's cache (Jit::ClearCache) leaves them: it does not mean the
+  * guest code changed. AArch64 backend only; the x64 backend ignores it.
+@@ -17,6 +18,10 @@
+  * that holds the same file loads them instead of translating them again. A
+  * block is only loaded when the guest code at its address still hashes the
+  * same, so a changed library or one loaded at another address is a miss.
++ *
++ * Next to that file lies an image of it (UpdateImage): the same blocks as one
++ * piece of finished code. A run that finds one maps it and runs from it, and
++ * copies no block that is in it (backend/arm64/code_image.h).
+  */
+ 
+ #pragma once
+@@ -47,7 +52,25 @@ public:
+     /// `cap_bytes`. verify: load nothing; each block translated that the file
+     /// holds is compared with the saved copy (TranslationStats::saved_verify_*).
+     /// Once per store; later calls do nothing. False when the file can't be used.
+-    bool SaveTo(const std::string& path, std::uint64_t key, std::size_t cap_bytes, bool verify);
++    /// `image`: whether an image of the file is used and made.
++    bool SaveTo(const std::string& path, std::uint64_t key, std::size_t cap_bytes, bool verify, bool image = true);
++
++    /// Where the guest bytes from `start` on lie, or null (UserCallbacks::GuestCode).
++    using GuestCode = std::function<const std::uint8_t*(std::uint32_t start, std::size_t size)>;
++    enum class ImageUpdate {
++        Current,  // it has nearly all blocks, or there are too few for one
++        Written,  // the next run has a new one
++        Failed,
++    };
++    /// Makes a new image when the file has many blocks that the image has not.
++    /// Takes about a second for 100,000 blocks and reads their guest code, so
++    /// call it from a thread of its own, once the program is up.
++    ImageUpdate UpdateImage(const GuestCode& guest_code);
++
++    /// The guest code from `start` on is not what it was, though none of it was
++    /// ever run in this process. Cheap; for a program that calls
++    /// Jit::InvalidateCacheRange only for code that may have been run.
++    void ForgetImage(std::uint32_t start, std::size_t length);
+ 
+     struct Impl;
+     const std::unique_ptr<Impl> impl;
+diff --git a/src/dynarmic/interface/translation_stats.h b/src/dynarmic/interface/translation_stats.h
+--- a/src/dynarmic/interface/translation_stats.h
++++ b/src/dynarmic/interface/translation_stats.h
+@@ -39,7 +39,7 @@ struct TranslationStats {
+     std::uint64_t shared_copy_ns = 0;    // time finding, checking, copying and linking them
+     std::uint64_t shared_published = 0;  // blocks offered to other Jits
+     std::uint64_t shared_stale = 0;      // not offered: an invalidation came in during translation
+-    std::uint64_t shared_private = 0;    // not offered: the block uses a coprocessor
++    std::uint64_t shared_private = 0;    // not offered: the block holds a pointer that only this Jit has
+     std::uint64_t verify_checked = 0;    // verify mode: blocks compared with the shared copy
+     std::uint64_t verify_mismatch = 0;   // ... that differed
+     std::uint64_t verify_last_pc = 0;    // descriptor of the last mismatch
+@@ -63,6 +63,11 @@ struct TranslationStats {
+     std::uint64_t saved_dropped = 0;    // blocks not appended: file full, or process-only code
+     std::uint64_t saved_verify_checked = 0;   // verify mode: translations compared with the saved copy
+     std::uint64_t saved_verify_mismatch = 0;  // ... that differed
++    // The code image of the saved file (SharedCode::UpdateImage). A block that
++    // runs from it is in none of the counts above.
++    std::uint64_t image_blocks = 0;    // in the image this run started with
++    std::uint64_t image_check_ns = 0;  // time comparing it with the guest code, over all threads
++    std::uint64_t image_killed = 0;    // of its blocks: their guest code was not or is no longer the same
+ };
+ 
+ namespace TranslationStatsCounters {
+@@ -101,6 +106,9 @@ inline std::atomic<std::uint64_t> saved_written{0};
+ inline std::atomic<std::uint64_t> saved_dropped{0};
+ inline std::atomic<std::uint64_t> saved_verify_checked{0};
+ inline std::atomic<std::uint64_t> saved_verify_mismatch{0};
++inline std::atomic<std::uint64_t> image_blocks{0};
++inline std::atomic<std::uint64_t> image_check_ns{0};
++inline std::atomic<std::uint64_t> image_killed{0};
+ }  // namespace TranslationStatsCounters
+ 
+ inline TranslationStats GetTranslationStats() {
+@@ -116,7 +124,8 @@ inline TranslationStats GetTranslationStats() {
+             verify_guest_changed.load(r), verify_ir_differs.load(r), verify_host_differs.load(r),
+             saved_indexed.load(r), saved_open_ns.load(r), saved_loaded.load(r), saved_load_ns.load(r),
+             saved_stale.load(r), saved_bad.load(r), saved_written.load(r), saved_dropped.load(r),
+-            saved_verify_checked.load(r), saved_verify_mismatch.load(r)};
++            saved_verify_checked.load(r), saved_verify_mismatch.load(r),
++            image_blocks.load(r), image_check_ns.load(r), image_killed.load(r)};
+ }
+ 
+ }  // namespace Dynarmic
