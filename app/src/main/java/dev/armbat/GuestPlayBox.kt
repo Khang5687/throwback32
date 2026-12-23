@@ -58,7 +58,12 @@ internal object GuestPlayBox {
 
     enum class Kind { NONE, AVAILABILITY, NEEDS_GOOGLE }
 
-    internal data class Match(val kind: Kind, val titleName: String? = null, val messageName: String? = null) {
+    internal data class Match(
+        val kind: Kind,
+        val titleName: String? = null,
+        val messageName: String? = null,
+        val reason: String? = null,
+    ) {
         val names: String get() = "$titleName + $messageName"
     }
 
@@ -83,19 +88,58 @@ internal object GuestPlayBox {
     fun kind(dialog: Dialog): Kind = match(dialog).kind
 
     internal fun match(dialog: Dialog): Match {
-        val context = dialog.context ?: return NO_MATCH
-        val resources = context.resources ?: return NO_MATCH
+        val context = dialog.context ?: return Match(Kind.NONE, reason = "dialog has no context")
+        val resources = context.resources
+            ?: return Match(Kind.NONE, reason = "dialog context has no resources")
         val game = context.packageName.orEmpty()
         // Most games have none of Google's names. Leave their dialogs exactly
         // as they were: creating one here would run its onCreate twice.
-        if (!hasGoogleNames(context, resources, game)) return NO_MATCH
-        runCatching { dialog.create() }
-        val texts = dialog.window?.decorView?.let(::texts).orEmpty()
-        if (texts.isEmpty()) return NO_MATCH
-        return match(texts) { name ->
+        if (!hasGoogleNames(context, resources, game)) {
+            return Match(Kind.NONE, reason = missingGoogleNames(context, game))
+        }
+        val created = runCatching { dialog.create() }
+        if (created.isFailure) {
+            val error = created.exceptionOrNull()
+            return Match(
+                Kind.NONE,
+                reason = "dialog create failed: ${error?.javaClass?.name}: ${error?.message}",
+            )
+        }
+        val text = runCatching { dialog.window?.decorView?.let(::texts).orEmpty() }
+        if (text.isFailure) {
+            val error = text.exceptionOrNull()
+            return Match(
+                Kind.NONE,
+                reason = "reading dialog text failed: ${error?.javaClass?.name}: ${error?.message}",
+            )
+        }
+        val texts = text.getOrDefault(emptyList())
+        if (texts.isEmpty()) {
+            return Match(Kind.NONE, reason = "dialog has no text after create (package $game)")
+        }
+        val match = match(texts) { name ->
             val id = resourceId(resources, game, name)
             if (id == 0) null else runCatching { resources.getString(id) }.getOrNull()
         }
+        if (match.kind != Kind.NONE) return match
+        return match.copy(
+            reason = "no Google pair for package $game in texts: " +
+                texts.joinToString(" | ").take(300),
+        )
+    }
+
+    /** Why the cheap gate said this game has none of Google's names. */
+    private fun missingGoogleNames(context: Context, game: String): String {
+        val start = startOf(context)
+        val cached = synchronized(googleNames) { googleNames[start] }
+        val state = when {
+            game.isEmpty() -> "empty package"
+            cached == null -> "first lookup"
+            cached.game != game -> "cached for ${cached.game}"
+            cached.present -> "cached present"
+            else -> "cached absent"
+        }
+        return "no Google names for package '$game' ($state, start ${start.javaClass.name})"
     }
 
     /**

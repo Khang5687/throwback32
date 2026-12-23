@@ -194,7 +194,7 @@ class GuestPlayBoxTest {
         val gameCancels = intArrayOf(0)
         val fragment = GoogleErrorFragment(box(resources, INSTALL_TITLE, INSTALL_PHONE), gameCancels)
 
-        GuestUi.show(fragment, activity.fragmentManager, "GooglePlayServicesErrorDialog")
+        GuestUi.show(fragment, activity.fragmentManager, "GooglePlayServicesErrorDialog", true)
         shadowOf(Looper.getMainLooper()).idle()
 
         assertEquals("the game's cancel listener", 1, gameCancels[0])
@@ -216,7 +216,7 @@ class GuestPlayBoxTest {
             gameCancels,
         )
 
-        GuestUi.show(fragment, resumed.fragmentManager, "GooglePlayServicesErrorDialog")
+        GuestUi.show(fragment, resumed.fragmentManager, "GooglePlayServicesErrorDialog", true)
         shadowOf(Looper.getMainLooper()).idle()
 
         assertTrue("the needs-Google box is shown", fragment.dialog?.isShowing == true)
@@ -225,6 +225,128 @@ class GuestPlayBoxTest {
         val log = lastLog()
         assertTrue(log, log.contains("left open"))
         assertTrue(log, log.contains(UNSUPPORTED_TITLE))
+    }
+
+    /**
+     * The build30 Stack failure: Google's fragment arrives, but the box does
+     * not match. The reason must be in the log before it is shown as asked.
+     */
+    @Test
+    fun googleErrorFragmentWithUnrecognisedBoxLogsReasonAndShows() {
+        val resumed = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val resources = googleResources()
+        val gameCancels = intArrayOf(0)
+        val fragment = GoogleErrorFragment(
+            literalBox(resources, INSTALL_TITLE, "This game is out of coins."),
+            gameCancels,
+        )
+
+        GuestUi.show(fragment, resumed.fragmentManager, "GooglePlayServicesErrorDialog", true)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("the box is still shown", fragment.dialog?.isShowing == true)
+        assertEquals("not cancelled", 0, gameCancels[0])
+        assertEquals("one line for the fallback", 1, playBoxLogs().size)
+        val log = lastLog()
+        assertTrue(log, log.contains("arrived"))
+        assertTrue(log, log.contains("box not recognized"))
+        assertTrue(log, log.contains("no Google pair"))
+        assertTrue(log, log.contains(GAME))
+        assertTrue(log, log.contains("tid"))
+    }
+
+    /** A null onCreateDialog must say so, not fall through silently. */
+    @Test
+    fun googleErrorFragmentWithNullDialogLogsAndShows() {
+        val shown = intArrayOf(0)
+        val fragment = object : DialogFragment() {
+            override fun onCreateDialog(savedInstanceState: Bundle?): Dialog? = null
+
+            override fun show(manager: android.app.FragmentManager, tag: String?) {
+                shown[0]++
+            }
+        }
+
+        GuestUi.show(fragment, activity.fragmentManager, "GooglePlayServicesErrorDialog", true)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("the original show is still called", 1, shown[0])
+        assertEquals("one line for the fallback", 1, playBoxLogs().size)
+        val log = lastLog()
+        assertTrue(log, log.contains("onCreateDialog returned null"))
+        assertTrue(log, log.contains("tid"))
+    }
+
+    /** An exception in onCreateDialog was swallowed by runCatching; report it. */
+    @Test
+    fun googleErrorFragmentWithFailingDialogCreationLogsOnce() {
+        val fragment = object : DialogFragment() {
+            override fun onCreateDialog(savedInstanceState: Bundle?): Dialog =
+                throw IllegalStateException("no dialog for you")
+        }
+
+        // A manager that cannot be passed to show(): this call only records
+        // the failure; the real fallback is covered by the other tests.
+        GuestUi.show(fragment, Any(), "GooglePlayServicesErrorDialog", true)
+
+        assertEquals("one line, no duplicate no-show warning", 1, playBoxLogs().size)
+        val log = lastLog()
+        assertTrue(log, log.contains("onCreateDialog failed"))
+        assertTrue(log, log.contains("IllegalStateException"))
+        assertTrue(log, log.contains("no dialog for you"))
+    }
+
+    /** A dialog with no text is a silent NONE unless the reason is recorded. */
+    @Test
+    fun googleErrorFragmentWithEmptyDialogLogsReason() {
+        val resumed = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val resources = googleResources()
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+        }
+        val fragment = GoogleErrorFragment(Dialog(context), intArrayOf(0))
+
+        GuestUi.show(fragment, resumed.fragmentManager, "GooglePlayServicesErrorDialog", true)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(1, playBoxLogs().size)
+        assertTrue(lastLog(), lastLog().contains("dialog has no text after create"))
+    }
+
+    /**
+     * The cheap Google-name gate is cached per game start. If the first
+     * answer was wrong for the real box, the reason must say it was cached.
+     */
+    @Test
+    fun googleErrorFragmentReportsCachedGoogleNameAnswer() {
+        val resumed = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val withoutGoogle = googleResources(includeGoogle = false)
+        val start = gameApplication(withoutGoogle)
+        val first = AlertDialog.Builder(object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = withoutGoogle
+            override fun getApplicationContext(): Context = start
+        }).setTitle("Game box").setMessage("not Google").create()
+        assertEquals(GuestPlayBox.Kind.NONE, GuestPlayBox.match(first).kind)
+
+        val withGoogle = googleResources()
+        val box = AlertDialog.Builder(object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = withGoogle
+            override fun getApplicationContext(): Context = start
+        })
+            .setTitle(text(withGoogle, INSTALL_TITLE))
+            .setMessage(text(withGoogle, INSTALL_PHONE).format(GAME))
+            .create()
+        val match = GuestPlayBox.match(box)
+        assertEquals(GuestPlayBox.Kind.NONE, match.kind)
+        assertTrue(match.reason.orEmpty(), match.reason.orEmpty().contains("cached absent"))
+
+        val fragment = GoogleErrorFragment(box, intArrayOf(0))
+        GuestUi.show(fragment, resumed.fragmentManager, "GooglePlayServicesErrorDialog", true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(lastLog(), lastLog().contains("cached absent"))
     }
 
     /** An ordinary game DialogFragment must still show and must not be rewritten. */
@@ -245,10 +367,11 @@ class GuestPlayBoxTest {
 
     /**
      * Google's fragment shape: newInstance clears the Dialog's own
-     * OnCancelListener and stores the game's listener in the fragment.
+     * OnCancelListener and stores the game's listener in the fragment. Public,
+     * as Android wants of a fragment in an app for Android 8 and newer.
      */
-    private class GoogleErrorFragment(
-        private val box: AlertDialog,
+    class GoogleErrorFragment(
+        private val box: Dialog,
         private val gameCancels: IntArray,
     ) : DialogFragment() {
         init {
@@ -263,7 +386,7 @@ class GuestPlayBoxTest {
         }
     }
 
-    private class PlainFragment(private val gameCancels: IntArray) : DialogFragment() {
+    class PlainFragment(private val gameCancels: IntArray) : DialogFragment() {
         override fun onCreateDialog(savedInstanceState: Bundle?): Dialog =
             AlertDialog.Builder(activity).setTitle("Game box").setMessage("A game's own dialog").create()
 
