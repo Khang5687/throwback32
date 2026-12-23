@@ -404,7 +404,11 @@ void GetValues(std::uint32_t name, T* out) {
         {0x8894, 0x8892}, {0x8895, 0x8893}, {0x88ed, 0x88eb}, {0x88ef, 0x88ec}, {0x8f36, 0x8f36}, {0x8f37, 0x8f37},
         {0x8c8f, 0x8c8e}, {0x8a28, 0x8a11}, {0x8f43, 0x8f3f}, {0x90ef, 0x90ee}, {0x90d3, 0x90d2}, {0x92c1, 0x92c0},
         {0x8c2a, 0x8c2a}};
-    const auto put = [&](std::int64_t value) { *out = sizeof(T) == 1 ? static_cast<T>(value != 0) : static_cast<T>(value); };
+    // A guest's 64-bit answer may lie on a 4-byte address, which arm64 stores to as well.
+    const auto put = [&](std::int64_t value) {
+        const T answer = sizeof(T) == 1 ? static_cast<T>(value != 0) : static_cast<T>(value);
+        std::memcpy(out, &answer, sizeof(answer));
+    };
     const bool es1 = g.client == 1;
     const bool es3 = !es1 && g.version >= 30;
     if (const auto target = targets.find(name); target != targets.end()) {
@@ -423,7 +427,8 @@ void GetValues(std::uint32_t name, T* out) {
         put(static_cast<std::int64_t>(g.compressed.size()));
     } else if (name == 0x86a3) {
         for (const int format : g.compressed) {
-            *out++ = sizeof(T) == 1 ? static_cast<T>(format != 0) : static_cast<T>(format);
+            put(format);
+            ++out;
         }
     } else if (name == 0x821b || name == 0x821c || name == 0x821d) {
         const std::int64_t extensions = std::count(g.extensions.begin(), g.extensions.end(), ' ') + 1;
