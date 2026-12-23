@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.os.Looper
 import android.os.Process
 import android.widget.Toast
+import java.lang.reflect.InvocationTargetException
 import java.util.Collections
 
 /**
@@ -26,6 +27,11 @@ import java.util.Collections
  *
  * A thread with no Looper at all is left alone: the platform throws there, and
  * so does the container.
+ *
+ * Google's error fragments are the other path: [GuestDex] sends their
+ * show(FragmentManager, String) here, because that call is Google's, not a
+ * framework Dialog.show. The availability box is cancelled with its game
+ * cancel callback; a box that needs Google is shown as the game asked.
  */
 @Suppress("DEPRECATION")
 object GuestUi {
@@ -73,6 +79,68 @@ object GuestUi {
         }
         if (GuestPlayBox.handle(dialog)) return
         dialog.show()
+    }
+
+    /**
+     * Google Play services' ErrorDialogFragment and SupportErrorDialogFragment.
+     * Their newInstance clears the dialog's own cancel listener and keeps the
+     * game's listener in the fragment, so an availability box is closed as Back
+     * would close it: dialog.cancel(), then the fragment's onCancel once. A
+     * needs-Google box is shown normally. The classes are the game's.
+     */
+    @JvmStatic
+    fun show(fragment: Any, manager: Any, tag: String?) {
+        val dialog = errorDialog(fragment)
+        if (dialog == null) {
+            showFragment(fragment, manager, tag)
+            return
+        }
+        val match = GuestPlayBox.match(dialog)
+        GuestPlayBox.handle(dialog, match)
+        if (match.kind != GuestPlayBox.Kind.AVAILABILITY) {
+            showFragment(fragment, manager, tag)
+            return
+        }
+        // The dialog's own listener was cleared by newInstance; the game's is
+        // on the fragment, reached by its onCancel. dialog.cancel() has already
+        // run in GuestPlayBox.handle, and this is the one Back callback.
+        onCancel(fragment, dialog)
+    }
+
+    private fun errorDialog(fragment: Any): Dialog? = runCatching {
+        fragment.javaClass.getMethod("onCreateDialog", Bundle::class.java)
+            .invoke(fragment, null) as? Dialog
+    }.getOrNull()
+
+    private fun onCancel(fragment: Any, dialog: Dialog) {
+        val method = fragment.javaClass.methods.firstOrNull {
+            it.name == "onCancel" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].isInstance(dialog)
+        } ?: return
+        try {
+            method.invoke(fragment, dialog)
+        } catch (error: InvocationTargetException) {
+            throw error.targetException
+        }
+    }
+
+    private fun showFragment(fragment: Any, manager: Any, tag: String?) {
+        val method = fragment.javaClass.methods.firstOrNull {
+            it.name == "show" &&
+                it.parameterTypes.size == 2 &&
+                it.parameterTypes[0].isInstance(manager) &&
+                it.parameterTypes[1] == String::class.java
+        }
+        if (method == null) {
+            ArmbatLog.w(TAG, "play box: no show(FragmentManager, String) on ${fragment.javaClass.name}")
+            return
+        }
+        try {
+            method.invoke(fragment, manager, tag)
+        } catch (error: InvocationTargetException) {
+            throw error.targetException
+        }
     }
 
     @JvmStatic

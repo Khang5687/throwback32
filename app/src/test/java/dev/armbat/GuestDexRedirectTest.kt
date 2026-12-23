@@ -2,6 +2,7 @@
 package dev.armbat
 
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
@@ -419,6 +420,80 @@ class GuestDexRedirectTest {
         assertReachesStaticHelper(Triple(dexFile, "loadClassBinaryName", listOf(string, loader)), "Ljava/lang/Class;")
         val entries = ImmutableMethodReference(dexFile, "entries", emptyList(), "Ljava/util/Enumeration;")
         assertNull(GuestDex.redirect(ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, entries), lineage))
+    }
+
+    /**
+     * Stack's availability box is Google's platform ErrorDialogFragment.show;
+     * the support one is the other path. Both land on GuestUi.show(fragment,
+     * manager, tag). A game's own DialogFragment.show(FragmentManager, String)
+     * must not move.
+     */
+    @Test
+    fun googleErrorFragmentShowReachesGuestUi() {
+        val google = listOf(
+            "Lcom/google/android/gms/common/ErrorDialogFragment;" to "Landroid/app/FragmentManager;",
+            "Lcom/google/android/gms/common/SupportErrorDialogFragment;" to "Landroid/support/v4/app/FragmentManager;",
+        )
+        for ((owner, manager) in google) {
+            for (range in listOf(false, true)) {
+                val reference = ImmutableMethodReference(
+                    owner,
+                    "show",
+                    listOf(manager, "Ljava/lang/String;"),
+                    "V",
+                )
+                val call = if (range) {
+                    ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 20, 3, reference)
+                } else {
+                    ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 5, 6, 7, 0, 0, reference)
+                }
+
+                val moved = GuestDex.redirect(call, lineage) as ReferenceInstruction
+                val target = moved.reference as MethodReference
+
+                assertEquals(
+                    if (range) Opcode.INVOKE_STATIC_RANGE else Opcode.INVOKE_STATIC,
+                    moved.opcode,
+                )
+                assertEquals("Ldev/armbat/GuestUi;", target.definingClass)
+                assertEquals("show", target.name)
+                assertEquals(
+                    listOf("Ljava/lang/Object;", "Ljava/lang/Object;", "Ljava/lang/String;"),
+                    target.parameterTypes.map { it.toString() },
+                )
+                assertEquals("V", target.returnType)
+                if (range) {
+                    assertEquals(20, (moved as Instruction3rc).startRegister)
+                    assertEquals(3, moved.registerCount)
+                } else {
+                    assertEquals(5, (moved as Instruction35c).registerC)
+                    assertEquals(6, moved.registerD)
+                    assertEquals(7, moved.registerE)
+                    assertEquals(3, moved.registerCount)
+                }
+            }
+        }
+
+        val own = ImmutableMethodReference(
+            "Lcom/example/GameDialogFragment;",
+            "show",
+            listOf("Landroid/app/FragmentManager;", "Ljava/lang/String;"),
+            "V",
+        )
+        assertNull(
+            "a game's own DialogFragment.show must stay",
+            GuestDex.redirect(ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 4, 5, 0, 0, own), lineage),
+        )
+        assertNull(
+            "a game's own show(String) is not the Google call",
+            GuestDex.redirect(
+                ImmutableInstruction35c(
+                    Opcode.INVOKE_VIRTUAL, 2, 3, 4, 0, 0, 0,
+                    ImmutableMethodReference("Lcom/example/Other;", "show", listOf("Ljava/lang/String;"), "V"),
+                ),
+                lineage,
+            ),
+        )
     }
 
     /** Moves a range call and checks a static helper with the receiver first takes it. */

@@ -5,8 +5,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
 import android.app.Dialog
+import android.app.DialogFragment
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.DialogInterface
 import android.content.res.Resources
 import android.os.Bundle
 import android.os.Looper
@@ -178,6 +180,96 @@ class GuestPlayBoxTest {
         assertTrue(GuestPlayBox.handle(next))
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals("a new game start gets its own note", 2, notes.size)
+    }
+
+    /**
+     * Stack's path: Google's platform ErrorDialogFragment. It clears the
+     * dialog's own cancel listener in newInstance and keeps the game's in the
+     * fragment, so the box is gone only when GuestUi closes it and calls the
+     * fragment's onCancel once.
+     */
+    @Test
+    fun googleErrorFragmentCancelsOnceWithoutShowing() {
+        val resources = googleResources()
+        val gameCancels = intArrayOf(0)
+        val fragment = GoogleErrorFragment(box(resources, INSTALL_TITLE, INSTALL_PHONE), gameCancels)
+
+        GuestUi.show(fragment, activity.fragmentManager, "GooglePlayServicesErrorDialog")
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("the game's cancel listener", 1, gameCancels[0])
+        assertFalse("the box must never be shown", fragment.dialog?.isShowing == true)
+        assertEquals("one note", 1, notes.size)
+        val log = lastLog()
+        assertTrue(log, log.contains("closed"))
+        assertTrue(log, log.contains(INSTALL_TITLE))
+    }
+
+    /** YouTube's needs-Google box stays open on the same fragment route. */
+    @Test
+    fun googleErrorFragmentLeavesNeedsGoogleBoxOpen() {
+        val resumed = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val resources = googleResources()
+        val gameCancels = intArrayOf(0)
+        val fragment = GoogleErrorFragment(
+            box(resources, UNSUPPORTED_TITLE, UNSUPPORTED_TEXT, "YouTube"),
+            gameCancels,
+        )
+
+        GuestUi.show(fragment, resumed.fragmentManager, "GooglePlayServicesErrorDialog")
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("the needs-Google box is shown", fragment.dialog?.isShowing == true)
+        assertEquals("no cancel", 0, gameCancels[0])
+        assertEquals("one note", 1, notes.size)
+        val log = lastLog()
+        assertTrue(log, log.contains("left open"))
+        assertTrue(log, log.contains(UNSUPPORTED_TITLE))
+    }
+
+    /** An ordinary game DialogFragment must still show and must not be rewritten. */
+    @Test
+    fun gameOwnedDialogFragmentStillShowsNormally() {
+        val resumed = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val gameCancels = intArrayOf(0)
+        val fragment = PlainFragment(gameCancels)
+
+        GuestUi.show(fragment, resumed.fragmentManager, "game-box")
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("the game's own box is shown", fragment.dialog?.isShowing == true)
+        assertEquals("no cancel callback", 0, gameCancels[0])
+        assertTrue("no play box log", playBoxLogs().isEmpty())
+        assertTrue("no note", notes.isEmpty())
+    }
+
+    /**
+     * Google's fragment shape: newInstance clears the Dialog's own
+     * OnCancelListener and stores the game's listener in the fragment.
+     */
+    private class GoogleErrorFragment(
+        private val box: AlertDialog,
+        private val gameCancels: IntArray,
+    ) : DialogFragment() {
+        init {
+            box.setOnCancelListener(null)
+            box.setOnDismissListener(null)
+        }
+
+        override fun onCreateDialog(savedInstanceState: Bundle?): Dialog = box
+
+        override fun onCancel(dialog: DialogInterface) {
+            gameCancels[0]++
+        }
+    }
+
+    private class PlainFragment(private val gameCancels: IntArray) : DialogFragment() {
+        override fun onCreateDialog(savedInstanceState: Bundle?): Dialog =
+            AlertDialog.Builder(activity).setTitle("Game box").setMessage("A game's own dialog").create()
+
+        override fun onCancel(dialog: DialogInterface) {
+            gameCancels[0]++
+        }
     }
 
     /** The guest Application's applicationContext is itself, not the container's. */
