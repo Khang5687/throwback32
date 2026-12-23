@@ -296,6 +296,180 @@ class GuestPlayBoxTest {
         assertTrue(log, log.contains("no dialog for you"))
     }
 
+    /** A direct NONE logs resource names, no dialog text, five times at most. */
+    @Test
+    fun directUnrecognisedBoxLogsReasonWithoutTextAndCapsAtFive() {
+        val resources = googleResources()
+        val start = gameApplication(resources)
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+            override fun getApplicationContext(): Context = start
+        }
+        val dialog = AlertDialog.Builder(context)
+            .setTitle(text(resources, INSTALL_TITLE))
+            .setMessage("The game's private message")
+            .create()
+        val match = GuestPlayBox.match(dialog)
+        assertEquals(GuestPlayBox.Kind.NONE, match.kind)
+        val secretTitle = text(resources, INSTALL_TITLE)
+        val reason = GuestPlayBox.directLog(dialog, match).orEmpty()
+        assertTrue(reason, reason.contains("direct dialog not recognized"))
+        assertTrue(reason, reason.contains(INSTALL_TITLE))
+        assertTrue(reason, reason.contains(INSTALL_PHONE))
+        assertTrue(reason, reason.contains("dialog "))
+        assertTrue(reason, reason.contains("context "))
+        assertTrue(reason, reason.contains("package $GAME"))
+        assertTrue(reason, reason.contains("tid "))
+        assertFalse(reason, reason.contains(secretTitle))
+        assertFalse(reason, reason.contains("The game's private message"))
+
+        val diagnostics = arrayListOf(reason)
+        repeat(6) {
+            GuestPlayBox.directLog(dialog, match)?.let { diagnostics += it }
+        }
+        assertEquals("five lines at most per game start", 5, diagnostics.size)
+    }
+
+    /** The cap is on the lines GuestUi writes, not just on the message builder. */
+    @Test
+    fun directUnrecognisedBoxWritesAtMostFiveLines() {
+        val resources = googleResources()
+        val start = gameApplication(resources)
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+            override fun getApplicationContext(): Context = start
+        }
+        repeat(6) {
+            val dialog = AlertDialog.Builder(context)
+                .setTitle(text(resources, INSTALL_TITLE))
+                .setMessage("Game line $it")
+                .create()
+            GuestUi.show(dialog)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(5, playBoxLogs().size)
+        assertTrue(playBoxLogs().all { it.contains("direct dialog not recognized") })
+        assertFalse(playBoxLogs().any { it.contains("Game line") })
+    }
+
+    /** A wrong no-Google-names gate must still leave one line per game start. */
+    @Test
+    fun directNoGoogleNamesLogsOncePerGameStart() {
+        val resources = googleResources(includeGoogle = false)
+        val start = gameApplication(resources)
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+            override fun getApplicationContext(): Context = start
+        }
+        val first = AlertDialog.Builder(context).setTitle("Game box").setMessage("Not Google").create()
+        val second = AlertDialog.Builder(context).setTitle("Another box").setMessage("Also game").create()
+
+        GuestUi.show(first)
+        GuestUi.show(second)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("the ordinary dialogs are still shown", first.isShowing && second.isShowing)
+        assertEquals("one line for this game start", 1, playBoxLogs().size)
+        val log = lastLog()
+        assertTrue(log, log.contains("no Google names"))
+        assertTrue(log, log.contains(GAME))
+        assertTrue(log, log.contains("first lookup"))
+        assertTrue(log, log.contains("start "))
+        assertTrue(log, log.contains("context "))
+        assertFalse(log, log.contains("Game box"))
+        assertFalse(log, log.contains("Not Google"))
+        assertEquals("no note for an ordinary dialog", 0, notes.size)
+    }
+
+    /** A saved absent answer is named, not hidden as a first lookup. */
+    @Test
+    fun directNoGoogleNamesReportsSavedAbsentAnswer() {
+        val resources = googleResources(includeGoogle = false)
+        val start = gameApplication(resources)
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+            override fun getApplicationContext(): Context = start
+        }
+        val first = AlertDialog.Builder(context).setTitle("Game box").create()
+        assertEquals(GuestPlayBox.NameGate.ABSENT, GuestPlayBox.match(first).nameGate)
+        val second = AlertDialog.Builder(context).setTitle("Another box").create()
+
+        GuestUi.show(second)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(1, playBoxLogs().size)
+        assertTrue(lastLog(), lastLog().contains("saved absent"))
+    }
+
+    /** A failed handle must be reported and must not swallow the dialog. */
+    @Test
+    fun directHandleFailureLogsAndShowsDialog() {
+        val resources = googleResources()
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+        }
+        val dialog = object : AlertDialog(context) {
+            override fun onCreate(savedInstanceState: Bundle?) {
+                super.onCreate(savedInstanceState)
+                setContentView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(context).apply { text = text(resources, INSTALL_TITLE) })
+                    addView(TextView(context).apply { text = text(resources, INSTALL_PHONE).format(GAME) })
+                })
+            }
+
+            override fun cancel() = throw IllegalStateException("cancel exploded")
+        }
+
+        GuestUi.show(dialog)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("the dialog is still shown", dialog.isShowing)
+        val logs = playBoxLogs()
+        assertEquals(1, logs.size)
+        assertTrue(logs[0], logs[0].contains("direct dialog handle failed"))
+        assertTrue(logs[0], logs[0].contains("IllegalStateException"))
+        assertTrue(logs[0], logs[0].contains("cancel exploded"))
+        assertEquals(GuestPlayBox.Kind.AVAILABILITY, GuestPlayBox.kind(dialog))
+    }
+
+    /** A failed match is reported and the original show still runs. */
+    @Test
+    fun directMatchFailureLogsAndShowsDialog() {
+        val resources = googleResources()
+        var failPackage = false
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String {
+                if (failPackage) throw IllegalStateException("package exploded")
+                return GAME
+            }
+
+            override fun getResources(): Resources = resources
+        }
+        var shown = false
+        val dialog = object : Dialog(context) {
+            override fun show() {
+                shown = true
+            }
+        }
+        failPackage = true
+
+        GuestUi.show(dialog)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("the original show is still called", shown)
+        val logs = playBoxLogs()
+        assertEquals(1, logs.size)
+        assertTrue(logs[0], logs[0].contains("direct dialog match failed"))
+        assertTrue(logs[0], logs[0].contains("package exploded"))
+    }
+
     /** A dialog with no text is a silent NONE unless the reason is recorded. */
     @Test
     fun googleErrorFragmentWithEmptyDialogLogsReason() {
@@ -588,6 +762,44 @@ class GuestPlayBoxTest {
             val dialog = box(resources, INSTALL_TITLE, INSTALL_PHONE)
             assertTrue("$locale $title", GuestPlayBox.handle(dialog))
             assertFalse(dialog.isShowing)
+        }
+    }
+
+    /**
+     * TokenFragment's direct shape: an Activity-context AlertDialog.Builder,
+     * title/message, no explicit create() before GuestUi.show. Real resources.
+     */
+    @Test
+    fun realStackTokenFragmentShapeIsRecognised() {
+        val paths = listOf(STACK, ROLLING_SKY)
+        Assume.assumeTrue(
+            "needs the shared top50 APKs",
+            paths.all { File(it.path).isFile },
+        )
+        for (apk in paths) {
+            val resources = ApkResources.of(app, apk.path)!!
+            val game = apk.packageName
+            val start = gameApplication(resources)
+            val context = object : ContextWrapper(activity) {
+                override fun getPackageName(): String = game
+                override fun getResources() = resources
+                override fun getApplicationContext(): Context = start
+            }
+            for ((titleName, messageNames) in AVAILABILITY_PAIRS) {
+                for (messageName in messageNames) {
+                    val dialog = AlertDialog.Builder(context)
+                        .setTitle(realString(resources, game, titleName))
+                        .setMessage(realString(resources, game, messageName).format(game))
+                        .setPositiveButton(android.R.string.ok, null)
+                        .create()
+                    var cancels = 0
+                    dialog.setOnCancelListener { cancels++ }
+                    GuestUi.show(dialog)
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertEquals("$game $titleName + $messageName cancel", 1, cancels)
+                    assertFalse("$game $titleName + $messageName shown", dialog.isShowing)
+                }
+            }
         }
     }
 
