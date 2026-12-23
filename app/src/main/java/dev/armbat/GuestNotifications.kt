@@ -64,6 +64,11 @@ object GuestNotifications {
     }
 
     @JvmStatic
+    fun cancel(manager: NotificationManager, tag: String?, id: Int) {
+        manager.cancel(tag ?: tag(id), id)
+    }
+
+    @JvmStatic
     fun notify(manager: NotificationManager, id: Int, notification: Notification) {
         manager.notify(tag(id), id, withChannel(manager, withIcons(notification)))
     }

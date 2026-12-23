@@ -240,25 +240,27 @@ internal object GuestReceivers {
         current.registered += bus
         val listened = ArrayList<String>()
         for (receiver in receivers.filter { it.process == process }) {
+            // One object for all filters: the platform calls it once for a
+            // broadcast that matches several.
+            val system = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    // Manifest receivers get neither a sticky replay at
+                    // registration nor the registered-only broadcasts.
+                    if (isInitialStickyBroadcast || (intent.flags and Intent.FLAG_RECEIVER_REGISTERED_ONLY) != 0) {
+                        return
+                    }
+                    deliver(current, receiver, intent, this)
+                }
+            }
             for (filter in receiver.filters) {
                 val actions = filter.actions.filter { platformDelivers(it, current.targetSdk) }
                 if (actions.isEmpty()) {
                     continue
                 }
-                val system = object : BroadcastReceiver() {
-                    override fun onReceive(context: Context, intent: Intent) {
-                        // Manifest receivers get neither a sticky replay at
-                        // registration nor the registered-only broadcasts.
-                        if (isInitialStickyBroadcast || (intent.flags and Intent.FLAG_RECEIVER_REGISTERED_ONLY) != 0) {
-                            return
-                        }
-                        deliver(current, receiver, intent, this)
-                    }
-                }
                 runCatching {
                     host.registerReceiver(system, filter.build(actions), Context.RECEIVER_NOT_EXPORTED)
                 }.onSuccess {
-                    current.registered += system
+                    if (system !in current.registered) current.registered += system
                     listened += actions
                 }.onFailure { ArmbatLog.w(TAG, "receivers: ${receiver.className} cannot listen to $actions", it) }
             }
@@ -351,18 +353,25 @@ internal object GuestReceivers {
         if (!own) {
             return null
         }
-        val identity = listOf(
+        return Intent()
+            .setClassName(BuildConfig.APPLICATION_ID, GuestBroadcastReceiver::class.java.name)
+            .putExtra(EXTRA_INTENT, intent)
+            .setIdentifier("$kind:${identity(intent)}")
+    }
+
+    /** One text for the intents Intent.filterEquals calls equal, another for every other. */
+    internal fun identity(intent: Intent): String {
+        fun part(value: String?) = value?.let { "=" + android.net.Uri.encode(it) }.orEmpty()
+        return listOf(
             intent.component?.flattenToShortString(),
+            // A package beside a class of that package says nothing new.
+            intent.`package`.takeIf { it != intent.component?.packageName },
             intent.action,
             intent.dataString,
             intent.type,
             intent.identifier,
-            intent.categories?.sorted()?.joinToString(","),
-        ).joinToString("|") { it ?: "" }
-        return Intent()
-            .setClassName(BuildConfig.APPLICATION_ID, GuestBroadcastReceiver::class.java.name)
-            .putExtra(EXTRA_INTENT, intent)
-            .setIdentifier("$kind:$identity")
+        ).joinToString("|", transform = ::part) +
+            intent.categories.orEmpty().sorted().joinToString(",", prefix = "|", transform = ::part)
     }
 
     /** A guest PendingIntent fired ([GuestBroadcastReceiver]); [carrier] is that receiver. */

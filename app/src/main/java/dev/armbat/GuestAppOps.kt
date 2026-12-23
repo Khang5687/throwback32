@@ -102,11 +102,16 @@ internal class GuestAppOps private constructor(
         private const val SOURCE_STATE = "android.content.AttributionSourceState"
         private const val NOTED = "android.app.SyncNotedAppOp"
 
-        // AppOpsManager.OP_READ_EXTERNAL_STORAGE and OP_WRITE_EXTERNAL_STORAGE
+        // The AppOpsManager.OP_ numbers of GuestLauncher.STORAGE_FROM_ALL_FILES
         // (hidden constants, the same on every release that has them).
         private val STORAGE_OPS = mapOf<Any?, String>(
             59 to android.Manifest.permission.READ_EXTERNAL_STORAGE,
             60 to android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            81 to android.Manifest.permission.READ_MEDIA_AUDIO,
+            83 to android.Manifest.permission.READ_MEDIA_VIDEO,
+            85 to android.Manifest.permission.READ_MEDIA_IMAGES,
+            90 to android.Manifest.permission.ACCESS_MEDIA_LOCATION,
+            123 to android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
         )
 
         private val fields = java.util.concurrent.ConcurrentHashMap<String, Field>()

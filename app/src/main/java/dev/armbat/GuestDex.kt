@@ -1194,7 +1194,7 @@ object GuestDex {
                     val parameters = reference.parameterTypes.map { it.toString() }
                     when (reference.name) {
                         "notify" -> parameters in NOTIFICATION_MANAGER_METHODS
-                        "cancel" -> parameters == listOf("I")
+                        "cancel" -> parameters == listOf("I") || parameters == listOf(STRING_CLASS, "I")
                         else -> false
                     }
                 },

@@ -378,6 +378,8 @@ std::string OutputLines(prop::Random& random) {
             lines[which].push_back(line);
         }
     }
+    // The log drops records when its writer is a whole ring behind.
+    armbat::LogFlush();
     LogWrite(armbat::LogLevel::Info, "Mark", "mark");
     std::size_t at[2] = {0, 0};
     std::string cuts;

@@ -90,7 +90,8 @@ internal class GuestSlots(
 
     private class Slot(val index: Int) {
         var key: String? = null
-        var started = false
+        // The classes of the services started in it.
+        val started = mutableSetOf<String>()
         val connections = mutableListOf<Remote>()
         // Authorities a provider binding holds; never released, see provider().
         val providers = mutableSetOf<String>()
@@ -157,7 +158,7 @@ internal class GuestSlots(
 
     // Guarded by this.
     private val slots = Array(GuestSlotService.SLOTS) { Slot(it) }
-    private val remotes = java.util.IdentityHashMap<ServiceConnection, Remote>()
+    private val remotes = java.util.IdentityHashMap<ServiceConnection, MutableList<Remote>>()
     private val providerLinks = HashMap<String, ProviderLink>()
     // Provider callbacks must not wait for the main thread, which may be the
     // one blocked in provider().
@@ -247,8 +248,10 @@ internal class GuestSlots(
         }
         val key = if (instanceName != null) "$process#$instanceName" else process
         val remote: Remote
+        val fresh: Boolean
         synchronized(this) {
-            val existing = remotes[connection]
+            val existing = remotes[connection]?.firstOrNull { it.component == component && it.slot.key == key }
+            fresh = existing == null
             if (existing != null) {
                 remote = existing
             } else {
@@ -257,7 +260,7 @@ internal class GuestSlots(
                     return false
                 }
                 remote = Remote(connection, component, slot)
-                remotes[connection] = remote
+                remotes.getOrPut(connection) { mutableListOf() } += remote
                 slot.connections += remote
             }
         }
@@ -276,9 +279,12 @@ internal class GuestSlots(
             "slots: bind ${component.className} ($key) -> slot${remote.slot.index} " +
                 "flags=0x${flags.toString(16)} bound=$bound",
         )
-        if (!bound) {
+        if (!bound && fresh) {
             synchronized(this) {
-                remotes.remove(connection)
+                remotes[connection]?.let {
+                    it.remove(remote)
+                    if (it.isEmpty()) remotes.remove(connection)
+                }
                 remote.slot.connections.remove(remote)
                 free(remote.slot)
             }
@@ -288,23 +294,29 @@ internal class GuestSlots(
 
     /** Context.unbindService; false when the connection is not bound to a slot. */
     fun unbind(connection: ServiceConnection): Boolean {
-        val remote = synchronized(this) {
-            val remote = remotes.remove(connection) ?: return false
-            remote.slot.connections.remove(remote)
-            free(remote.slot)
-            remote
+        val held = synchronized(this) {
+            val held = remotes.remove(connection) ?: return false
+            for (remote in held) {
+                remote.slot.connections.remove(remote)
+                free(remote.slot)
+            }
+            held
         }
-        runCatching { platform.unbindService(remote) }
-            .onFailure { ArmbatLog.w(TAG, "slots: unbind ${remote.component.className}: $it") }
-        ArmbatLog.i(TAG, "slots: unbind ${remote.component.className} from slot${remote.slot.index}")
+        for (remote in held) {
+            runCatching { platform.unbindService(remote) }
+                .onFailure { ArmbatLog.w(TAG, "slots: unbind ${remote.component.className}: $it") }
+            ArmbatLog.i(TAG, "slots: unbind ${remote.component.className} from slot${remote.slot.index}")
+        }
         return true
     }
 
     /** Context.updateServiceGroup; false when the connection is not bound to a slot. */
     fun updateServiceGroup(connection: ServiceConnection, group: Int, importance: Int): Boolean {
-        val remote = synchronized(this) { remotes[connection] } ?: return false
-        runCatching { platform.updateServiceGroup(remote, group, importance) }
-            .onFailure { ArmbatLog.w(TAG, "slots: updateServiceGroup ${remote.component.className}: $it") }
+        val held = synchronized(this) { remotes[connection]?.toList() } ?: return false
+        for (remote in held) {
+            runCatching { platform.updateServiceGroup(remote, group, importance) }
+                .onFailure { ArmbatLog.w(TAG, "slots: updateServiceGroup ${remote.component.className}: $it") }
+        }
         return true
     }
 
@@ -322,7 +334,7 @@ internal class GuestSlots(
             return null
         }
         val slot = synchronized(this) {
-            allocate(process)?.also { it.started = true }
+            allocate(process)?.also { it.started += component.className }
         } ?: run {
             ArmbatLog.w(TAG, "slots: all ${slots.size} in use, start of $process refused")
             return null
@@ -330,6 +342,12 @@ internal class GuestSlots(
         val started = runCatching { platform.startService(slotIntent(slot, intent, component, process)) }
             .onFailure { ArmbatLog.e(TAG, "slots: start ${component.className}", it) }.getOrNull()
         ArmbatLog.i(TAG, "slots: start ${component.className} ($process) -> slot${slot.index} ok=${started != null}")
+        if (started == null) {
+            synchronized(this) {
+                slot.started -= component.className
+                free(slot)
+            }
+        }
         return if (started != null) component else null
     }
 
@@ -339,13 +357,23 @@ internal class GuestSlots(
         if (ownProcess != null) {
             return false
         }
-        val slot = synchronized(this) { slots.firstOrNull { it.key == process } } ?: return false
-        val stopped = runCatching { platform.stopService(slotIntent(slot, intent, component, process)) }
-            .getOrDefault(false)
+        val slot: Slot
+        val last: Boolean
+        val used: Boolean
         synchronized(this) {
-            slot.started = false
-            free(slot)
+            slot = slots.firstOrNull { it.key == process } ?: return false
+            if (!slot.started.remove(component.className)) return false
+            last = slot.started.isEmpty()
+            used = !last || slot.connections.isNotEmpty() || slot.providers.isNotEmpty()
         }
+        val target = slotIntent(slot, intent, component, process)
+        // A process that lives on is told which of its services ends. The
+        // phone may refuse that from the background; the slot still stops.
+        val told = used && runCatching {
+            platform.startService(Intent(target).putExtra(GuestSlotService.EXTRA_STOP, true)) != null
+        }.onFailure { ArmbatLog.w(TAG, "slots: stop ${component.className}: $it") }.getOrDefault(false)
+        val stopped = (last && runCatching { platform.stopService(target) }.getOrDefault(false)) || told
+        synchronized(this) { free(slot) }
         ArmbatLog.i(TAG, "slots: stop ${component.className} in slot${slot.index} stopped=$stopped")
         return stopped
     }
@@ -373,7 +401,7 @@ internal class GuestSlots(
 
     // Caller holds this.
     private fun free(slot: Slot) {
-        if (!slot.started && slot.connections.isEmpty() && slot.providers.isEmpty()) {
+        if (slot.started.isEmpty() && slot.connections.isEmpty() && slot.providers.isEmpty()) {
             slot.key = null
         }
     }
@@ -389,17 +417,8 @@ internal class GuestSlots(
             // The platform runs onBind once per distinct intent and compares
             // intents without their extras: the identifier carries the guest
             // intent's own identity, so two of its intents stay two bindings.
-            .setIdentifier(filterKey(guest))
+            .setIdentifier(GuestReceivers.identity(guest))
     }
-
-    private fun filterKey(intent: Intent): String = listOf(
-        intent.component?.flattenToShortString(),
-        intent.action,
-        intent.dataString,
-        intent.type,
-        intent.identifier,
-        intent.categories?.sorted()?.joinToString(","),
-    ).joinToString("|") { it ?: "" }
 
     private companion object {
         const val TAG = "Armbat"

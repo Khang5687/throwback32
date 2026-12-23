@@ -70,7 +70,7 @@ internal class GuestForeground(
                 old
             }
             if (old != 0 && old != id) {
-                manager?.let { GuestNotifications.cancel(it, old) }
+                cancel(old)
             }
             notification.flags = notification.flags or Notification.FLAG_ONGOING_EVENT
             manager?.let { GuestNotifications.notify(it, id, notification) }
@@ -86,7 +86,7 @@ internal class GuestForeground(
             // Without a flag (stopForeground(false)) the notification stays
             // until the service ends; detached, it is the archive's own.
             if ((flags and Service.STOP_FOREGROUND_REMOVE) != 0) {
-                manager?.let { GuestNotifications.cancel(it, state.id) }
+                cancel(state.id)
             }
             ArmbatLog.i(TAG, "service: ${component.className} left the foreground")
         }
@@ -99,8 +99,14 @@ internal class GuestForeground(
             promised.remove(component)
             states.remove(component)
         } ?: return
-        manager()?.let { GuestNotifications.cancel(it, state.id) }
+        cancel(state.id)
         changed()
+    }
+
+    /** Services may share a notification: it goes with the last one. */
+    private fun cancel(id: Int) {
+        if (synchronized(states) { states.values.any { it.foreground && it.id == id } }) return
+        manager()?.let { GuestNotifications.cancel(it, id) }
     }
 
     private companion object {

@@ -54,8 +54,21 @@ internal class GuestServices(
     private class Binding(val intent: Intent) {
         var binder: IBinder? = null
         var rebind = false
-        val connections = mutableListOf<ServiceConnection>()
+
+        /** onBind or onRebind ran and onUnbind did not yet. */
+        var bound = false
+        val clients = mutableListOf<Client>()
     }
+
+    /** One bindService; [keeps]: with BIND_AUTO_CREATE, which alone keeps a service that is not started. */
+    private class Client(
+        val intent: Intent,
+        val connection: ServiceConnection,
+        val keeps: Boolean,
+        val executor: Executor?,
+        /** The key [connection] had in [connections]; another one after an unbind. */
+        val life: Any,
+    )
 
     private class Running(val component: ComponentName, val service: Service, val token: IBinder) {
         var started = false
@@ -63,22 +76,19 @@ internal class GuestServices(
         val bindings = mutableListOf<Binding>()
     }
 
+    // Starts sent and not yet applied: a stop with an older start id is ignored.
+    private val sent = java.util.concurrent.ConcurrentHashMap<ComponentName, Int>()
+
     private val main = Handler(Looper.getMainLooper())
 
     // Main thread only.
     private val running = HashMap<ComponentName, Running>()
-    private val waiting = HashMap<ComponentName, MutableList<Pair<Intent, ServiceConnection>>>()
+    private val waiting = HashMap<ComponentName, MutableList<Client>>()
 
     // Connections this host owns, so unbindService knows synchronously that a
     // connection is not the platform's (the platform throws for one it never saw).
-    private val connections = java.util.Collections.synchronizedSet(
-        java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ServiceConnection, Boolean>()),
-    )
-
-    // The Executor a connection was bound with, when it gave one: its callbacks
-    // run there instead of on the main thread, as the platform runs them.
-    private val executors = java.util.Collections.synchronizedMap(
-        java.util.IdentityHashMap<ServiceConnection, Executor>(),
+    private val connections = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<ServiceConnection, Any>(),
     )
 
     private val activityManager: Any? by lazy {
@@ -110,7 +120,9 @@ internal class GuestServices(
         }
         val delivered = Intent(intent).setComponent(component)
         ArmbatLog.i(TAG, "service: start ${component.className}")
+        sent.merge(component, 1, Int::plus)
         main.post {
+            sent.computeIfPresent(component) { _, count -> if (count > 1) count - 1 else null }
             val record = ensure(component) ?: return@post
             record.started = true
             record.lastStartId++
@@ -144,10 +156,9 @@ internal class GuestServices(
     fun bind(intent: Intent, connection: ServiceConnection, flags: Int, executor: Executor? = null): Boolean? {
         val component = resolve(intent) ?: return null
         val delivered = Intent(intent).setComponent(component)
-        connections.add(connection)
-        if (executor != null) {
-            executors[connection] = executor
-        }
+        val life = synchronized(connections) { connections.getOrPut(connection) { Any() } }
+        // Its callbacks run on [executor] instead of the main thread, as the platform runs them.
+        val client = Client(delivered, connection, (flags and Context.BIND_AUTO_CREATE) != 0, executor, life)
         ArmbatLog.i(TAG, "service: bind ${component.className} flags=0x${flags.toString(16)}")
         main.post {
             val record = running[component]
@@ -155,10 +166,10 @@ internal class GuestServices(
             if (record == null) {
                 // A bind without BIND_AUTO_CREATE waits for the service to be
                 // started by someone else, as on the platform.
-                waiting.getOrPut(component) { mutableListOf() }.add(delivered to connection)
+                waiting.getOrPut(component) { mutableListOf() }.add(client)
                 return@post
             }
-            connect(record, delivered, connection)
+            connect(record, client)
         }
         return true
     }
@@ -168,29 +179,29 @@ internal class GuestServices(
 
     /** Context.unbindService; false when the connection is not one of the archive's. */
     fun unbind(connection: ServiceConnection): Boolean {
-        if (!connections.remove(connection)) {
-            return false
-        }
-        executors.remove(connection)
+        connections.remove(connection) ?: return false
         main.post {
-            waiting.values.forEach { list -> list.removeAll { it.second === connection } }
+            waiting.values.forEach { list -> list.removeAll { it.connection === connection } }
             for (record in running.values.toList()) {
                 var changed = false
                 for (binding in record.bindings) {
-                    if (!binding.connections.remove(connection)) continue
+                    // The platform takes every bind of the connection away.
+                    if (!binding.clients.removeAll { it.connection === connection }) continue
                     changed = true
-                    if (binding.connections.isEmpty()) {
-                        binding.rebind = runCatching {
-                            record.service.onUnbind(binding.intent)
-                        }.onFailure {
-                            ArmbatLog.e(TAG, "service ${record.component.className} onUnbind", it)
-                        }.getOrDefault(false)
-                    }
+                    if (binding.clients.isEmpty()) unbound(record, binding)
                 }
                 if (changed) release(record)
             }
         }
         return true
+    }
+
+    private fun unbound(record: Running, binding: Binding) {
+        if (!binding.bound) return
+        binding.bound = false
+        binding.rebind = runCatching { record.service.onUnbind(binding.intent) }
+            .onFailure { ArmbatLog.e(TAG, "service ${record.component.className} onUnbind", it) }
+            .getOrDefault(false)
     }
 
     private fun ensure(component: ComponentName): Running? {
@@ -204,53 +215,72 @@ internal class GuestServices(
         runCatching { record.service.onCreate() }
             .onFailure { ArmbatLog.e(TAG, "service ${component.className} onCreate", it) }
         ArmbatLog.i(TAG, "service: created ${component.className}")
-        waiting.remove(component)?.forEach { (intent, connection) -> connect(record, intent, connection) }
+        waiting.remove(component)?.forEach { connect(record, it) }
         return record
     }
 
-    private fun connect(record: Running, intent: Intent, connection: ServiceConnection) {
-        if (connection !in connections) {
-            return
-        }
+    private fun connect(record: Running, client: Client) {
+        val intent = client.intent
         var binding = record.bindings.firstOrNull { it.intent.filterEquals(intent) }
         if (binding == null) {
             binding = Binding(intent)
+            binding.bound = true
             record.bindings.add(binding)
             binding.binder = runCatching { record.service.onBind(intent) }
                 .onFailure { ArmbatLog.e(TAG, "service ${record.component.className} onBind", it) }
                 .getOrNull()
-        } else if (binding.connections.isEmpty() && binding.rebind) {
+        } else if (binding.clients.isEmpty() && binding.rebind) {
             binding.rebind = false
+            binding.bound = true
             runCatching { record.service.onRebind(intent) }
                 .onFailure { ArmbatLog.e(TAG, "service ${record.component.className} onRebind", it) }
         }
-        binding.connections.add(connection)
         val binder = binding.binder
+        // A connection that has this binder already is not told again.
+        val known = binder != null && binding.clients.any { it.connection === client.connection }
+        binding.clients.add(client)
+        if (known) {
+            return
+        }
         ArmbatLog.i(TAG, "service: connected ${record.component.className} binder=${binder != null}")
         val component = record.component
-        val deliver = {
-            runCatching {
-                if (binder != null) {
-                    connection.onServiceConnected(component, binder)
-                } else {
-                    connection.onNullBinding(component)
-                }
-            }.onFailure { ArmbatLog.e(TAG, "service ${component.className}: connection", it) }
+        tell(client, component) {
+            if (binder != null) {
+                it.onServiceConnected(component, binder)
+            } else {
+                it.onNullBinding(component)
+            }
         }
-        val executor = executors[connection]
-        if (executor != null) {
-            executor.execute { deliver() }
-        } else {
-            deliver()
+    }
+
+    /** Calls [client] where it asked to be called, unless it was unbound meanwhile. */
+    private fun tell(client: Client, component: ComponentName, call: (ServiceConnection) -> Unit) {
+        val deliver = Runnable {
+            if (connections[client.connection] === client.life) {
+                runCatching { call(client.connection) }
+                    .onFailure { ArmbatLog.e(TAG, "service ${component.className}: connection", it) }
+            }
         }
+        client.executor?.execute(deliver) ?: deliver.run()
     }
 
     /** onDestroy once the service is neither started nor bound. */
     private fun release(record: Running) {
-        if (record.started || record.bindings.any { it.connections.isNotEmpty() }) {
+        if (running[record.component] !== record || record.started ||
+            record.bindings.any { binding -> binding.clients.any { it.keeps } }
+        ) {
             return
         }
         running.remove(record.component)
+        for (binding in record.bindings) {
+            for (client in binding.clients) {
+                tell(client, record.component) {
+                    it.onServiceDisconnected(record.component)
+                    it.onBindingDied(record.component)
+                }
+            }
+            unbound(record, binding)
+        }
         runCatching { record.service.onDestroy() }
             .onFailure { ArmbatLog.e(TAG, "service ${record.component.className} onDestroy", it) }
         foreground.ended(record.component)
@@ -265,22 +295,21 @@ internal class GuestServices(
      * id is not the latest one (a newer start is still pending for the service).
      */
     private fun stopToken(token: IBinder?, startId: Int): Boolean {
-        val apply = {
-            val record = running.values.firstOrNull { it.token === token }
-            if (record == null || (startId >= 0 && startId != record.lastStartId)) {
-                false
-            } else {
+        fun ends(record: Running) = startId < 0 || startId == record.lastStartId && !sent.containsKey(record.component)
+        // In its turn after the starts sent before it, as a phone delivers them. [said]: the caller was told that it ends.
+        fun send(said: Boolean) = main.post {
+            val record = running.values.firstOrNull { it.token === token } ?: return@post
+            if (said || ends(record)) {
                 ArmbatLog.i(TAG, "service: stopSelf ${record.component.className}")
                 record.started = false
-                main.post { release(record) }
-                true
+                release(record)
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            return apply()
+            val record = running.values.firstOrNull { it.token === token }
+            return record != null && ends(record) && send(said = true)
         }
-        main.post { apply() }
-        return true
+        return send(said = false)
     }
 
     private fun defaultValue(type: Class<*>): Any? = when (type) {

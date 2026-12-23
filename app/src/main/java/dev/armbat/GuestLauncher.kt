@@ -413,11 +413,20 @@ class GuestLauncher(private val host: Activity) {
         private fun grantedHere(permission: String): Boolean =
             grantedByAllFiles(permission) || guestPackageManager.grantedAtInstall(permission)
 
+        /** The container holds permissions for every archive; this one has only what its manifest asks for. */
+        private fun deniedHere(permission: String): Boolean =
+            !grantedHere(permission) && !guestPackageManager.mayHold(permission)
+
+        private fun refuse(permission: String, message: String?): Nothing =
+            throw SecurityException("${message?.plus(": ").orEmpty()}$guestPackage does not have $permission.")
+
         override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
             if (GuestOffline.refusesWebView(permission)) {
                 android.content.pm.PackageManager.PERMISSION_DENIED
             } else if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
+            } else if (uid == android.os.Process.myUid() && deniedHere(permission)) {
+                android.content.pm.PackageManager.PERMISSION_DENIED
             } else {
                 super.checkPermission(permission, pid, uid)
             }
@@ -432,6 +441,8 @@ class GuestLauncher(private val host: Activity) {
         override fun checkCallingOrSelfPermission(permission: String): Int =
             if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
+            } else if (android.os.Binder.getCallingUid() == android.os.Process.myUid() && deniedHere(permission)) {
+                android.content.pm.PackageManager.PERMISSION_DENIED
             } else {
                 super.checkCallingOrSelfPermission(permission)
             }
@@ -441,6 +452,8 @@ class GuestLauncher(private val host: Activity) {
                 android.content.pm.PackageManager.PERMISSION_DENIED
             } else if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
+            } else if (deniedHere(permission)) {
+                android.content.pm.PackageManager.PERMISSION_DENIED
             } else {
                 super.checkSelfPermission(permission)
             }
@@ -452,6 +465,7 @@ class GuestLauncher(private val host: Activity) {
             message: String?,
         ) {
             if (!grantedHere(permission)) {
+                if (uid == android.os.Process.myUid() && deniedHere(permission)) refuse(permission, message)
                 super.enforcePermission(permission, pid, uid, message)
             }
         }
@@ -464,6 +478,9 @@ class GuestLauncher(private val host: Activity) {
 
         override fun enforceCallingOrSelfPermission(permission: String, message: String?) {
             if (!grantedHere(permission)) {
+                if (android.os.Binder.getCallingUid() == android.os.Process.myUid() && deniedHere(permission)) {
+                    refuse(permission, message)
+                }
                 super.enforceCallingOrSelfPermission(permission, message)
             }
         }

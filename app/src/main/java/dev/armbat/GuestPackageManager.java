@@ -269,6 +269,25 @@ final class GuestPackageManager extends PackageManager {
         return answer;
     }
 
+    /** [found] with the archive in the container's place; a phone's own install of the archive is not a second one. */
+    private <T> java.util.List<T> asArchive(java.util.List<T> found,
+            java.util.function.Function<T, String> packageOf, java.util.concurrent.Callable<T> own) {
+        if (found == null || archive == null) {
+            return found;
+        }
+        found.removeIf(item -> item != null && isArchivePackage(packageOf.apply(item)));
+        for (int index = 0; index < found.size(); ++index) {
+            if (found.get(index) != null && hostPackage.equals(packageOf.apply(found.get(index)))) {
+                try {
+                    found.set(index, own.call());
+                } catch (Exception ignored) {
+                    // The container's own entry stays when the archive's can not be made.
+                }
+            }
+        }
+        return found;
+    }
+
     private android.content.pm.ActivityInfo explicitArchiveActivity(android.content.Intent intent,
                                                                 int flags) {
         if (intent == null) {
@@ -333,9 +352,20 @@ final class GuestPackageManager extends PackageManager {
         }
         android.content.pm.ActivityInfo copy = new android.content.pm.ActivityInfo(found);
         copy.packageName = guestPackage();
-        copy.applicationInfo =
-                merged(found.applicationInfo != null ? found.applicationInfo : archive, flags);
+        if ((flags & PackageManager.GET_META_DATA) == 0) {
+            copy.metaData = null;
+        }
+        copy.applicationInfo = componentApplication(flags);
         return copy;
+    }
+
+    /** The application a component of the archive names: the one {@link #getApplicationInfo} answers. */
+    private ApplicationInfo componentApplication(int flags) {
+        try {
+            return archiveApplicationInfo(flags);
+        } catch (NameNotFoundException impossible) {
+            return merged(archive, flags);
+        }
     }
 
     /**
@@ -387,8 +417,7 @@ final class GuestPackageManager extends PackageManager {
         if ((flags & PackageManager.GET_META_DATA) == 0) {
             copy.metaData = null;
         }
-        copy.applicationInfo =
-                merged(found.applicationInfo != null ? found.applicationInfo : archive, flags);
+        copy.applicationInfo = componentApplication(flags);
         return copy;
     }
 
@@ -485,9 +514,7 @@ final class GuestPackageManager extends PackageManager {
                                 if (copy.processName == null) {
                                     copy.processName = guestPackage();
                                 }
-                                copy.applicationInfo = merged(
-                                        provider.applicationInfo != null ? provider.applicationInfo : archive,
-                                        PackageManager.GET_META_DATA);
+                                copy.applicationInfo = componentApplication(PackageManager.GET_META_DATA);
                                 providers.add(copy);
                             }
                         }
@@ -542,6 +569,25 @@ final class GuestPackageManager extends PackageManager {
             }
         }
         return receivers;
+    }
+
+    /** One of {@link #archiveReceivers()} by name, as a query with [flags] sees it. */
+    private android.content.pm.ActivityInfo archiveReceiver(android.content.ComponentName component, int flags) {
+        if (component == null || !guestPackage().equals(component.getPackageName())) {
+            return null;
+        }
+        for (android.content.pm.ActivityInfo receiver : archiveReceivers()) {
+            if (receiver.name.equals(component.getClassName())) {
+                android.content.pm.ActivityInfo copy = new android.content.pm.ActivityInfo(receiver);
+                copy.applicationInfo =
+                        merged(receiver.applicationInfo != null ? receiver.applicationInfo : archive, flags);
+                if ((flags & PackageManager.GET_META_DATA) == 0) {
+                    copy.metaData = null;
+                }
+                return copy;
+            }
+        }
+        return null;
     }
 
     /** The archive's base APK, or null when this manager answers for no archive. */
@@ -742,19 +788,13 @@ final class GuestPackageManager extends PackageManager {
             }
             if (requestedPermissions != null) {
                 info.requestedPermissions = requestedPermissions.clone();
-                info.requestedPermissionsFlags = grantedFlags(requestedPermissions, hostPackage);
+                info.requestedPermissionsFlags = grantedFlags(requestedPermissions);
             }
             return info;
         }
         PackageInfo info = base.getPackageInfo(packageName, flags);
         if (info != null && archive != null) {
             info.applicationInfo = merged(info.applicationInfo, flags);
-        }
-        // Only the package the guest believes it is: a query about another
-        // package has to keep the platform's own answer.
-        if (info != null && requestedPermissions != null && isArchivePackage(packageName)) {
-            info.requestedPermissions = requestedPermissions.clone();
-            info.requestedPermissionsFlags = grantedFlags(requestedPermissions, hostPackage);
         }
         return info;
     }
@@ -764,12 +804,10 @@ final class GuestPackageManager extends PackageManager {
      * normal permission is granted at install, a runtime one only after the
      * container asked for it before the guest started.
      */
-    private int[] grantedFlags(String[] permissions, String packageName) {
+    private int[] grantedFlags(String[] permissions) {
         int[] granted = new int[permissions.length];
         for (int index = 0; index < permissions.length; ++index) {
-            if (grantedAtInstall(permissions[index])
-                    || base.checkPermission(permissions[index], packageName)
-                    == PackageManager.PERMISSION_GRANTED) {
+            if (checkPermission(permissions[index], archive.packageName) == PackageManager.PERMISSION_GRANTED) {
                 granted[index] = PackageInfo.REQUESTED_PERMISSION_GRANTED;
             }
         }
@@ -831,6 +869,11 @@ final class GuestPackageManager extends PackageManager {
                     : base.checkPermission(arg0, hostPackage);
         }
         return base.checkPermission(arg0, arg1);
+    }
+
+    /** Whether the archive's manifest asks for {@code permission}; true while the manifest is not known. */
+    boolean mayHold(String permission) {
+        return archive == null || requestedPermissions == null || requests(permission);
     }
 
     private boolean requests(String permission) {
@@ -1028,6 +1071,9 @@ final class GuestPackageManager extends PackageManager {
     @Override
     public android.graphics.drawable.Drawable getApplicationBanner(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
         requirePresent(arg0);
+        if (isArchivePackage(arg0)) {
+            return getApplicationBanner(getApplicationInfo(arg0, 0));
+        }
         return base.getApplicationBanner(arg0);
     }
 
@@ -1051,6 +1097,9 @@ final class GuestPackageManager extends PackageManager {
     @Override
     public android.graphics.drawable.Drawable getApplicationIcon(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
         requirePresent(arg0);
+        if (isArchivePackage(arg0)) {
+            return getApplicationIcon(getApplicationInfo(arg0, 0));
+        }
         return base.getApplicationIcon(arg0);
     }
 
@@ -1067,6 +1116,9 @@ final class GuestPackageManager extends PackageManager {
     @Override
     public android.graphics.drawable.Drawable getApplicationLogo(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
         requirePresent(arg0);
+        if (isArchivePackage(arg0)) {
+            return getApplicationLogo(getApplicationInfo(arg0, 0));
+        }
         return base.getApplicationLogo(arg0);
     }
 
@@ -1099,12 +1151,14 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.util.List<android.content.pm.ApplicationInfo> getInstalledApplications(int arg0) {
-        return withoutAbsent(base.getInstalledApplications(arg0), info -> info.packageName);
+        return asArchive(withoutAbsent(base.getInstalledApplications(arg0), info -> info.packageName),
+                info -> info.packageName, () -> getApplicationInfo(archive.packageName, arg0));
     }
 
     @Override
     public java.util.List<android.content.pm.PackageInfo> getInstalledPackages(int arg0) {
-        return withoutAbsent(base.getInstalledPackages(arg0), info -> info.packageName);
+        return asArchive(withoutAbsent(base.getInstalledPackages(arg0), info -> info.packageName),
+                info -> info.packageName, () -> getPackageInfo(archive.packageName, arg0));
     }
 
     @Override
@@ -1200,14 +1254,12 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public int[] getPackageGids(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
-        requirePresent(arg0);
-        return base.getPackageGids(arg0);
+        return base.getPackageGids(installed(arg0));
     }
 
     @Override
     public int[] getPackageGids(java.lang.String arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
-        requirePresent(arg0);
-        return base.getPackageGids(arg0, arg1);
+        return base.getPackageGids(installed(arg0), arg1);
     }
 
     @Override
@@ -1287,6 +1339,10 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.ActivityInfo getReceiverInfo(android.content.ComponentName arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
+        android.content.pm.ActivityInfo declared = archiveReceiver(arg0, arg1);
+        if (declared != null) {
+            return declared;
+        }
         requirePresent(arg0);
         return base.getReceiverInfo(arg0, arg1);
     }
@@ -1306,6 +1362,9 @@ final class GuestPackageManager extends PackageManager {
     @Override
     public android.content.res.Resources getResourcesForApplication(java.lang.String arg0) throws android.content.pm.PackageManager.NameNotFoundException {
         requirePresent(arg0);
+        if (isArchivePackage(arg0)) {
+            return getResourcesForApplication(getApplicationInfo(arg0, 0));
+        }
         return base.getResourcesForApplication(arg0);
     }
 
@@ -1422,6 +1481,14 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.util.List<android.content.pm.ResolveInfo> queryBroadcastReceivers(android.content.Intent arg0, int arg1) {
+        android.content.pm.ActivityInfo declared = arg0 != null ? archiveReceiver(arg0.getComponent(), arg1) : null;
+        if (declared != null) {
+            android.content.pm.ResolveInfo resolved = new android.content.pm.ResolveInfo();
+            resolved.activityInfo = declared;
+            java.util.List<android.content.pm.ResolveInfo> answer = new java.util.ArrayList<>();
+            answer.add(resolved);
+            return answer;
+        }
         return withoutAbsent(base.queryBroadcastReceivers(arg0, arg1));
     }
 
@@ -1536,6 +1603,13 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.ResolveInfo resolveService(android.content.Intent arg0, int arg1) {
+        android.content.pm.ServiceInfo named =
+                arg0 != null ? archiveService(arg0.getComponent(), arg1) : null;
+        if (named != null) {
+            android.content.pm.ResolveInfo resolved = new android.content.pm.ResolveInfo();
+            resolved.serviceInfo = named;
+            return resolved;
+        }
         java.util.List<android.content.pm.ResolveInfo> declared = archiveServicesFor(arg0, arg1);
         if (!declared.isEmpty()) {
             return declared.get(0);

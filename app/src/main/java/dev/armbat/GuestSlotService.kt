@@ -104,6 +104,10 @@ open class GuestSlotService : Service() {
         }
         GuestSlotWorld.whenReady(this, intent) { world ->
             val guest = world?.guestIntent(intent) ?: return@whenReady
+            if (intent.getBooleanExtra(EXTRA_STOP, false)) {
+                world.services.stop(guest)
+                return@whenReady
+            }
             if (world.services.start(guest) == null) {
                 ArmbatLog.w(TAG, "slot: ${guestName(intent)} is not a service of this slot's process")
             }
@@ -209,6 +213,8 @@ open class GuestSlotService : Service() {
         const val EXTRA_PACKAGE = "dev.armbat.slot.PACKAGE"
         const val EXTRA_PROCESS = "dev.armbat.slot.PROCESS"
         const val EXTRA_INTENT = "dev.armbat.slot.INTENT"
+        /** On a start: the service the intent names ends, the others of this process go on. */
+        const val EXTRA_STOP = "dev.armbat.slot.STOP"
         /** The authority of an archive provider the bind asks for, instead of a service. */
         const val EXTRA_PROVIDER = "dev.armbat.slot.PROVIDER"
 

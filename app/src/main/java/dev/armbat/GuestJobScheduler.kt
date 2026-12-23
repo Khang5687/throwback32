@@ -72,7 +72,7 @@ internal class GuestJobScheduler private constructor(
     override fun cancelInAllNamespaces() {
         if (Build.VERSION.SDK_INT >= 34) {
             platformScheduler().pendingJobsInAllNamespaces.keys
-                .filter { it != null && it.startsWith(prefix()) }
+                .filter { it != null && isOwn(it) }
                 .forEach { platformScheduler().forNamespace(it!!).cancelAll() }
         } else {
             platform.cancelAll()
@@ -89,9 +89,9 @@ internal class GuestJobScheduler private constructor(
             mapOf(null to allPendingJobs)
         } else {
             platformScheduler().pendingJobsInAllNamespaces
-                .filterKeys { it != null && it.startsWith(prefix()) }
+                .filterKeys { it != null && isOwn(it) }
                 .map { (namespace, jobs) ->
-                    val own = namespace!!.removePrefix(prefix()).removePrefix(".").ifEmpty { null }
+                    val own = namespace!!.removePrefix(prefix()).takeIf { it.isNotEmpty() }?.substring(1)
                     own to jobs.mapNotNull(::guestView)
                 }
                 .toMap()
@@ -119,7 +119,10 @@ internal class GuestJobScheduler private constructor(
 
     private fun prefix() = "$NAMESPACE_PREFIX$guestPackage"
 
-    private fun platformNamespace(namespace: String?) = prefix() + (namespace?.let { ".$it" } ?: "")
+    private fun platformNamespace(namespace: String?) = prefix() + (namespace?.let { "/$it" } ?: "")
+
+    // No package name has a slash in it, so no other archive's begins like this.
+    private fun isOwn(namespace: String) = namespace == prefix() || namespace.startsWith(prefix() + "/")
 
     /** The platform job for [job], or null (logged once per service) when it cannot run here. */
     private fun route(job: JobInfo, call: String): JobInfo? {
