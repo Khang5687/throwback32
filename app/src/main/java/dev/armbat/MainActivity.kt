@@ -728,6 +728,7 @@ class MainActivity : ComponentActivity() {
         suspend fun refresh() {
             apps = withContext(Dispatchers.IO) { library.read() }
             ArmbatLog.i("Armbat", "library: ${apps.size} apk")
+            withContext(Dispatchers.IO) { library.prepare(apps) }
         }
 
         /**
@@ -848,6 +849,7 @@ class MainActivity : ComponentActivity() {
             launchError = ""
             launchStage = LaunchStage.PREPARE
             running = app.path
+            FirstStart.of(this@MainActivity).starting(app.packageName)
             // From here on a death of this process is the game's: the watcher
             // in ":report" turns it into a crash report (CrashWatchService).
             CrashWatch.begin(applicationContext, app)
@@ -861,6 +863,7 @@ class MainActivity : ComponentActivity() {
                 launchError = error ?: ""
                 if (error != null) {
                     CrashWatch.end(applicationContext)
+                    FirstStart.of(this@MainActivity).failed()
                 }
                 keepScreenOn()
             }

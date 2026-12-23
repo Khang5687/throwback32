@@ -2527,7 +2527,12 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
 
     std::vector<GuestApk::ExtractedNative> extracted;
     std::string extract_error;
-    if (!apk.ExtractNativeLibraries(impl_->app_lib_dir, &extracted, &extract_error)) {
+    // Where an import may have unpacked them already (GuestNatives.prepareLibrary).
+    const std::string prepared =
+        impl_->package_name.empty() || impl_->package_name.find('/') != std::string::npos
+            ? std::string()
+            : impl_->app_lib_dir + "-ahead/" + impl_->package_name;
+    if (!apk.ExtractNativeLibraries(impl_->app_lib_dir, &extracted, &extract_error, prepared)) {
         *error = extract_error;
         return report + "bionic: extract failed: " + extract_error + "\n";
     }

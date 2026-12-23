@@ -1,5 +1,5 @@
 // Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split; Extract replaces a file by rename instead of truncating it in place; an empty deflated entry reads as an empty file.
-// Also: ExtractNativeLibraries unpacks a library once, not once to read its name and once to write it, and keeps the file of an earlier start while the archive and the file are unchanged (a stamp per library in <directory>.stamps).
+// Also: ExtractNativeLibraries unpacks a library once, not once to read its name and once to write it, and keeps the file of an earlier start while the archive and the file are unchanged (a stamp per library in <directory>.stamps); or takes the one PrepareNativeLibrary unpacked before the first start.
 #include "armbat/guest_apk.h"
 
 #include <zlib.h>
@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <set>
 #include <string>
@@ -763,11 +764,48 @@ bool GuestApk::LoadNativeLibraries(DynamicLoader& dynamic, Elf32Loader& loader,
     return true;
 }
 
+bool GuestApk::PrepareNativeLibrary(const std::string& prepared, std::string* error) const {
+    if (native_ != nullptr) {
+        return native_->PrepareNativeLibrary(prepared, error);
+    }
+    struct stat archive {};
+    if (::fstat(fd_, &archive) != 0) {
+        return false;
+    }
+    std::error_code ignored;
+    std::filesystem::create_directories(prepared, ignored);
+    std::filesystem::create_directories(prepared + ".stamps", ignored);
+    for (const std::string& library : NativeLibraries()) {
+        const std::string entry_name = LibraryEntryName(*this, library);
+        const Entry* entry = Find(entry_name);
+        if (entry == nullptr) {
+            continue;
+        }
+        WrittenLibrary file{LibrarySource(path_, archive, *entry), prepared + "/" + library,
+                            StampPath(prepared, library)};
+        if (AlreadyExtracted(file.source, file.host_path, file.stamp_path)) {
+            continue;
+        }
+        std::vector<std::uint8_t> image;
+        if (!Read(entry_name, &image, error) ||
+            !ReplaceFile(image, file.host_path, &file.about, error)) {
+            return false;
+        }
+        StampLibraries({file});
+        if (!AlreadyExtracted(file.source, file.host_path, file.stamp_path)) {
+            if (error) *error = "cannot stamp '" + file.host_path + "'";
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool GuestApk::ExtractNativeLibraries(const std::string& directory,
                                       std::vector<ExtractedNative>* libraries,
-                                      std::string* error) const {
+                                      std::string* error, const std::string& prepared) const {
     if (native_ != nullptr) {
-        return native_->ExtractNativeLibraries(directory, libraries, error);
+        return native_->ExtractNativeLibraries(directory, libraries, error, prepared);
     }
     if (libraries != nullptr) {
         libraries->clear();
@@ -778,6 +816,7 @@ bool GuestApk::ExtractNativeLibraries(const std::string& directory,
     const bool archive_known = ::fstat(fd_, &archive) == 0;
     std::vector<WrittenLibrary> written;
     std::size_t kept = 0;
+    std::size_t taken = 0;
     for (const std::string& library : NativeLibraries()) {
         const std::string entry_name = LibraryEntryName(*this, library);
         const Entry* entry = Find(entry_name);
@@ -799,17 +838,26 @@ bool GuestApk::ExtractNativeLibraries(const std::string& directory,
             identified = ReadImageIdentity(image.data(), image.size(), &identity);
             ++kept;
         } else {
-            std::vector<std::uint8_t> image;
-            WrittenLibrary file;
-            if (!Read(entry_name, &image, error) ||
-                !ReplaceFile(image, host_path, &file.about, error)) {
-                return false;
+            WrittenLibrary file{source, host_path, stamp_path};
+            // Its stamp says that the file is whole and this very entry. The
+            // move changes the file's times, so it gets a new stamp below.
+            const std::string ahead = prepared + "/" + library;
+            if (archive_known && !prepared.empty() &&
+                AlreadyExtracted(source, ahead, StampPath(prepared, library)) &&
+                ::rename(ahead.c_str(), host_path.c_str()) == 0 &&
+                ::stat(host_path.c_str(), &file.about) == 0) {
+                const MappedFile image(host_path);
+                identified = ReadImageIdentity(image.data(), image.size(), &identity);
+                ++taken;
+            } else {
+                std::vector<std::uint8_t> image;
+                if (!Read(entry_name, &image, error) ||
+                    !ReplaceFile(image, host_path, &file.about, error)) {
+                    return false;
+                }
+                identified = ReadImageIdentity(image.data(), image.size(), &identity);
             }
-            identified = ReadImageIdentity(image.data(), image.size(), &identity);
             if (archive_known) {
-                file.source = source;
-                file.host_path = host_path;
-                file.stamp_path = stamp_path;
                 written.push_back(std::move(file));
             }
         }
@@ -823,10 +871,19 @@ bool GuestApk::ExtractNativeLibraries(const std::string& directory,
             libraries->push_back(std::move(extracted));
         }
     }
-    ARMBAT_LOG_INFO("Armbat", "startup: %zu libraries kept from an earlier start, %zu extracted",
-                    kept, written.size());
-    if (!written.empty()) {
-        std::thread([written = std::move(written)] { StampLibraries(written); }).detach();
+    ARMBAT_LOG_INFO("Armbat",
+                    "startup: %zu libraries kept from an earlier start, %zu unpacked ahead, %zu extracted",
+                    kept, taken, written.size() - taken);
+    if (!written.empty() || !prepared.empty()) {
+        std::thread([written = std::move(written), prepared] {
+            StampLibraries(written);
+            if (!prepared.empty()) {
+                // The game has its libraries: what is left there is of no use.
+                std::error_code ignored;
+                std::filesystem::remove_all(prepared, ignored);
+                std::filesystem::remove_all(prepared + ".stamps", ignored);
+            }
+        }).detach();
     }
     return true;
 }

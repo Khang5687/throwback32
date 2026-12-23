@@ -1,5 +1,6 @@
 // Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection); setReadOnlyDexEnforced() applies the platform's read-only rule for dynamically loaded dex files by the archive's target SDK.
 // Also: create() takes the native activity's saved state and saveState() answers the next one; keyRefused() brings back a key the archive's native loop left alone.
+// Also: prepareLibrary() unpacks a library before the first start.
 package dev.armbat
 
 import android.app.Activity
@@ -44,6 +45,14 @@ internal object GuestNatives {
         packageName: String,
         sharedRoot: String,
     ): String
+
+    /**
+     * Unpacks one ARMv7 library of the archive that is not in [folder] yet, for
+     * the [loadArchive] to come, which takes from `armbat/app-libs-ahead/<package>`
+     * in its cache folder. 1 when it did one, 0 when all are there, -1 when it
+     * failed. Needs no guest world and makes none.
+     */
+    external fun prepareLibrary(apkPath: String, splitPaths: Array<String>, folder: String): Int
 
     /**
      * Binds the archive's Java_* entry points in its ARMv7 libraries to the

@@ -8,7 +8,8 @@
 // This writes small archives and checks that a file is kept when nothing
 // changed, and extracted again when the archive was replaced (also by one of
 // the same size and modification time), when another archive used the folder in
-// between, and when the extracted file was written to.
+// between, and when the extracted file was written to. The same for a library
+// that GuestApk::PrepareNativeLibrary unpacked before the first start.
 //
 // One "STAMPS <name> PASS|FAIL detail" line per check, then "STAMPS DONE
 // fails=N"; the exit status is 0 only when nothing failed.
@@ -139,13 +140,16 @@ int main(int argc, char** argv) {
         fails += ok ? 0 : 1;
     };
     // One start: the time it took in ms, or -1.
-    const auto extract = [&](const fs::path& archive) {
+    const fs::path ahead = root / "app-libs-ahead" / "com.game";
+    const auto extract = [&](const fs::path& archive, bool take = false) {
         armbat::GuestApk apk;
         std::string error;
         std::vector<armbat::GuestApk::ExtractedNative> found;
         const auto started = std::chrono::steady_clock::now();
         if (!apk.Open(archive.string(), &error) ||
-            !apk.ExtractNativeLibraries(libraries.string(), &found, &error) || found.size() != 1) {
+            !apk.ExtractNativeLibraries(libraries.string(), &found, &error,
+                                        take ? ahead.string() : std::string()) ||
+            found.size() != 1) {
             std::printf("extract: %s\n", error.c_str());
             return -1.0;
         }
@@ -217,6 +221,61 @@ int main(int argc, char** argv) {
     fs::remove(file, ignored);
     extract(small);
     check("file_missing", Contents(file) == std::string(5000, 'b'), "");
+
+    // Unpacked ahead: the start moves the very file, and leaves nothing behind.
+    const fs::path ready = ahead / "libmain.so";
+    const auto prepare = [&](const fs::path& archive) {
+        armbat::GuestApk apk;
+        std::string error;
+        return apk.Open(archive.string(), &error) && apk.PrepareNativeLibrary(ahead.string(), &error) &&
+               error.empty();
+    };
+    // The start's own thread empties the folder.
+    const auto emptied = [&] {
+        const fs::path stamps = ahead.string() + ".stamps";
+        for (int i = 0; i < 1000 && (fs::exists(ahead) || fs::exists(stamps)); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return !fs::exists(ahead) && !fs::exists(stamps);
+    };
+    const bool made = prepare(one);
+    const struct stat unpacked = About(ready);
+    check("ahead", made && Contents(ready) == first && !prepare(one), "one library, once");
+    const double taken_ms = extract(one, true);
+    check("ahead_taken", Contents(file) == first && About(file).st_ino == unpacked.st_ino,
+          std::to_string(taken_ms) + " ms");
+    check("ahead_stamped", stamped(), "");
+    check("ahead_emptied", emptied(), "");
+    extract(one, true);
+    check("ahead_kept", About(file).st_ino == unpacked.st_ino, "the second start");
+    emptied();
+
+    // What was unpacked is not what the archive holds now.
+    const auto prepare_small = [&] {
+        extract(other);
+        stamped();
+        prepare(small);
+    };
+    const auto refused = [&](const char* name, const std::string& want) {
+        extract(small, true);
+        check(name, Contents(file) == want, "");
+        emptied();
+        stamped();
+    };
+    prepare_small();
+    const struct stat old = About(small);
+    WriteArchive(small, std::string(5000, 'd'), false);
+    KeepTimes(small, old);
+    refused("ahead_archive_replaced", std::string(5000, 'd'));
+    prepare_small();
+    const struct stat whole = About(ready);
+    fs::resize_file(ready, 2000);
+    KeepTimes(ready, whole);
+    refused("ahead_cut_short", std::string(5000, 'd'));
+    prepare_small();
+    fs::remove(ahead.string() + ".stamps/libmain.so");
+    std::ofstream(ready, std::ios::binary | std::ios::trunc) << std::string(5000, 'x');
+    refused("ahead_never_stamped", std::string(5000, 'd'));
 
     std::printf("STAMPS DONE fails=%d\n", fails);
     stamped();  // the last stamp's thread still uses the folder

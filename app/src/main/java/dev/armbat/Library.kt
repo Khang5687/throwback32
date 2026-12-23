@@ -1,4 +1,4 @@
-// Modified for Throwback32: scan() logs a library folder it cannot list; imports go through GameImport (split installs, .apks/.xapk/.apkm archives, expansion files; one at a time, staged in a hidden folder that read() clears after a killed import, putting a half-replaced game back first); delete, size and ABI lists cover the splits kept in <stem>.splits/; a picked plain file is added by reference (GameLinks) and copied behind the game; what an unchanged archive holds is read once per process.
+// Modified for Throwback32: scan() logs a library folder it cannot list; imports go through GameImport (split installs, .apks/.xapk/.apkm archives, expansion files; one at a time, staged in a hidden folder that read() clears after a killed import, putting a half-replaced game back first); delete, size and ABI lists cover the splits kept in <stem>.splits/; a picked plain file is added by reference (GameLinks) and copied behind the game; what an unchanged archive holds is read once per process; a game that was added is prepared for its first start (FirstStart).
 package dev.armbat
 
 import android.content.Context
@@ -73,6 +73,9 @@ class Library(private val context: Context) {
         return apps
     }
 
+    /** Goes on with what would make the first start of [apps] wait. */
+    fun prepare(apps: List<ApkInfo>) = FirstStart.of(context).resume(apps)
+
     /** Removes [app] from the library. A file it was only linked to is the user's own and stays. */
     fun delete(app: ApkInfo) = importing.withLock {
         val links = links()
@@ -89,6 +92,7 @@ class Library(private val context: Context) {
         }
         app.iconPath?.let { File(it).delete() }
         links.sweep()
+        FirstStart.of(context).forget(app.packageName, listOf(app.path))
     }
 
     /**
@@ -185,6 +189,7 @@ class Library(private val context: Context) {
         }
         val root = GuestStorage.root()
         val links = links()
+        val before = read()
         val results = importing.withLock {
             GameImport(
                 root,
@@ -198,11 +203,10 @@ class Library(private val context: Context) {
             ).run(files, replaceChanged)
         }
         for (result in results) {
-            // The first launch would otherwise spend seconds rewriting the dex.
-            // Build the same cache now, while the user is still looking at the
-            // library, and let a launch that happens sooner wait on its lock.
+            // The first start would otherwise spend seconds on this.
             if (result is ImportResult.Added) {
-                prewarm(File(result.app.path), result.app.packageName)
+                val name = result.app.packageName
+                FirstStart.of(context).added(result.app, before.filter { it.packageName == name }.map { it.path })
             }
         }
         return results
@@ -255,18 +259,6 @@ class Library(private val context: Context) {
         return file?.takeUnless { it.startsWith(library) }.also {
             ArmbatLog.i("Armbat", "import: $uri is ${it ?: "not a plain file ($named)"}")
         }
-    }
-
-    private fun prewarm(apk: File, packageName: String) {
-        val data = GuestStorage.dataDir(packageName)
-        val obb = GuestStorage.obbDir(packageName)
-        Thread({
-            runCatching {
-                GuestDex.prepare(context, apk.absolutePath, packageName, data, obb)
-            }.onFailure {
-                ArmbatLog.w("Armbat", "dex prewarm: $it")
-            }
-        }, "armbat-dex-prewarm").apply { isDaemon = true }.start()
     }
 
     /** Every archive on disk, newest first, before duplicates are collapsed. */
