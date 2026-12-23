@@ -26,7 +26,6 @@
  * image, image-check, image-races: the same for the code image of the saved file
  * (image_modes.h); image times it beside the loader without one, in one run, and
  * beside the one of commit 4ffb9d8 when it is built in (JITLOAD_START_DIR).
- * (image_modes.h); image times it beside the loader without one, in one run.
  * ahead, ahead-check: threads that translate what a new block leads to
  * (ahead_modes.h); <us> is how long the guest runs between two new blocks.
  * hole: threads that all translate their first block at once, one that reads
