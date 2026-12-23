@@ -9,14 +9,10 @@ import android.os.Build
 import android.os.SystemClock
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.Opcodes
+import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.DexFile
-import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.Field
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
-import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction12x
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction21c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction22x
@@ -35,8 +31,12 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference
+import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
 import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
+import com.android.tools.smali.dexlib2.immutable.ImmutableField
+import com.android.tools.smali.dexlib2.immutable.value.ImmutableStringEncodedValue
 import com.android.tools.smali.dexlib2.rewriter.DexRewriter
+import com.android.tools.smali.dexlib2.rewriter.FieldRewriter
 import com.android.tools.smali.dexlib2.rewriter.InstructionRewriter
 import com.android.tools.smali.dexlib2.rewriter.Rewriter
 import com.android.tools.smali.dexlib2.rewriter.RewriterModule
@@ -415,14 +415,13 @@ object GuestDex {
         val root = file.parentFile ?: return null
         val directory = File(root, DYNAMIC_PREFIX + inputs.key)
         val patch = File(directory, PATCH_PREFIX + file.name)
-        val unchanged = File(directory, file.name + CACHE_MARKER)
+        val marker = File(directory, file.name + CACHE_MARKER)
         return synchronized(dynamicLock) {
-            if (patch.isFile) {
-                return@synchronized patch
+            val sizes = readSizes(marker)
+            if (sizes != null && sizes.all { (name, size) -> File(directory, name).length() == size }) {
+                return@synchronized patch.takeIf { sizes.isNotEmpty() }
             }
-            if (unchanged.isFile) {
-                return@synchronized null
-            }
+            marker.delete()
             // Rewrites from an older container build or another archive.
             root.listFiles { sibling -> sibling.name.startsWith(DYNAMIC_PREFIX) && sibling != directory }
                 ?.forEach { it.deleteRecursively() }
@@ -431,10 +430,15 @@ object GuestDex {
             }
             val stored = storedRewrite(inputs.host, inputs.packageName, inputs.paths, listOf(file), null)
             if (stored.isEmpty()) {
-                unchanged.writeText("")
+                writeSizes(marker, emptyList())
                 return@synchronized null
             }
-            instantiate(stored.single(), patch, inputs.paths)
+            val temporary = File(directory, "$TEMPORARY_PREFIX${System.nanoTime()}-${android.os.Process.myPid()}")
+            instantiate(stored.single(), temporary, inputs.paths)
+            if (!temporary.renameTo(patch)) {
+                throw IOException("Cannot write ${patch.absolutePath}")
+            }
+            writeSizes(marker, listOf(patch))
             patch
         }
     }
@@ -517,8 +521,10 @@ object GuestDex {
                 }
                 return value
             }
-            val dex = DexFileFactory.loadDexFile(stored, Opcodes.getDefault())
+            val dex = DexFileFactory.loadDexFile(stored, null)
             val rewriter = DexRewriter(object : RewriterModule() {
+                override fun getFieldRewriter(rewriters: Rewriters) = firstValues(rewriters, ::fillIn)
+
                 override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> =
                     object : InstructionRewriter(rewriters) {
                         override fun rewrite(instruction: Instruction): Instruction {
@@ -585,7 +591,12 @@ object GuestDex {
                         SYSTEM_CLASS,
                         RUNTIME_CLASS,
                         WEB_CHROME_CLIENT_CLASS,
-                        "showDialog",
+                        "show",
+                        "getDeclaredField",
+                        "openConnection",
+                        ACCOUNT_MANAGER_CLASS,
+                        USER_MANAGER_CLASS,
+                        RESTRICTIONS_MANAGER_CLASS,
                         "Landroid/app/",
                         TOAST_CLASS,
                         GEOCODER_CLASS,
@@ -597,7 +608,8 @@ object GuestDex {
             return null
         }
         val dex: DexFile = try {
-            DexFileFactory.loadDexFile(file, Opcodes.getDefault())
+            // null: the instructions of the format the file names.
+            DexFileFactory.loadDexFile(file, null)
         } catch (error: Exception) {
             ArmbatLog.w("Armbat", "dex ${file.name} not readable: $error")
             return null
@@ -607,7 +619,11 @@ object GuestDex {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
             return null
         }
-        fun rewriter(substitutes: Map<String, String>) = DexRewriter(object : RewriterModule() {
+        // `extending`: for classes that extend a substituted one, whose own
+        // super(...) call names the same constructor and has to stay.
+        fun rewriter(substitutes: Map<String, String>, extending: Boolean) = DexRewriter(object : RewriterModule() {
+            override fun getFieldRewriter(rewriters: Rewriters) = firstValues(rewriters) { rewritePath(it, rules) }
+
             override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
                 // Track uninitialized allocations of a substituted class
                 // (CONSTRUCTOR_SUBSTITUTES) by register. Constructor arguments
@@ -630,6 +646,12 @@ object GuestDex {
                                     ImmutableTypeReference(substitute),
                                 )
                             }
+                        }
+
+                        // Everywhere else such a constructor call belongs to a `new`,
+                        // whatever path of the code it is on.
+                        if (!extending) {
+                            rewriteDexLoaderConstructor(instruction, substitutes)?.let { return it }
                         }
 
                         val move = when (instruction) {
@@ -662,24 +684,11 @@ object GuestDex {
                             }
                             val objectId = receiver?.let { pendingDexLoaderObjects[it] }
                             if (objectId != null) {
-                                val rewrittenConstructor = rewriteDexLoaderConstructor(instruction, receiver, substitutes)
+                                val rewrittenConstructor = rewriteDexLoaderConstructor(instruction, substitutes)
                                 if (rewrittenConstructor != null) {
                                     pendingDexLoaderObjects.entries.removeAll { it.value == objectId }
                                     return rewrittenConstructor
                                 }
-                            }
-                            // Any other use of an uninitialized reference is not
-                            // a valid constructor path. Remove only the aliases
-                            // touched by this instruction; unrelated pending
-                            // allocations (for example, an outer constructor
-                            // while evaluating an inner argument) remain tracked.
-                            for (register in registersOf(instruction)) {
-                                pendingDexLoaderObjects.remove(register)
-                            }
-                            if (instruction.opcode == Opcode.THROW ||
-                                instruction.opcode.name.startsWith("RETURN")
-                            ) {
-                                pendingDexLoaderObjects.clear()
                             }
                         }
                         redirect(instruction, lineage)?.let { return it }
@@ -710,11 +719,14 @@ object GuestDex {
         // so a class that names InMemoryDexClassLoader anywhere but its `new`
         // keeps the platform's: the verifier would reject it otherwise.
         val (keepsInMemory, rest) = changed.partition(::namesInMemoryLoader)
+        fun rewriteAll(types: List<ClassDef>, substitutes: Map<String, String>) =
+            types.groupBy { it.superclass in substitutes }.flatMap { (extending, some) ->
+                rewriter(substitutes, extending).dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, some)).classes
+            }
         val rewritten = ImmutableDexFile(
             dex.opcodes,
-            rewriter(CONSTRUCTOR_SUBSTITUTES).dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, rest)).classes +
-                rewriter(CONSTRUCTOR_SUBSTITUTES - IN_MEMORY_DEX_CLASS_LOADER_CLASS)
-                    .dexFileRewriter.rewrite(ImmutableDexFile(dex.opcodes, keepsInMemory)).classes,
+            rewriteAll(rest, CONSTRUCTOR_SUBSTITUTES) +
+                rewriteAll(keepsInMemory, CONSTRUCTOR_SUBSTITUTES - IN_MEMORY_DEX_CLASS_LOADER_CLASS),
         )
         patch.delete()
         // The rewriter is lazy: the actual walk and the file write both happen
@@ -775,6 +787,9 @@ object GuestDex {
         rules: List<Pair<String, String>>,
         lineage: Lineage,
     ): Boolean {
+        if (type.staticFields.any { field -> firstText(field)?.let { rewritePath(it, rules) != it } == true }) {
+            return true
+        }
         for (method in type.methods) {
             val code = method.implementation ?: continue
             for (instruction in code.instructions) {
@@ -796,23 +811,22 @@ object GuestDex {
     }
 
     /**
-     * The class path of a cache directory: every patch first, so its classes
-     * shadow the originals, then the archive's dex in name order, then the
-     * container's platform dex.
+     * The class path of a cache directory: the archive's dex in the order a
+     * device reads them, each behind its own patch, whose classes shadow the
+     * originals, then the container's platform dex. A patch ahead of an
+     * earlier dex would hide that dex's class of the same name.
      */
-    private fun classPath(directory: File, entries: List<DexEntry>): List<File> {
-        val patches = directory.listFiles { file ->
-            file.name.startsWith(PATCH_PREFIX) && file.name.endsWith(".dex")
-        }.orEmpty().sortedBy { it.name }
-        return patches +
-            (entries.map { File(directory, it.name) } + File(directory, PLATFORM_DEX)).sortedBy { it.name }
-    }
+    private fun classPath(directory: File, entries: List<DexEntry>): List<File> =
+        entries.flatMap { entry ->
+            listOfNotNull(File(directory, PATCH_PREFIX + entry.name).takeIf { it.isFile }, File(directory, entry.name))
+        } + File(directory, PLATFORM_DEX)
 
+    /** The dex files ART loads: classes.dex, classes2.dex, ... up to the first number missing. */
     private fun dexEntries(apk: File): List<DexEntry> = ZipFile(apk).use { zip ->
-        zip.entries().asSequence()
-            .filter { it.name.startsWith("classes") && it.name.endsWith(".dex") && !it.name.contains('/') }
-            .sortedBy { it.name }
-            .map { DexEntry(it.name, it.crc, it.size) }
+        generateSequence(1) { it + 1 }
+            .map { zip.getEntry(if (it == 1) "classes.dex" else "classes$it.dex") }
+            .takeWhile { it != null }
+            .map { DexEntry(it!!.name, it.crc, it.size) }
             .toList()
     }
 
@@ -859,10 +873,21 @@ object GuestDex {
         hex(digest.digest()).also { platformDex = it }
     }
 
-    private fun isComplete(directory: File, names: List<String>): Boolean =
-        directory.isDirectory &&
-            File(directory, CACHE_MARKER).isFile &&
-            names.all { File(directory, it).isFile }
+    /** Whether every file the marker lists is there and as long as it was: a phone that dies leaves short ones. */
+    private fun isComplete(directory: File, names: List<String>): Boolean {
+        val sizes = readSizes(File(directory, CACHE_MARKER)) ?: return false
+        return names.all { it in sizes } && sizes.all { (name, size) -> File(directory, name).length() == size }
+    }
+
+    /** A marker: "<size> <file>" lines and a last one that tells a whole marker from a cut one. */
+    private fun writeSizes(marker: File, files: List<File>) =
+        marker.writeText(files.joinToString("") { "${it.length()} ${it.name}\n" } + "end\n")
+
+    private fun readSizes(marker: File): Map<String, Long>? {
+        val text = runCatching { marker.readText() }.getOrNull()?.takeIf { it.endsWith("end\n") } ?: return null
+        return text.removeSuffix("end\n").lines().filter { it.isNotEmpty() }
+            .associate { it.substringAfter(' ') to it.substringBefore(' ').toLong() }
+    }
 
     private fun build(
         host: Context,
@@ -904,7 +929,7 @@ object GuestDex {
             platform.setReadOnly()
             // The marker is written last: a crash in the middle leaves a
             // directory that the next launch deletes instead of loading.
-            File(temporary, CACHE_MARKER).writeText("")
+            writeSizes(File(temporary, CACHE_MARKER), temporary.listFiles().orEmpty().toList())
             val names = entries.map { it.name } + PLATFORM_DEX
             if (isComplete(directory, names)) {
                 // A guest service slot's process built the same directory
@@ -935,26 +960,6 @@ object GuestDex {
     }
 
     private const val STALE_BUILD_MS = 60 * 60 * 1000L
-	
-    /** Register operands carried by an instruction, including output registers. */
-    private fun registersOf(instruction: Instruction): List<Int> =
-        when (instruction) {
-            is FiveRegisterInstruction -> listOf(
-                instruction.registerC,
-                instruction.registerD,
-                instruction.registerE,
-                instruction.registerF,
-                instruction.registerG,
-            ).take(instruction.registerCount)
-            is RegisterRangeInstruction ->
-                (instruction.startRegister until instruction.startRegister + instruction.registerCount).toList()
-            is ThreeRegisterInstruction -> listOf(
-                instruction.registerA, instruction.registerB, instruction.registerC,
-            )
-            is TwoRegisterInstruction -> listOf(instruction.registerA, instruction.registerB)
-            is OneRegisterInstruction -> listOf(instruction.registerA)
-            else -> emptyList()
-        }
 
     /**
      * Changes the constructor paired with a rewritten allocation of a
@@ -964,7 +969,6 @@ object GuestDex {
      */
     private fun rewriteDexLoaderConstructor(
         instruction: Instruction,
-        receiverRegister: Int,
         substitutes: Map<String, String>,
     ): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
@@ -982,7 +986,7 @@ object GuestDex {
         return when (instruction) {
             is Instruction35c -> if (
                 instruction.opcode == Opcode.INVOKE_DIRECT &&
-                instruction.registerCount > 0 && instruction.registerC == receiverRegister
+                instruction.registerCount > 0
             ) {
                 ImmutableInstruction35c(
                     instruction.opcode,
@@ -997,7 +1001,7 @@ object GuestDex {
             } else null
             is Instruction3rc -> if (
                 instruction.opcode == Opcode.INVOKE_DIRECT_RANGE &&
-                instruction.registerCount > 0 && instruction.startRegister == receiverRegister
+                instruction.registerCount > 0
             ) {
                 ImmutableInstruction3rc(
                     instruction.opcode,
@@ -1009,6 +1013,30 @@ object GuestDex {
             else -> null
         }
     }
+
+    /** The text a static field starts with: `static String DIR = "/sdcard/x"` has no const-string. */
+    private fun firstText(field: Field): String? = (field.initialValue as? StringEncodedValue)?.value
+
+    /** Passes the text each static field starts with through `change`. */
+    private fun firstValues(rewriters: Rewriters, change: (String) -> String): Rewriter<Field> =
+        object : FieldRewriter(rewriters) {
+            override fun rewrite(field: Field): Field {
+                val text = firstText(field)
+                val changed = text?.let(change)
+                if (changed == null || changed == text) {
+                    return super.rewrite(field)
+                }
+                return ImmutableField(
+                    field.definingClass,
+                    field.name,
+                    field.type,
+                    field.accessFlags,
+                    ImmutableStringEncodedValue(changed),
+                    field.annotations,
+                    field.hiddenApiRestrictions,
+                )
+            }
+        }
 
     /** The value of a const-string/const-string/jumbo, or null for anything else. */
     private fun pathOf(instruction: Instruction): String? {
@@ -1369,7 +1397,7 @@ object GuestDex {
         private val supers: Map<String, String?> by lazy {
             val map = HashMap<String, String?>()
             for (file in files) {
-                val dex = runCatching { DexFileFactory.loadDexFile(file, Opcodes.getDefault()) }
+                val dex = runCatching { DexFileFactory.loadDexFile(file, null) }
                     .getOrNull() ?: continue
                 for (type in dex.classes) {
                     map.putIfAbsent(type.type, type.superclass)

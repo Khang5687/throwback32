@@ -841,6 +841,9 @@ class GuestLauncher(private val host: Activity) {
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean =
             bind(service, conn, flags, null, null) { super.bindService(service, conn, flags) }
 
+        override fun bindServiceAsUser(service: Intent, conn: ServiceConnection, flags: Int, user: android.os.UserHandle): Boolean =
+            bind(service, conn, flags, null, null) { super.bindServiceAsUser(service, conn, flags, user) }
+
         /**
          * The API 34 forms carry their flags in a BindServiceFlags whose only
          * reader, getValue, is blocked, so its field is read instead. When that
@@ -1073,6 +1076,33 @@ class GuestLauncher(private val host: Activity) {
             } ?: if (result) GuestReceivers.nobody(intent) else return
             val (routed, allowed) = GuestReceivers.permission(platform, permission)
             send(routed, allowed)
+        }
+
+        // The forms for a user: a guest has only its own.
+        override fun sendBroadcastAsUser(intent: Intent, user: android.os.UserHandle) =
+            broadcast(intent, null, false) { routed, _ -> super.sendBroadcastAsUser(routed, user) }
+
+        override fun sendBroadcastAsUser(intent: Intent, user: android.os.UserHandle, receiverPermission: String?) =
+            broadcast(intent, receiverPermission, false) { routed, allowed -> super.sendBroadcastAsUser(routed, user, allowed) }
+
+        override fun sendOrderedBroadcastAsUser(
+            intent: Intent,
+            user: android.os.UserHandle,
+            receiverPermission: String?,
+            resultReceiver: BroadcastReceiver?,
+            scheduler: android.os.Handler?,
+            initialCode: Int,
+            initialData: String?,
+            initialExtras: Bundle?,
+        ) = broadcast(intent, receiverPermission, resultReceiver != null) { routed, allowed ->
+            super.sendOrderedBroadcastAsUser(
+                routed, user, allowed, resultReceiver, scheduler, initialCode, initialData, initialExtras,
+            )
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun sendStickyBroadcast(intent: Intent) {
+            if (!isAbsentTarget(intent)) super.sendStickyBroadcast(intent)
         }
 
         override fun sendBroadcast(intent: Intent) =

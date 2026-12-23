@@ -24,8 +24,7 @@ import java.security.MessageDigest
  * A rewrite holds stand-ins for the container's own paths, which GuestDex fills
  * in for the install that loads it; the entries are therefore the same for
  * every build. Each entry is a folder `<package>-<key>` with the patch files
- * and an index `.ok` (one "<file> <sha256>" line per patch; empty when the
- * rewrite changed nothing), written last and renamed into place whole, so a
+ * and an index `.ok` (one "<file> <sha256>" line per patch, then "end"), written last and renamed into place whole, so a
  * reader in another process or another build never sees half an entry.
  *
  * The store sits in the install's private files. A second install (another
@@ -41,6 +40,9 @@ internal object GuestDexStore {
 
     private const val FOLDER = "dexstore"
     private const val INDEX = ".ok"
+
+    /** The index's last line: without it the file was cut. */
+    private const val INDEX_END = "end\n"
     private const val STAGING_PREFIX = ".new-"
 
     /** Entries kept; the least recently used go first. Each is a few patches. */
@@ -113,7 +115,7 @@ internal object GuestDexStore {
             }
             write(staging)
             val files = staging.listFiles { file -> FILE.matches(file.name) }.orEmpty().sortedBy { it.name }
-            File(staging, INDEX).writeText(files.joinToString("") { "${it.name} ${sha256(it)}\n" })
+            File(staging, INDEX).writeText(files.joinToString("") { "${it.name} ${sha256(it)}\n" } + INDEX_END)
             val entry = File(root, name)
             synchronized(lock) {
                 own(entry)?.let { return it }
@@ -133,7 +135,7 @@ internal object GuestDexStore {
     private fun own(entry: File): List<File>? {
         val listing = readIndex(File(entry, INDEX)) ?: return null
         val files = listing.map { (file, _) -> File(entry, file) }
-        if (!files.all { it.isFile }) {
+        if (!listing.all { (file, sha) -> File(entry, file).let { it.isFile && sha256(it) == sha } }) {
             return null
         }
         entry.setLastModified(System.currentTimeMillis())
@@ -147,9 +149,9 @@ internal object GuestDexStore {
         return parseIndex(runCatching { index.readText() }.getOrNull() ?: return null)
     }
 
-    /** The index's (file, sha256) pairs, or null when a line is not one. */
+    /** The index's (file, sha256) pairs, or null when a line is not one or the end is missing. */
     private fun parseIndex(text: String): List<Pair<String, String>>? =
-        text.lines().filter { it.isNotEmpty() }.map { line ->
+        if (!text.endsWith(INDEX_END)) null else text.removeSuffix(INDEX_END).lines().filter { it.isNotEmpty() }.map { line ->
             val parts = line.split(' ')
             if (parts.size != 2 || !FILE.matches(parts[0]) || !SHA256.matches(parts[1])) {
                 return null

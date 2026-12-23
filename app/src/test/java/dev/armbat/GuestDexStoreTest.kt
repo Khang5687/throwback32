@@ -167,13 +167,13 @@ class GuestDexStoreTest {
         File(peerRoot, good).apply {
             mkdirs()
             File(this, "patch-classes.dex").writeBytes(bytes)
-            File(this, ".ok").writeText("patch-classes.dex ${GuestDexStore.sha256(File(this, "patch-classes.dex"))}\n")
+            File(this, ".ok").writeText("patch-classes.dex ${GuestDexStore.sha256(File(this, "patch-classes.dex"))}\nend\n")
         }
         val bad = GuestDexStore.name(GUEST, "c".repeat(64))
         File(peerRoot, bad).apply {
             mkdirs()
             File(this, "patch-classes.dex").writeBytes(bytes)
-            File(this, ".ok").writeText("patch-classes.dex ${"0".repeat(64)}\n")
+            File(this, ".ok").writeText("patch-classes.dex ${"0".repeat(64)}\nend\n")
         }
 
         val found = GuestDexStore.find(context, good)

@@ -55,6 +55,12 @@ class GuestRemoteViews : RemoteViews {
         fromArchive = false
     }
 
+    // Drawn by the guest itself: no layout is named.
+    @androidx.annotation.RequiresApi(35)
+    constructor(drawInstructions: RemoteViews.DrawInstructions) : super(drawInstructions) {
+        fromArchive = false
+    }
+
     companion object {
         private fun isArchive(packageName: String?): Boolean =
             packageName != null && GuestProcess.guestPackage.isNotEmpty() &&

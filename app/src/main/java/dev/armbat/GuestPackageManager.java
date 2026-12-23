@@ -1190,6 +1190,10 @@ final class GuestPackageManager extends PackageManager {
 
     @Override
     public java.lang.String getNameForUid(int arg0) {
+        // A uid with nothing but absent packages is nobody's.
+        if (getPackagesForUid(arg0) == null) {
+            return null;
+        }
         String name = base.getNameForUid(arg0);
         return archive != null && hostPackage.equals(name) ? archive.packageName : name;
     }

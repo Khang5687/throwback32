@@ -155,11 +155,15 @@ internal object GuestDexRuntime {
             }.getOrDefault(emptyList())
             else -> emptyList()
         }
-        return dexFiles.mapNotNull { dex ->
+        val patches = dexFiles.map { dex ->
             runCatching { GuestDex.rewriteDynamic(dex) }
                 .onFailure { ArmbatLog.w("Armbat", "dynamic dex rewrite failed for ${dex.name}: $it") }
                 .getOrNull()
         }
+        // Of several, a later one's patch must not hide an earlier dex's class
+        // of the same name, so the dex files up to the last patch go between.
+        val last = patches.indexOfLast { it != null }
+        return patches.take(last + 1).flatMapIndexed { index, patch -> listOfNotNull(patch, dexFiles[index].takeIf { index < last }) }
     }
 
     private fun stageBytes(bytes: ByteArray, root: File): File {
@@ -174,6 +178,9 @@ internal object GuestDexRuntime {
 
     private val ZIP_MAGIC = byteArrayOf(0x50, 0x4b, 0x03, 0x04)
     private val CLASSES_DEX = Regex("classes\\d*\\.dex")
+
+    // What GuestDexStore takes in a file name.
+    private val EXTENSION = Regex("[A-Za-z0-9]{1,10}")
 
     private fun isDex(bytes: ByteArray): Boolean =
         bytes.size >= 4 && bytes[0] == 'd'.code.toByte() && bytes[1] == 'e'.code.toByte() &&
@@ -201,7 +208,7 @@ internal object GuestDexRuntime {
             }
             val digest = sha256(temporary)
             val extension = source.extension
-                .takeIf { it.isNotBlank() && it.length <= 10 }
+                .takeIf { EXTENSION.matches(it) }
                 ?.let { ".$it" } ?: ".dex"
             val destination = File(root, "$digest$extension")
 
