@@ -109,7 +109,7 @@ private:
         const A32Machine::GuestContext before = machine_.SaveContext();
         const std::uint32_t sp = before.regs[13];
         std::vector<std::uint32_t> stack;
-        if (nested) {
+        if (nested && sp != kStackTop) {
             stack.resize((kStackTop - sp) / 4);
             std::memcpy(stack.data(), arena_.Ptr(sp), 4 * stack.size());
         }
@@ -147,7 +147,7 @@ private:
         if (after.cpsr != before.cpsr || after.ext != before.ext) {
             Broke("a nested call changed the flags or d0-d31");
         }
-        if (std::memcmp(stack.data(), arena_.Ptr(sp), 4 * stack.size()) != 0) {
+        if (!stack.empty() && std::memcmp(stack.data(), arena_.Ptr(sp), 4 * stack.size()) != 0) {
             Broke("a nested call with " + std::to_string(count) + " arguments wrote to the caller's stack");
         }
     }

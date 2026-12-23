@@ -481,14 +481,26 @@ int main(int argc, char** argv) {
     ::setrlimit(RLIMIT_CORE, &none);
     g_folder = std::string(argc > 1 ? argv[1] : "/tmp") + "/threads_crash." + std::to_string(::getpid());
     std::filesystem::create_directories(g_folder);
+#if defined(__SANITIZE_THREAD__)
+    // A machine starts a thread, and ThreadSanitizer ends the child of a process
+    // with threads (exit code 66) as soon as it starts one too, as the log does.
+    // So each child builds the tables itself: slow, hence few cases.
+    constexpr int kGuest = 6;
+    constexpr int kHost = 6;
+    constexpr int kNames = 3;
+#else
+    constexpr int kGuest = 24;
+    constexpr int kHost = 16;
+    constexpr int kNames = 10;
     {
         // The JIT's tables are built once, and the children have them for free.
         GuestArena arena;
         const A32Machine machine(arena);
     }
-    prop::Check("a guest crash reads back from its record", 24, [](prop::Random& random) { return Guest(random, false); });
-    prop::Check("a crash of the runtime reads back from its record", 16, Host);
-    prop::Check("a library's name at the very end of its memory", 10, [](prop::Random& random) { return Guest(random, true); });
+#endif
+    prop::Check("a guest crash reads back from its record", kGuest, [](prop::Random& random) { return Guest(random, false); });
+    prop::Check("a crash of the runtime reads back from its record", kHost, Host);
+    prop::Check("a library's name at the very end of its memory", kNames, [](prop::Random& random) { return Guest(random, true); });
     std::filesystem::remove_all(g_folder);
     return prop::Finish();
 }

@@ -2224,12 +2224,16 @@ bool A32Machine::HoldEntryGate() {
 }
 
 bool A32Machine::ReleaseEntryGate() {
+    // Once the gate is idle the owner may close it, exit and free this machine:
+    // nothing of it is read after the exchange. A wake on a word that is gone is
+    // a no-op for the kernel.
+    std::atomic<std::uint32_t>& gate = impl_->gate;
     std::uint32_t state = Impl::kGateHeld;
-    if (impl_->gate.compare_exchange_strong(state, Impl::kGateIdle)) {
-        WakeFutex(impl_->gate);
+    if (gate.compare_exchange_strong(state, Impl::kGateIdle)) {
+        WakeFutex(gate);
         return true;
     }
-    impl_->gate.store(Impl::kGateHeld);  // another pass was asked for
+    gate.store(Impl::kGateHeld);  // another pass was asked for
     return false;
 }
 

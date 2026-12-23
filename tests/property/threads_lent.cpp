@@ -567,6 +567,34 @@ private:
     std::uint32_t result_ = 0;
 };
 
+// A platform thread ends while a proxy still takes a signal on its borrowed
+// machine: closing the gate waits for the proxy, and the machine is freed right
+// after it. The proxy once read the freed machine to wake the owner;
+// ThreadSanitizer sees that in any order of the threads.
+std::string Leaves(armbat::GuestArena& arena, prop::Random& random) {
+    auto machine = std::make_unique<A32Machine>(arena);
+    std::atomic<int> taken{0};
+    const auto yields = random.Below(4);
+    machine->SetSafePointHandler([&taken, yields](A32Machine& of) {
+        for (std::uint32_t i = 0; i < yields; ++i) {
+            std::this_thread::yield();
+        }
+        while (of.TakePendingSignal() != 0) {
+            ++taken;
+        }
+    });
+    machine->EnableEntryGate(&armbat::StartGuestSignalProxy);
+    const int signal = kSignals[random.Below(std::size(kSignals))];
+    Worker sender;
+    sender.Do([&] {
+        machine->RequestSignal(static_cast<std::uint32_t>(signal));
+        armbat::StartGuestSignalProxy(*machine);
+    });
+    machine->CloseEntryGate();
+    machine.reset();
+    return taken == 1 ? "" : "the gate closed with signal " + std::to_string(signal) + " taken " + std::to_string(taken) + " times";
+}
+
 }  // namespace
 
 int main() {
@@ -607,5 +635,7 @@ int main() {
     prop::Check("the frame of a signal during a library call has d8-d15", 20, check(false, {.vfp = true}));
     prop::Check("a handler during a library call changes the thread's mask", 20, check(false, {.mask = true}));
     guest.reset();
+    prop::Check("a borrowed machine is freed once its gate is closed", 10,
+                [&](prop::Random& random) { return Leaves(arena, random); });
     return prop::Finish();
 }

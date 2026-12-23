@@ -331,7 +331,8 @@ std::string TidWords(World& world, prop::Random& random) {
             const int joiner = free.empty() ? -1 : free[0];
             if (joined && joiner >= 0) {
                 world.workers[joiner]->Start([&world, joiner, word, seen, detached] {
-                    while (*world.Word(word) == seen) {
+                    // Atomic: the end of the other thread writes it at any time.
+                    while (__atomic_load_n(world.Word(word), __ATOMIC_ACQUIRE) == seen) {
                         world.Call(joiner, 240, {kWords + 0x40 * static_cast<std::uint32_t>(word),
                                                  FUTEX_WAIT, seen, 0, 0, 0});  // as bionic joins: not private
                         if (detached) {
@@ -347,7 +348,7 @@ std::string TidWords(World& world, prop::Random& random) {
             if (joined && joiner >= 0 && !world.workers[joiner]->Wait()) {
                 broken("the join of an ended thread still sleeps");
                 ::syscall(SYS_futex, world.Word(word), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
-                *world.Word(word) = seen + 1;
+                __atomic_store_n(world.Word(word), seen + 1, __ATOMIC_RELEASE);
                 ::syscall(SYS_futex, world.Word(word), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
                 world.workers[joiner]->Wait();
             }
