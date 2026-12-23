@@ -1530,6 +1530,7 @@ struct GuestContainer::Impl {
     };
     std::vector<FailedLibrary> failed;
     bool draws_itself = false;  // DrawsItself
+    bool libraries_loaded = false;  // LibrariesLoaded
     // Java_* entry points of the libraries the bionic path loaded, for the JNI
     // bridge to register with the host runtime.
     std::vector<GuestExport> bionic_exports;
@@ -2093,6 +2094,10 @@ std::string LibraryFileName(const std::string& library) {
 }
 
 }  // namespace
+
+bool GuestContainer::LibrariesLoaded() const {
+    return impl_->libraries_loaded;
+}
 
 bool GuestContainer::DrawsItself() const {
     return impl_->draws_itself;
@@ -2747,6 +2752,7 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
             break;
         }
     }
+    impl_->libraries_loaded = true;
     launch_stamp("libraries linked");
     return report;
 #endif

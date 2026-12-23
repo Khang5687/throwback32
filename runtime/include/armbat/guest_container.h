@@ -55,6 +55,12 @@ public:
                         std::uint32_t target_sdk, std::string* error,
                         const std::vector<std::string>& split_paths = {});
 
+    // Whether LoadApk got as far as the archive's libraries. False when the
+    // guest did not boot or the libraries could not be unpacked: the world has
+    // none of them, and `error` said why. One library that would not open does
+    // not make it false (FailedLibraryPath).
+    bool LibrariesLoaded() const;
+
     // The guest world, for the JNI bridge: it has to call into the mapped
     // libraries, resolve their exported JNI entry points and use the same HLE
     // table and heap the guest does.

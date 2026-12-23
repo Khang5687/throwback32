@@ -33,6 +33,7 @@ public:
     }
     ~AheadThreads() {
         stop_ = true;
+        store_->impl->new_blocks = A32::SharedCode::Impl::kNewBeforeAhead;  // or LookAhead() wakes nobody
         // They wait for work; a block where nothing is mapped wakes them, a
         // new one each time.
         A32::PackedBlock::Link nowhere{0xfffff000, 0, 0};
@@ -157,6 +158,9 @@ void CheckAheadIsRight(const std::string& file, const std::vector<u64>& trace) {
     std::printf("  %llu blocks made ahead, %llu taken, all right, now and from the file; %zu left unused\n",
                 static_cast<unsigned long long>(b.ahead_made - a.ahead_made), static_cast<unsigned long long>(taken), unused.size());
 }
+
+// In image_modes.h.
+void CheckAheadBesideAnImage(const std::string& file, const std::vector<u64>& trace);
 
 // A program writes code that never ran and tells nobody (the runtime then has
 // no invalidation either), and runs it. Threads ahead are at that code at the
@@ -307,6 +311,7 @@ void CheckGarbage(double seconds) {
 
 int AheadCheck(const std::string& file, const std::vector<u64>& trace, double seconds) {
     CheckAheadIsRight(file, trace);
+    CheckAheadBesideAnImage(file, trace);
     CheckQuietChanges(file, seconds);
     CheckGarbage(seconds);
     ::unlink(file.c_str());

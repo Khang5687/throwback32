@@ -129,6 +129,23 @@ struct Java {
         }
     }
 
+    // CheckJNI's rule for a text argument (art/runtime/jni/check_jni.cc,
+    // CheckUtfBytes): anything else ends a debuggable app's process.
+    void CheckText(const char* text, const char* where) {
+        for (const char* at = text; *at != '\0';) {
+            const auto lead = static_cast<unsigned char>(*at++);
+            int more = lead < 0x80 ? 0 : lead < 0xc0 || lead > 0xf7 ? -1 : lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+            while (more > 0 && (static_cast<unsigned char>(*at) & 0xc0) == 0x80) {
+                ++at;
+                --more;
+            }
+            if (more != 0) {
+                Misuse(std::string(where) + " got a text that is not modified UTF-8");
+                return;
+            }
+        }
+    }
+
     Object* New(const std::string& type) {
         objects.push_back(Object{});
         objects.back().type = type;
@@ -357,6 +374,8 @@ inline void AddFramework() {
 inline Method* FindMethod(jclass type, const char* name, const char* signature, bool is_static, const char* where) {
     Java& java = J();
     java.Entering(where);
+    java.CheckText(name, where);
+    java.CheckText(signature, where);
     const Object* const object = java.Get(type, where);
     if (object == nullptr || object->names == nullptr) {
         java.Misuse(std::string(where) + " got no class");
@@ -538,6 +557,7 @@ inline void BuildTable() {
     JNINativeInterface& f = g_functions;
     f.FindClass = [](JNIEnv*, const char* name) -> jclass {
         J().Entering("FindClass");
+        J().CheckText(name, "FindClass");
         const auto found = J().classes.find(name);
         if (found == J().classes.end()) {
             J().Throw("java/lang/NoClassDefFoundError", name);
@@ -565,6 +585,8 @@ inline void BuildTable() {
     };
     const auto find_field = [](jclass type, const char* name, const char* signature, bool is_static) -> jfieldID {
         J().Entering("a field lookup");
+        J().CheckText(name, "a field lookup");
+        J().CheckText(signature, "a field lookup");
         const Object* const object = J().Get(type, "a field lookup");
         if (object == nullptr) {
             J().Misuse("a field lookup got no class");
@@ -638,10 +660,14 @@ inline void BuildTable() {
     };
     f.ThrowNew = [](JNIEnv*, jclass type, const char* message) -> jint {
         J().Entering("ThrowNew");
+        J().CheckText(message, "ThrowNew");
         J().Throw(J().Get(type, "ThrowNew")->names->name, message);
         return 0;
     };
-    f.FatalError = [](JNIEnv*, const char* message) { J().fatal = message; };
+    f.FatalError = [](JNIEnv*, const char* message) {
+        J().CheckText(message, "FatalError");
+        J().fatal = message;
+    };
 
     // Calls.
 #define FAKE_CALLS(Name, Type, Kind)                                                                           \
@@ -726,6 +752,9 @@ inline void BuildTable() {
     // Strings.
     f.NewStringUTF = [](JNIEnv*, const char* text) -> jstring {
         J().Entering("NewStringUTF");
+        if (text != nullptr) {
+            J().CheckText(text, "NewStringUTF");
+        }
         return text == nullptr ? nullptr : static_cast<jstring>(J().Refer(J().NewString(text)));
     };
     f.NewString = [](JNIEnv*, const jchar* units, jsize count) {

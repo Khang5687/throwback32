@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     const std::string report = container.LoadApk(argv[1], argv[2], 0, &error);
     check("launch_reports_failure", report.find("dlopen failed") != std::string::npos,
           error.empty() ? "no error" : error);
+    check("the_world_is_there_all_the_same", container.LibrariesLoaded(), "");
 
     const std::string late = container.FailedLibraryPath("tb32_sysload");
     check("failed_library_remembered",

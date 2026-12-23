@@ -108,7 +108,8 @@ again), as in `soak.sh`.
   guest code changed or an access faulted. A thread reads the file ahead, for a
   start after a reboot (`image_read_kb`, `image_read_ms`), up to a sixteenth of
   the memory that is available. `image_asked` counts blocks threads took from the
-  image, `image_make_ms` is what making the next one cost, and the report's
+  image, `image_make_ms` is what making the next one cost (and once a week
+  summing the one in use: 16 ms for 85 MB), and the report's
   `code_ms` adds up all of it and every translation timer. The switch file
   `debug.armbat.codeimage` turns it off (`0`). It needs one launch of more than a
   minute, so measure the third: the first fills the file, the second makes the
@@ -117,7 +118,9 @@ again), as in `soak.sh`.
   make the blocks that a new block leads to, before a guest thread gets there
   (`ahead_made`, `ahead_ms`; `ahead_taken`: how many it then needed). A block is
   only used when its guest code hashes the same at that moment (`ahead_stale`
-  when it did not), and only saved when it is used. The switch file
+  when it did not), and only saved when it is used. A start with a code image
+  makes none before 1,000 blocks were new to it (patch
+  `0094-arm64-no-idle-work-beside-a-code-image.patch`). The switch file
   `debug.armbat.ahead` sets the number of threads (`0` for none; an empty file or
   `1` leaves the usual number).
 - Shader time: the HLE dispatch (`runtime/src/hle/hle.cpp`) times
