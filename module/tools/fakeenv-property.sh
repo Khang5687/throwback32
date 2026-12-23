@@ -115,7 +115,8 @@ for event in $events; do
       elif [ $event = passed ]; then
         is_off || within 30 [ ! -e /data/stop_at_pass ]
       elif ! is_off; then
-        trial_done() { is_off || { [ -f $ST/slot_ok ] && no_guard; }; }
+        # An update's trial takes the pass of the system before it away only when it starts.
+        trial_done() { is_off || { cmp -s $ST/slot_ok /mnt/tb32/key && no_guard; }; }
         within 30 trial_done
       fi ;;
     hang | panic)
