@@ -150,4 +150,6 @@
     <string name="root_sixty_fps_failed">无法保存 60 fps 开关。Throwback32 仍有 root 权限吗？</string>
     <string name="offline">离线游玩</string>
     <string name="offline_detail">游戏没有网络，手机的网络不受影响。适用于一直等待服务器而卡住的老游戏。如果游戏需要下载文件，请先联网让它下载完。更改在游戏下次启动时生效。</string>
+    <!-- GuestPlayBox: 每次启动游戏时，若出现 Google 对话框，显示一条提示。 -->
+    <string name="play_box_note">未安装 Google Play 服务。游戏的某些功能可能无法使用。</string>
 </resources>

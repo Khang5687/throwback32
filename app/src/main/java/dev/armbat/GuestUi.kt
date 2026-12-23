@@ -71,6 +71,7 @@ object GuestUi {
         if (stuck()) {
             report("${dialog.javaClass.name}.show()")
         }
+        if (GuestPlayBox.handle(dialog)) return
         dialog.show()
     }
 

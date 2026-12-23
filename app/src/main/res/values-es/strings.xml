@@ -121,4 +121,6 @@
     <string name="root_sixty_fps_failed">No se pudo guardar el interruptor de 60 fps. ¿Sigue Throwback32 con permiso de root?</string>
     <string name="offline">Jugar sin conexión</string>
     <string name="offline_detail">El juego no tiene red; el teléfono la conserva. Para juegos antiguos que se quedan colgados esperando a un servidor. Si el juego descarga archivos, deja que termine primero con conexión. El cambio se aplica en el próximo inicio del juego.</string>
+    <!-- GuestPlayBox: una nota por inicio de juego cuando aparece un aviso de Google. -->
+    <string name="play_box_note">Los servicios de Google Play no están instalados. Es posible que algunas funciones del juego no funcionen.</string>
 </resources>

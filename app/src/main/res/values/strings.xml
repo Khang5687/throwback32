@@ -253,4 +253,7 @@
     <string name="more">More</string>
     <string name="root_app_offline">Plays offline</string>
     <string name="root_offline_failed">Could not change \"Play offline\". It needs root, the newest module, and Android 15 or a late Android 14. Flight mode does the same.</string>
+
+    <!-- GuestPlayBox: one note per game start when a Google box appears. -->
+    <string name="play_box_note">Google Play services is not installed. Some game features may not work.</string>
 </resources>

@@ -1,0 +1,604 @@
+// Throwback32 file, GPL-3.0-or-later; see LICENSE.
+package dev.armbat
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.Application
+import android.app.Dialog
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Resources
+import android.os.Bundle
+import android.os.Looper
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Assume
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowLog
+import java.io.File
+
+/**
+ * Google's standard availability box is the one dialog a no-Google phone
+ * closes. The rule is exercised on a fake game resource table; one check uses
+ * the real APKs when they are present, and skips cleanly on CI.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [31])
+class GuestPlayBoxTest {
+    private val app = RuntimeEnvironment.getApplication()
+    private lateinit var activity: Activity
+    private val notes = ArrayList<String>()
+
+    @Before
+    fun setUp() {
+        activity = Robolectric.buildActivity(Activity::class.java).create().get()
+        ShadowLog.clear()
+        GuestPlayBox.resetForTest()
+        GuestPlayBox.notifier = { notes += it.packageName }
+    }
+
+    @After
+    fun tearDown() {
+        GuestPlayBox.resetForTest()
+    }
+
+    @Test
+    fun availabilityPairsAreClosedWithTheirCancelListener() {
+        val resources = googleResources()
+        for ((titleName, messageNames) in AVAILABILITY_PAIRS) {
+            for (messageName in messageNames) {
+                val dialog = box(resources, titleName, messageName)
+                val shown = intArrayOf(0)
+                val cancelled = intArrayOf(0)
+                dialog.setOnShowListener { shown[0]++ }
+                dialog.setOnCancelListener { cancelled[0]++ }
+
+                assertTrue("$titleName + $messageName", GuestPlayBox.handle(dialog))
+                assertEquals("the box must not be shown", 0, shown[0])
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals("cancel() must reach the game's Back listener", 1, cancelled[0])
+                val log = lastLog()
+                assertTrue(log, log.contains(GAME))
+                assertTrue(log, log.contains("closed"))
+                assertTrue(log, log.contains(titleName))
+                // Phone and tablet text can be identical, so the matcher may
+                // name the other message from the same pair.
+                assertTrue(
+                    log,
+                    log.contains(INSTALL_PHONE) ||
+                        log.contains(INSTALL_TABLET) ||
+                        log.contains(messageName),
+                )
+            }
+        }
+        assertEquals("one note per game start", 1, notes.size)
+    }
+
+    /** The real GuestUi.show path must consume an availability box. */
+    @Test
+    fun guestUiCancelsAvailabilityBox() {
+        val dialog = box(googleResources(), INSTALL_TITLE, INSTALL_PHONE)
+        val cancelled = intArrayOf(0)
+        dialog.setOnCancelListener { cancelled[0]++ }
+
+        GuestUi.show(dialog)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(dialog.isShowing)
+        assertEquals(1, cancelled[0])
+        assertTrue(lastLog().contains("closed"))
+    }
+
+    /** A game's own box can repeat Google's title; only a matching pair is Google's. */
+    @Test
+    fun aTitleAloneIsNotAGoogleBox() {
+        val dialog = literalBox(googleResources(), INSTALL_TITLE, "This game is out of coins.")
+
+        assertFalse(GuestPlayBox.handle(dialog))
+        assertEquals(GuestPlayBox.Kind.NONE, GuestPlayBox.kind(dialog))
+        assertTrue("the ordinary dialog stays visible", visible(dialog))
+        assertTrue(notes.isEmpty())
+        assertEquals(emptyList<String>(), playBoxLogs())
+    }
+
+    /** A title from one pair and a message from another is still not Google's box. */
+    @Test
+    fun mixedAvailabilityPairsAreNotAGoogleBox() {
+        val resources = googleResources()
+        val title = text(resources, INSTALL_TITLE)
+        val other = text(resources, ENABLE_TEXT).format(GAME)
+
+        assertEquals(GuestPlayBox.Kind.NONE, GuestPlayBox.match(listOf(title, other)) { string(resources, it) }.kind)
+        val dialog = box(resources, INSTALL_TITLE, ENABLE_TEXT)
+        assertFalse(GuestPlayBox.handle(dialog))
+        assertTrue(visible(dialog))
+    }
+
+    @Test
+    fun nonAvailabilityGoogleBoxesStayOpen() {
+        val dialog = box(googleResources(), UNSUPPORTED_TITLE, UNSUPPORTED_TEXT, "YouTube")
+        val cancelled = intArrayOf(0)
+        dialog.setOnCancelListener { cancelled[0]++ }
+
+        GuestUi.show(dialog)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("YouTube's needs-Google box must stay open", dialog.isShowing)
+        assertTrue(visible(dialog))
+        assertEquals(0, cancelled[0])
+        assertEquals(1, notes.size)
+        val log = lastLog()
+        assertTrue(log, log.contains("left open"))
+        assertTrue(log, log.contains(UNSUPPORTED_TITLE))
+        assertTrue(log, log.contains(UNSUPPORTED_TEXT))
+
+        // The same Google resources in other combinations are not the
+        // availability or unsupported pair either.
+        for ((titleName, messageName) in listOf(
+            UNKNOWN to UNKNOWN,
+            UNSUPPORTED_TITLE to UNKNOWN,
+            UNKNOWN to INSTALL_PHONE,
+        )) {
+            val other = box(googleResources(), titleName, messageName, "YouTube")
+            other.show()
+            assertFalse("$titleName must stay", GuestPlayBox.handle(other))
+            assertTrue("$titleName must stay", other.isShowing)
+        }
+    }
+
+    /** Stack can show three boxes in a row; every show attempt is handled again. */
+    @Test
+    fun everyShowAttemptIsHandledButTheNoteIsOncePerGameStart() {
+        val resources = googleResources()
+        val start = gameApplication(resources)
+        val context = guestContext(resources, start)
+
+        repeat(3) {
+            val dialog = guestBox(resources, INSTALL_TITLE, INSTALL_PHONE, context)
+            assertTrue(GuestPlayBox.handle(dialog))
+        }
+        assertEquals("one note for three boxes in one start", 1, notes.size)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("three sightings", 3, playBoxLogs().size)
+
+        val nextStart = gameApplication(resources)
+        val next = guestBox(resources, INSTALL_TITLE, INSTALL_PHONE, guestContext(resources, nextStart))
+        assertTrue(GuestPlayBox.handle(next))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("a new game start gets its own note", 2, notes.size)
+    }
+
+    /** The guest Application's applicationContext is itself, not the container's. */
+    @Test
+    fun guestApplicationContextIsItsOwn() {
+        val resources = googleResources()
+        val start = gameApplication(resources)
+        val context = guestContext(resources, start)
+        GuestLauncher.attachBaseContext(start, context)
+
+        assertSame(start, start.applicationContext)
+        assertSame(start, context.applicationContext)
+    }
+
+    /** A game-owned resource named like a container one must not identify its box. */
+    @Test
+    fun resourcesAreScopedToTheGamePackage() {
+        val resources = googleResources()
+        val foreign = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = "com.example.not_a_game"
+            override fun getResources() = resources
+        }
+
+        assertEquals(0, resources.getIdentifier(INSTALL_TITLE, "string", foreign.packageName))
+        val dialog = AlertDialog.Builder(foreign)
+            .setTitle(text(resources, INSTALL_TITLE))
+            .setMessage(text(resources, INSTALL_PHONE).format(GAME))
+            .create()
+        assertEquals(GuestPlayBox.Kind.NONE, GuestPlayBox.match(dialog).kind)
+        assertFalse(GuestPlayBox.handle(dialog))
+        assertTrue(visible(dialog))
+        assertEquals(emptyList<String>(), playBoxLogs())
+    }
+
+    /** The lookup must name the game package; a null package would search the container. */
+    @Test
+    fun resourceLookupNamesTheGamePackage() {
+        val gameResources = googleResources()
+        val requested = ArrayList<String?>()
+        val resources = object : Resources(app.assets, app.resources.displayMetrics, app.resources.configuration) {
+            override fun getIdentifier(name: String?, defType: String?, packageName: String?): Int {
+                requested += packageName
+                return gameResources.getIdentifier(name, defType, packageName)
+            }
+
+            override fun getString(id: Int): String = gameResources.getString(id)
+        }
+
+        val dialog = box(resources, INSTALL_TITLE, INSTALL_PHONE)
+        assertEquals(GuestPlayBox.Kind.AVAILABILITY, GuestPlayBox.match(dialog).kind)
+        assertTrue("the lookup must name the game package", requested.isNotEmpty())
+        assertTrue("null package searches the container", requested.all { it == GAME })
+        assertTrue(GuestPlayBox.handle(dialog))
+        assertFalse(dialog.isShowing)
+    }
+
+    /** A dialog from a game without Google's names is never created by us. */
+    @Test
+    fun nonGoogleDialogIsNotCreatedByTheMatcher() {
+        val resources = googleResources(includeGoogle = false)
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = "com.example.plain_game"
+            override fun getResources() = resources
+        }
+        val created = intArrayOf(0)
+        val dialog = object : Dialog(context) {
+            override fun onCreate(savedInstanceState: Bundle?) {
+                super.onCreate(savedInstanceState)
+                created[0]++
+            }
+        }
+
+        assertFalse(GuestPlayBox.handle(dialog))
+        assertEquals(0, created[0])
+        assertEquals(emptyList<String>(), playBoxLogs())
+
+        // The normal path creates it once, exactly as before this hook.
+        GuestUi.show(dialog)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, created[0])
+        assertTrue(dialog.isShowing)
+    }
+
+    /** A template with only a placeholder would match any text, so it is not evidence. */
+    @Test
+    fun placeholderOnlyTemplateDoesNotMatch() {
+        val resources = googleResources()
+        val title = text(resources, INSTALL_TITLE)
+        val text = text(resources, INSTALL_PHONE).format(GAME)
+        val resource = mapOf(
+            INSTALL_TITLE to title,
+            INSTALL_PHONE to "%1\$s",
+        )
+
+        assertEquals(
+            GuestPlayBox.Kind.NONE,
+            GuestPlayBox.match(listOf(title, text)) { resource[it] }.kind,
+        )
+    }
+
+    /** One lookup per game start, not one per dialog. */
+    @Test
+    fun googleNameLookupIsCachedPerGameStart() {
+        var lookups = 0
+        val resources = object : Resources(app.assets, app.resources.displayMetrics, app.resources.configuration) {
+            override fun getIdentifier(name: String?, defType: String?, packageName: String?): Int {
+                lookups++
+                return 0
+            }
+        }
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+        }
+        val first = AlertDialog.Builder(context).setTitle("First").create()
+        val second = AlertDialog.Builder(context).setTitle("Second").create()
+
+        GuestPlayBox.match(first)
+        val afterFirst = lookups
+        assertTrue("the first dialog checks Google's names", afterFirst > 0)
+        GuestPlayBox.match(second)
+        assertEquals("the second dialog reuses the answer", afterFirst, lookups)
+    }
+
+    /** The matcher reads the same content show() would put on screen. */
+    @Test
+    fun contentIsReadBeforeTheDialogIsShown() {
+        val dialog = box(googleResources(), INSTALL_TITLE, INSTALL_PHONE)
+
+        assertEquals(GuestPlayBox.Kind.AVAILABILITY, GuestPlayBox.kind(dialog))
+        assertEquals("kind() must not show it", 0, dialog.window?.decorView?.visibility ?: 0)
+        assertTrue(GuestPlayBox.handle(dialog))
+        assertFalse(dialog.isShowing)
+    }
+
+    /** GuestUi must leave YouTube's unsupported box open and show it normally. */
+    @Test
+    fun guestUiShowsTheNeedsGoogleBox() {
+        val dialog = box(googleResources(), UNSUPPORTED_TITLE, UNSUPPORTED_TEXT, "YouTube")
+        val cancelled = intArrayOf(0)
+        dialog.setOnCancelListener { cancelled[0]++ }
+
+        GuestUi.show(dialog)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(dialog.isShowing)
+        assertEquals(0, cancelled[0])
+        assertTrue(lastLog().contains("left open"))
+    }
+
+    /** A dialog whose content is made by onCreate() must be created before its text is read. */
+    @Test
+    fun contentMadeByOnCreateIsReadAfterCreate() {
+        val resources = googleResources()
+        val title = text(resources, INSTALL_TITLE)
+        val message = text(resources, INSTALL_PHONE).format(GAME)
+        val dialogContext = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+        }
+        val dialog = object : Dialog(dialogContext) {
+            override fun onCreate(savedInstanceState: Bundle?) {
+                super.onCreate(savedInstanceState)
+                setContentView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(context).apply { text = title })
+                    addView(TextView(context).apply { text = message })
+                })
+            }
+        }
+
+        assertEquals(GuestPlayBox.Kind.AVAILABILITY, GuestPlayBox.kind(dialog))
+        assertTrue(GuestPlayBox.handle(dialog))
+        assertFalse(dialog.isShowing)
+    }
+
+    /** Resource-name matching, not English matching: localized entries still match. */
+    @Test
+    fun localizedGoogleStringsStillMatch() {
+        for ((locale, title, message) in listOf(
+            Triple("es", "Obtener servicios de Google Play", "%1\$s no funcionará sin los servicios de Google Play."),
+            Triple("hi", "Google Play सेवाएं पाएं", "%1\$s, Google Play सेवाओं के बिना नहीं चलेगा."),
+            Triple("ru", "Установить сервисы Google Play", "Приложение %1\$s не будет работать без сервисов Google Play."),
+            Triple("zh", "获取 Google Play 服务", "%1\$s 需要 Google Play 服务才能运行。"),
+            Triple("ja", "Google Play 開発者サービスを入手", "%1\$s は Google Play 開発者サービスがないと動作しません。"),
+        )) {
+            val resources = googleResources(
+                overrides = mapOf(
+                    INSTALL_TITLE to title,
+                    INSTALL_PHONE to message,
+                ),
+            )
+            val dialog = box(resources, INSTALL_TITLE, INSTALL_PHONE)
+            assertTrue("$locale $title", GuestPlayBox.handle(dialog))
+            assertFalse(dialog.isShowing)
+        }
+    }
+
+    /** One real-resource check when the shared APKs exist; CI skips it. */
+    @Test
+    fun realGameResourcesAreRecognisedWhenPresent() {
+        val paths = listOf(STACK, ROLLING_SKY, YOUTUBE)
+        Assume.assumeTrue(
+            "needs the shared top50 APKs",
+            paths.all { File(it.path).isFile },
+        )
+        for (apk in paths) {
+            val resources = ApkResources.of(app, apk.path)!!
+            val game = apk.packageName
+            val context = object : ContextWrapper(activity) {
+                override fun getPackageName(): String = game
+                override fun getResources() = resources
+            }
+            if (apk == YOUTUBE) {
+                val titleName = UNSUPPORTED_TITLE
+                val textName = UNSUPPORTED_TEXT
+                val dialog = AlertDialog.Builder(context)
+                    .setTitle(realString(resources, game, titleName))
+                    .setMessage(realString(resources, game, textName).format("YouTube"))
+                    .create()
+                assertEquals(GuestPlayBox.Kind.NEEDS_GOOGLE, GuestPlayBox.kind(dialog))
+                continue
+            }
+            for ((titleName, messageNames) in AVAILABILITY_PAIRS) {
+                for (messageName in messageNames) {
+                    val dialog = AlertDialog.Builder(context)
+                        .setTitle(realString(resources, game, titleName))
+                        .setMessage(realString(resources, game, messageName).format(game))
+                        .create()
+                    assertEquals(
+                        "$game $titleName + $messageName",
+                        GuestPlayBox.Kind.AVAILABILITY,
+                        GuestPlayBox.kind(dialog),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun box(
+        resources: Resources,
+        titleName: String,
+        messageName: String,
+        appName: String = GAME,
+    ): AlertDialog {
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+        }
+        return AlertDialog.Builder(context)
+            .setTitle(text(resources, titleName))
+            .setMessage(text(resources, messageName).format(appName))
+            .create()
+    }
+
+    private fun literalBox(
+        resources: Resources,
+        titleName: String,
+        text: String,
+    ): AlertDialog {
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+        }
+        return AlertDialog.Builder(context)
+            .setTitle(text(resources, titleName))
+            .setMessage(text)
+            .create()
+    }
+
+    private fun guestBox(
+        resources: Resources,
+        titleName: String,
+        messageName: String,
+        start: Context,
+    ): AlertDialog {
+        val context = object : ContextWrapper(activity) {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+            override fun getApplicationContext(): Context = start
+        }
+        return AlertDialog.Builder(context)
+            .setTitle(text(resources, titleName))
+            .setMessage(text(resources, messageName).format(GAME))
+            .create()
+    }
+
+    /** A distinct guest Application stands for one game start; only its identity matters. */
+    private fun gameApplication(resources: Resources): Application =
+        object : Application() {
+            override fun getPackageName(): String = GAME
+            override fun getResources() = resources
+        }
+
+    /** The context the game sees, as GuestLauncher builds it for a guest Application. */
+    private fun guestContext(
+        resources: Resources,
+        start: Application,
+        slot: GuestLauncher.ApplicationSlot = GuestLauncher.ApplicationSlot(),
+    ): Context {
+        slot.application = start
+        return GuestLauncher.GuestContext(
+            activity,
+            resources,
+            javaClass.classLoader!!,
+            "/nonexistent.apk",
+            null,
+            null,
+            activity.getSystemService(android.hardware.display.DisplayManager::class.java)
+                .getDisplay(android.view.Display.DEFAULT_DISPLAY),
+            GAME,
+            startGuest = { false },
+            services = GuestServices({ null }, { _, _, _ -> error("no services") }),
+            slots = GuestSlots(
+                activity,
+                "/nonexistent.apk",
+                GAME,
+                GuestServiceProcesses.read(activity, "/nonexistent.apk"),
+                ownProcess = null,
+            ),
+            guestResourcesFor = { null },
+            applicationSlot = slot,
+        )
+    }
+
+    private fun googleResources(
+        includeGoogle: Boolean = true,
+        overrides: Map<String, String> = emptyMap(),
+    ): Resources {
+        val strings = if (includeGoogle) {
+            linkedMapOf(
+                INSTALL_TITLE to "Get Google Play services",
+                INSTALL_PHONE to "%1\$s won't run without Google Play services.",
+                INSTALL_TABLET to "%1\$s won't run without Google Play services.",
+                ENABLE_TITLE to "Enable Google Play services",
+                ENABLE_TEXT to "%1\$s won't run unless you enable Google Play services.",
+                UPDATE_TITLE to "Update Google Play services",
+                UPDATE_TEXT to "%1\$s won't run unless you update Google Play services.",
+                UPDATING_TITLE to "Updating Google Play services",
+                UPDATING_TEXT to "%1\$s won't run while Google Play services is updating.",
+                UNSUPPORTED_TITLE to "Unsupported",
+                UNSUPPORTED_TEXT to "%1\$s is not supported without Google Play services.",
+                UNKNOWN to "Unknown issue",
+            )
+        } else {
+            linkedMapOf()
+        }
+        strings.putAll(overrides)
+        val ids = strings.keys.withIndex().associate { (index, name) -> name to 0x7f000000 + index }
+        val fallback = app.resources
+        return object : Resources(app.assets, app.resources.displayMetrics, app.resources.configuration) {
+            override fun getIdentifier(name: String?, defType: String?, packageName: String?): Int {
+                if (defType != "string" || packageName != GAME) return 0
+                return ids[name] ?: 0
+            }
+
+            override fun getString(id: Int): String {
+                val name = ids.entries.firstOrNull { it.value == id }?.key
+                    ?: return fallback.getString(id)
+                return strings.getValue(name)
+            }
+        }
+    }
+
+    private fun string(resources: Resources, name: String): String? {
+        val id = resources.getIdentifier(name, "string", GAME)
+        return if (id == 0) null else resources.getString(id)
+    }
+
+    private fun text(resources: Resources, name: String): String =
+        resources.getString(resources.getIdentifier(name, "string", GAME))
+
+    private fun realString(resources: Resources, game: String, name: String): String {
+        val id = resources.getIdentifier(name, "string", game)
+        assertTrue("missing $game $name", id != 0)
+        return resources.getString(id)
+    }
+
+    private fun lastLog(): String = playBoxLogs().last()
+
+    private fun playBoxLogs(): List<String> = ShadowLog.getLogsForTag("Armbat").map { it.msg }.filter { it.contains("play box:") }
+
+    private fun visible(dialog: AlertDialog): Boolean = dialog.window?.decorView?.visibility == android.view.View.VISIBLE
+
+    private fun String.format(value: String): String = replace("%1\$s", value)
+
+    private data class Apk(val packageName: String, val path: String)
+
+    private companion object {
+        const val GAME = "com.example.game"
+        const val INSTALL_TITLE = "common_google_play_services_install_title"
+        const val INSTALL_PHONE = "common_google_play_services_install_text_phone"
+        const val INSTALL_TABLET = "common_google_play_services_install_text_tablet"
+        const val ENABLE_TITLE = "common_google_play_services_enable_title"
+        const val ENABLE_TEXT = "common_google_play_services_enable_text"
+        const val UPDATE_TITLE = "common_google_play_services_update_title"
+        const val UPDATE_TEXT = "common_google_play_services_update_text"
+        const val UPDATING_TITLE = "common_google_play_services_updating_title"
+        const val UPDATING_TEXT = "common_google_play_services_updating_text"
+        const val UNSUPPORTED_TITLE = "common_google_play_services_unsupported_title"
+        const val UNSUPPORTED_TEXT = "common_google_play_services_unsupported_text"
+        const val UNKNOWN = "common_google_play_services_unknown_issue"
+
+        val AVAILABILITY_PAIRS = listOf(
+            INSTALL_TITLE to listOf(INSTALL_PHONE, INSTALL_TABLET),
+            ENABLE_TITLE to listOf(ENABLE_TEXT),
+            UPDATE_TITLE to listOf(UPDATE_TEXT),
+            UPDATING_TITLE to listOf(UPDATING_TEXT),
+        )
+
+        val STACK = Apk(
+            "com.ketchapp.stack",
+            "/home/k/git/throwback32/scratch/top50/apks/com.ketchapp.stack/com.ketchapp.stack-2.1-APK4Fun.com.apk",
+        )
+        val ROLLING_SKY = Apk(
+            "com.turbochilli.rollingsky",
+            "/home/k/git/throwback32/scratch/top50/apks/com.turbochilli.rollingsky/com.turbochilli.rollingsky_85145505.apk",
+        )
+        val YOUTUBE = Apk(
+            "com.google.android.youtube",
+            "/home/k/git/throwback32/scratch/top50/apks/com.google.android.youtube/com.google.android.youtube_11.45.59-114559632_minAPI16(armeabi-v7a)(240dpi)_apkmirror.com.apk",
+        )
+    }
+}

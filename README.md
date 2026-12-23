@@ -114,7 +114,7 @@ buttons. It did not log in or play.
 | Pixel Gun 3D | Loading screen, still loading at 90 s |
 | Pokémon GO | Sign-in screen |
 | Roblox | Login |
-| Rolling Sky | Main menu, with a "needs Google Play services" box |
+| Rolling Sky | Main menu, with the Google Play services box closed |
 | Shadow Fight 2 | Intro, still playing at 90 s |
 | Shazam | Welcome screen, with a "no connection" box |
 | Skype | Sign-in screen |
@@ -195,8 +195,10 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
   background) stop half a second later.
 - A crash in a game's native code closes the game, but no crash notice or
   report shows up yet. Java crashes do get one.
-- Apps that need Google Play services (YouTube, and Play billing) show a box
-  and stop. Throwback32 does not fake Google Play.
+- Games that can play without Google get the standard Google Play services box
+  closed and an honest "no Google" answer. Google sign-in and buying do not
+  work. Throwback32 does not fake Google Play; apps such as YouTube still stop
+  at their box.
 - A game's first start is slower than the next ones. After you add a game,
   Throwback32 gets it ready for that start while the app stays open, fastest
   while you stay on its library screen. It waits when the battery is low, the
