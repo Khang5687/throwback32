@@ -1400,6 +1400,13 @@ struct GuestContainer::Impl {
             ARMBAT_LOG_INFO("Armbat", "startup: %s at %lld ms", what,
                                 static_cast<long long>(elapsed.count()));
         };
+        // 32-bit bionic keeps 16 bits of a mutex owner's thread id and compares all 32 when it unlocks: with a
+        // larger id its first recursive lock is never released, and the boot below would wait for itself.
+        if (::gettid() > 0xffff) {
+            *error = "thread id " + std::to_string(::gettid()) +
+                     " is above 65535, the most 32-bit Android code can use (/proc/sys/kernel/pid_max is raised here)";
+            return false;
+        }
         if (!bionic->Boot(error)) {
             return false;
         }
