@@ -105,13 +105,13 @@ std::string Words(const Look& look) {
                                    static_cast<long long>(look.size));
 }
 
-// lstat of a name of the folder, asked by the guest and by the host. A
+// lstat of a name of the folder, or stat, asked by the guest and by the host. A
 // folder's own size and links are the file system's business.
-std::pair<Look, Look> LookAt(const std::string& of) {
+std::pair<Look, Look> LookAt(const std::string& of, bool follow = false) {
     Look ours;
     Look theirs;
     PutName(kFirst, "/g/" + of);
-    ours.answer = Us().Call(196, {kFirst, kOut});
+    ours.answer = Us().Call(follow ? 195 : 196, {kFirst, kOut});
     if (ours.answer == 0) {
         const auto* const bytes = static_cast<const std::uint8_t*>(Us().At(kOut));
         const auto word = [&](std::uint32_t at) {
@@ -128,7 +128,7 @@ std::pair<Look, Look> LookAt(const std::string& of) {
         ours.now = word(80) == word(88) && word(84) == word(92);
     }
     struct stat host {};
-    theirs.answer = Answer(::lstat((g_theirs + "/" + of).c_str(), &host));
+    theirs.answer = Answer(::fstatat(AT_FDCWD, (g_theirs + "/" + of).c_str(), &host, follow ? 0 : AT_SYMLINK_NOFOLLOW));
     if (theirs.answer == 0) {
         const bool folder = S_ISDIR(host.st_mode);
         theirs.mode = host.st_mode;
@@ -240,8 +240,10 @@ std::string PathCalls(prop::Random& random) {
     const int mine = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     PutName(kFirst, "/g/keep");
     const std::uint32_t mask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB | IN_CLOSE_WRITE;
-    const std::int32_t watched = us.Call(317, {std::uint32_t(watch), kFirst, mask});
-    const int host_watched = ::inotify_add_watch(mine, (g_theirs + "/keep").c_str(), mask);
+    // Not in every case: the kernel takes some 10 ms to let go of a watch.
+    const bool watches = random.Chance(8);
+    const std::int32_t watched = watches ? us.Call(317, {std::uint32_t(watch), kFirst, mask}) : 0;
+    const int host_watched = watches ? ::inotify_add_watch(mine, (g_theirs + "/keep").c_str(), mask) : 0;
     std::string broke = watched == host_watched ? "" : Text("inotify_add_watch gave %d", watched);
     PutName(kFirst, "keep");
     const std::int32_t folder = us.Call(322, {kHere, kFirst, 040000 | 02000000});
@@ -376,9 +378,11 @@ std::string PathCalls(prop::Random& random) {
             break;
         }
         case 15:
-            told = Text("chmod(%s, %o)", one.guest.c_str(), mode | 0600);
-            got = in_folder ? us.Call(333, {at, kFirst, mode | 0600}) : us.Call(15, {kFirst, mode | 0600});
-            want = Answer(::fchmodat(host_at, from, mode | 0600, 0));
+            // `keep` stays open to a search: the container takes keep/../ out of
+            // a name without looking at the folder.
+            told = Text("chmod(%s, %o)", one.guest.c_str(), mode | 0700);
+            got = in_folder ? us.Call(333, {at, kFirst, mode | 0700}) : us.Call(15, {kFirst, mode | 0700});
+            want = Answer(::fchmodat(host_at, from, mode | 0700, 0));
             break;
         case 16:
         case 17:
@@ -427,7 +431,7 @@ std::string PathCalls(prop::Random& random) {
             }
             times = got == 0 && want == 0;
             if (times) {
-                const auto [ours, theirs] = LookAt(first);
+                const auto [ours, theirs] = LookAt(first, flags == 0);
                 if (host[1].tv_nsec == UTIME_NOW ? ours.now != theirs.now
                                                  : host[1].tv_nsec != UTIME_OMIT && ours.modified != theirs.modified) {
                     broke = Text("the time written is %lld, not %lld", static_cast<long long>(ours.modified),

@@ -2220,6 +2220,7 @@ void GuestKernel::TrackGuestFd(int fd) {
 
 void GuestKernel::CloseGuestFd(int fd) {
     ForgetGuestFd(fd);
+    MarkLogSocket(fd, false);
     {
         const std::lock_guard lock(g_task_dirs_mutex);
         g_task_dirs.erase(fd);
@@ -2231,6 +2232,20 @@ void GuestKernel::CloseGuestFd(int fd) {
 void GuestKernel::ForgetGuestFd(int fd) {
     const std::lock_guard lock(fds_mutex_);
     guest_fds_.erase(fd);
+}
+
+bool GuestKernel::IsLogSocket(int fd) const {
+    const std::lock_guard lock(fds_mutex_);
+    return log_sockets_.count(fd) != 0;
+}
+
+void GuestKernel::MarkLogSocket(int fd, bool is_log) {
+    const std::lock_guard lock(fds_mutex_);
+    if (is_log) {
+        log_sockets_.insert(fd);
+    } else {
+        log_sockets_.erase(fd);
+    }
 }
 
 // bionic's main thread (pthread_internal_t: next, prev, tid, then the cached pid
@@ -2713,7 +2728,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
             ForgetGuestFd(fd);
         }
-        log_sockets_.erase(fd);
+        MarkLogSocket(fd, false);
         {
             const std::lock_guard lock(g_task_dirs_mutex);
             g_task_dirs.erase(fd);
@@ -2922,9 +2937,16 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const bool replaces = node_to != host_from && node_to != RawPath(guest_to);
         const std::string host_to = replaces ? RawPath(guest_to) : node_to;
         struct stat source {};
-        if (replaces && ::fstatat(from_directory, host_from.c_str(), &source, AT_SYMLINK_NOFOLLOW) == 0 &&
-            S_ISDIR(source.st_mode)) {
-            return -ENOTDIR;
+        struct stat replaced {};
+        if (replaces && ::fstatat(from_directory, host_from.c_str(), &source, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISDIR(source.st_mode)) {
+                return -ENOTDIR;
+            }
+            // Two names of one file: the kernel leaves both.
+            if (::lstat(node_to.c_str(), &replaced) == 0 && replaced.st_ino == source.st_ino &&
+                replaced.st_dev == source.st_dev) {
+                return 0;
+            }
         }
         const int result =
             at ? ::renameat(from_directory, host_from.c_str(), to_directory, host_to.c_str())
@@ -3960,7 +3982,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 guest.sun_path[0] == '\0' &&
                 std::strncmp(guest.sun_path + 1, "logdw", sizeof(guest.sun_path) - 1) == 0;
             if (filesystem_name || abstract_name) {
-                log_sockets_.insert(fd);
+                MarkLogSocket(fd, true);
                 return 0;
             }
         }
@@ -4538,7 +4560,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             // The target is still open, and still the guest's.
             return -errno;
         }
-        log_sockets_.erase(target);
+        MarkLogSocket(target, false);
         ReleaseGuestEpoll(target, CallingMachine(machine_), "replaced by dup2/dup3");
         TrackGuestFd(target);
         // Both calls answer the new descriptor, as the kernel does.

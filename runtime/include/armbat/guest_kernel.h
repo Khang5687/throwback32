@@ -200,7 +200,8 @@ private:
     // logger (used by the linker and libc fatal paths) connects there and
     // writev()s a logd record; the container decodes the record and sends the
     // text to the runtime log instead of the guest's silence.
-    bool IsLogSocket(int fd) const { return log_sockets_.count(fd) != 0; }
+    bool IsLogSocket(int fd) const;
+    void MarkLogSocket(int fd, bool is_log);
     void ForwardLogRecord(const void* data, std::size_t size);
     void TracePath(const std::string& guest_path, const std::string& host_path, int result);
     // The socket-name side of SetSocketDirectory: the guest's address becomes
@@ -240,8 +241,8 @@ private:
     std::string executable_path_;
     std::function<void(std::uint32_t)> boot_ready_;
     std::function<void(int)> exit_group_;
+    mutable std::mutex fds_mutex_;  // the two sets below: any guest thread opens and closes
     std::unordered_set<int> log_sockets_;
-    mutable std::mutex fds_mutex_;
     std::unordered_set<int> guest_fds_;
     mutable std::mutex paths_mutex_;
     std::vector<std::string> path_traces_;
