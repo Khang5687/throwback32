@@ -794,8 +794,11 @@ namespace {
 //
 // The lock also covers adding a nested Jit, because a flush from another thread
 // walks the list that add grows.
-std::mutex g_machines_mutex;
-std::vector<A32Machine*> g_machines;
+//
+// Never destroyed, and neither are the stores: guest threads run on during
+// exit(), and Android aborts when one locks a destroyed mutex.
+std::mutex& g_machines_mutex = *new std::mutex;
+std::vector<A32Machine*>& g_machines = *new std::vector<A32Machine*>;
 
 // What a Jit's code depends on: the fastmem arena, block linking, the FPCR for
 // NEON, cycle counting, and CodeFlags().
@@ -811,23 +814,19 @@ std::uint64_t CodeFlags(const Dynarmic::A32::UserConfig& config) {
 }
 
 // The shared block stores (SharedCodeFor), one per Jit settings.
-std::mutex g_stores_mutex;
-struct Stores : std::map<JitSettings, std::shared_ptr<Dynarmic::A32::SharedCode>> {
-    // At exit(). A thread that translates ahead has the store too and does not
-    // give it back, so the store does not write its last blocks by itself.
-    ~Stores() {
-        for (const auto& [settings, store] : *this) {
-            store->Finish();
-        }
-    }
-};
-Stores g_stores;  // under g_stores_mutex
+std::mutex& g_stores_mutex = *new std::mutex;
+using Stores = std::map<JitSettings, std::shared_ptr<Dynarmic::A32::SharedCode>>;
+Stores& g_stores = *new Stores;  // under g_stores_mutex
+
+struct FinishAtExit {
+    ~FinishAtExit() { FinishTranslations(); }
+} g_finish_at_exit;
 
 // SaveTranslations: where the files go once the container names the game, and
 // the Jit settings that already have a file (one store per file).
-std::string g_saved_directory;  // under g_stores_mutex
-std::string g_saved_game;
-std::set<std::tuple<bool, bool, bool, bool>> g_saved_settings;
+std::string& g_saved_directory = *new std::string;  // under g_stores_mutex
+std::string& g_saved_game = *new std::string;
+auto& g_saved_settings = *new std::set<std::tuple<bool, bool, bool, bool>>;
 
 // One saved-translations file stops growing at kSavedCap; all of them in one
 // folder (the container's: every game it runs) stay under kSavedTotal.
@@ -1145,7 +1144,7 @@ void StartAhead(const Dynarmic::A32::UserConfig& user_config) {
         return;
     }
     {
-        static std::set<const Dynarmic::A32::SharedCode*> started;  // under g_stores_mutex
+        static auto& started = *new std::set<const Dynarmic::A32::SharedCode*>;  // under g_stores_mutex
         const std::lock_guard lock(g_stores_mutex);
         if (!started.insert(user_config.shared_code.get()).second) {
             return;
@@ -1884,6 +1883,13 @@ void SaveTranslations(const std::string& directory, const std::string& game) {
     }
     if (CodeImages()) {
         std::thread(KeepImages).detach();
+    }
+}
+
+void FinishTranslations() {
+    const std::lock_guard lock(g_stores_mutex);
+    for (const auto& [settings, store] : g_stores) {
+        store->Finish();
     }
 }
 

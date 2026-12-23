@@ -228,6 +228,16 @@ internal object GuestNatives {
      */
     external fun setNetworkOff(off: Boolean)
 
+    /** Saves the translations that are not in their file yet, before a kill. */
+    external fun finishTranslations()
+
+    /**
+     * The guest calls exit([status]). The process then ends right after the
+     * shutdown hooks: translations saved, log written, and no library's exit
+     * code run under the guest's threads.
+     */
+    external fun exiting(status: Int)
+
     /**
      * Calls the guest Activity's dispatchActivityResult(who, requestCode,
      * resultCode, data, reason): a null [who] is the activity's own

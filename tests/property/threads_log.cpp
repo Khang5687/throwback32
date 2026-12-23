@@ -182,6 +182,14 @@ std::vector<std::string> LastLines(std::uint32_t count) {
     return lines;
 }
 
+// The clock the log reads. time() is some milliseconds behind it, so a record
+// made right after a full second would come from the future.
+time_t Now() {
+    timespec now{};
+    ::clock_gettime(CLOCK_REALTIME, &now);
+    return now.tv_sec;
+}
+
 // The time in front of a line lies between two clock readings.
 bool TimeIsRight(const std::string& line, time_t from, time_t to) {
     tm local{};
@@ -200,7 +208,7 @@ bool TimeIsRight(const std::string& line, time_t from, time_t to) {
 std::string Records(prop::Random& random) {
     FifoLog log;
     Reader reader(log.fd);
-    const time_t from = ::time(nullptr);
+    const time_t from = Now();
     std::string name = random.Chance(20) ? "" : AnyText(random, 16).substr(0, random.Below(16));
     if (name.empty()) {
         name = "T";
@@ -270,7 +278,7 @@ std::string Records(prop::Random& random) {
     if (!broke.empty()) {
         return broke;
     }
-    const time_t to = ::time(nullptr);
+    const time_t to = Now();
     const std::vector<std::string> lines = reader.Lines();
     const std::size_t header = 3;
     if (lines.size() != header + expected.size()) {

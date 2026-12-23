@@ -4,6 +4,7 @@
 // Also: loadArchive turns off the platform's compat changes that close the max-target-p and max-target-q lists (and meta-reflection) for an archive that targets below them, as the zygote does for an application.
 // Also: GuestNatives.create takes the native activity's saved state and saveState answers the next one; a key the archive's native loop left alone comes back through GuestNatives.keyRefused.
 // Also: GuestNatives.prepareLibrary unpacks a library of an archive that was not started yet.
+// Also: GuestNatives.exiting ends the process first thing in exit(); GuestNatives.finishTranslations saves the last translations before a kill.
 #include <jni.h>
 
 #include <android/log.h>
@@ -11,6 +12,7 @@
 #include "armbat/log.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +30,7 @@
 #include <set>
 #include <vector>
 
+#include "armbat/a32_machine.h"
 #include "armbat/frame_pacing.h"
 #include "armbat/guest_apk.h"
 #include "armbat/guest_container.h"
@@ -1202,6 +1205,24 @@ Java_dev_armbat_GuestNatives_setReadOnlyDexEnforced(JNIEnv* env, jobject /*self*
 extern "C" JNIEXPORT void JNICALL
 Java_dev_armbat_GuestNatives_setNetworkOff(JNIEnv* /*env*/, jobject /*self*/, jboolean off) {
     armbat::SetGuestNetworkOff(off == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_finishTranslations(JNIEnv* /*env*/, jobject /*self*/) {
+    armbat::FinishTranslations();
+}
+
+// The handler registered last runs first: before the destructors of this and
+// every other library take away what the guest's threads still use.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_exiting(JNIEnv* /*env*/, jobject /*self*/, jint status) {
+    static std::atomic<int> code;
+    code = status;
+    std::atexit([] {
+        armbat::FinishTranslations();
+        armbat::LogFlush();
+        ::_exit(code);
+    });
 }
 
 // Calls Activity.dispatchActivityResult(who, requestCode, resultCode, data,

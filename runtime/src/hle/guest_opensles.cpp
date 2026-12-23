@@ -175,14 +175,15 @@ struct CallbackRequest {
     const AudioDevice* device = nullptr;  // whose buffer it was; never followed
 };
 
-GuestCallRunner g_guest_call;
-std::mutex g_callback_mutex;
-std::condition_variable g_callback_ready;
-std::deque<CallbackRequest> g_callback_queue;
-std::thread g_callback_thread;
+// Never destroyed: the thread runs on during exit().
+GuestCallRunner& g_guest_call = *new GuestCallRunner;
+std::mutex& g_callback_mutex = *new std::mutex;
+std::condition_variable& g_callback_ready = *new std::condition_variable;
+std::deque<CallbackRequest>& g_callback_queue = *new std::deque<CallbackRequest>;
+std::thread& g_callback_thread = *new std::thread;
 bool g_callback_stopping = false;
 const AudioDevice* g_callback_running = nullptr;  // the device of the callback that runs now
-std::condition_variable g_callback_done;
+std::condition_variable& g_callback_done = *new std::condition_variable;
 
 void CallbackLoop() {
     for (;;) {

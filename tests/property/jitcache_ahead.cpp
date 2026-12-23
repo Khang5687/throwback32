@@ -24,6 +24,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
@@ -120,6 +121,18 @@ void TwoAhead(const std::string& folder) {
     armbat::LogSwitchesFrom(folder);
 }
 
+// Destroyed after everything of the runtime: the time that the exit code of
+// libraries loaded earlier takes, with the guest's threads still running.
+bool g_long_exit = false;
+struct LongExit {
+    ~LongExit() {
+        if (g_long_exit) {
+            ::usleep(5000);
+        }
+    }
+};
+__attribute__((init_priority(101))) LongExit g_exits_last;
+
 // What `body` says, or how its process ended. `body` leaves through exit().
 char* g_said;
 template <typename Body>
@@ -171,9 +184,19 @@ std::string OneExit(prop::Random& random, const std::string& folder) {
 #endif
         });
         TwoAhead(folder);
+        armbat::LogStart(folder);  // its writer runs on as well
+        g_long_exit = true;
         auto* const arena = new GuestArena;  // the game's container stays too
         WriteCode(*arena, random);
-        const std::string error = RunCode(*arena, *Machine(*arena).release());
+        A32Machine* const machine = Machine(*arena).release();
+        // A thread of the game that maps and unmaps memory without code.
+        std::thread([machine] {
+            for (;;) {
+                machine->InvalidateCacheRange(kStack, 4096);
+                armbat::ForgetCodeImage(kStack, 4096);
+            }
+        }).detach();
+        const std::string error = RunCode(*arena, *machine);
         ::usleep(wait);
         return error;
     });
@@ -222,15 +245,21 @@ std::string OneRefusedThread(prop::Random& random, const std::string& folder) {
 // The threads ahead hold the store of translations, which writes its last
 // blocks when it ends: exit() has to see to that. The run is far too short for
 // the store to have written any before.
-std::string OneSavedLaunch(prop::Random& random, const std::string& folder) {
+std::string OneSavedLaunch(prop::Random& random, const std::string& folder, bool by_exit) {
     std::error_code ignored;
     std::filesystem::remove_all(folder + "/saved", ignored);
     const std::string first = InChild([&]() -> std::string {
         TwoAhead(folder);
+        armbat::LogStart(folder);
         armbat::SaveTranslations(folder + "/saved", "game");
         auto* const arena = new GuestArena;
         WriteCode(*arena, random);
-        return RunCode(*arena, *Machine(*arena));
+        const std::string error = RunCode(*arena, *Machine(*arena));
+        if (!by_exit && error.empty()) {
+            armbat::FinishTranslations();
+            ::_exit(0);
+        }
+        return error;
     });
     if (!first.empty()) {
         return first;
@@ -266,7 +295,8 @@ int main(int argc, char** argv) {
     prop::Check("a process exits while it translates ahead", kExits, [&](prop::Random& r) { return OneExit(r, folder); });
     prop::Check("the first machine is gone at once", kExits / 4, [&](prop::Random& r) { return OneEarlyDeath(r, folder); });
     prop::Check("no thread is to be had", 3, [&](prop::Random& r) { return OneRefusedThread(r, folder); });
-    prop::Check("what ran is saved at the exit", 3, [&](prop::Random& r) { return OneSavedLaunch(r, folder); });
+    prop::Check("what ran is saved at the exit", 3, [&](prop::Random& r) { return OneSavedLaunch(r, folder, true); });
+    prop::Check("what ran is saved before a kill", 3, [&](prop::Random& r) { return OneSavedLaunch(r, folder, false); });
     std::error_code ignored;
     std::filesystem::remove_all(folder, ignored);
     return prop::Finish();

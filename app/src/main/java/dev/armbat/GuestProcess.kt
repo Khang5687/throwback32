@@ -140,31 +140,45 @@ object GuestProcess {
     @JvmStatic
     fun killProcess(pid: Int) {
         record("Process.killProcess($pid)", pid)
+        if (pid == android.os.Process.myPid()) {
+            native { finishTranslations() }
+        }
         android.os.Process.killProcess(pid)
     }
 
     @JvmStatic
     fun sendSignal(pid: Int, signal: Int) {
         record("Process.sendSignal($pid, $signal)", pid)
+        if (pid == android.os.Process.myPid() && signal == android.os.Process.SIGNAL_KILL) {
+            native { finishTranslations() }
+        }
         android.os.Process.sendSignal(pid, signal)
     }
 
     @JvmStatic
     fun exit(status: Int) {
         record("System.exit($status)", android.os.Process.myPid())
+        native { exiting(status) }
         System.exit(status)
     }
 
     @JvmStatic
     fun exit(runtime: Runtime, status: Int) {
         record("Runtime.exit($status)", android.os.Process.myPid())
+        native { exiting(status) }
         runtime.exit(status)
     }
 
     @JvmStatic
     fun halt(runtime: Runtime, status: Int) {
         record("Runtime.halt($status)", android.os.Process.myPid())
+        native { exiting(status) }
         runtime.halt(status)
+    }
+
+    /** Whatever [last] meets, the guest's process ends as it asked. */
+    private fun native(last: GuestNatives.() -> Unit) {
+        runCatching { GuestNatives.last() }
     }
 
     private fun record(call: String, pid: Int) {

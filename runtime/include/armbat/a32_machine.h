@@ -455,6 +455,10 @@ A32Machine* CurrentGuestMachine();
 // The switch debug.armbat.codeimage: "0" makes and uses none.
 void SaveTranslations(const std::string& directory, const std::string& game);
 
+// Writes the blocks that are not in their file yet, for a process that is about
+// to end. exit() does it too; _exit() and a kill do not.
+void FinishTranslations();
+
 // Guest memory that no Jit has run code from changes. The code image may have
 // been checked against it already, for its neighbours' sake.
 void ForgetCodeImage(std::uint32_t address, std::size_t length);

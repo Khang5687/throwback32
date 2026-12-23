@@ -1417,6 +1417,7 @@ struct GuestContainer::Impl {
         // goes with it instead of staying on a frozen frame. The log is
         // already flushed; host stdio may still hold the runner's own lines.
         kernel->SetExitGroupHandler([](int code) {
+            FinishTranslations();
             std::fflush(nullptr);
             ::_exit(code);
         });

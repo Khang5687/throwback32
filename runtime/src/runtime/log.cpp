@@ -100,8 +100,10 @@ struct State {
     std::thread writer;
 };
 
+// Never destroyed: the writer and every thread that logs run on during exit(),
+// and the end of a running std::thread is std::terminate.
 State& S() {
-    static State state;
+    static State& state = *new State;
     return state;
 }
 
