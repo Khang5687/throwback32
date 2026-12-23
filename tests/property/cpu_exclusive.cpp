@@ -6,11 +6,20 @@
 // also when the old value is back (0022, 0023), and a SWP is one step whatever
 // another CPU does in its middle (0051). One host thread: the other CPU runs
 // inside a memory callback, so no order depends on time.
+//
+// Then the same with fastmem, where the arm64 backend emits LDREX and STREX in
+// place, on a page that is open, read only or closed to the guest's own
+// accesses: a fault sends them to the callbacks, and nothing may be left behind.
 #include "property.h"
+
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -46,8 +55,29 @@ constexpr std::uint32_t Word(Kind kind, std::uint32_t size_log) {
 }
 constexpr std::uint32_t CodeAt(Kind kind, std::uint32_t size_log) { return 0x1000 + (kind * 4 + size_log) * 16; }
 
+// One memory, seen twice: by the callbacks, and by fastmem.
 struct Memory {
-    std::array<std::uint8_t, 0x9000> bytes{};
+    static constexpr std::size_t kSize = 0x10000;
+    std::uint8_t* bytes = nullptr;
+    std::uint8_t* guest = nullptr;
+
+    Memory() {
+        const int file = static_cast<int>(::syscall(SYS_memfd_create, "cpu_exclusive", 0));
+        if (file < 0 || ::ftruncate(file, kSize) != 0) {
+            std::abort();
+        }
+        const auto map = [&] {
+            void* const at = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+            if (at == MAP_FAILED) {
+                std::abort();
+            }
+            return static_cast<std::uint8_t*>(at);
+        };
+        bytes = map();
+        guest = map();
+        ::close(file);
+    }
+    void Protect(int protection) { ::mprotect(guest, kSize, protection); }
 };
 
 class Env final : public Dynarmic::A32::UserCallbacks {
@@ -128,7 +158,7 @@ struct Result {
 
 class Cpus {
 public:
-    Cpus() : monitor_(kCpus) {
+    explicit Cpus(bool use_fastmem) : fastmem(use_fastmem), monitor_(kCpus) {
         for (std::uint32_t kind = 0; kind < kKinds; ++kind) {
             for (std::uint32_t size_log = 0; size_log < 4; ++size_log) {
                 const std::uint32_t code[] = {Word(static_cast<Kind>(kind), size_log), kEnd};
@@ -144,6 +174,10 @@ public:
             config.always_little_endian = true;
             config.check_halt_on_memory_access = true;
             config.code_cache_size = 16 * 1024 * 1024;
+            if (fastmem) {
+                config.fastmem_pointer = reinterpret_cast<std::uintptr_t>(memory.guest);
+                config.recompile_on_fastmem_failure = false;  // fault every time
+            }
             jit_[i] = std::make_unique<Dynarmic::A32::Jit>(config);
             env_[i].jit = jit_[i].get();
             env_[i].memory = &memory;
@@ -173,6 +207,7 @@ public:
     bool failed() const { return env_[0].failed || env_[1].failed || env_[2].failed; }
     Result middle() const { return middle_; }
 
+    const bool fastmem;
     Memory memory;
 
 private:
@@ -308,10 +343,18 @@ std::string OneHistory(Cpus& cpus, prop::Random& random) {
     cpus.Clear();
     std::memset(&cpus.memory.bytes[kData], 0, kDataSize);
     std::string text;
+    int protection = PROT_READ | PROT_WRITE;
     for (std::uint32_t i = 6 + random.Below(20); i > 0; --i) {
         const Step step = OneStep(random);
         Step other = OneStep(random);
-        const bool middle = step.kind == kSwap && random.Chance(60);
+        if (cpus.fastmem && random.Chance(30)) {
+            const std::uint32_t kind = random.Below(3);
+            protection = kind == 0 ? PROT_NONE : kind == 1 ? PROT_READ : PROT_READ | PROT_WRITE;
+            cpus.memory.Protect(protection);
+            text += kind == 0 ? " closed;" : kind == 1 ? " read only;" : " open;";
+        }
+        // The other CPU needs the load to go through a callback.
+        const bool middle = step.kind == kSwap && random.Chance(60) && (!cpus.fastmem || protection == PROT_NONE);
         other.cpu = (step.cpu + 1 + other.cpu % (kCpus - 1)) % kCpus;
         if (middle && random.Chance(70)) {
             other.kind = random.Chance(50) ? kSwap : kStore;
@@ -372,9 +415,14 @@ std::string OneHistory(Cpus& cpus, prop::Random& random) {
 }  // namespace
 
 int main() {
-    Cpus cpus;
-    prop::Check("exclusives and swaps of three CPUs", 12000,
-                [&](prop::Random& random) { return OneHistory(cpus, random); });
+    for (const bool fastmem : {false, true}) {
+        Cpus cpus(fastmem);
+        prop::Check(fastmem ? "exclusives and swaps of three CPUs, fastmem" : "exclusives and swaps of three CPUs", 12000,
+                    [&](prop::Random& random) {
+                        cpus.memory.Protect(PROT_READ | PROT_WRITE);
+                        return OneHistory(cpus, random);
+                    });
+    }
     std::printf("%d stores through, %d after another CPU's store, %d swaps with another CPU inside\n", g_stored, g_lost,
                 g_middles);
     return prop::Finish();

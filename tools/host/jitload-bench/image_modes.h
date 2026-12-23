@@ -446,7 +446,8 @@ void CheckStubs(CodeImage& image, Thread& thread) {
             continue;  // not used in A32 code; or code of its own, which the arm64 test runs
         }
         const void* at = Follow(state, stub);
-        if (target >= LinkTarget::WrappedWriteMemory8 && target <= LinkTarget::WrappedWriteMemory64) {
+        if ((target >= LinkTarget::WrappedWriteMemory8 && target <= LinkTarget::WrappedWriteMemory64)
+            || (target >= LinkTarget::WrappedExclusiveWriteMemory8 && target <= LinkTarget::WrappedExclusiveWriteMemory64)) {
             // LDR X0, [SP], 16; B
             const u32* const entry = static_cast<const u32*>(at);
             if (stub[0] != 0xf81f0fe0 || entry[0] != 0xf84107e0 || entry[1] >> 26 != 5) {

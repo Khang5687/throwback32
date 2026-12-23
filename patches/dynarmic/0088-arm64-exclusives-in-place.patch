@@ -1,0 +1,1120 @@
+Emit LDREX and STREX in place
+
+Both were calls. Since guest registers stay in host registers between blocks,
+a call writes all of them to the state and reads them back, and an atomic add
+has two calls: 259 host instructions for each, 190 before the registers were
+pinned. Now 51.
+
+With fastmem, the arm64 backend emits the steps of ExclusiveMonitor itself, on
+the same reservation and generations, which it finds through the Jit's state:
+the code still holds no address. A fault, or a store that takes long, goes to
+the functions as before. CAS where the CPU has it, LDAXR and STLXR elsewhere;
+which one is part of the key of saved code.
+
+A stripe's lock and its generation are one number now, odd while a store is
+under way: one compare and swap takes the lock and sees whether anybody stored
+since the LDREX. When a STREX may succeed does not change.
+
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 00fb580..afcb0a8 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -63,17 +63,13 @@ static void EmitRestoreNzcv(oaknut::CodeGenerator& code) {
+     code.MSR(oaknut::SystemReg::NZCV, X0);
+ }
+ 
+-template<auto mfp, typename T>
+-static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_, Pins pins) {
++static void EmitWrappedReadCall(oaknut::CodeGenerator& code, u64 this_ptr, u64 fn_ptr, Pins pins) {
+     using namespace oaknut::util;
+ 
+-    const auto info = Devirtualize<mfp>(this_);
+-
+     oaknut::Label l_addr, l_this;
+ 
+     constexpr u64 save_regs = ABI_CALLER_SAVE & ~ToRegList(Xscratch0);
+ 
+-    void* target = code.xptr<void*>();
+     EmitStorePins(code, pins);
+     ABI_PushRegisters(code, save_regs, nzcv_frame_size);
+     EmitSaveNzcv(code);
+@@ -88,50 +84,19 @@ static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_
+ 
+     code.align(8);
+     code.l(l_this);
+-    code.dx(info.this_ptr);
+-    code.l(l_addr);
+-    code.dx(info.fn_ptr);
+-
+-    return target;
+-}
+-
+-template<auto callback, typename T>
+-static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const A32::UserConfig& conf) {
+-    using namespace oaknut::util;
+-
+-    oaknut::Label l_addr, l_this;
+-
+-    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr) -> T {
+-        return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
+-            return (conf.callbacks->*callback)(vaddr);
+-        });
+-    };
+-
+-    void* target = code.xptr<void*>();
+-    code.LDR(X0, l_this);
+-    code.LDR(Xscratch0, l_addr);
+-    code.BR(Xscratch0);
+-
+-    code.align(8);
+-    code.l(l_this);
+-    code.dx(mcl::bit_cast<u64>(&conf));
++    code.dx(this_ptr);
+     code.l(l_addr);
+-    code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
+-
+-    return target;
++    code.dx(fn_ptr);
+ }
+ 
+-template<auto mfp, typename T>
+-static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this_, Pins pins) {
++// `returns`: the callee's result is left in Xscratch0.
++static void EmitWrappedWriteCall(oaknut::CodeGenerator& code, u64 this_ptr, u64 fn_ptr, Pins pins, bool returns) {
+     using namespace oaknut::util;
+ 
+-    const auto info = Devirtualize<mfp>(this_);
+-
+     oaknut::Label l_addr, l_this;
+ 
+-    constexpr u64 save_regs = ABI_CALLER_SAVE;
++    constexpr u64 save_regs = ABI_CALLER_SAVE;  // not the scratch registers
+ 
+-    void* target = code.xptr<void*>();
+     EmitStorePins(code, pins);
+     ABI_PushRegisters(code, save_regs, nzcv_frame_size);
+     EmitSaveNzcv(code);
+@@ -140,34 +105,58 @@ static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this
+     code.MOV(X2, Xscratch1);
+     code.LDR(Xscratch0, l_addr);
+     code.BLR(Xscratch0);
++    if (returns) {
++        code.MOV(Xscratch0, X0);
++    }
+     EmitRestoreNzcv(code);
+     ABI_PopRegisters(code, save_regs, nzcv_frame_size);
+     code.RET();
+ 
+     code.align(8);
+     code.l(l_this);
+-    code.dx(info.this_ptr);
++    code.dx(this_ptr);
+     code.l(l_addr);
+-    code.dx(info.fn_ptr);
++    code.dx(fn_ptr);
++}
+ 
++template<auto mfp, typename T>
++static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_, Pins pins) {
++    const auto info = Devirtualize<mfp>(this_);
++    void* target = code.xptr<void*>();
++    EmitWrappedReadCall(code, info.this_ptr, info.fn_ptr, pins);
++    return target;
++}
++
++template<auto mfp, typename T>
++static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this_, Pins pins) {
++    const auto info = Devirtualize<mfp>(this_);
++    void* target = code.xptr<void*>();
++    EmitWrappedWriteCall(code, info.this_ptr, info.fn_ptr, pins, false);
+     return target;
+ }
+ 
+ template<auto callback, typename T>
+-static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const A32::UserConfig& conf) {
++static T ExclusiveRead(const A32::UserConfig& conf, A32::VAddr vaddr) {
++    return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
++        return (conf.callbacks->*callback)(vaddr);
++    });
++}
++
++template<auto callback, typename T>
++static u32 ExclusiveWrite(const A32::UserConfig& conf, A32::VAddr vaddr, T value) {
++    return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
++                                                        [&](T expected) -> bool {
++                                                            return (conf.callbacks->*callback)(vaddr, value, expected);
++                                                        })
++             ? 0
++             : 1;
++}
++
++static void* EmitExclusiveCallTrampoline(oaknut::CodeGenerator& code, const A32::UserConfig& conf, u64 fn_ptr) {
+     using namespace oaknut::util;
+ 
+     oaknut::Label l_addr, l_this;
+ 
+-    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr, T value) -> u32 {
+-        return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
+-                                                            [&](T expected) -> bool {
+-                                                                return (conf.callbacks->*callback)(vaddr, value, expected);
+-                                                            })
+-                 ? 0
+-                 : 1;
+-    };
+-
+     void* target = code.xptr<void*>();
+     code.LDR(X0, l_this);
+     code.LDR(Xscratch0, l_addr);
+@@ -177,11 +166,28 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+     code.l(l_this);
+     code.dx(mcl::bit_cast<u64>(&conf));
+     code.l(l_addr);
+-    code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
++    code.dx(fn_ptr);
+ 
+     return target;
+ }
+ 
++// The call from CallbackOnly code, and the wrapped one.
++template<auto callback, typename T>
++static void EmitExclusiveReadCallTrampolines(oaknut::CodeGenerator& code, const A32::UserConfig& conf, Pins pins, void*& plain, void*& wrapped) {
++    const u64 fn_ptr = mcl::bit_cast<u64>(&ExclusiveRead<callback, T>);
++    plain = EmitExclusiveCallTrampoline(code, conf, fn_ptr);
++    wrapped = code.xptr<void*>();
++    EmitWrappedReadCall(code, mcl::bit_cast<u64>(&conf), fn_ptr, pins);
++}
++
++template<auto callback, typename T>
++static void EmitExclusiveWriteCallTrampolines(oaknut::CodeGenerator& code, const A32::UserConfig& conf, Pins pins, void*& plain, void*& wrapped) {
++    const u64 fn_ptr = mcl::bit_cast<u64>(&ExclusiveWrite<callback, T>);
++    plain = EmitExclusiveCallTrampoline(code, conf, fn_ptr);
++    wrapped = code.xptr<void*>();
++    EmitWrappedWriteCall(code, mcl::bit_cast<u64>(&conf), fn_ptr, pins, true);
++}
++
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+         : AddressSpace(conf.code_cache_size)
+         , conf(conf) {
+@@ -273,11 +279,16 @@ void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>&
+ 
+ void A32AddressSpace::FillState(A32JitState& state) const {
+     state.coprocessor_words = conf.coprocessor_words;
++    if (conf.global_monitor) {
++        state.exclusive_stripes = conf.global_monitor->Stripes();
++        state.exclusive_reservation = conf.global_monitor->ReservationOf(conf.processor_id);
++    }
+     for (std::size_t i = 0; i <= static_cast<std::size_t>(LinkTarget::ReturnFromRunCodeSynced); ++i) {
+         state.prelude[i] = PreludeTarget(static_cast<LinkTarget>(i));
+     }
+     for (std::size_t i = 0; i < wrapped_writes_from_image.size(); ++i) {
+         state.prelude[static_cast<std::size_t>(LinkTarget::WrappedWriteMemory8) + i] = wrapped_writes_from_image[i];
++        state.prelude[static_cast<std::size_t>(LinkTarget::WrappedExclusiveWriteMemory8) + i] = wrapped_exclusive_writes_from_image[i];
+     }
+     state.fast_dispatch_table = fast_dispatch_table.get();
+ }
+@@ -348,10 +359,10 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks, pins);
+     prelude_info.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks, pins);
+     prelude_info.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks, pins);
+-    prelude_info.exclusive_read_memory_8 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead8, u8>(code, conf);
+-    prelude_info.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead16, u16>(code, conf);
+-    prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead32, u32>(code, conf);
+-    prelude_info.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead64, u64>(code, conf);
++    EmitExclusiveReadCallTrampolines<&A32::UserCallbacks::MemoryRead8, u8>(code, conf, pins, prelude_info.exclusive_read_memory_8, prelude_info.wrapped_exclusive_read_memory_8);
++    EmitExclusiveReadCallTrampolines<&A32::UserCallbacks::MemoryRead16, u16>(code, conf, pins, prelude_info.exclusive_read_memory_16, prelude_info.wrapped_exclusive_read_memory_16);
++    EmitExclusiveReadCallTrampolines<&A32::UserCallbacks::MemoryRead32, u32>(code, conf, pins, prelude_info.exclusive_read_memory_32, prelude_info.wrapped_exclusive_read_memory_32);
++    EmitExclusiveReadCallTrampolines<&A32::UserCallbacks::MemoryRead64, u64>(code, conf, pins, prelude_info.exclusive_read_memory_64, prelude_info.wrapped_exclusive_read_memory_64);
+     prelude_info.write_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
+     prelude_info.write_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+     prelude_info.write_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+@@ -360,17 +371,21 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks, pins);
+     prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks, pins);
+     prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks, pins);
+-    for (std::size_t i = 0; i < wrapped_writes_from_image.size(); ++i) {
+-        void* const targets[]{prelude_info.wrapped_write_memory_8, prelude_info.wrapped_write_memory_16,
+-                              prelude_info.wrapped_write_memory_32, prelude_info.wrapped_write_memory_64};
+-        wrapped_writes_from_image[i] = code.xptr<void*>();
+-        code.LDR(X0, SP, POST_INDEXED, 16);
+-        code.B(targets[i]);
+-    }
+-    prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
+-    prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
+-    prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
+-    prelude_info.exclusive_write_memory_64 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf);
++    EmitExclusiveWriteCallTrampolines<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf, pins, prelude_info.exclusive_write_memory_8, prelude_info.wrapped_exclusive_write_memory_8);
++    EmitExclusiveWriteCallTrampolines<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf, pins, prelude_info.exclusive_write_memory_16, prelude_info.wrapped_exclusive_write_memory_16);
++    EmitExclusiveWriteCallTrampolines<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf, pins, prelude_info.exclusive_write_memory_32, prelude_info.wrapped_exclusive_write_memory_32);
++    EmitExclusiveWriteCallTrampolines<&A32::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf, pins, prelude_info.exclusive_write_memory_64, prelude_info.wrapped_exclusive_write_memory_64);
++    const auto from_image = [&](std::array<void*, 4>& entries, const std::array<void*, 4>& targets) {
++        for (std::size_t i = 0; i < entries.size(); ++i) {
++            entries[i] = code.xptr<void*>();
++            code.LDR(X0, SP, POST_INDEXED, 16);
++            code.B(targets[i]);
++        }
++    };
++    from_image(wrapped_writes_from_image, {prelude_info.wrapped_write_memory_8, prelude_info.wrapped_write_memory_16,
++                                           prelude_info.wrapped_write_memory_32, prelude_info.wrapped_write_memory_64});
++    from_image(wrapped_exclusive_writes_from_image, {prelude_info.wrapped_exclusive_write_memory_8, prelude_info.wrapped_exclusive_write_memory_16,
++                                                     prelude_info.wrapped_exclusive_write_memory_32, prelude_info.wrapped_exclusive_write_memory_64});
+     prelude_info.call_svc = EmitCallTrampoline<&A32::UserCallbacks::CallSVC>(code, conf.callbacks);
+     prelude_info.exception_raised = EmitCallTrampoline<&A32::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
+     prelude_info.isb_raised = EmitCallTrampoline<&A32::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
+@@ -614,6 +629,7 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+         .state_nzcv_offset = offsetof(A32JitState, cpsr_nzcv),
+         .state_fpsr_offset = offsetof(A32JitState, fpsr),
+         .state_exclusive_state_offset = offsetof(A32JitState, exclusive_state),
++        .state_exclusive_pointers_offset = offsetof(A32JitState, exclusive_stripes),
+ 
+         .coprocessors = conf.coprocessors,
+         .coprocessor_words = conf.coprocessor_words,
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+index bec4a92..14332f2 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -60,6 +60,7 @@ protected:
+     // Throwback32: the wrapped writes as a code image enters them (EmitStub in
+     // code_image.cpp): X0 is on the stack. For 8, 16, 32 and 64 bits.
+     std::array<void*, 4> wrapped_writes_from_image{};
++    std::array<void*, 4> wrapped_exclusive_writes_from_image{};
+ 
+     // Throwback32: the guest code the last GenerateIR() read, from the word its
+     // block starts in.
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+index 51719b7..59df6b8 100644
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -14,6 +14,7 @@
+ #include "dynarmic/backend/arm64/a32_address_space.h"
+ #include "dynarmic/backend/arm64/a32_core.h"
+ #include "dynarmic/backend/arm64/a32_jitstate.h"
++#include "dynarmic/backend/arm64/host_features.h"
+ #include "dynarmic/common/atomic.h"
+ #include "dynarmic/interface/A32/a32.h"
+ #include "dynarmic/common/shared_code.h"
+@@ -32,6 +33,7 @@ constexpr SharedCode::Impl::ImageMaker kImageMaker{
+     },
+ };
+ [[maybe_unused]] const bool has_image_maker = (SharedCode::Impl::image_maker = &kImageMaker, true);
++[[maybe_unused]] const bool has_host_key = (SharedCode::Impl::host_key = HostHasLse() ? 1 : 0, true);
+ 
+ // Guest FP flag bits (QC and the cumulative exception flags) live in the host
+ // FPSR for the whole run; FpsrManager defers spilling them to the run
+diff --git a/src/dynarmic/backend/arm64/a32_jitstate.h b/src/dynarmic/backend/arm64/a32_jitstate.h
+index 406887a..bb9417a 100644
+--- a/src/dynarmic/backend/arm64/a32_jitstate.h
++++ b/src/dynarmic/backend/arm64/a32_jitstate.h
+@@ -34,11 +34,15 @@ struct A32JitState {
+     // Throwback32: addresses that differ from Jit to Jit, for code that does
+     // not (A32AddressSpace::FillState writes them, nothing else does).
+     //
++    // A32::UserConfig::global_monitor's stripes, and this processor's
++    // reservation in it. Read as a pair.
++    void* exclusive_stripes = nullptr;
++    void* exclusive_reservation = nullptr;
+     // A32::UserConfig::coprocessor_words.
+     std::array<u32*, 4> coprocessor_words{};
+     // For blocks in a code image (code_image.h): where this Jit's prelude has
+     // each LinkTarget, and its table of recent indirect branch targets.
+-    std::array<const void*, 48> prelude{};
++    std::array<const void*, 56> prelude{};
+     const void* fast_dispatch_table = nullptr;
+ 
+     u32 Cpsr() const;
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 3550346..fffd09e 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -805,6 +805,14 @@ void* AddressSpace::PreludeTarget(LinkTarget target) const {
+         return prelude_info.exclusive_read_memory_64;
+     case LinkTarget::ExclusiveReadMemory128:
+         return prelude_info.exclusive_read_memory_128;
++    case LinkTarget::WrappedExclusiveReadMemory8:
++        return prelude_info.wrapped_exclusive_read_memory_8;
++    case LinkTarget::WrappedExclusiveReadMemory16:
++        return prelude_info.wrapped_exclusive_read_memory_16;
++    case LinkTarget::WrappedExclusiveReadMemory32:
++        return prelude_info.wrapped_exclusive_read_memory_32;
++    case LinkTarget::WrappedExclusiveReadMemory64:
++        return prelude_info.wrapped_exclusive_read_memory_64;
+     case LinkTarget::WriteMemory8:
+         return prelude_info.write_memory_8;
+     case LinkTarget::WriteMemory16:
+@@ -835,6 +843,14 @@ void* AddressSpace::PreludeTarget(LinkTarget target) const {
+         return prelude_info.exclusive_write_memory_64;
+     case LinkTarget::ExclusiveWriteMemory128:
+         return prelude_info.exclusive_write_memory_128;
++    case LinkTarget::WrappedExclusiveWriteMemory8:
++        return prelude_info.wrapped_exclusive_write_memory_8;
++    case LinkTarget::WrappedExclusiveWriteMemory16:
++        return prelude_info.wrapped_exclusive_write_memory_16;
++    case LinkTarget::WrappedExclusiveWriteMemory32:
++        return prelude_info.wrapped_exclusive_write_memory_32;
++    case LinkTarget::WrappedExclusiveWriteMemory64:
++        return prelude_info.wrapped_exclusive_write_memory_64;
+     case LinkTarget::CallSVC:
+         return prelude_info.call_svc;
+     case LinkTarget::ExceptionRaised:
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 12d33c0..9ecf0f5 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -223,6 +223,10 @@ protected:
+         void* exclusive_read_memory_32;
+         void* exclusive_read_memory_64;
+         void* exclusive_read_memory_128;
++        void* wrapped_exclusive_read_memory_8;
++        void* wrapped_exclusive_read_memory_16;
++        void* wrapped_exclusive_read_memory_32;
++        void* wrapped_exclusive_read_memory_64;
+         void* write_memory_8;
+         void* write_memory_16;
+         void* write_memory_32;
+@@ -238,6 +242,10 @@ protected:
+         void* exclusive_write_memory_32;
+         void* exclusive_write_memory_64;
+         void* exclusive_write_memory_128;
++        void* wrapped_exclusive_write_memory_8;
++        void* wrapped_exclusive_write_memory_16;
++        void* wrapped_exclusive_write_memory_32;
++        void* wrapped_exclusive_write_memory_64;
+ 
+         void* call_svc;
+         void* exception_raised;
+diff --git a/src/dynarmic/backend/arm64/code_image.cpp b/src/dynarmic/backend/arm64/code_image.cpp
+index 07e206c..5b219fd 100644
+--- a/src/dynarmic/backend/arm64/code_image.cpp
++++ b/src/dynarmic/backend/arm64/code_image.cpp
+@@ -54,7 +54,7 @@ namespace {
+ 
+ constexpr u64 kMagic = 0x31474d4943323354;  // "T32CIMG1"
+ // Raise it for every change of the file or of the code in it.
+-constexpr u32 kFormat = 1;
++constexpr u32 kFormat = 2;
+ constexpr std::size_t kCodeAlign = 16 * 1024;
+ constexpr std::size_t kStubBytes = 4 * 1024;
+ constexpr std::size_t kWayOutBytes = 6 * sizeof(u32);
+@@ -211,13 +211,16 @@ u64 PageHash(const u32* words, std::span<const CodeImage::Range> ranges) {
+ void EmitStub(oaknut::CodeGenerator& code, LinkTarget target) {
+     using namespace oaknut::util;
+     const std::size_t at = offsetof(A32JitState, prelude) + static_cast<std::size_t>(target) * sizeof(void*);
+-    if (target >= LinkTarget::WrappedWriteMemory8 && target <= LinkTarget::WrappedWriteMemory128) {
++    const auto among = [&](LinkTarget first, LinkTarget last) { return target >= first && target <= last; };
++    if (among(LinkTarget::WrappedWriteMemory8, LinkTarget::WrappedWriteMemory128)
++        || among(LinkTarget::WrappedExclusiveWriteMemory8, LinkTarget::WrappedExclusiveWriteMemory64)) {
+         // Address and value are in the scratch registers. The prelude's entry
+         // for this (A32AddressSpace::EmitPrelude) takes X0 back.
+         code.STR(X0, SP, PRE_INDEXED, -16);
+         code.LDR(X0, Xstate, at);
+         code.BR(X0);
+-    } else if (EndsBlock(target) || (target >= LinkTarget::WrappedReadMemory8 && target <= LinkTarget::WrappedReadMemory128)) {
++    } else if (EndsBlock(target) || among(LinkTarget::WrappedReadMemory8, LinkTarget::WrappedReadMemory128)
++               || among(LinkTarget::WrappedExclusiveReadMemory8, LinkTarget::WrappedExclusiveReadMemory64)) {
+         code.LDR(Xscratch1, Xstate, at);
+         code.BR(Xscratch1);
+     } else {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index b0b8b45..34ab41d 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include <mcl/stdint.hpp>
+@@ -59,6 +60,12 @@ enum class LinkTarget {
+     ExclusiveReadMemory32,
+     ExclusiveReadMemory64,
+     ExclusiveReadMemory128,
++    // Throwback32: these change nothing but Xscratch0 (the address, then the
++    // result), Xscratch1 (the value to store) and X30.
++    WrappedExclusiveReadMemory8,
++    WrappedExclusiveReadMemory16,
++    WrappedExclusiveReadMemory32,
++    WrappedExclusiveReadMemory64,
+     WriteMemory8,
+     WriteMemory16,
+     WriteMemory32,
+@@ -74,6 +81,10 @@ enum class LinkTarget {
+     ExclusiveWriteMemory32,
+     ExclusiveWriteMemory64,
+     ExclusiveWriteMemory128,
++    WrappedExclusiveWriteMemory8,
++    WrappedExclusiveWriteMemory16,
++    WrappedExclusiveWriteMemory32,
++    WrappedExclusiveWriteMemory64,
+     CallSVC,
+     ExceptionRaised,
+     InstructionSynchronizationBarrierRaised,
+@@ -173,6 +184,9 @@ struct EmitConfig {
+     size_t state_nzcv_offset;
+     size_t state_fpsr_offset;
+     size_t state_exclusive_state_offset;
++    // Throwback32: A32JitState::exclusive_stripes and exclusive_reservation;
++    // without them exclusives go through the callbacks.
++    std::optional<size_t> state_exclusive_pointers_offset{};
+ 
+     // A32 specific
+     std::array<std::shared_ptr<A32::Coprocessor>, 16> coprocessors{};
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 76125b2..5bd20be 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -5,8 +5,11 @@
+ 
+ #include "dynarmic/backend/arm64/emit_arm64_memory.h"
+ 
++#include <algorithm>
++#include <cstddef>
+ #include <optional>
+ #include <utility>
++#include <vector>
+ 
+ #include <mcl/bit_cast.hpp>
+ #include <oaknut/oaknut.hpp>
+@@ -16,7 +19,9 @@
+ #include "dynarmic/backend/arm64/emit_context.h"
+ #include "dynarmic/backend/arm64/fastmem.h"
+ #include "dynarmic/backend/arm64/fpsr_manager.h"
++#include "dynarmic/backend/arm64/host_features.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
++#include "dynarmic/interface/exclusive_monitor.h"
+ #include "dynarmic/ir/acc_type.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/microinstruction.h"
+@@ -128,6 +133,34 @@ LinkTarget ExclusiveWriteMemoryLinkTarget(size_t bitsize) {
+     UNREACHABLE();
+ }
+ 
++LinkTarget WrappedExclusiveReadMemoryLinkTarget(size_t bitsize) {
++    switch (bitsize) {
++    case 8:
++        return LinkTarget::WrappedExclusiveReadMemory8;
++    case 16:
++        return LinkTarget::WrappedExclusiveReadMemory16;
++    case 32:
++        return LinkTarget::WrappedExclusiveReadMemory32;
++    case 64:
++        return LinkTarget::WrappedExclusiveReadMemory64;
++    }
++    UNREACHABLE();
++}
++
++LinkTarget WrappedExclusiveWriteMemoryLinkTarget(size_t bitsize) {
++    switch (bitsize) {
++    case 8:
++        return LinkTarget::WrappedExclusiveWriteMemory8;
++    case 16:
++        return LinkTarget::WrappedExclusiveWriteMemory16;
++    case 32:
++        return LinkTarget::WrappedExclusiveWriteMemory32;
++    case 64:
++        return LinkTarget::WrappedExclusiveWriteMemory64;
++    }
++    UNREACHABLE();
++}
++
+ // Throwback32 (from Vita3K/dynarmic a5e0f0b0): AAPCS64 leaves the upper bits of
+ // a u8 or u16 return value unspecified, so a callback may leave them dirty. Of
+ // a u32 as well, and what is in a general register has nothing above it.
+@@ -712,6 +745,260 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
+     code.l(*end);
+ }
+ 
++// Throwback32: LDREX and STREX in place, on the memory and the steps of
++// ExclusiveMonitor::ReadAndMark and DoExclusiveOperation. A call would write
++// all pinned guest registers to the state and read them back, twice for every
++// atomic step of the guest. What is not the plain case goes to those functions.
++//
++// No host reservation is held from the guest's LDREX to its STREX: guest
++// accesses lie in between, and the architecture lets any of them clear it.
++bool CanInlineExclusive(EmitContext& ctx, const IR::Value& acctype) {
++    return ctx.conf.state_exclusive_pointers_offset && ShouldExt32(ctx) && !IsOrdered(acctype.GetAccType());
++}
++
++using ExclusiveReservation = ExclusiveMonitor::Reservation;
++static_assert(offsetof(ExclusiveReservation, address) + 8 == offsetof(ExclusiveReservation, generation));  // LDP, STP
++static_assert(offsetof(ExclusiveMonitor::Stripe, generation) == 0 && std::atomic<u64>::is_always_lock_free);
++static_assert(sizeof(ExclusiveMonitor::Stripe) == 64);
++
++template<size_t bitsize>
++constexpr size_t gpr_bits = std::max<size_t>(bitsize, 32);
++
++template<size_t bitsize>
++void EmitLoadReserved(oaknut::CodeGenerator& code, oaknut::XReg Xvalue, oaknut::XReg Xreservation) {
++    constexpr size_t offset = offsetof(ExclusiveReservation, value);
++    if constexpr (bitsize == 8) {
++        code.LDRB(Xvalue.toW(), Xreservation, offset);
++    } else if constexpr (bitsize == 16) {
++        code.LDRH(Xvalue.toW(), Xreservation, offset);
++    } else if constexpr (bitsize == 32) {
++        code.LDR(Xvalue.toW(), Xreservation, offset);
++    } else {
++        code.LDR(Xvalue, Xreservation, offset);
++    }
++}
++
++template<size_t bitsize>
++void EmitStoreReserved(oaknut::CodeGenerator& code, oaknut::XReg Xvalue, oaknut::XReg Xreservation) {
++    constexpr size_t offset = offsetof(ExclusiveReservation, value);
++    if constexpr (bitsize == 8) {
++        code.STRB(Xvalue.toW(), Xreservation, offset);
++    } else if constexpr (bitsize == 16) {
++        code.STRH(Xvalue.toW(), Xreservation, offset);
++    } else if constexpr (bitsize == 32) {
++        code.STR(Xvalue.toW(), Xreservation, offset);
++    } else {
++        code.STR(Xvalue, Xreservation, offset);
++    }
++}
++
++// Rseen = what [Xcell] holds; Rnew is stored there if that is Rexpected. The
++// flags are EQ if it was. Returns the instructions that can fault.
++template<size_t bitsize>
++std::vector<CodePtr> EmitCompareAndSwap(oaknut::CodeGenerator& code, oaknut::XReg Xseen, oaknut::XReg Xexpected, oaknut::XReg Xnew, oaknut::XReg Xcell) {
++    const oaknut::WReg Wseen = Xseen.toW(), Wnew = Xnew.toW();
++    std::vector<CodePtr> accesses;
++
++    if (HostHasLse()) {
++        code.MOV(Xseen, Xexpected);
++        accesses.push_back(code.xptr<CodePtr>());
++        if constexpr (bitsize == 8) {
++            code.CASALB(Wseen, Wnew, Xcell);
++        } else if constexpr (bitsize == 16) {
++            code.CASALH(Wseen, Wnew, Xcell);
++        } else if constexpr (bitsize == 32) {
++            code.CASAL(Wseen, Wnew, Xcell);
++        } else {
++            code.CASAL(Xseen, Xnew, Xcell);
++        }
++        code.CMP(Xseen, Xexpected);
++        return accesses;
++    }
++
++    oaknut::Label again, done;
++    code.l(again);
++    accesses.push_back(code.xptr<CodePtr>());
++    if constexpr (bitsize == 8) {
++        code.LDAXRB(Wseen, Xcell);
++    } else if constexpr (bitsize == 16) {
++        code.LDAXRH(Wseen, Xcell);
++    } else if constexpr (bitsize == 32) {
++        code.LDAXR(Wseen, Xcell);
++    } else {
++        code.LDAXR(Xseen, Xcell);
++    }
++    code.CMP(Xseen, Xexpected);
++    code.B(NE, done);
++    // Only the flags are asked for after this, so Wseen can take the status.
++    accesses.push_back(code.xptr<CodePtr>());
++    if constexpr (bitsize == 8) {
++        code.STLXRB(Wseen, Wnew, Xcell);
++    } else if constexpr (bitsize == 16) {
++        code.STLXRH(Wseen, Wnew, Xcell);
++    } else if constexpr (bitsize == 32) {
++        code.STLXR(Wseen, Wnew, Xcell);
++    } else {
++        code.STLXR(Wseen, Xnew, Xcell);
++    }
++    code.CBNZ(Wseen, again);
++    code.l(done);
++    return accesses;
++}
++
++void AddFastmemPatch(oaknut::CodeGenerator& code, EmitContext& ctx, CodePtr access, DoNotFastmemMarker marker) {
++    ctx.ebi.fastmem_patch_info.emplace(
++        access - ctx.ebi.entry_point,
++        FastmemPatchInfo{
++            .marker = marker,
++            .fc = FakeCall{
++                .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++            },
++            .recompile = ctx.conf.recompile_on_fastmem_failure,
++        });
++}
++
++template<size_t bitsize>
++void InlineEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
++    const size_t pointers = *ctx.conf.state_exclusive_pointers_offset;
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++    auto Rvalue = ctx.reg_alloc.WriteReg<gpr_bits<bitsize>>(inst);
++    ctx.fpsr.Spill();
++    FastmemSpillFlags(ctx);
++    RegAlloc::Realize(Xaddr, Rvalue);
++
++    SharedLabel again = GenSharedLabel(), busy = GenSharedLabel(), marked = GenSharedLabel();
++    const oaknut::XReg Xstripe = Xscratch0, Xreservation = Xscratch1, Xgeneration = Xscratch2;
++
++    // ExclusiveMonitor::StripeIndex
++    code.LDP(Xstripe, Xreservation, Xstate, pointers);
++    code.EOR(Wscratch2, Xaddr->toW(), Xaddr->toW(), LSR, ExclusiveMonitor::kStripeBits);
++    code.UBFX(Wscratch2, Wscratch2, ExclusiveMonitor::kGroupBits, ExclusiveMonitor::kStripeBits);
++    code.ADD(Xstripe, Xstripe, Xscratch2, LSL, 6);
++    code.l(*again);
++    code.LDAR(Xgeneration, Xstripe);
++    code.STR(Xstripe, Xreservation, offsetof(ExclusiveReservation, stripe));
++    code.MOV(Wscratch0, Xaddr->toW());  // the upper half can be anything
++    code.STP(Xscratch0, Xgeneration, Xreservation, offsetof(ExclusiveReservation, address));
++    code.AND(Xscratch0, Xgeneration, 1);
++    code.CBNZ(Xscratch0, *busy);
++    // The result can be the register the address is in.
++    const CodePtr access = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xfastmem, *Xaddr, false, true);
++    EmitStoreReserved<bitsize>(code, Rvalue->toX(), Xreservation);
++    code.l(*marked);
++    code.MOV(Wscratch0, 1);
++    code.STRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, pointers, Xaddr = *Xaddr, Rvalue = *Rvalue, again, busy, marked, access, Xstripe, Xreservation, Xgeneration] {
++        // Another thread's store is under way. The function we go to when it
++        // takes long gives the core away.
++        oaknut::Label spin, free, served;
++        code.l(*busy);
++        code.LDR(Xstripe, Xreservation, offsetof(ExclusiveReservation, stripe));
++        code.MOV(Wscratch1, 64);
++        code.l(spin);
++        code.YIELD();
++        code.LDAR(Xgeneration, Xstripe);
++        code.TBZ(Xgeneration, 0, free);
++        code.SUB(Wscratch1, Wscratch1, 1);
++        code.CBNZ(Wscratch1, spin);
++
++        AddFastmemPatch(code, ctx, access, marker);
++        code.MOV(Xscratch0, Xaddr);
++        EmitRelocation(code, ctx, WrappedExclusiveReadMemoryLinkTarget(bitsize));
++        ctx.conf.emit_check_memory_abort(code, ctx, inst, served);
++        code.l(served);
++        EmitZeroExtendCallbackResult<bitsize>(code, Rvalue.toW(), Wscratch0);
++        code.B(*marked);
++
++        code.l(free);
++        code.LDR(Xreservation, Xstate, pointers + 8);
++        code.B(*again);
++    });
++}
++
++template<size_t bitsize>
++void InlineEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
++    const size_t pointers = *ctx.conf.state_exclusive_pointers_offset;
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++    auto Rvalue = ctx.reg_alloc.ReadReg<gpr_bits<bitsize>>(args[2]);
++    auto Wfailed = ctx.reg_alloc.WriteW(inst);
++    ctx.fpsr.Spill();
++    ctx.reg_alloc.SpillFlags();
++    RegAlloc::Realize(Xaddr, Rvalue, Wfailed);
++    const auto scratch0 = ctx.reg_alloc.TakeScratchGpr();
++    const auto scratch1 = ctx.reg_alloc.TakeScratchGpr();
++    const oaknut::XReg Xstripe = scratch0.X(), Xexpected = scratch1.X();
++    const oaknut::XReg Xgeneration = Xscratch1, Xseen = Xscratch2;
++
++    SharedLabel fail = GenSharedLabel(), end = GenSharedLabel();
++
++    // Wfailed can be the register of an operand, or a guest register that an
++    // abort must leave alone: it is written last.
++    code.LDRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
++    code.CBZ(Wscratch0, *fail);
++    code.LDR(Xscratch2, Xstate, pointers + 8);
++    code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
++    code.LDP(Xscratch0, Xgeneration, Xscratch2, offsetof(ExclusiveReservation, address));
++    code.SUB(Xscratch0, Xscratch0, Xaddr->toW(), oaknut::AddSubExt::UXTW);
++    code.CBNZ(Xscratch0, *fail);
++    code.LDR(Xstripe, Xscratch2, offsetof(ExclusiveReservation, stripe));
++    EmitLoadReserved<bitsize>(code, Xexpected, Xscratch2);
++    // The reservation is used up: a host address is no guest address.
++    code.STR(Xstripe, Xscratch2, offsetof(ExclusiveReservation, address));
++
++    // The stripe is ours if nobody stored since the LDREX.
++    code.ADD(Xscratch0, Xgeneration, 1);
++    if (HostHasLse()) {
++        code.MOV(Xseen, Xgeneration);
++        code.CASA(Xseen, Xscratch0, Xstripe);
++        code.CMP(Xseen, Xgeneration);
++        code.B(NE, *fail);
++    } else {
++        oaknut::Label again;
++        code.l(again);
++        code.LDAXR(Xseen, Xstripe);
++        code.CMP(Xseen, Xgeneration);
++        code.B(NE, *fail);
++        code.STXR(Wscratch2, Xscratch0, Xstripe);
++        code.CBNZ(Wscratch2, again);
++    }
++
++    code.ADD(Xscratch0, Xfastmem, Xaddr->toW(), oaknut::AddSubExt::UXTW);
++    const std::vector<CodePtr> accesses = EmitCompareAndSwap<bitsize>(code, Xseen, Xexpected, Rvalue->toX(), Xscratch0);
++
++    code.ADD(Xscratch0, Xgeneration, 2);
++    code.CSEL(Xscratch0, Xscratch0, Xgeneration, EQ);
++    code.STLR(Xscratch0, Xstripe);
++    code.CSET(Wfailed, NE);
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, pointers, Xaddr = *Xaddr, Rvalue = *Rvalue, Wfailed = *Wfailed, fail, end, accesses, Xstripe, Xgeneration] {
++        code.l(*fail);
++        code.MOV(Wfailed, 1);
++        code.B(*end);
++
++        // The guest's memory did not let us. Gives back the stripe and the
++        // reservation, and does it all again through the callback.
++        for (const CodePtr access : accesses) {
++            AddFastmemPatch(code, ctx, access, marker);
++        }
++        oaknut::Label served;
++        code.STLR(Xgeneration, Xstripe);
++        code.LDR(Xscratch1, Xstate, pointers + 8);
++        code.MOV(Wscratch0, Xaddr.toW());
++        code.STR(Xscratch0, Xscratch1, offsetof(ExclusiveReservation, address));
++        code.MOV(Xscratch1, Rvalue.toX());
++        EmitRelocation(code, ctx, WrappedExclusiveWriteMemoryLinkTarget(bitsize));
++        ctx.conf.emit_check_memory_abort(code, ctx, inst, served);
++        code.l(served);
++        code.MOV(Wfailed, Wscratch0);
++        code.B(*end);
++    });
++
++    code.l(*end);
++}
++
+ }  // namespace
+ 
+ template<size_t bitsize>
+@@ -733,6 +1020,14 @@ void EmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* ins
+ 
+ template<size_t bitsize>
+ void EmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if constexpr (bitsize <= 64) {
++        if (CanInlineExclusive(ctx, inst->GetArg(2))) {
++            if (const auto marker = ShouldFastmem(ctx, inst)) {
++                InlineEmitExclusiveReadMemory<bitsize>(code, ctx, inst, *marker);
++                return;
++            }
++        }
++    }
+     CallbackOnlyEmitExclusiveReadMemory<bitsize>(code, ctx, inst);
+ }
+ 
+@@ -755,6 +1050,14 @@ void EmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* in
+ 
+ template<size_t bitsize>
+ void EmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if constexpr (bitsize <= 64) {
++        if (CanInlineExclusive(ctx, inst->GetArg(3))) {
++            if (const auto marker = ShouldFastmem(ctx, inst)) {
++                InlineEmitExclusiveWriteMemory<bitsize>(code, ctx, inst, *marker);
++                return;
++            }
++        }
++    }
+     CallbackOnlyEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
+ }
+ 
+diff --git a/src/dynarmic/backend/arm64/exclusive_monitor.cpp b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
+index 944ab25..7ae9bf0 100644
+--- a/src/dynarmic/backend/arm64/exclusive_monitor.cpp
++++ b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
+@@ -37,7 +37,7 @@ bool ExclusiveMonitor::CheckAndClear(size_t processor_id, VAddr address) {
+     // Only this processor's own slot is examined. Invalidating every other
+     // processor's reservation - and taking a process-wide lock to do it - is
+     // how upstream models a store to the granule; here a successful exclusive
+-    // store bumps its stripe's generation instead, and the other processors'
++    // store moves its stripe's generation on instead, and the other processors'
+     // STREX fail on that (DoExclusiveOperation). What is left for this check:
+     // a store with no matching load of the same address has to fail.
+     const VAddr reserved =
+diff --git a/src/dynarmic/backend/arm64/host_features.h b/src/dynarmic/backend/arm64/host_features.h
+new file mode 100644
+index 0000000..bba6a3c
+--- /dev/null
++++ b/src/dynarmic/backend/arm64/host_features.h
+@@ -0,0 +1,38 @@
++// Throwback32 file, GPL-3.0-or-later; see LICENSE.
++
++#pragma once
++
++#if defined(__linux__)
++#    include <sys/auxv.h>
++#endif
++#if defined(__ANDROID__)
++#    include <cstring>
++
++#    include <sys/system_properties.h>
++#endif
++
++namespace Dynarmic::Backend::Arm64 {
++
++/// Whether every core has the ARMv8.1 atomics (CAS and the like). Emitted code
++/// depends on it, so it is part of the key of saved code (SharedCode::Impl).
++inline bool HostHasLse() {
++    static const bool has = [] {
++#if defined(__linux__)
++        constexpr unsigned long kHwcapAtomics = 1 << 8;
++#    if defined(__ANDROID__)
++        // Its kernel says yes for all cores, and only the small ones have them
++        // (compiler-rt's outline atomics leave it out too).
++        char arch[PROP_VALUE_MAX] = {};
++        if (__system_property_get("ro.arch", arch) > 0 && std::strncmp(arch, "exynos9810", 10) == 0) {
++            return false;
++        }
++#    endif
++        return (getauxval(AT_HWCAP) & kHwcapAtomics) != 0;
++#else
++        return false;
++#endif
++    }();
++    return has;
++}
++
++}  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index d290e52..10707df 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -253,6 +253,13 @@ static bool WritesResultLast(IR::Inst& inst) {
+     case IR::Opcode::A32ReadMemory16:
+     case IR::Opcode::A32ReadMemory32:
+     case IR::Opcode::A32ReadMemory64:
++    case IR::Opcode::A32ExclusiveReadMemory8:
++    case IR::Opcode::A32ExclusiveReadMemory16:
++    case IR::Opcode::A32ExclusiveReadMemory32:
++    case IR::Opcode::A32ExclusiveWriteMemory8:
++    case IR::Opcode::A32ExclusiveWriteMemory16:
++    case IR::Opcode::A32ExclusiveWriteMemory32:
++    case IR::Opcode::A32ExclusiveWriteMemory64:
+         return true;
+     case IR::Opcode::LogicalShiftLeft32:
+     case IR::Opcode::LogicalShiftRight32:
+@@ -1134,6 +1141,12 @@ RegAlloc::TakenFpr::TakenFpr(RegAlloc& reg_alloc, int index)
+     }
+ }
+ 
++RegAlloc::ScratchGpr::ScratchGpr(RegAlloc& reg_alloc)
++        : index{reg_alloc.AllocateRegister(reg_alloc.gprs, reg_alloc.gpr_order)}, info{reg_alloc.gprs[index]} {
++    reg_alloc.SpillGpr(index);
++    info.SetupScratchLocation();
++}
++
+ void RegAlloc::SpillGpr(int index) {
+     ASSERT(!gprs[index].locked && !gprs[index].realized);
+     if (gprs[index].values.empty()) {
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index 9bc84f2..9534771 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -331,6 +331,21 @@ public:
+         HostLocInfo& info;
+     };
+     [[nodiscard]] TakenFpr TakeFpr(int index) { return TakenFpr{*this, index}; }
++    // A general register for the emitter alone, for as long as the result lives.
++    // Take it when all operands and the result are realized.
++    class ScratchGpr {
++    public:
++        explicit ScratchGpr(RegAlloc& reg_alloc);
++        ~ScratchGpr() { info.realized = false; }
++        ScratchGpr(const ScratchGpr&) = delete;
++        ScratchGpr& operator=(const ScratchGpr&) = delete;
++        oaknut::XReg X() const { return oaknut::XReg{index}; }
++
++    private:
++        const int index;
++        HostLocInfo& info;
++    };
++    [[nodiscard]] ScratchGpr TakeScratchGpr() { return ScratchGpr{*this}; }
+     // Where the emitter is in the block.
+     void SetPosition(IR::Block::iterator inst, IR::Block::iterator end) {
+         position = inst;
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+index add4eea..a9deb89 100644
+--- a/src/dynarmic/common/saved_code.cpp
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -26,7 +26,7 @@ constexpr u64 kFileMagic = 0x45564153'32334254ull;  // "TB32SAVE"
+ // 1: fixed-size fields, code as linked (patch 0029). 2: varints, linked words
+ // as 0, each record compressed with LZ4 (0031). 3: regions of blocks as they
+ // are used (0040). A file in another format is started over.
+-constexpr u32 kFormat = 3;
++constexpr u32 kFormat = 4;
+ constexpr std::size_t kHeaderSize = 32;
+ constexpr u32 kRegionMagic = 0x33474552;  // "REG3"
+ // A region is closed when it holds this much. LZ4 finds repeats 64 KB back, so
+diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
+index b3dbefa..f577e26 100644
+--- a/src/dynarmic/common/shared_code.cpp
++++ b/src/dynarmic/common/shared_code.cpp
+@@ -123,6 +123,7 @@ bool SharedCode::SaveTo(const std::string& path, std::uint64_t key, std::size_t
+     if (impl->saved.load() != nullptr) {
+         return true;
+     }
++    key ^= Impl::host_key.load();
+     const auto t0 = std::chrono::steady_clock::now();
+     const Impl::ImageMaker* const maker = Impl::image_maker.load();
+     image = image && maker != nullptr && !verify && !impl->verify;
+diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
+index 3883068..7288c83 100644
+--- a/src/dynarmic/common/shared_code.h
++++ b/src/dynarmic/common/shared_code.h
+@@ -138,6 +138,9 @@ struct SharedCode::Impl {
+         bool (*write)(const std::string& path, u64 key, ImageConfig config, const SavedReader& journal, const GuestCode& guest_code);
+     };
+     static inline std::atomic<const ImageMaker*> image_maker{nullptr};
++    // What the backend's code depends on in this host's CPU: part of the key of
++    // the files.
++    static inline std::atomic<u64> host_key{0};
+     std::atomic<ImageConfig> image_config{};
+ 
+     /// Bumped by every invalidation. A block translated across a bump may hold
+diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
+index 91daadf..6f295b3 100644
+--- a/src/dynarmic/interface/exclusive_monitor.h
++++ b/src/dynarmic/interface/exclusive_monitor.h
+@@ -39,14 +39,14 @@ public:
+         // The guest's LDREX, and no lock. Each processor owns its reservation,
+         // so nothing here is shared. Besides the value it read, the
+         // reservation records the generation of the address's stripe, which
+-        // every successful exclusive store to that stripe bumps (see
++        // every successful exclusive store to that stripe changes (see
+         // DoExclusiveOperation). The generation is read before the value: a
+         // store that lands in between then fails this processor's STREX, which
+         // the guest retries, and never lets a stale value through.
+         Reservation& own = reservations[processor_id];
+         __atomic_store_n(&own.address, masked_address, __ATOMIC_RELAXED);
+-        own.generation =
+-            StripeFor(masked_address).generation.load(std::memory_order_acquire);
++        own.stripe = &stripes[StripeIndex(masked_address)];
++        own.generation = own.stripe->WaitUntilFree();
+         const T value = op();
+         std::memcpy(own.value.data(), &value, sizeof(T));
+         return value;
+@@ -65,12 +65,17 @@ public:
+     ///
+     /// Upstream walked every processor slot here under one process-wide
+     /// spinlock, so with dozens of guest threads every atomic waited for every
+-    /// other thread's atomics. Here the lock and the generation belong to one
+-    /// of kStripeCount stripes, picked by address: exclusive stores to
+-    /// different addresses do not meet, and those to the same address are
+-    /// serialized, as the hardware does too. A plain store that puts the same
+-    /// value back is not seen (upstream does not see it either): catching it
+-    /// would cost a check on every guest store.
++    /// other thread's atomics. Here one of kStripeCount generations, picked by
++    /// address, is both the lock and the count: a store takes it from the even
++    /// number its LDREX saw to the odd one after it, which fails when anybody
++    /// stored since, and leaves the next even number. A store that found
++    /// another value in memory puts the old number back: it changed nothing.
++    /// A plain store that puts the same value back is not seen (upstream does
++    /// not see it either): catching it would cost a check on every guest store.
++    ///
++    /// The arm64 backend emits this and ReadAndMark in place
++    /// (emit_arm64_memory.cpp, InlineEmitExclusive*); they share the structs
++    /// below and have to follow the same steps.
+     template<typename T, typename Function>
+     bool DoExclusiveOperation(size_t processor_id, VAddr address, Function op) {
+         static_assert(std::is_trivially_copyable_v<T>);
+@@ -81,14 +86,14 @@ public:
+         const Reservation& own = reservations[processor_id];
+         T saved_value;
+         std::memcpy(&saved_value, own.value.data(), sizeof(T));
+-        Stripe& stripe = StripeFor(address & RESERVATION_GRANULE_MASK);
+-        stripe.Lock();
+-        const std::uint64_t generation = stripe.generation.load(std::memory_order_relaxed);
+-        const bool stored = generation == own.generation && op(saved_value);
+-        if (stored) {
+-            stripe.generation.store(generation + 1, std::memory_order_release);
++        Stripe& stripe = *own.stripe;
++        const std::uint64_t generation = own.generation;
++        std::uint64_t seen = generation;
++        if (!stripe.generation.compare_exchange_strong(seen, generation + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
++            return false;
+         }
+-        stripe.Unlock();
++        const bool stored = op(saved_value);
++        stripe.generation.store(stored ? generation + 2 : generation, std::memory_order_release);
+         return stored;
+     }
+ 
+@@ -97,33 +102,50 @@ public:
+     /// Unmark processor id
+     void ClearProcessor(size_t processor_id);
+ 
+-private:
+-    // A lock and a generation per group of addresses; alignas keeps two
+-    // stripes off one cache line. 16-byte groups, so the LDREXD/STREXD pair
+-    // and the narrower exclusives inside it share a stripe.
++    // The generation of a group of addresses, odd while a store is under way;
++    // alignas keeps two stripes off one cache line. 16-byte groups, so the
++    // LDREXD/STREXD pair and the narrower exclusives inside it share a stripe.
+     struct alignas(64) Stripe {
+         std::atomic<std::uint64_t> generation{0};
+-        std::atomic<std::uint32_t> lock{0};
+-
+-        void Lock() {
+-            for (unsigned spins = 0; lock.exchange(1, std::memory_order_acquire) != 0;) {
+-                while (lock.load(std::memory_order_relaxed) != 0) {
+-                    if (++spins > 64) {
+-                        // The holder's host thread may be descheduled.
+-                        Yield();
+-                    }
++
++        std::uint64_t WaitUntilFree() const {
++            for (unsigned spins = 0;; ++spins) {
++                const std::uint64_t now = generation.load(std::memory_order_acquire);
++                if (now % 2 == 0) {
++                    return now;
++                }
++                if (spins > 64) {
++                    // The storing host thread may be descheduled.
++                    Yield();
+                 }
+             }
+         }
+-        void Unlock() { lock.store(0, std::memory_order_release); }
+     };
+-    static constexpr size_t kStripeCount = 1024;  // the top 10 bits of the hash below
+-    static void Yield();
+-    Stripe& StripeFor(VAddr masked_address) {
+-        const std::uint64_t group = masked_address >> 4;
+-        return stripes[(group * 0x9E37'79B9'7F4A'7C15ull) >> 54];  // top 10 bits
++    static constexpr unsigned kStripeBits = 10;
++    static constexpr size_t kStripeCount = size_t{1} << kStripeBits;
++    static constexpr unsigned kGroupBits = 4;
++    // Two instructions in emitted code. Groups less than 16 KiB apart never share.
++    static constexpr size_t StripeIndex(VAddr address) {
++        return ((address ^ (address >> kStripeBits)) >> kGroupBits) % kStripeCount;
+     }
+ 
++    // What one processor's last LDREX saw. Written by every LDREX and STREX, so
++    // no two of them may share a cache line: threads that never touch the same
++    // guest memory would wait for each other.
++    struct alignas(64) Reservation {
++        VAddr address = INVALID_EXCLUSIVE_ADDRESS;
++        std::uint64_t generation = 0;
++        Vector value{};
++        Stripe* stripe = nullptr;
++    };
++
++    // For emitted code. They stay where they are as long as the monitor lives.
++    Stripe* Stripes() { return stripes.get(); }
++    Reservation* ReservationOf(size_t processor_id) { return &reservations[processor_id]; }
++
++private:
++    static void Yield();
++
+     bool CheckAndClear(size_t processor_id, VAddr address);
+ 
+     void Lock();
+@@ -137,15 +159,6 @@ private:
+     static constexpr VAddr RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFFFull;
+     static constexpr VAddr INVALID_EXCLUSIVE_ADDRESS = 0xDEAD'DEAD'DEAD'DEADull;
+ 
+-    // What one processor's last LDREX saw. Written by every LDREX and STREX, so
+-    // no two of them may share a cache line: threads that never touch the same
+-    // guest memory would wait for each other.
+-    struct alignas(64) Reservation {
+-        VAddr address = INVALID_EXCLUSIVE_ADDRESS;
+-        std::uint64_t generation = 0;
+-        Vector value{};
+-    };
+-
+     SpinLock lock;
+     std::vector<Reservation> reservations;
+     std::unique_ptr<Stripe[]> stripes;
