@@ -1,6 +1,8 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.os.Build
+import androidx.annotation.RequiresApi
 import java.io.File
 import java.io.RandomAccessFile
 
@@ -70,7 +72,7 @@ object GuestLibraries {
             return false
         }
         ArmbatLog.i(TAG, "launch: guest System.load($path) is the archive's $file")
-        GuestNatives.libraryLoaded(file)
+        GuestNatives.libraryLoaded(file, requester())
         return true
     }
 
@@ -84,8 +86,36 @@ object GuestLibraries {
             return false
         }
         ArmbatLog.i(TAG, "launch: guest System.load($path) is an ARMv7 file")
-        GuestNatives.loadGuestFile(path)?.let { throw UnsatisfiedLinkError(it) }
+        GuestNatives.loadGuestFile(path, requester())?.let { throw UnsatisfiedLinkError(it) }
         return true
+    }
+
+    /**
+     * The class loader the library now being loaded is loaded for: that of the
+     * class that asked for it, whose classes the library's JNI_OnLoad finds on
+     * a device. Null when nobody but the container and the platform is on the
+     * stack, and on Android 13 and older, which cannot walk it; the archive's
+     * own loader serves then.
+     *
+     * Netflix hides the classes libe272.so registers its methods on in an
+     * encrypted dex with a loader of its own. A class of that dex asks the
+     * loader above it (the archive's, here) for the library's path with
+     * findLibrary, then System.loads it.
+     */
+    internal fun requester(): ClassLoader? = if (Build.VERSION.SDK_INT < 34) null else walkToRequester()
+
+    /**
+     * The first class on the stack that is neither the container's nor the
+     * platform's. An archive's loader that hands findLibrary on to the
+     * archive's own loader is passed over: it answers for somebody else.
+     */
+    @RequiresApi(34)
+    internal fun walkToRequester(): ClassLoader? {
+        val passed = setOf(GuestLibraries::class.java.classLoader, Any::class.java.classLoader)
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk { frames ->
+            frames.filter { it.methodName != "findLibrary" && it.declaringClass.classLoader !in passed }
+                .findFirst().map { it.declaringClass.classLoader }.orElse(null)
+        }
     }
 
     /**

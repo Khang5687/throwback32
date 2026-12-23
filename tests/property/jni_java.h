@@ -61,6 +61,7 @@ struct Class {
     bool boot = false;
     bool listing_fails = false;    // getDeclaredMethods throws
     bool only_art_finds = false;   // not on the application's class loader
+    Object* only_on = nullptr;     // on this class loader and no other
     std::deque<Method> methods;
     std::deque<Field> fields;
     Object* object = nullptr;  // its java.lang.Class
@@ -336,6 +337,9 @@ inline void AddFramework() {
         [](Object*, const jvalue* args) {
             const std::string name = J().Get(args[0].l, "forName")->text;
             for (const auto& [slashed, known] : J().classes) {
+                if (known->only_on != nullptr && known->only_on != J().Get(args[2].l, "forName")) {
+                    continue;
+                }
                 if (Dotted(slashed) == name && !known->only_art_finds && slashed.find('.') == std::string::npos) {
                     return Answer(known->object);
                 }
@@ -559,7 +563,7 @@ inline void BuildTable() {
         J().Entering("FindClass");
         J().CheckText(name, "FindClass");
         const auto found = J().classes.find(name);
-        if (found == J().classes.end()) {
+        if (found == J().classes.end() || found->second->only_on != nullptr) {
             J().Throw("java/lang/NoClassDefFoundError", name);
             return nullptr;
         }

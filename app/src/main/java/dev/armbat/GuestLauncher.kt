@@ -203,7 +203,7 @@ class GuestLauncher(private val host: Activity) {
          */
         override fun findLibrary(name: String): String? {
             ArmbatLog.i(TAG, "launch: guest System.loadLibrary($name)")
-            GuestNatives.libraryLoaded(name)
+            GuestNatives.libraryLoaded(name, GuestLibraries.requester())
             return super.findLibrary(name)
         }
     }

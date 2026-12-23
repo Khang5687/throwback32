@@ -2,11 +2,15 @@
 package dev.armbat
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.function.Supplier
 
 /**
  * Only an ARMv7 file goes to the guest on System.load: an arm64 library the
@@ -49,5 +53,60 @@ class GuestLibrariesTest {
     fun shortOrMissingFileIsNotARMv7() {
         assertFalse(GuestLibraries.isArmElf(file(header(1, 40).copyOf(19))))
         assertFalse(GuestLibraries.isArmElf(File(folder.root, "absent.so")))
+    }
+
+    /** A class that asks for a library: by a call, or by reflection ([method]) as Netflix's does. */
+    class Asks(private val next: Any, private val method: String) : Supplier<ClassLoader?> {
+        @Suppress("UNCHECKED_CAST")
+        override fun get(): ClassLoader? =
+            if (method.isEmpty()) {
+                (next as Supplier<ClassLoader?>).get()
+            } else {
+                next.javaClass.getMethod(method).apply { isAccessible = true }.invoke(next) as ClassLoader?
+            }
+    }
+
+    /** An archive's loader that hands the question on. */
+    class HandsOn(private val next: Supplier<ClassLoader?>) {
+        fun findLibrary(): ClassLoader? = next.get()
+    }
+
+    /** A loader of the archive's own, with these two classes on it. */
+    private class ArchiveLoader(parent: ClassLoader) : ClassLoader(parent) {
+        override fun loadClass(name: String, resolve: Boolean): Class<*> {
+            if (name != Asks::class.java.name && name != HandsOn::class.java.name) {
+                return super.loadClass(name, resolve)
+            }
+            return findLoadedClass(name) ?: run {
+                val bytes = parent.getResourceAsStream(name.replace('.', '/') + ".class")!!.use { it.readBytes() }
+                defineClass(name, bytes, 0, bytes.size)
+            }
+        }
+
+        fun make(type: Class<*>, vararg arguments: Any): Any =
+            loadClass(type.name).constructors.single().newInstance(*arguments)
+
+        @Suppress("UNCHECKED_CAST")
+        fun asks(next: Any, method: String) = make(Asks::class.java, next, method) as Supplier<ClassLoader?>
+    }
+
+    // Stands where findLibrary of the archive's loader and System.load do: the container's.
+    private val container = Supplier { GuestLibraries.walkToRequester() }
+
+    @Test
+    fun aLibraryIsLoadedForTheLoaderOfTheClassThatAsks() {
+        val parent = javaClass.classLoader!!
+        val archive = ArchiveLoader(parent)
+        val hidden = ArchiveLoader(parent)
+        assertNotSame(archive.loadClass(Asks::class.java.name), hidden.loadClass(Asks::class.java.name))
+        for (method in listOf("", "get")) {
+            val asks = hidden.asks(container, method)
+            assertSame(hidden, asks.get())
+            // A class of the archive's further down the stack is not asking.
+            assertSame(hidden, archive.asks(asks, method).get())
+        }
+        // The archive's loader hands a question of the hidden class on.
+        assertSame(hidden, hidden.asks(archive.make(HandsOn::class.java, container), "findLibrary").get())
+        assertNull("nobody but the container asks", container.get())
     }
 }
