@@ -503,6 +503,23 @@ internal fun FrameRateDialog(
     )
 }
 
+/** Whether the game plays without a network ([GuestOffline]); from its next start. */
+@Composable
+private fun OfflineRow(app: ApkInfo) {
+    val context = LocalContext.current
+    var offline by remember(app.packageName) { mutableStateOf(GuestOffline.stored(context, app.packageName)) }
+    fun pick(on: Boolean) {
+        GuestOffline.store(context, app.packageName, on)
+        offline = on
+    }
+    ListItem(
+        modifier = Modifier.clickable(role = Role.Switch) { pick(!offline) },
+        headlineContent = { Text(stringResource(R.string.offline)) },
+        supportingContent = { Text(stringResource(R.string.offline_detail)) },
+        trailingContent = { Switch(checked = offline, onCheckedChange = { pick(it) }) },
+    )
+}
+
 @Composable
 fun DetailsScreen(
     app: ApkInfo,
@@ -547,6 +564,7 @@ fun DetailsScreen(
                 InfoLine("ARM64", arm64Label(app))
                 SavedTranslationsRow(savedBytes, enabled = !launching && !alive && savedBytes > 0, alive = alive, onClear = onClearSaved)
                 FrameRateRow(app)
+                OfflineRow(app)
                 SectionTitle(stringResource(R.string.libraries))
                 val libraries = app.arm32 + app.arm64
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {

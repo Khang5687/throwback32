@@ -30,6 +30,7 @@
 #include "armbat/frame_pacing.h"
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
+#include "armbat/guest_kernel.h"
 #include "armbat/guest_stdio.h"
 #include "armbat/hle.h"
 #include "armbat/jni_bridge.h"
@@ -1167,6 +1168,11 @@ Java_dev_armbat_GuestNatives_setReadOnlyDexEnforced(JNIEnv* env, jobject /*self*
         overridden = want_override;
     }
     return done ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_setNetworkOff(JNIEnv* /*env*/, jobject /*self*/, jboolean off) {
+    armbat::SetGuestNetworkOff(off == JNI_TRUE);
 }
 
 // Calls Activity.dispatchActivityResult(who, requestCode, resultCode, data,

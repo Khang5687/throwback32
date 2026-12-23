@@ -329,6 +329,7 @@ internal object GuestSlotWorld {
         GuestStorage.ensure(packageName)
         GuestProcess.guestPackage = packageName
         GuestProcess.guestProcess = process
+        GuestOffline.start(context, packageName)
         GuestLauncher.presentGuestAbi(context)
         @Suppress("DEPRECATION")
         val archiveInfo = runCatching {

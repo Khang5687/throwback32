@@ -145,4 +145,6 @@
     <string name="frame_rate">帧率</string>
     <string name="frame_rate_default">默认。老游戏就是按这个帧率制作的。</string>
     <string name="frame_rate_detail">帧率越高画面越流畅，但有些老游戏会运行得过快。更改在游戏下次启动时生效。</string>
+    <string name="offline">离线游玩</string>
+    <string name="offline_detail">游戏没有网络，手机的网络不受影响。适用于一直等待服务器而卡住的老游戏。如果游戏需要下载文件，请先联网让它下载完。更改在游戏下次启动时生效。</string>
 </resources>

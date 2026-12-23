@@ -31,6 +31,11 @@ struct Process;
 // and including AT_NULL), which /proc/self/auxv answers with.
 void SetGuestAuxv(const void* bytes, std::size_t size);
 
+// While on, the guest has no network: a name is not found and an address
+// outside this phone answers ENETUNREACH, as in flight mode. Loopback, local
+// sockets and netlink keep working. Off unless the user picked it for the game.
+void SetGuestNetworkOff(bool off);
+
 // From now on, a PROT_NONE anonymous mmap without an address from this host
 // thread (the guest linker reserving a library) goes into [start, end);
 // start 0 turns it off. The container gives each library it opens at startup

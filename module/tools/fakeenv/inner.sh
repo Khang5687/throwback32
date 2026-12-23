@@ -32,7 +32,7 @@ fake_phone() {
   : > /system_ext/etc/init/init.otranslator.zygote.rc
   cp "$MODSRC"/ksu/* "$M/"
   for f in tb32_launcher libtb32nb.so libtb32_runtime.so; do echo "$f" > "$M/bin/$f"; done
-  for c in chcon resetprop getprop reboot; do cp /stubs/stub.sh /fake/bin/$c; done
+  for c in chcon resetprop getprop reboot cmd; do cp /stubs/stub.sh /fake/bin/$c; done
 }
 # Commands a root tool puts on the PATH of its module scripts.
 tool_commands() {
@@ -274,6 +274,36 @@ scn_service() {
   # Its last line: the file is there before it is complete.
   until has /data/adb/throwback32/status.txt "^root tool: " 2> /dev/null || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
   check "status.txt names the tool and source" has /data/adb/throwback32/status.txt "^root tool: $tool (mount source $(src_of "$tool"))\$"
+}
+
+# --- offline.sh: "Play offline" takes the network from the chosen app only, and again after a reboot.
+scn_offline() {
+  fake_phone
+  st=/data/adb/throwback32
+  mkdir -p $st /data/net
+  offline() { ( ash "$M/offline.sh" "$@" ) > /data/offline.out 2>&1; }
+  rules() { (cd /data/net && ls | tr '\n' ' '); }
+  check "on answers 0" offline on com.game.one
+  check "the chosen app has no network, no other rule is set" [ "$(rules)" = "chain com.game.one " ]
+  offline on com.game.two
+  offline on com.game.one
+  check "each app is listed once" [ "$(sort $st/offline | tr '\n' ' ')" = "com.game.one com.game.two " ]
+  # A reboot: Android forgets the rules, service.sh sets them again.
+  rm -f /data/net/*
+  echo 1 > /data/props/sys.boot_completed
+  ( ash "$M/service.sh" ) > /data/svc.out 2>&1
+  i=0
+  until [ -e /data/net/com.game.one ] && [ -e /data/net/com.game.two ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+  check "both apps are cut again after a reboot" [ "$(rules)" = "chain com.game.one com.game.two " ]
+  offline off com.game.one
+  check "off gives the network back to that app only" [ "$(rules)" = "chain com.game.two " ]
+  offline off com.game.two
+  check "nothing chosen: no list" [ ! -e $st/offline ]
+  check "a name that is no package is refused" [ "$(offline on 'a;b'; echo $?)" = 2 ]
+  # An Android without the commands.
+  rm -r /data/net
+  check "without Android's switch, on answers 1" [ "$(offline on com.game.one; echo $?)" = 1 ]
+  check "and stores nothing" [ ! -e $st/offline ]
 }
 
 # --- savedtrim.sh: all games' saved translations under 1 GB, oldest first, never a running game's file.
@@ -1188,7 +1218,7 @@ scn_dump() {
   grep -E "^$(src_of "$tool") " /proc/mounts
   echo "== files"
   (cd / && find mnt/tb32 system/bin system/lib64 -type f | sort | xargs cksum)
-  # own.sh, new since the ref and not read on a OnePlus, is left out of folder listings below.
+  # own.sh and offline.sh, new since the ref (offline.sh does nothing without a list), are left out of folder listings below.
   echo "== props"
   (cd /data/props && for p in *; do echo "$p=$(cat "$p")"; done)
   echo "== state"
@@ -1203,14 +1233,14 @@ scn_dump() {
   echo "== boots that do not complete, until the guard acts"
   for i in 1 2 3; do run_boot; done
   cat /data/boot.out /data/boot.rc
-  ls "$M" /data/adb/throwback32 | grep -v '^own\.sh$'
+  ls "$M" /data/adb/throwback32 | grep -v '^\(own\|offline\)\.sh$'
   state_log | grep -v 'took [0-9]* ms'
   rm -f "$M/disable"
   echo "== install and toggle (su, the tool's files)"
   unset KSU APATCH MAGISK_VER_CODE
   tool_files "$tool"
   [ "$tool" = ksu ] && cp /stubs/stub.sh /fake/bin/ksud
-  ( ash "$MODSRC/phone/install.sh" /data/x.zip ) 2>&1 | sed 's/ own\.sh / /'
+  ( ash "$MODSRC/phone/install.sh" /data/x.zip ) 2>&1 | sed 's/ own\.sh / /; s/ offline\.sh / /'
   ( ash "$MODSRC/phone/toggle.sh" off ) 2>&1
   ( ash "$MODSRC/phone/toggle.sh" on ) 2>&1
   rm -rf /data/adb/modules/tango32

@@ -214,6 +214,12 @@ internal object GuestNatives {
     external fun setReadOnlyDexEnforced(enforced: Boolean): Boolean
 
     /**
+     * Whether the archive's native code has no network: names are not found and
+     * addresses outside this phone are unreachable ([GuestOffline]).
+     */
+    external fun setNetworkOff(off: Boolean)
+
+    /**
      * Calls the guest Activity's dispatchActivityResult(who, requestCode,
      * resultCode, data, reason): a null [who] is the activity's own
      * onActivityResult (where AndroidX's ActivityResultRegistry listens), a

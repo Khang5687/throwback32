@@ -96,6 +96,19 @@ they complete). `guard-test.sh show` prints the log ("2 boots in a row did not c
 `guard-test.sh undo` and a reboot turn the module back on. `tools/guard-toggle-test.sh` runs the switch and
 guard test from a computer (5 reboots).
 
+## Play offline
+
+Some old games hang while they wait for a server, and start fine without a network (Asphalt 8 3.9.0 after its age
+question). In the Throwback32 app, tap the three dots beside the game and pick **Play offline**: that game gets no
+network, the phone and every other app keep it. If the game downloads files, let it finish that first with the
+switch off. Pick it again to give the network back. Without the app:
+
+    su -c 'sh /data/adb/modules/throwback32/offline.sh on com.gameloft.android.ANMP.GloftA8HM'    # or off
+
+It is Android's own firewall for one app (`cmd connectivity set-package-networking-enabled`), set again after each
+boot. Android 15, or a late Android 14: an older one has no such command, and the switch says so. Apps that share
+one user id share the rule. A game installed again gets its rule at the next boot, or when you switch it off and on.
+
 ## When a 32-bit app crashes
 
 It crashes the normal Android way: a tombstone in `/data/tombstones` (the abort message holds the 32-bit

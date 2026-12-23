@@ -52,6 +52,7 @@ fi
     echo "root tool: ${TB32_TOOL:-none} (mount source ${TB32_SRC:-none})"
   } > "$TB32_STATE/status.txt" 2>&1
   tb32_log "service: boot completed, guard cleared"
+  sh "$MODDIR/offline.sh" apply
   [ "$own" = trial ] && exit 0
   # Only our zygote: with tango32 on (gate in post-fs-data) the same service runs tango32's files.
   if [ -n "$ztango" ] && grep -q libtb32nb.so "/proc/$ztango/maps"; then

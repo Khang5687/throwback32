@@ -1,13 +1,12 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@file:OptIn(ExperimentalMaterial3Api::class)
 
 package dev.armbat
 
 import android.text.format.DateUtils
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,13 +23,17 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
@@ -44,6 +47,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -68,9 +75,10 @@ fun RootHomeScreen(
     onSwitch: (Boolean) -> Unit,
     onAddApk: () -> Unit,
     onOpenApp: (RootApps.App) -> Unit,
-    /** Holding a row; null when the panel has one rate only. */
+    /** Null when the panel has one rate only. */
     onFrameRate: ((RootApps.App) -> Unit)?,
     onWorks: (RootApps.App) -> Unit,
+    onOffline: (RootApps.App, Boolean) -> Unit,
     onOpenReport: (CrashReport) -> Unit,
     onSettings: () -> Unit,
     banner: @Composable () -> Unit = {},
@@ -114,25 +122,15 @@ fun RootHomeScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
-                else -> {
-                    if (onFrameRate != null) {
-                        item(key = "apps-hint") {
-                            Text(
-                                stringResource(R.string.root_frame_rate_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
-                    items(apps, key = { "app:" + it.info.packageName }) { app ->
-                        RootAppRow(
-                            app,
-                            onOpen = { onOpenApp(app) },
-                            onHold = onFrameRate?.let { { it(app) } },
-                            onWorks = { onWorks(app) },
-                        )
-                    }
+                else -> items(apps, key = { "app:" + it.info.packageName }) { app ->
+                    RootAppRow(
+                        app,
+                        offline = app.info.packageName in state.offline,
+                        onOpen = { onOpenApp(app) },
+                        onWorks = { onWorks(app) },
+                        onFrameRate = onFrameRate?.let { { it(app) } },
+                        onOffline = { onOffline(app, it) },
+                    )
                 }
             }
             if (waiting.isNotEmpty()) {
@@ -203,19 +201,24 @@ private fun StatusCard(state: RootModule.State, switching: Boolean, message: Str
 }
 
 @Composable
-private fun RootAppRow(app: RootApps.App, onOpen: () -> Unit, onHold: (() -> Unit)?, onWorks: () -> Unit) {
+private fun RootAppRow(
+    app: RootApps.App,
+    offline: Boolean,
+    onOpen: () -> Unit,
+    onWorks: () -> Unit,
+    onFrameRate: (() -> Unit)?,
+    onOffline: (Boolean) -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
     ListItem(
-        modifier = Modifier.combinedClickable(
-            onLongClickLabel = stringResource(R.string.frame_rate),
-            onLongClick = onHold,
-            onClick = onOpen,
-        ),
+        modifier = Modifier.clickable(onClick = onOpen),
         leadingContent = { AppIcon(app.info, Modifier.size(48.dp)) },
         headlineContent = { Text(app.info.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
             val crash = app.lastCrash
             if (crash == null) {
-                Text(listOf(app.info.version, stringResource(R.string.root_app_ok)).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 1)
+                val mode = if (offline) R.string.root_app_offline else R.string.root_app_ok
+                Text(listOf(app.info.version, stringResource(mode)).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 1)
             } else {
                 Text(
                     stringResource(R.string.root_app_last_crash, relativeTime(crash)),
@@ -227,8 +230,38 @@ private fun RootAppRow(app: RootApps.App, onOpen: () -> Unit, onHold: (() -> Uni
         },
         trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onWorks) {
-                    Icon(Icons.Filled.ThumbUp, contentDescription = stringResource(R.string.works_ask))
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.more))
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.works_ask)) },
+                            leadingIcon = { Icon(Icons.Filled.ThumbUp, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onWorks()
+                            },
+                        )
+                        if (onFrameRate != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.frame_rate)) },
+                                leadingIcon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onFrameRate()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.offline)) },
+                            leadingIcon = { Checkbox(checked = offline, onCheckedChange = null) },
+                            onClick = {
+                                menuOpen = false
+                                onOffline(!offline)
+                            },
+                        )
+                    }
                 }
                 FilledTonalButton(onClick = onOpen) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))

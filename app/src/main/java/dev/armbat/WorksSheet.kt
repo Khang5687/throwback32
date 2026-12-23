@@ -154,7 +154,9 @@ fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
                         error = ""
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
-                                WorksReport.send(WorksReport.of(game, choice, target.mode, note, WorksReport.installId(context)))
+                                GuestOffline.ourselves {
+                                    WorksReport.send(WorksReport.of(game, choice, target.mode, note, WorksReport.installId(context)))
+                                }
                             }
                             sending = false
                             result.onSuccess { sent = true }

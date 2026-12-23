@@ -100,6 +100,7 @@ path. It changes the machine it runs on; do not use it on your own.
 | `frame-pacing` | `tb32-frame-pacing-test`: three kinds of 60 fps game on simulated panels of 48 to 165 Hz: 60 frames a second and never more on a faster panel, not one frame moved on a panel that obeys |
 | `library-stamps` | `tb32-library-stamps`: when an unpacked library may be used again and when it is unpacked fresh |
 | `linked-archive` | `tb32-linked-archive <any-guest.apk> <cache> [folder]`: a guest started through a link to a picked file keeps reading its archive while the link moves to the library's copy and the picked file goes |
+| `network-off` | `tb32-network-off`: with "Play offline" on, outside addresses and names are refused in the guest kernel, and this machine itself still answers |
 | `crossing` | `tb32-crossing-bench <tb32-crossing.apk> <cache> [calls] [threads]`: what one guest call into host code costs (GLES draw, JNI, memcpy, mutex); fails on a wrong answer |
 
 Under ASan, `thread-churn` runs with `quarantine_size_mb=0`: ASan's quarantine

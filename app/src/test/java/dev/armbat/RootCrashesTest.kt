@@ -124,6 +124,8 @@ class RootCrashesTest {
         assertFalse(off.running)
         assertFalse(off.onNextBoot)
         assertTrue(off.tango32On)
+        val offline = RootModule.parseState("id=throwback32\ntb32.offline=com.one,com.two,\n")!!.offline
+        assertEquals(setOf("com.one", "com.two"), offline)
         assertNull(RootModule.parseState("id=tango32\nversion=0.2.10\n"))
     }
 

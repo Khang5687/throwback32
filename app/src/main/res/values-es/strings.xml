@@ -116,4 +116,6 @@
     <string name="frame_rate">Fotogramas por segundo</string>
     <string name="frame_rate_default">Predeterminado. Los juegos antiguos se hicieron para esto.</string>
     <string name="frame_rate_detail">Un valor más alto se ve más fluido, pero algunos juegos antiguos van demasiado rápido. El cambio se aplica en el próximo inicio del juego.</string>
+    <string name="offline">Jugar sin conexión</string>
+    <string name="offline_detail">El juego no tiene red; el teléfono la conserva. Para juegos antiguos que se quedan colgados esperando a un servidor. Si el juego descarga archivos, deja que termine primero con conexión. El cambio se aplica en el próximo inicio del juego.</string>
 </resources>

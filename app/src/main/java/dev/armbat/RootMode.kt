@@ -49,6 +49,8 @@ object RootModule {
         val tango32On: Boolean,
         /** The root tool that runs the module, or null when none was found. */
         val tool: RootTool?,
+        /** The packages that play offline ([setOffline]). */
+        val offline: Set<String> = emptySet(),
     )
 
     /** A root manager to open: the tool it belongs to and its start intent. */
@@ -103,6 +105,7 @@ object RootModule {
               echo "tb32.tango32=1"
             fi
             ${RootTool.PROBE}
+            echo "tb32.offline=${'$'}(cat $STATE_DIR/offline 2>/dev/null | tr '\n' ',')"
             true
             """.trimIndent(),
         ) ?: return Probe.NoRoot
@@ -132,6 +135,7 @@ object RootModule {
             onNextBoot = values["tb32.disable"] != "1",
             tango32On = values["tb32.tango32"] == "1",
             tool = RootTool.of(values["tb32.tool"]),
+            offline = values["tb32.offline"].orEmpty().split(',').filterTo(mutableSetOf()) { it.isNotEmpty() },
         )
     }
 
@@ -177,6 +181,14 @@ object RootModule {
 
     /** Read as a switch (LogSwitch, runtime/src/runtime/log.cpp). */
     private const val RATE_FILE = "files/throwback32/switches/debug.armbat.framerate"
+
+    /**
+     * "Play offline" for the installed app [packageName]: the module takes its
+     * network away or gives it back, now and in later boots. False when root is
+     * refused, or the module or this Android cannot do it. Blocking.
+     */
+    fun setOffline(packageName: String, on: Boolean): Boolean =
+        RootShell.run("sh $MODULE_DIR/offline.sh ${if (on) "on" else "off"} '$packageName'") != null
 
     /**
      * The root manager to open for [tool] (null: any tool's), where root is

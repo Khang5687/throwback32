@@ -34,6 +34,8 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
   its own second zygote, and only turns 32-bit apps on after a trial on that phone passed, so the first install
   takes two reboots. One boot that hangs with 32-bit apps on turns the module off until you turn it on again.
   OnePlus phones work as before.
+- "Play offline" for one app (Throwback32 app, the app's menu): that app gets no network, the phone keeps it. For
+  old games that hang while they wait for a server, such as Asphalt 8 3.9.0. Android 15, or a late Android 14.
 - Saved translations of all games together stay under 1 GB: the crash watcher deletes the least recently
   played games' files first, never the file of a game that runs.
 - Saved translations take less space: a new file format (Stack Ball's file: 138 MB to 46 MB). Files of the

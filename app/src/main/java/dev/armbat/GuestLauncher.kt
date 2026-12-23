@@ -414,7 +414,9 @@ class GuestLauncher(private val host: Activity) {
             grantedByAllFiles(permission) || guestPackageManager.grantedAtInstall(permission)
 
         override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
-            if (grantedHere(permission)) {
+            if (GuestOffline.refusesWebView(permission)) {
+                android.content.pm.PackageManager.PERMISSION_DENIED
+            } else if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             } else {
                 super.checkPermission(permission, pid, uid)
@@ -435,7 +437,9 @@ class GuestLauncher(private val host: Activity) {
             }
 
         override fun checkSelfPermission(permission: String): Int =
-            if (grantedHere(permission)) {
+            if (GuestOffline.refusesWebView(permission)) {
+                android.content.pm.PackageManager.PERMISSION_DENIED
+            } else if (grantedHere(permission)) {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             } else {
                 super.checkSelfPermission(permission)
@@ -603,6 +607,8 @@ class GuestLauncher(private val host: Activity) {
                 ?.let { GuestAppWidgets.install(it, guestPackage) }
             APP_OPS_SERVICE -> (super.getSystemService(name) as? android.app.AppOpsManager)
                 ?.let { GuestAppOps.install(it, guestPackage) { permission -> grantedHere(permission) } }
+            CONNECTIVITY_SERVICE -> (super.getSystemService(name) as? android.net.ConnectivityManager)
+                ?.let { GuestOffline.connectivity(it) }
             else -> super.getSystemService(name)
         }
 
@@ -1831,6 +1837,7 @@ class GuestLauncher(private val host: Activity) {
             host.requestedOrientation = prepared.screenOrientation
         }
         frameRate.start(GuestProcess.guestPackage)
+        GuestOffline.start(host, GuestProcess.guestPackage)
         val (virtualWidth, virtualHeight) = prepared.virtualWidth to prepared.virtualHeight
         ArmbatLog.i(
             TAG,
@@ -3536,6 +3543,7 @@ class GuestLauncher(private val host: Activity) {
         // holds the phone; the archive's orientation only applies while it runs.
         runCatching { host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
         runCatching { frameRate.clear() }
+        GuestOffline.end()
         GuestService.stop(host)
         claim.release(this)
         endWorld()

@@ -1902,6 +1902,31 @@ std::string GuestKernel::GuestPathAt(int directory, std::string guest_path) cons
 
 namespace {
 
+std::atomic<bool> g_network_off{false};
+
+// Whether `address` is one the guest cannot reach now (SetGuestNetworkOff).
+bool OutOfReach(const sockaddr_storage& address) {
+    if (!g_network_off.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const auto outside = [](std::uint32_t ipv4) {
+        return ipv4 != INADDR_ANY && (ipv4 >> 24) != IN_LOOPBACKNET;
+    };
+    if (address.ss_family == AF_INET) {
+        return outside(ntohl(reinterpret_cast<const sockaddr_in&>(address).sin_addr.s_addr));
+    }
+    if (address.ss_family == AF_INET6) {
+        const in6_addr& ipv6 = reinterpret_cast<const sockaddr_in6&>(address).sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(&ipv6)) {
+            std::uint32_t ipv4 = 0;
+            std::memcpy(&ipv4, ipv6.s6_addr + 12, sizeof(ipv4));
+            return outside(ntohl(ipv4));
+        }
+        return !IN6_IS_ADDR_LOOPBACK(&ipv6) && !IN6_IS_ADDR_UNSPECIFIED(&ipv6);
+    }
+    return false;
+}
+
 std::string NodeNameHash(const std::string& name) {
     std::uint64_t hash = 0xcbf29ce484222325ull;  // FNV-1a
     for (const unsigned char c : name) {
@@ -1924,6 +1949,10 @@ int NameTaken(const std::string& raw) {
 }
 
 }  // namespace
+
+void SetGuestNetworkOff(bool off) {
+    g_network_off.store(off, std::memory_order_relaxed);
+}
 
 void GuestKernel::SetFifoDirectory(std::string directory) {
     std::error_code error;
@@ -2292,6 +2321,10 @@ std::int32_t GuestKernel::DispatchPrivate(std::uint32_t number, const std::uint3
         }
         if (args[2] < 4 || !arena_.IsMapped(args[1], args[2])) {
             return -EFAULT;
+        }
+        // Numeric addresses never get here: the shim answers them itself.
+        if (g_network_off.load(std::memory_order_relaxed) && name != "localhost") {
+            return -EHOSTUNREACH;
         }
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
@@ -3813,6 +3846,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return 0;
             }
         }
+        if (OutOfReach(storage)) {
+            return -ENETUNREACH;
+        }
         socklen_t host_length = length;
         RedirectSocketName(storage, host_length);
         return ::connect(fd, reinterpret_cast<const sockaddr*>(&storage), host_length) == 0
@@ -4006,6 +4042,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             if (const std::int32_t error = LoadSockaddr(arena_, address, peer_length, &peer); error != 0) {
                 return error;
             }
+            if (address != 0 && OutOfReach(peer)) {
+                return -ENETUNREACH;
+            }
             RedirectSocketName(peer, peer_length);
             const ssize_t result =
                 ::sendto(fd, piece.iov_base, piece.iov_len, flags,
@@ -4061,6 +4100,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             if (sending) {
                 if (const std::int32_t error = LoadSockaddr(arena_, guest.name, address_length, &address); error != 0) {
                     return error;
+                }
+                if (OutOfReach(address)) {
+                    return -ENETUNREACH;
                 }
                 RedirectSocketName(address, address_length);
             }

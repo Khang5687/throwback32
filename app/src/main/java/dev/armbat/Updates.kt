@@ -177,20 +177,24 @@ object Updates {
         update: Update,
         onProgress: (Int) -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        val directory = File(context.cacheDir, "updates").apply { mkdirs() }
+        GuestOffline.ourselves { download(File(context.cacheDir, "updates"), update, onProgress) }
+    }
+
+    private fun download(directory: File, update: Update, onProgress: (Int) -> Unit): File {
+        directory.mkdirs()
         val target = File(directory, update.assetName)
         if (target.isFile) {
             // A file from an earlier offer is only good when it is the exact
             // asset: a newer nightly keeps the name and changes the hash.
             if (runCatching { verify(target, update) }.isSuccess) {
                 onProgress(100)
-                return@withContext target
+                return target
             }
             target.delete()
         }
         directory.listFiles()?.forEach { if (it != target) it.delete() }
         val connection = open(update.url, api = false)
-        try {
+        return try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) {
                 throw IOException("HTTP ${connection.responseCode}")
             }
@@ -261,7 +265,7 @@ object Updates {
     }
 
     private fun query(): Status {
-        val release = fetch(if (channel == NIGHTLY) "tags/$NIGHTLY_TAG" else "latest")
+        val release = GuestOffline.ourselves { fetch(if (channel == NIGHTLY) "tags/$NIGHTLY_TAG" else "latest") }
         val asset = release.assets.firstOrNull { it.name.endsWith(".apk") }
             ?: return Status.Failed("no apk asset in ${release.tag}")
         return if (channel == NIGHTLY) nightly(release, asset) else stable(release, asset)

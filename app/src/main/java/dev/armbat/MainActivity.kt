@@ -1062,6 +1062,18 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun playOffline(packageName: String, on: Boolean) {
+            rootMessage = ""
+            scope.launch {
+                val done = withContext(Dispatchers.IO) { RootModule.setOffline(packageName, on) }
+                if (!done) {
+                    rootMessage = context.getString(R.string.root_offline_failed)
+                }
+                val probe = withContext(Dispatchers.IO) { RootModule.probe(context) }
+                root = (probe as? RootModule.Probe.Found)?.state ?: root
+            }
+        }
+
         LaunchedEffect(storageReady, rootChecked, launchRequests) {
             if (!rootChecked) {
                 return@LaunchedEffect
@@ -1278,6 +1290,7 @@ class MainActivity : ComponentActivity() {
                                     null
                                 },
                                 onWorks = { works = WorksTarget(it.info, WorksReport.Mode.MODULE) },
+                                onOffline = { app, on -> playOffline(app.info.packageName, on) },
                                 onOpenReport = { startActivity(CrashReportActivity.intent(context, it.id)) },
                                 onSettings = { screen = Screen.Settings },
                                 banner = {

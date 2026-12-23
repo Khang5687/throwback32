@@ -203,7 +203,6 @@
     <string name="root_tango32_on">tango32 is on. Turn it off in %1$s, then reboot.</string>
     <string name="root_switch_failed">Could not change the switch. Is root still allowed for Throwback32?</string>
     <string name="root_apps">32-bit apps</string>
-    <string name="root_frame_rate_hint">Hold a game to pick its frame rate.</string>
     <string name="root_frame_rate_failed">Could not keep the frame rate. Is root still allowed for Throwback32?</string>
     <string name="root_apps_empty">No 32-bit apps installed. Add a game here, or install it like any app.</string>
     <string name="root_install_no_game">These extra files need their game first. Add the game, then the files.</string>
@@ -241,4 +240,12 @@
     <string name="frame_rate_value" translatable="false">%1$d Hz</string>
     <string name="frame_rate_default">Default. Old games were made for this.</string>
     <string name="frame_rate_detail">A higher rate looks smoother, but some old games then run too fast. The change counts from the game\'s next start.</string>
+
+    <!-- A game that gets no network (GuestOffline), on its details screen. -->
+    <string name="offline">Play offline</string>
+    <string name="offline_detail">The game gets no network; the phone keeps it. For old games that hang while they wait for a server. If the game downloads files, let it finish that online first. The change counts from the game\'s next start.</string>
+    <!-- Root mode: the same switch in an app's menu, through the module (module/ksu/offline.sh). -->
+    <string name="more">More</string>
+    <string name="root_app_offline">Plays offline</string>
+    <string name="root_offline_failed">Could not change \"Play offline\". It needs root, the newest module, and Android 15 or a late Android 14. Flight mode does the same.</string>
 </resources>

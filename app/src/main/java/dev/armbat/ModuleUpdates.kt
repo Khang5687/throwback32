@@ -32,7 +32,7 @@ object ModuleUpdates {
         val now = System.currentTimeMillis()
         var latest = prefs.getString(LATEST, null)?.let { runCatching { parse(it) }.getOrNull() }
         if (UpdateRules.due(prefs.getLong(CHECKED_AT, 0L), now, DAY_MS)) {
-            val fetched = runCatching { fetch(url) }
+            val fetched = runCatching { GuestOffline.ourselves { fetch(url) } }
                 .onFailure { ArmbatLog.w("Armbat", "module update check failed: ${it.message}") }
                 .getOrNull()
             ArmbatLog.i("Armbat", "module update check: ${installed.versionCode} -> ${fetched?.versionCode}")
