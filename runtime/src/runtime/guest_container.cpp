@@ -67,6 +67,7 @@
 #include <dynarmic/interface/translation_stats.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <memory>
@@ -864,6 +865,30 @@ struct GuestContainer::Impl {
             return A32Machine::Config::kProcessorLimit;
         }
         return processor;
+    }
+
+    // Makes the Thumb function at `from`, which no guest code has run yet, a jump
+    // to `to`: `ldr pc, [pc]` and the address, on a word boundary.
+    void SendToShim(std::uint32_t from, std::uint32_t to) {
+        if ((from & 1) == 0 || to == 0) {
+            return;
+        }
+        std::uint32_t code = from & ~1u;
+        const std::uint32_t page = code & ~static_cast<std::uint32_t>(arena.PageSize() - 1);
+        // The next page is only ours to touch when the jump reaches into it.
+        const std::uint32_t end = ((code + 3) & ~3u) + 8;
+        const std::size_t size = (end - page > arena.PageSize() ? 2 : 1) * arena.PageSize();
+        if (::mprotect(arena.Ptr(page), size, PROT_READ | PROT_WRITE) != 0) {
+            return;
+        }
+        if ((code & 2) != 0) {
+            const std::uint16_t nop = 0xBF00;
+            std::memcpy(arena.Ptr(code), &nop, sizeof(nop));
+            code += 2;
+        }
+        const std::uint32_t jump[2] = {0xF000F8DFu, to};
+        std::memcpy(arena.Ptr(code), jump, sizeof(jump));
+        ::mprotect(arena.Ptr(page), size, PROT_READ);
     }
 
     // Real guest threads whose only job is to lend their stack and their TLS
@@ -2442,6 +2467,15 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     } else {
         ARMBAT_LOG_INFO("Armbat", "network: guest DNS resolver loaded and exported");
         SetGuestNetworkLookup(impl_->bionic->Dlsym(net_handle, "android_getaddrinfofornetwork"));
+        // An import binds to the shim; code that asks dlsym for the name (Mono's
+        // P/Invoke into "libc") gets libc's own function, which asks netd. That
+        // one jumps to the shim.
+        const std::uint32_t libc = impl_->bionic->Dlopen("libc.so", 2 /*RTLD_NOW*/);
+        for (const char* name : {"getaddrinfo", "gethostbyname", "gethostbyname2",
+                                 "gethostbyname_r", "gethostbyname2_r"}) {
+            impl_->SendToShim(libc != 0 ? impl_->bionic->Dlsym(libc, name) : 0,
+                              impl_->bionic->Dlsym(net_handle, name));
+        }
     }
 
     // The guest libc's property calls answer "" when /property_contexts is

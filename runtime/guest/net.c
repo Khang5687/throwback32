@@ -61,8 +61,8 @@ static int armbat_port(const char* service, const struct addrinfo* settings,
     }
     char* end = NULL;
     const long value = strtol(service, &end, 10);
-    if (end != service && *end == '\0') {
-        if (value < 0 || value > 65535) {
+    if (end != service && *end == '\0' && value >= 0) {
+        if (value > 65535) {
             return EAI_SERVICE;
         }
         *port = htons((unsigned short)value);
@@ -111,39 +111,51 @@ static unsigned int armbat_numeric(const char* node, unsigned char bytes[16],
     return AF_INET6;
 }
 
-static struct addrinfo* armbat_entry(unsigned int family, const void* bytes,
-                                     const struct addrinfo* settings, unsigned short port) {
-    struct addrinfo* entry = (struct addrinfo*)calloc(1, sizeof(struct addrinfo));
-    if (entry == NULL) {
-        return NULL;
-    }
-    if (family == AF_INET) {
-        struct sockaddr_in* address = (struct sockaddr_in*)calloc(1, sizeof(struct sockaddr_in));
-        if (address == NULL) {
-            free(entry);
-            return NULL;
+// Adds one address at `*tail`: an entry for the kind of socket asked for, or a
+// UDP and a TCP one when none was, in bionic's order. The address lies behind
+// its entry in one block, as in bionic, so either library's freeaddrinfo fits.
+static int armbat_add(struct addrinfo*** tail, unsigned int family, const void* bytes,
+                      unsigned int scope, const struct addrinfo* settings, unsigned short port) {
+    static const struct {
+        int socktype;
+        int protocol;
+    } kinds[3] = {{SOCK_DGRAM, IPPROTO_UDP}, {SOCK_STREAM, IPPROTO_TCP}, {SOCK_RAW, 0}};
+    for (int kind = 0; kind < 3; ++kind) {
+        const int socktype = kinds[kind].socktype;
+        const int protocol = kinds[kind].protocol;
+        if (settings->ai_socktype != 0 ? settings->ai_socktype != socktype : socktype == SOCK_RAW) {
+            continue;
         }
-        address->sin_family = AF_INET;
-        address->sin_port = port;
-        memcpy(&address->sin_addr, bytes, 4);
-        entry->ai_addr = (struct sockaddr*)address;
-        entry->ai_addrlen = sizeof(struct sockaddr_in);
-    } else {
-        struct sockaddr_in6* address = (struct sockaddr_in6*)calloc(1, sizeof(struct sockaddr_in6));
-        if (address == NULL) {
-            free(entry);
-            return NULL;
+        if (settings->ai_protocol != 0 && protocol != 0 && settings->ai_protocol != protocol) {
+            continue;
         }
-        address->sin6_family = AF_INET6;
-        address->sin6_port = port;
-        memcpy(&address->sin6_addr, bytes, 16);
-        entry->ai_addr = (struct sockaddr*)address;
-        entry->ai_addrlen = sizeof(struct sockaddr_in6);
+        struct addrinfo* entry = (struct addrinfo*)calloc(
+            1, sizeof(struct addrinfo) + sizeof(struct sockaddr_in6));
+        if (entry == NULL) {
+            return EAI_MEMORY;
+        }
+        entry->ai_addr = (struct sockaddr*)(entry + 1);
+        if (family == AF_INET) {
+            struct sockaddr_in* address = (struct sockaddr_in*)entry->ai_addr;
+            address->sin_family = AF_INET;
+            address->sin_port = port;
+            memcpy(&address->sin_addr, bytes, 4);
+            entry->ai_addrlen = sizeof(struct sockaddr_in);
+        } else {
+            struct sockaddr_in6* address = (struct sockaddr_in6*)entry->ai_addr;
+            address->sin6_family = AF_INET6;
+            address->sin6_port = port;
+            memcpy(&address->sin6_addr, bytes, 16);
+            address->sin6_scope_id = scope;
+            entry->ai_addrlen = sizeof(struct sockaddr_in6);
+        }
+        entry->ai_family = (int)family;
+        entry->ai_socktype = socktype;
+        entry->ai_protocol = protocol != 0 ? protocol : settings->ai_protocol;
+        **tail = entry;
+        *tail = &entry->ai_next;
     }
-    entry->ai_family = (int)family;
-    entry->ai_socktype = settings->ai_socktype;
-    entry->ai_protocol = settings->ai_protocol;
-    return entry;
+    return 0;
 }
 
 // Hands `head` out, with ai_canonname on its first entry when the caller asked
@@ -176,9 +188,6 @@ static int armbat_getaddrinfo(const char* node, const char* service,
     if (settings.ai_family != AF_INET && settings.ai_family != AF_INET6) {
         settings.ai_family = AF_UNSPEC;
     }
-    if (settings.ai_socktype == 0) {
-        settings.ai_socktype = SOCK_STREAM;
-    }
 
     if (node == NULL && service == NULL) {
         return EAI_NONAME;
@@ -196,7 +205,7 @@ static int armbat_getaddrinfo(const char* node, const char* service,
         const int passive = (settings.ai_flags & AI_PASSIVE) != 0;
         const unsigned char any4[4] = {passive ? 0 : 127, 0, 0, passive ? 0 : 1};
         const unsigned char any6[16] = {[15] = passive ? 0 : 1};
-        const unsigned int families[2] = {AF_INET, AF_INET6};
+        const unsigned int families[2] = {AF_INET6, AF_INET};  // bionic's order
         struct addrinfo* head = NULL;
         struct addrinfo** tail = &head;
         for (int index = 0; index < 2; ++index) {
@@ -204,15 +213,11 @@ static int armbat_getaddrinfo(const char* node, const char* service,
             if (settings.ai_family != AF_UNSPEC && settings.ai_family != (int)family) {
                 continue;
             }
-            struct addrinfo* entry =
-                armbat_entry(family, family == AF_INET ? (const void*)any4 : (const void*)any6,
-                             &settings, port);
-            if (entry == NULL) {
+            if (armbat_add(&tail, family, family == AF_INET ? (const void*)any4 : (const void*)any6, 0,
+                           &settings, port) != 0) {
                 freeaddrinfo(head);
                 return EAI_MEMORY;
             }
-            *tail = entry;
-            tail = &entry->ai_next;
         }
         if (head == NULL) {
             return EAI_NONAME;
@@ -230,14 +235,16 @@ static int armbat_getaddrinfo(const char* node, const char* service,
     const unsigned int numeric = armbat_numeric(node, number, &scope);
     if (numeric != 0 &&
         (settings.ai_family == AF_UNSPEC || settings.ai_family == (int)numeric)) {
-        struct addrinfo* entry = armbat_entry(numeric, number, &settings, port);
-        if (entry == NULL) {
+        struct addrinfo* head = NULL;
+        struct addrinfo** tail = &head;
+        if (armbat_add(&tail, numeric, number, scope, &settings, port) != 0) {
+            freeaddrinfo(head);
             return EAI_MEMORY;
         }
-        if (numeric == AF_INET6) {
-            ((struct sockaddr_in6*)entry->ai_addr)->sin6_scope_id = scope;
+        if (head == NULL) {
+            return EAI_BADHINTS;  // a UDP stream, say
         }
-        return armbat_named(entry, node, &settings, result);
+        return armbat_named(head, node, &settings, result);
     }
     if (numeric != 0 || (settings.ai_flags & AI_NUMERICHOST) != 0) {
         return EAI_NONAME;
@@ -270,13 +277,10 @@ static int armbat_getaddrinfo(const char* node, const char* service,
                            (settings.ai_family == AF_UNSPEC || settings.ai_family == (int)family) &&
                            (family == AF_INET ? address_length == 4 : address_length == 16);
         if (wanted) {
-            struct addrinfo* entry = armbat_entry(family, packed + offset, &settings, port);
-            if (entry == NULL) {
+            if (armbat_add(&tail, family, packed + offset, 0, &settings, port) != 0) {
                 freeaddrinfo(head);
                 return EAI_MEMORY;
             }
-            *tail = entry;
-            tail = &entry->ai_next;
         }
         offset += armbat_padded(address_length);
     }
@@ -323,7 +327,6 @@ int android_getaddrinfofornetwork(uint64_t network, const char* node, const char
 void freeaddrinfo(struct addrinfo* list) {
     while (list != NULL) {
         struct addrinfo* next = list->ai_next;
-        free(list->ai_addr);
         free(list->ai_canonname);
         free(list);
         list = next;

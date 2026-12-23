@@ -17,9 +17,13 @@ namespace detail {
 struct ArgumentReader {
     std::function<std::uint32_t()> next32;
     std::function<std::uint64_t()> next64;
-    std::function<bool(std::uint32_t, std::string&)> read_string;
+    // Text for %s: up to its terminator, or `limit` bytes of it when that comes
+    // first (a precision bounds what printf may look at).
+    std::function<bool(std::uint32_t, std::size_t limit, std::string&)> read_string;
     // UTF-32 guest wchar_t (4 bytes on ARM32) converted to UTF-8, for %ls.
     std::function<bool(std::uint32_t, std::string&)> read_wide;
+    // %n: the number of bytes written so far.
+    std::function<void(std::uint32_t, std::uint32_t)> store32;
 };
 
 // Renders a guest printf-style format. Each conversion is handed to the host

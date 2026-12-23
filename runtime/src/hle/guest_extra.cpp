@@ -46,6 +46,7 @@
 #include "armbat/guest_newer_api.h"
 #include "armbat/hle.h"
 #include "armbat/guest_modules.h"
+#include "hle_format.h"
 
 // The long tail of libc and libm: everything an ARMv7 image imports that the
 // container can serve by simply calling the host. Layouts that differ between
@@ -146,6 +147,13 @@ GuestTm ToGuest(const struct tm& value) {
     return out;
 }
 
+// The time a guest time_t* points at; its time_t is 32 bits.
+std::time_t TimeAt(HleCall& call, std::uint32_t address) {
+    std::int32_t seconds = 0;
+    call.CopyIn(address, &seconds, sizeof(seconds));
+    return seconds;
+}
+
 struct tm FromGuest(const GuestTm& value) {
     struct tm out{};
     out.tm_sec = value.sec;
@@ -160,126 +168,13 @@ struct tm FromGuest(const GuestTm& value) {
     return out;
 }
 
-// Minimal printf for __android_log_print: the guest passes 32-bit words, and a
-// wrong width between the worlds would garble every log line.
-//
-// The same walk serves a va_list, which on ARM is a pointer to a block of
-// consecutive 32-bit words: the guest's own va_start spilled the registers and
-// the stack there. The only difference is that the block places a double on an
-// eight-byte boundary.
-class GuestArgs {
-public:
-    GuestArgs(HleCall& call, std::size_t first, bool block)
-        : call_(call), block_(block), index_(first), offset_(first) {}
-
-    std::uint32_t Word() {
-        if (!block_) {
-            return call_.Arg(index_++);
-        }
-        std::uint32_t value = 0;
-        if (!call_.CopyIn(offset_, &value, sizeof(value))) {
-            offset_ += sizeof(value);
-            return 0;
-        }
-        offset_ += sizeof(value);
-        return value;
-    }
-
-    double Double() {
-        if (!block_) {
-            const double value = DoubleOf(call_, index_);
-            index_ += 2;
-            return value;
-        }
-        if ((offset_ % 8) != 0) {
-            offset_ += 4;
-        }
-        std::uint64_t bits = 0;
-        if (!call_.CopyIn(offset_, &bits, sizeof(bits))) {
-            offset_ += sizeof(bits);
-            return 0.0;
-        }
-        offset_ += sizeof(bits);
-        double value = 0.0;
-        std::memcpy(&value, &bits, sizeof(value));
-        return value;
-    }
-
-private:
-    HleCall& call_;
-    bool block_;
-    std::size_t index_;
-    std::uint32_t offset_;
-};
-
-std::string FormatArgs(HleCall& call, const std::string& format, GuestArgs args) {
-    std::string out;
-    for (std::size_t i = 0; i < format.size(); ++i) {
-        if (format[i] != '%' || i + 1 >= format.size()) {
-            out += format[i];
-            continue;
-        }
-        ++i;
-        if (format[i] == '%') {
-            out += '%';
-            continue;
-        }
-        if (format[i] == 's') {
-            std::string text;
-            call.ReadCString(args.Word(), text, 4096);
-            out += text;
-            continue;
-        }
-        if (format[i] == 'l' && i + 1 < format.size() && format[i + 1] == 'l') {
-            i += 1;
-        }
-        if (format[i] == 'l' || format[i] == 'z') {
-            ++i;
-        }
-        if (i >= format.size()) {
-            break;
-        }
-        char buffer[64];
-        switch (format[i]) {
-        case 'd':
-        case 'i':
-            std::snprintf(buffer, sizeof(buffer), "%d", static_cast<std::int32_t>(args.Word()));
-            out += buffer;
-            break;
-        case 'u':
-            std::snprintf(buffer, sizeof(buffer), "%u", args.Word());
-            out += buffer;
-            break;
-        case 'x':
-            std::snprintf(buffer, sizeof(buffer), "%x", args.Word());
-            out += buffer;
-            break;
-        case 'p':
-            std::snprintf(buffer, sizeof(buffer), "0x%x", args.Word());
-            out += buffer;
-            break;
-        case 'f':
-            std::snprintf(buffer, sizeof(buffer), "%f", args.Double());
-            out += buffer;
-            break;
-        case 'c':
-            out += static_cast<char>(args.Word());
-            break;
-        default:
-            out += format[i];
-            break;
-        }
-    }
-    return out;
-}
-
 std::string FormatGuest(HleCall& call, const std::string& format, std::size_t first_arg) {
-    return FormatArgs(call, format, GuestArgs(call, first_arg, false));
+    return detail::RenderFormat(detail::MakeCallReader(call, first_arg), format);
 }
 
 // Arguments of a va_list that the guest built, read from its own block.
 std::string FormatVaList(HleCall& call, const std::string& format, std::uint32_t list) {
-    return FormatArgs(call, format, GuestArgs(call, list, true));
+    return detail::RenderFormat(detail::MakeVaListReader(call, list), format);
 }
 
 // What the guest set through liblog's API 30 calls. The rest of the process
@@ -502,15 +397,16 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         const std::uint32_t text = call.Arg(0);
         std::string value;
         call.ReadCString(text, value, 1 << 20);
-        const auto position = value.find(static_cast<char>(call.Arg(1)));
-        call.Return(position == std::string::npos ? 0 : text + static_cast<std::uint32_t>(position));
+        // The terminator is part of the string and can be looked for.
+        const char* const found = std::strchr(value.c_str(), static_cast<int>(call.Arg(1)));
+        call.Return(found == nullptr ? 0 : text + static_cast<std::uint32_t>(found - value.c_str()));
     });
     registry.Add("strrchr", [](HleCall& call) {
         const std::uint32_t text = call.Arg(0);
         std::string value;
         call.ReadCString(text, value, 1 << 20);
-        const auto position = value.rfind(static_cast<char>(call.Arg(1)));
-        call.Return(position == std::string::npos ? 0 : text + static_cast<std::uint32_t>(position));
+        const char* const found = std::strrchr(value.c_str(), static_cast<int>(call.Arg(1)));
+        call.Return(found == nullptr ? 0 : text + static_cast<std::uint32_t>(found - value.c_str()));
     });
     registry.Add("strstr", [](HleCall& call) {
         const std::uint32_t haystack = call.Arg(0);
@@ -555,9 +451,9 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         std::string value;
         call.ReadCString(call.Arg(1), value, 1 << 20);
         if (size > 0) {
-            std::vector<char> buffer(size, 0);
-            std::memcpy(buffer.data(), value.data(), std::min<std::size_t>(size - 1, value.size()));
-            call.CopyOut(call.Arg(0), buffer.data(), size);
+            // Unlike strncpy, nothing is written after the terminator.
+            const std::string kept = value.substr(0, size - 1);
+            call.CopyOut(call.Arg(0), kept.c_str(), kept.size() + 1);
         }
         call.Return(static_cast<std::uint32_t>(value.size()));
     });
@@ -700,7 +596,18 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         }
         call.Return(call.Arg(0));
     });
-    registry.Add("wcscoll", [](HleCall& call) { call.Return(0); });
+    registry.Add("wcscoll", [](HleCall& call) {
+        for (std::uint32_t offset = 0;; offset += 4) {
+            std::int32_t left = 0;
+            std::int32_t right = 0;
+            call.CopyIn(call.Arg(0) + offset, &left, sizeof(left));
+            call.CopyIn(call.Arg(1) + offset, &right, sizeof(right));
+            if (left != right || left == 0) {
+                call.Return(left == right ? 0 : left < right ? ~0u : 1u);
+                return;
+            }
+        }
+    });
     registry.Add("wcsxfrm", [](HleCall& call) { call.Return(0); });
     registry.Add("wcsftime", [](HleCall& call) { call.Return(0); });
 
@@ -728,8 +635,7 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         call.Return(0);
     });
     registry.Add("localtime", [&registry](HleCall& call) {
-        const std::int32_t now = static_cast<std::int32_t>(call.Arg(0));
-        const std::time_t value = now;
+        const std::time_t value = TimeAt(call, call.Arg(0));
         const struct tm* converted = ::localtime(&value);
         if (converted == nullptr) {
             call.Return(0);
@@ -741,8 +647,7 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         call.Return(cell);
     });
     registry.Add("gmtime", [&registry](HleCall& call) {
-        const std::int32_t now = static_cast<std::int32_t>(call.Arg(0));
-        const std::time_t value = now;
+        const std::time_t value = TimeAt(call, call.Arg(0));
         const struct tm* converted = ::gmtime(&value);
         if (converted == nullptr) {
             call.Return(0);
@@ -755,8 +660,7 @@ void RegisterExtraFunctions(HleRegistry& registry) {
     });
     const auto add_tm_r = [&registry](const char* name, struct tm* (*function)(const std::time_t*, struct tm*)) {
         registry.Add(name, [function](HleCall& call) {
-            const std::int32_t now = static_cast<std::int32_t>(call.Arg(0));
-            const std::time_t value = now;
+            const std::time_t value = TimeAt(call, call.Arg(0));
             struct tm converted{};
             if (function(&value, &converted) == nullptr) {
                 call.Return(0);
@@ -773,7 +677,11 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         GuestTm input{};
         call.CopyIn(call.Arg(0), &input, sizeof(input));
         struct tm value = FromGuest(input);
-        call.Return(static_cast<std::uint32_t>(static_cast<std::int32_t>(::mktime(&value))));
+        const std::time_t seconds = ::mktime(&value);
+        // The caller's fields come back in range, with the weekday found.
+        const GuestTm out = ToGuest(value);
+        call.CopyOut(call.Arg(0), &out, sizeof(out));
+        call.Return(static_cast<std::uint32_t>(static_cast<std::int32_t>(seconds)));
     });
     registry.Add("difftime", [](HleCall& call) {
         const auto left = static_cast<std::time_t>(static_cast<std::int32_t>(call.Arg(0)));
@@ -781,7 +689,7 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         ReturnDouble(call, ::difftime(left, right));
     });
     registry.Add("ctime", [&registry](HleCall& call) {
-        const auto now = static_cast<std::time_t>(static_cast<std::int32_t>(call.Arg(0)));
+        const std::time_t now = TimeAt(call, call.Arg(0));
         const char* text = ::ctime(&now);
         if (text == nullptr) {
             call.Return(0);
@@ -798,7 +706,7 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         GuestTm input{};
         call.CopyIn(call.Arg(3), &input, sizeof(input));
         struct tm value = FromGuest(input);
-        std::vector<char> buffer(call.Arg(1) + 1, 0);
+        std::vector<char> buffer(call.Arg(1), 0);
         const std::size_t written = ::strftime(buffer.data(), buffer.size(), format.c_str(), &value);
         if (written > 0) {
             call.CopyOut(call.Arg(0), buffer.data(), written + 1);
@@ -809,7 +717,10 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         std::string text, format;
         call.ReadCString(call.Arg(0), text, 4096);
         call.ReadCString(call.Arg(1), format, 4096);
-        struct tm value{};
+        // A field the format does not name keeps what the caller put in it.
+        GuestTm input{};
+        call.CopyIn(call.Arg(2), &input, sizeof(input));
+        struct tm value = FromGuest(input);
         const char* end = ::strptime(text.c_str(), format.c_str(), &value);
         const GuestTm out = ToGuest(value);
         call.CopyOut(call.Arg(2), &out, sizeof(out));

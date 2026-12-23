@@ -1014,6 +1014,7 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
         }
 
         int longs = 0;
+        int shorts = 0;
         bool intmax = false;
         while (i < format.size()) {
             const char modifier = format[i];
@@ -1032,6 +1033,7 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
                 continue;
             }
             if (modifier == 'h') {
+                ++shorts;
                 ++i;
                 continue;
             }
@@ -1049,8 +1051,8 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
         const char conversion = format[i];
         const bool wide = longs >= 1;  // %ls and %lc
         const bool sixty_four = intmax || longs >= 2;
-        if (sixty_four && conversion != 's' && conversion != 'c') {
-            spec += "ll";
+        if (std::strchr("diouxX", conversion) != nullptr) {
+            spec += sixty_four ? "ll" : shorts == 0 ? "" : shorts == 1 ? "h" : "hh";
         }
         spec += conversion;
 
@@ -1095,7 +1097,9 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
             if (wide) {
                 std::string utf8;
                 AppendUtf8(utf8, next32());
-                spec.back() = 's';
+                // A character is written whole, whatever the precision says.
+                spec.resize(std::min(spec.find('.'), spec.size() - 1));
+                spec += 's';
                 emit(spec.c_str(), utf8.c_str());
             } else {
                 emit(spec.c_str(), static_cast<int>(static_cast<std::int32_t>(next32())));
@@ -1104,9 +1108,20 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
         case 's': {
             std::string text;
             const std::uint32_t address = next32();
-            const bool ok = wide ? arguments.read_wide(address, text)
-                                 : arguments.read_string(address, text);
-            if (!ok) {
+            const std::size_t limit =
+                has_precision ? static_cast<std::size_t>(precision) : std::size_t{1} << 20;
+            const bool ok = address != 0 && (wide ? arguments.read_wide(address, text)
+                                                  : arguments.read_string(address, limit, text));
+            if (address == 0) {
+                text = "(null)";
+            } else if (wide && has_precision && text.size() > limit) {
+                // A precision counts bytes, and part of a character is not written.
+                std::size_t end = limit;
+                while (end > 0 && (text[end] & 0xC0) == 0x80) {
+                    --end;
+                }
+                text.resize(end);
+            } else if (!ok) {
                 text = "<fault>";
             }
             emit(spec.c_str(), text.c_str());
@@ -1121,7 +1136,9 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
         case 'e':
         case 'E':
         case 'g':
-        case 'G': {
+        case 'G':
+        case 'a':
+        case 'A': {
             const std::uint64_t bits = next64();
             double value = 0.0;
             std::memcpy(&value, &bits, sizeof(value));
@@ -1129,7 +1146,7 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
             break;
         }
         case 'n':
-            next32();  // %n is not implemented; still consume its pointer
+            arguments.store32(next32(), static_cast<std::uint32_t>(out.size()));
             break;
         default:
             out.append(format, start, i - start + 1);
@@ -1140,22 +1157,13 @@ std::string RenderFormat(const ArgumentReader& arguments, const std::string& for
     return out;
 }
 
-ArgumentReader MakeCallReader(HleCall& call, std::size_t first_argument) {
-    // Arguments arrive in r0-r3 and then on the stack; 64-bit values are 8-byte
-    // aligned relative to the start of the argument list.
-    auto index = std::make_shared<std::size_t>(first_argument);
-    ArgumentReader reader;
-    reader.next32 = [&call, index]() { return call.Arg((*index)++); };
-    reader.next64 = [&call, index]() -> std::uint64_t {
-        if ((*index & 1u) != 0) {
-            ++*index;
-        }
-        const std::uint64_t low = call.Arg((*index)++);
-        const std::uint64_t high = call.Arg((*index)++);
-        return low | (high << 32);
+// What both kinds of argument list read and write through a pointer.
+static void AddMemoryReaders(HleCall& call, ArgumentReader& reader) {
+    reader.store32 = [&call](std::uint32_t address, std::uint32_t value) {
+        call.CopyOut(address, &value, sizeof(value));
     };
-    reader.read_string = [&call](std::uint32_t address, std::string& out) {
-        return call.ReadCString(address, out, 1u << 20);
+    reader.read_string = [&call](std::uint32_t address, std::size_t limit, std::string& out) {
+        return call.ReadCStringWindow(address, limit, out);
     };
     reader.read_wide = [&call](std::uint32_t address, std::string& out) {
         out.clear();
@@ -1175,6 +1183,23 @@ ArgumentReader MakeCallReader(HleCall& call, std::size_t first_argument) {
         }
         return false;
     };
+}
+
+ArgumentReader MakeCallReader(HleCall& call, std::size_t first_argument) {
+    // Arguments arrive in r0-r3 and then on the stack; 64-bit values are 8-byte
+    // aligned relative to the start of the argument list.
+    auto index = std::make_shared<std::size_t>(first_argument);
+    ArgumentReader reader;
+    reader.next32 = [&call, index]() { return call.Arg((*index)++); };
+    reader.next64 = [&call, index]() -> std::uint64_t {
+        if ((*index & 1u) != 0) {
+            ++*index;
+        }
+        const std::uint64_t low = call.Arg((*index)++);
+        const std::uint64_t high = call.Arg((*index)++);
+        return low | (high << 32);
+    };
+    AddMemoryReaders(call, reader);
     return reader;
 }
 
@@ -1199,27 +1224,7 @@ ArgumentReader MakeVaListReader(HleCall& call, std::uint32_t va_list) {
         *cursor += 8;
         return value;
     };
-    reader.read_string = [&call](std::uint32_t address, std::string& out) {
-        return call.ReadCString(address, out, 1u << 20);
-    };
-    reader.read_wide = [&call](std::uint32_t address, std::string& out) {
-        out.clear();
-        for (std::size_t i = 0; i < (1u << 18); ++i) {
-            const std::uint64_t at = static_cast<std::uint64_t>(address) + i * 4;
-            if (at + sizeof(std::uint32_t) > (1ull << 32)) {
-                return false;
-            }
-            std::uint32_t code = 0;
-            if (!call.CopyIn(static_cast<std::uint32_t>(at), &code, sizeof(code))) {
-                return false;
-            }
-            if (code == 0) {
-                return true;
-            }
-            AppendUtf8(out, code);
-        }
-        return false;
-    };
+    AddMemoryReaders(call, reader);
     return reader;
 }
 
@@ -1266,7 +1271,7 @@ void RegisterStandardFunctions(HleRegistry& registry) {
 
     registry.Add("atoi", [](HleCall& call) {
         std::string text;
-        if (!call.ReadCString(call.Arg(0), text, 64)) {
+        if (!call.ReadCString(call.Arg(0), text, 1u << 20)) {
             call.Return(0);
             return;
         }

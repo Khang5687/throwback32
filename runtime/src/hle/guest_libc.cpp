@@ -119,30 +119,127 @@ void ReturnDouble(HleCall& call, double value) {
     call.ReturnPair(static_cast<std::uint32_t>(bits), static_cast<std::uint32_t>(bits >> 32));
 }
 
+// strtol and its kin: `parse(text, &end)` is the host's function. The caller
+// gets where the number ends, and ERANGE when the value did not fit.
+template <typename Parse>
+auto ParseNumber(HleCall& call, bool wide, Parse&& parse) {
+    const std::string text = wide ? NarrowWide(ArgWideString(call, call.Arg(0)))
+                                  : ArgString(call, call.Arg(0));
+    char* end = nullptr;
+    errno = 0;
+    const auto value = parse(text.c_str(), &end);
+    const std::int32_t error = errno;
+    if (error == ERANGE && call.ErrnoCell() != 0) {
+        call.CopyOut(call.ErrnoCell(), &error, sizeof(error));
+    }
+    if (call.Arg(1) != 0) {
+        const std::uint32_t at =
+            call.Arg(0) + static_cast<std::uint32_t>(end - text.c_str()) * (wide ? 4 : 1);
+        call.CopyOut(call.Arg(1), &at, sizeof(at));
+    }
+    return value;
+}
+
+// The guest's long is 32 bits: a value outside it is its nearest edge.
+std::uint32_t ParseLong(const char* text, char** end, int base) {
+    const long long value = std::strtoll(text, end, base);
+    const long long held = std::min<long long>(std::max<long long>(value, INT32_MIN), INT32_MAX);
+    errno = held != value ? ERANGE : errno;
+    return static_cast<std::uint32_t>(held);
+}
+
+std::uint32_t ParseUnsignedLong(const char* text, char** end, int base) {
+    // Signed, so that the size of "-1" is told from that of a large number.
+    const long long value = std::strtoll(text, end, base);
+    if (value > static_cast<long long>(UINT32_MAX) || value < -static_cast<long long>(UINT32_MAX)) {
+        errno = ERANGE;
+        return UINT32_MAX;
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
+void RegisterNumbers(HleRegistry& registry, const std::string& prefix, bool wide) {
+    const auto add = [&](const char* name, auto function) {
+        registry.Add(prefix + name, function);
+    };
+    add("l", [wide](HleCall& call) {
+        const int base = static_cast<int>(call.Arg(2));
+        call.Return(ParseNumber(call, wide, [base](const char* text, char** end) {
+            return ParseLong(text, end, base);
+        }));
+    });
+    add("ul", [wide](HleCall& call) {
+        const int base = static_cast<int>(call.Arg(2));
+        call.Return(ParseNumber(call, wide, [base](const char* text, char** end) {
+            return ParseUnsignedLong(text, end, base);
+        }));
+    });
+    const auto add_64 = [&](const char* name, auto parse) {
+        add(name, [wide, parse](HleCall& call) {
+            const int base = static_cast<int>(call.Arg(2));
+            ReturnI64(call, static_cast<std::int64_t>(ParseNumber(
+                                call, wide, [base, parse](const char* text, char** end) {
+                                    return parse(text, end, base);
+                                })));
+        });
+    };
+    add_64("ll", [](const char* text, char** end, int base) { return std::strtoll(text, end, base); });
+    add_64("ull", [](const char* text, char** end, int base) { return std::strtoull(text, end, base); });
+    add("f", [wide](HleCall& call) {
+        const float value = ParseNumber(
+            call, wide, [](const char* text, char** end) { return std::strtof(text, end); });
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        call.Return(bits);
+    });
+    // The guest's long double is a double.
+    for (const char* const name : {"d", "ld"}) {
+        add(name, [wide](HleCall& call) {
+            ReturnDouble(call, ParseNumber(call, wide, [](const char* text, char** end) {
+                             return std::strtod(text, end);
+                         }));
+        });
+    }
+}
+
 // `int sscanf(const char*, const char*, ...)` shares one scanner with the
-// va_list variant; the reader abstracts where the arguments come from.
+// va_list variant; the reader abstracts where the arguments come from. The
+// host's sscanf reads one conversion at a time, into a cell that is then copied
+// at the guest's size.
 int ScanArguments(HleCall& call, const std::string& input, const std::string& format,
                   detail::ArgumentReader& arguments) {
     std::size_t position = 0;
     std::size_t index = 0;
     int assigned = 0;
+    std::vector<char> cell(input.size() * sizeof(wchar_t) + 16);
 
+    const auto is_space = [](char value) {
+        return std::isspace(static_cast<unsigned char>(value)) != 0;
+    };
     const auto skip_space = [&]() {
-        while (position < input.size() &&
-               std::isspace(static_cast<unsigned char>(input[position])) != 0) {
+        while (position < input.size() && is_space(input[position])) {
             ++position;
         }
     };
+    // Input that ends before anything was stored is EOF.
+    const auto at_end = [&]() { return assigned == 0 ? -1 : assigned; };
 
     while (index < format.size()) {
-        const char current = format[index];
-        if (std::isspace(static_cast<unsigned char>(current)) != 0) {
+        if (is_space(format[index])) {
             skip_space();
             ++index;
             continue;
         }
-        if (current != '%') {
-            if (position >= input.size() || input[position] != current) {
+        const bool percent = format[index] == '%' && index + 1 < format.size() && format[index + 1] == '%';
+        if (percent || format[index] != '%') {
+            if (percent) {
+                skip_space();
+                ++index;
+            }
+            if (position >= input.size()) {
+                return at_end();
+            }
+            if (input[position] != format[index]) {
                 return assigned;
             }
             ++position;
@@ -150,142 +247,78 @@ int ScanArguments(HleCall& call, const std::string& input, const std::string& fo
             continue;
         }
 
+        std::string spec = "%";
         ++index;
-        if (index >= format.size()) {
-            return assigned;
+        const bool suppressed = index < format.size() && format[index] == '*';
+        if (suppressed) {
+            spec += format[index++];
         }
-        if (format[index] == '%') {
-            if (position >= input.size() || input[position] != '%') {
-                return assigned;
-            }
-            ++position;
-            ++index;
-            continue;
+        while (index < format.size() && std::isdigit(static_cast<unsigned char>(format[index])) != 0) {
+            spec += format[index++];
         }
-
-        bool suppressed = false;
-        if (format[index] == '*') {
-            suppressed = true;
-            ++index;
-        }
-        int width = 0;
-        while (index < format.size() &&
-               std::isdigit(static_cast<unsigned char>(format[index])) != 0) {
-            width = width * 10 + (format[index] - '0');
-            ++index;
-        }
-        int longs = 0;
-        while (index < format.size() && format[index] == 'l') {
-            ++longs;
-            ++index;
-        }
-        if (index < format.size() &&
-            (format[index] == 'h' || format[index] == 'z' || format[index] == 'j')) {
-            ++index;
+        std::string length;
+        while (index < format.size() && std::strchr("hlLjzt", format[index]) != nullptr) {
+            length += format[index++];
         }
         if (index >= format.size()) {
             return assigned;
         }
         const char conversion = format[index++];
+        const bool integer = std::strchr("diouxXn", conversion) != nullptr;
+        const bool real = std::strchr("fFeEgGaA", conversion) != nullptr;
+        std::size_t size = 0;
+        if (integer) {
+            // The guest's long, size_t and ptrdiff_t are 32 bits.
+            const bool sixty_four = length == "ll" || length == "j" || length == "L";
+            size = sixty_four ? 8 : length == "hh" ? 1 : length == "h" ? 2 : 4;
+            spec += sixty_four ? "ll" : size < 4 ? length : "";
+        } else if (real) {
+            size = length.empty() ? 4 : 8;
+            spec += length.empty() ? "" : "l";
+        } else if (conversion == 'p') {
+            size = 4;
+        } else if (length == "l") {
+            spec += "l";
+        }
+        spec += conversion;
+        if (conversion == '[') {
+            // The set ends at the first ']' that is not its first member.
+            const std::size_t first = index + (index < format.size() && format[index] == '^' ? 1 : 0);
+            const std::size_t last = format.find(']', first + 1);
+            if (last == std::string::npos) {
+                return assigned;
+            }
+            spec += format.substr(index, last + 1 - index);
+            index = last + 1;
+        }
+        if (conversion == 'n') {
+            const std::uint64_t written = position;
+            if (!suppressed) {
+                call.CopyOut(arguments.next32(), &written, size);
+            }
+            continue;
+        }
 
-        if (conversion != 'c') {
-            skip_space();
+        spec += "%n";
+        int used = -1;
+        const char* const text = input.c_str() + position;
+        const int result = suppressed ? std::sscanf(text, spec.c_str(), &used)
+                                      : std::sscanf(text, spec.c_str(), cell.data(), &used);
+        if (used < 0) {
+            return result == EOF ? at_end() : assigned;
         }
-        if (position >= input.size() && conversion != 'n') {
-            return assigned;
+        position += static_cast<std::size_t>(used);
+        if (suppressed) {
+            continue;
         }
-
-        const std::size_t begin = position;
-        char* end = nullptr;
-        switch (conversion) {
-        case 'd':
-        case 'i':
-        case 'u':
-        case 'o':
-        case 'x':
-        case 'X': {
-            const int base = conversion == 'o' ? 8
-                            : (conversion == 'x' || conversion == 'X') ? 16
-                                                                      : 10;
-            const long long value = std::strtoll(input.c_str() + position, &end, base);
-            if (end == input.c_str() + position) {
-                return assigned;
-            }
-            position = static_cast<std::size_t>(end - input.c_str());
-            if (!suppressed) {
-                const std::uint32_t address = arguments.next32();
-                if (longs >= 2) {
-                    call.CopyOut(address, &value, sizeof(value));
-                } else {
-                    const std::int32_t narrow = static_cast<std::int32_t>(value);
-                    call.CopyOut(address, &narrow, sizeof(narrow));
-                }
-                ++assigned;
-            }
-            break;
+        if (size == 0) {
+            const std::size_t unit = length == "l" ? sizeof(wchar_t) : 1;
+            size = conversion == 'c' ? static_cast<std::size_t>(used) * unit
+                   : unit == 1      ? std::strlen(cell.data()) + 1
+                                    : (std::wcslen(reinterpret_cast<const wchar_t*>(cell.data())) + 1) * unit;
         }
-        case 'f':
-        case 'e':
-        case 'g':
-        case 'F':
-        case 'E':
-        case 'G': {
-            const double value = std::strtod(input.c_str() + position, &end);
-            if (end == input.c_str() + position) {
-                return assigned;
-            }
-            position = static_cast<std::size_t>(end - input.c_str());
-            if (!suppressed) {
-                const std::uint32_t address = arguments.next32();
-                if (longs >= 1) {
-                    call.CopyOut(address, &value, sizeof(value));
-                } else {
-                    const float narrow = static_cast<float>(value);
-                    call.CopyOut(address, &narrow, sizeof(narrow));
-                }
-                ++assigned;
-            }
-            break;
-        }
-        case 's': {
-            const std::size_t limit =
-                width > 0 ? std::min<std::size_t>(width, input.size()) : input.size();
-            while (position < input.size() && position - begin < limit &&
-                   std::isspace(static_cast<unsigned char>(input[position])) == 0) {
-                ++position;
-            }
-            if (position == begin) {
-                return assigned;
-            }
-            if (!suppressed) {
-                PutString(call, arguments.next32(), input.substr(begin, position - begin));
-                ++assigned;
-            }
-            break;
-        }
-        case 'c': {
-            const std::size_t count = width > 0 ? static_cast<std::size_t>(width) : 1;
-            if (position + count > input.size()) {
-                return assigned;
-            }
-            if (!suppressed) {
-                call.CopyOut(arguments.next32(), input.data() + position, count);
-                ++assigned;
-            }
-            position += count;
-            break;
-        }
-        case 'n': {
-            if (!suppressed) {
-                const std::uint32_t address = arguments.next32();
-                const std::int32_t written = static_cast<std::int32_t>(position);
-                call.CopyOut(address, &written, sizeof(written));
-            }
-            break;
-        }
-        default:
-            return assigned;
-        }
+        call.CopyOut(arguments.next32(), cell.data(), size);
+        ++assigned;
     }
     return assigned;
 }
@@ -532,54 +565,11 @@ void GuestLibc::State::Register() {
     });
 
     // --- number parsing -----------------------------------------------------
-    registry.Add("strtol", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        call.Return(static_cast<std::uint32_t>(
-            std::strtol(text.c_str(), nullptr, static_cast<int>(call.Arg(2)))));
-    });
-    registry.Add("strtoul", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        call.Return(static_cast<std::uint32_t>(
-            std::strtoul(text.c_str(), nullptr, static_cast<int>(call.Arg(2)))));
-    });
-    registry.Add("strtoll", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        ReturnI64(call, std::strtoll(text.c_str(), nullptr, static_cast<int>(call.Arg(2))));
-    });
-    registry.Add("strtoull", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        ReturnI64(call, static_cast<std::int64_t>(
-                            std::strtoull(text.c_str(), nullptr, static_cast<int>(call.Arg(2)))));
-    });
-    registry.Add("strtoll_l", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        ReturnI64(call, std::strtoll(text.c_str(), nullptr, static_cast<int>(call.Arg(2))));
-    });
-    registry.Add("strtoull_l", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        ReturnI64(call, static_cast<std::int64_t>(
-                            std::strtoull(text.c_str(), nullptr, static_cast<int>(call.Arg(2)))));
-    });
-
-    registry.Add("strtod", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        ReturnDouble(call, std::strtod(text.c_str(), nullptr));
-    });
-    registry.Add("strtof", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        const float value = std::strtof(text.c_str(), nullptr);
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &value, sizeof(bits));
-        call.Return(bits);
-    });
-    registry.Add("strtold", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        ReturnDouble(call, std::strtod(text.c_str(), nullptr));
-    });
-    registry.Add("strtold_l", [](HleCall& call) {
-        const std::string text = ArgString(call, call.Arg(0));
-        ReturnDouble(call, std::strtod(text.c_str(), nullptr));
-    });
+    RegisterNumbers(registry, "strto", false);
+    RegisterNumbers(registry, "wcsto", true);
+    registry.AddAlias("strtoll_l", "strtoll");
+    registry.AddAlias("strtoull_l", "strtoull");
+    registry.AddAlias("strtold_l", "strtold");
 
     // --- environment --------------------------------------------------------
     registry.Add("getenv", [&self](HleCall& call) {
@@ -934,41 +924,6 @@ void GuestLibc::State::Register() {
     });
 
     // --- wide string conversions -------------------------------------------
-    registry.Add("wcstol", [](HleCall& call) {
-        const std::wstring text = ArgWideString(call, call.Arg(0));
-        call.Return(static_cast<std::uint32_t>(
-            std::wcstol(text.c_str(), nullptr, static_cast<int>(call.Arg(2)))));
-    });
-    registry.Add("wcstoul", [](HleCall& call) {
-        const std::wstring text = ArgWideString(call, call.Arg(0));
-        call.Return(static_cast<std::uint32_t>(
-            std::wcstoul(text.c_str(), nullptr, static_cast<int>(call.Arg(2)))));
-    });
-    registry.Add("wcstoll", [](HleCall& call) {
-        const std::wstring text = ArgWideString(call, call.Arg(0));
-        ReturnI64(call, std::wcstoll(text.c_str(), nullptr, static_cast<int>(call.Arg(2))));
-    });
-    registry.Add("wcstoull", [](HleCall& call) {
-        const std::wstring text = ArgWideString(call, call.Arg(0));
-        ReturnI64(call, static_cast<std::int64_t>(
-                            std::wcstoull(text.c_str(), nullptr, static_cast<int>(call.Arg(2)))));
-    });
-    registry.Add("wcstof", [](HleCall& call) {
-        const std::wstring text = ArgWideString(call, call.Arg(0));
-        const float value = std::wcstof(text.c_str(), nullptr);
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &value, sizeof(bits));
-        call.Return(bits);
-    });
-    registry.Add("wcstod", [](HleCall& call) {
-        const std::wstring text = ArgWideString(call, call.Arg(0));
-        ReturnDouble(call, std::wcstod(text.c_str(), nullptr));
-    });
-    registry.Add("wcstold", [](HleCall& call) {
-        const std::wstring text = ArgWideString(call, call.Arg(0));
-        ReturnDouble(call, std::wcstod(text.c_str(), nullptr));
-    });
-
     registry.Add("swprintf", [](HleCall& call) {
         std::wstring format = ArgWideString(call, call.Arg(2));
         const std::string narrow_format = NarrowWide(format);

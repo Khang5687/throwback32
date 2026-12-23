@@ -94,11 +94,14 @@ StdioWriteSink LineLogSink() {
         const LogLevel level = error ? LogLevel::Error : LogLevel::Info;
         std::lock_guard<std::mutex> lock(lines->mutex);
         std::string& pending = lines->pending[error ? 1 : 0];
+        const auto linker_copy = [&] {
+            return error && pending.compare(0, kLinkerWarning.size(), kLinkerWarning) == 0;
+        };
         while (!text.empty()) {
             const std::size_t end = text.find('\n');
             if (end == std::string_view::npos) {
                 pending.append(text);
-                if (pending.size() >= kMaxLine) {
+                if (pending.size() >= kMaxLine && !linker_copy()) {
                     LogText(level, "Guest", pending);
                     pending.clear();
                 }
@@ -106,8 +109,7 @@ StdioWriteSink LineLogSink() {
             }
             pending.append(text.substr(0, end));
             text.remove_prefix(end + 1);
-            const bool linker_copy = error && pending.compare(0, kLinkerWarning.size(), kLinkerWarning) == 0;
-            if (!pending.empty() && !linker_copy) {
+            if (!pending.empty() && !linker_copy()) {
                 LogText(level, "Guest", pending);
             }
             pending.clear();
@@ -337,18 +339,17 @@ void GuestStdio::State::Register() {
             call.Return(0);
             return;
         }
-        std::size_t written = 0;
+        std::size_t written = 0;  // elements
         if (index == kStdoutIndex || index == kStderrIndex) {
             self.Emit(index,
                       std::string_view(reinterpret_cast<const char*>(buffer),
                                        static_cast<std::size_t>(total)));
-            written = static_cast<std::size_t>(total);
+            written = element == 0 ? 0 : count;
         } else {
             EchoFileWrite(buffer, static_cast<std::size_t>(total));
             written = std::fwrite(buffer, element, count, self.streams[index]);
         }
-        call.Return(element == 0 ? 0
-                                 : static_cast<std::uint32_t>(written / element));
+        call.Return(static_cast<std::uint32_t>(written));
     });
 
     // --- positioning --------------------------------------------------------
