@@ -90,27 +90,72 @@ object GuestUi {
      */
     @JvmStatic
     fun show(fragment: Any, manager: Any, tag: String?) {
-        val dialog = errorDialog(fragment)
+        show(fragment, manager, tag, isGoogleErrorFragment(fragment))
+    }
+
+    /** The [googleErrorFragment] flag is explicit for tests; the dex route sets it. */
+    internal fun show(fragment: Any, manager: Any, tag: String?, googleErrorFragment: Boolean) {
+        val made = errorDialog(fragment)
+        val dialog = made.getOrNull()
         if (dialog == null) {
-            showFragment(fragment, manager, tag)
+            if (googleErrorFragment) {
+                val detail = if (made.isFailure) {
+                    "onCreateDialog failed: ${errorText(made.exceptionOrNull())}"
+                } else {
+                    "onCreateDialog returned null"
+                }
+                logFragment(fragment, detail)
+            }
+            showFragment(fragment, manager, tag, logged = googleErrorFragment)
             return
         }
         val match = GuestPlayBox.match(dialog)
         GuestPlayBox.handle(dialog, match)
-        if (match.kind != GuestPlayBox.Kind.AVAILABILITY) {
-            showFragment(fragment, manager, tag)
+        if (match.kind == GuestPlayBox.Kind.AVAILABILITY) {
+            // The dialog's own listener was cleared by newInstance; the game's
+            // is on the fragment, reached by its onCancel. dialog.cancel() has
+            // already run in GuestPlayBox.handle, and this is the one Back
+            // callback.
+            onCancel(fragment, dialog)
             return
         }
-        // The dialog's own listener was cleared by newInstance; the game's is
-        // on the fragment, reached by its onCancel. dialog.cancel() has already
-        // run in GuestPlayBox.handle, and this is the one Back callback.
-        onCancel(fragment, dialog)
+        val logged = match.kind == GuestPlayBox.Kind.NEEDS_GOOGLE
+        if (match.kind == GuestPlayBox.Kind.NONE && googleErrorFragment) {
+            logFragment(fragment, "box not recognized: ${match.reason ?: "no reason"}")
+        }
+        showFragment(fragment, manager, tag, logged = logged)
     }
 
-    private fun errorDialog(fragment: Any): Dialog? = runCatching {
-        fragment.javaClass.getMethod("onCreateDialog", Bundle::class.java)
-            .invoke(fragment, null) as? Dialog
-    }.getOrNull()
+    private fun isGoogleErrorFragment(fragment: Any): Boolean =
+        fragment.javaClass.name in GOOGLE_ERROR_FRAGMENTS
+
+    private val GOOGLE_ERROR_FRAGMENTS = setOf(
+        "com.google.android.gms.common.ErrorDialogFragment",
+        "com.google.android.gms.common.SupportErrorDialogFragment",
+    )
+
+    private fun errorText(error: Throwable?): String {
+        val cause = (error as? InvocationTargetException)?.targetException ?: error
+        return "${cause?.javaClass?.name}: ${cause?.message}"
+    }
+
+    /** One line for a Google error fragment the matcher did not already report. */
+    private fun logFragment(fragment: Any, detail: String) {
+        ArmbatLog.w(
+            TAG,
+            "play box: ${fragment.javaClass.name} arrived; $detail; " +
+                "tid ${Process.myTid()} ${Thread.currentThread().name}; showing fragment",
+        )
+    }
+
+    private fun errorDialog(fragment: Any): Result<Dialog?> = runCatching {
+        when (val made = fragment.javaClass.getMethod("onCreateDialog", Bundle::class.java)
+            .invoke(fragment, null)) {
+            null -> null
+            is Dialog -> made
+            else -> throw IllegalArgumentException("onCreateDialog returned ${made.javaClass.name}")
+        }
+    }
 
     private fun onCancel(fragment: Any, dialog: Dialog) {
         val method = fragment.javaClass.methods.firstOrNull {
@@ -125,7 +170,7 @@ object GuestUi {
         }
     }
 
-    private fun showFragment(fragment: Any, manager: Any, tag: String?) {
+    private fun showFragment(fragment: Any, manager: Any, tag: String?, logged: Boolean) {
         val method = fragment.javaClass.methods.firstOrNull {
             it.name == "show" &&
                 it.parameterTypes.size == 2 &&
@@ -133,7 +178,9 @@ object GuestUi {
                 it.parameterTypes[1] == String::class.java
         }
         if (method == null) {
-            ArmbatLog.w(TAG, "play box: no show(FragmentManager, String) on ${fragment.javaClass.name}")
+            if (!logged) {
+                ArmbatLog.w(TAG, "play box: no show(FragmentManager, String) on ${fragment.javaClass.name}")
+            }
             return
         }
         try {
