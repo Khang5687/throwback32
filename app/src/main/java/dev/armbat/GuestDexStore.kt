@@ -125,6 +125,8 @@ internal object GuestDexStore {
                 }
             }
             evict(root, entry)
+            root.listFiles { file -> file.name.startsWith(STAGING_PREFIX) && !isInWork(file) }
+                ?.forEach { it.deleteRecursively() }
             return own(entry) ?: throw IOException("Stored entry vanished: ${entry.absolutePath}")
         } finally {
             staging.deleteRecursively()
@@ -201,6 +203,15 @@ internal object GuestDexStore {
                 }
             }
         }
+    }
+
+    /** Whether the process still lives that made this folder, whose name ends in its id. */
+    internal fun isInWork(folder: File): Boolean = File("/proc/${folder.name.substringAfterLast('-')}").exists()
+
+    /** Drops every entry of a game that is gone or was replaced. */
+    fun forget(context: Context, packageName: String) {
+        root(context).listFiles { file -> isEntryName(file.name) && file.name.substringBeforeLast('-') == packageName }
+            ?.forEach { it.deleteRecursively() }
     }
 
     /** Keeps the [KEEP] most recently used entries. */
