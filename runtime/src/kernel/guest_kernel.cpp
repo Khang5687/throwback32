@@ -1762,8 +1762,8 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
                                    machine.Reg(3), machine.Reg(4), machine.Reg(5)};
     const std::uint32_t number = machine.Reg(7);
 
-    calls_.store(calls_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-    last_number_.store(number, std::memory_order_relaxed);
+    std::atomic<std::uint64_t>& calls = calls_[machine.ProcessorId() % calls_.size()].value;
+    calls.store(calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     machine.NoteSyscall(number);
 
     // bionic copied set_tid_address's answer into its cached pid before this,
@@ -1787,7 +1787,9 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
             ? (number < kTraceNumbers ? number : kTraceNumbers + kTracePrivate)
             : (number - kArmNrBase < kTracePrivate ? kTraceNumbers + (number - kArmNrBase)
                                                    : kTraceNumbers + kTracePrivate);
+    // Looked at before it is set: all threads share these flags.
     if (trace_slot < kTraceNumbers + kTracePrivate &&
+        !traced_syscalls_[trace_slot].load(std::memory_order_relaxed) &&
         !traced_syscalls_[trace_slot].exchange(true, std::memory_order_relaxed)) {
         ARMBAT_LOG_INFO("Armbat",
                             "syscall %u first: r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x -> %d",

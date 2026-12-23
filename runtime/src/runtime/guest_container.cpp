@@ -773,9 +773,7 @@ struct GuestContainer::Impl {
                 if (!progressed && ticks % 12 != 0) {
                     continue;
                 }
-                ARMBAT_LOG_INFO("Armbat", "guest: calls=%llu syscall=%llu imports: %s",
-                                    dispatches,
-                                    static_cast<unsigned long long>(kernel->LastNumber()),
+                ARMBAT_LOG_INFO("Armbat", "guest: calls=%llu imports: %s", dispatches,
                                     trail.c_str());
                 // The first quiet tick carries the paths the guest asked for
                 // last: an init that stopped usually stopped on a file.
@@ -2430,7 +2428,7 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         char line[192];
         std::snprintf(line, sizeof(line), "bionic: syscalls=%llu last=0x%x unimplemented=0x%x\n",
                       static_cast<unsigned long long>(impl_->kernel->Calls()),
-                      static_cast<std::uint32_t>(impl_->kernel->LastNumber()),
+                      impl_->machine->LastSyscall(),
                       impl_->kernel->LastUnimplemented());
         return report + line + "bionic: failed: " + *error + impl_->kernel->RecentPaths() + "\n";
     }

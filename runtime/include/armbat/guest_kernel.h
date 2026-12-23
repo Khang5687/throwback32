@@ -166,8 +166,14 @@ public:
     // is not one (ASharedMemory_getSize then answers 0, as the platform).
     bool AshmemRegionSize(int fd, std::uint32_t* size) const;
 
-    std::uint64_t Calls() const { return calls_.load(std::memory_order_relaxed); }
-    std::uint64_t LastNumber() const { return last_number_.load(std::memory_order_relaxed); }
+    // The system calls of all guest threads so far.
+    std::uint64_t Calls() const {
+        std::uint64_t sum = 0;
+        for (const CallCount& count : calls_) {
+            sum += count.value.load(std::memory_order_relaxed);
+        }
+        return sum;
+    }
 
     // The guest's address-space manager. A subsystem outside the kernel that
     // has to hand the guest a buffer of its own -- a whole APK asset, which is
@@ -270,11 +276,14 @@ private:
     static constexpr std::size_t kTracePrivate = 512;
     std::atomic<bool> traced_syscalls_[kTraceNumbers + kTracePrivate]{};
     int clone_logs_ = 0;
-    // Every guest thread bumps these on every syscall and the watchdog reads
-    // them. Relaxed atomics: a plain load and store each, as before, so the
-    // count may drop a call when two threads race, but it is no data race.
-    std::atomic<std::uint64_t> calls_{0};
-    std::atomic<std::uint64_t> last_number_{0};
+    // Every guest thread counts its syscalls and the watchdog reads the sum. A
+    // cache line for each thread, by processor id: with one for all, a syscall
+    // took four times as long when four threads made them. A plain load and
+    // store: two threads on one line may drop a call between them.
+    struct alignas(64) CallCount {
+        std::atomic<std::uint64_t> value{0};
+    };
+    std::array<CallCount, 64> calls_;
     std::uint32_t last_unimplemented_ = 0;
     // bionic seeds its cached pid from the main thread's set_tid_address, whose
     // answer is the calling thread's tid. The guest boots on a container thread,

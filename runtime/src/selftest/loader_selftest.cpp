@@ -633,9 +633,9 @@ SuiteReport RunLoaderSelftest() {
     report.Check("kernel.exit_group", exit_result == 0,
                  detail::Format("exit_group stopped the run before returning (%u)", exit_result));
 
-    report.Pass("kernel.calls", detail::Format("%llu syscalls, last number %llu",
+    report.Pass("kernel.calls", detail::Format("%llu syscalls, last number %u",
                                                static_cast<unsigned long long>(kernel.Calls()),
-                                               static_cast<unsigned long long>(kernel.LastNumber())));
+                                               machine.LastSyscall()));
 
     // --- Guest memory, time and randomness -----------------------------------
     const std::uint32_t anon_sum = call_in(*syscalls, "lib_mmap_anon", {});
