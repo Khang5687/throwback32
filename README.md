@@ -194,9 +194,10 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - Apps that need Google Play services (YouTube, and Play billing) show a box
   and stop. Throwback32 does not fake Google Play.
 - A game's first start is slower than the next ones. After you add a game,
-  Throwback32 gets it ready for that start while the app stays open. It waits
-  when the battery is low, the phone is hot or less than 1 GB is free, and goes
-  on the next time you open it. You can play at any moment.
+  Throwback32 gets it ready for that start while the app stays open, fastest
+  while you stay on its library screen. It waits when the battery is low, the
+  phone is hot or less than 1 GB is free, and goes on the next time you open it.
+  You can play at any moment.
 - Saved translations (they make a game's next start faster) can take up to
   256 MB per game. The game's page shows the size and can clear them. The
   release after 0.1.3 makes them about a third of the size, adds a file of up

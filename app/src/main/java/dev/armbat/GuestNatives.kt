@@ -47,12 +47,13 @@ internal object GuestNatives {
     ): String
 
     /**
-     * Unpacks one ARMv7 library of the archive that is not in [folder] yet, for
-     * the [loadArchive] to come, which takes from `armbat/app-libs-ahead/<package>`
-     * in its cache folder. 1 when it did one, 0 when all are there, -1 when it
-     * failed. Needs no guest world and makes none.
+     * Unpacks ARMv7 library [index] of the archive into [folder] unless it is
+     * there, for the [loadArchive] to come, which takes from
+     * `armbat/app-libs-ahead/<package>` in its cache folder. 1 when it is there
+     * now, 0 when the archive has no more than [index], -1 when it failed. Needs
+     * no guest world and makes none.
      */
-    external fun prepareLibrary(apkPath: String, splitPaths: Array<String>, folder: String): Int
+    external fun prepareLibrary(apkPath: String, splitPaths: Array<String>, folder: String, index: Int): Int
 
     /**
      * Binds the archive's Java_* entry points in its ARMv7 libraries to the

@@ -10,7 +10,9 @@ import android.os.PowerManager
 import android.os.Process
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.random.Random
@@ -56,8 +58,16 @@ class FirstStartTest {
     /** Between the first library and the second. */
     @Volatile private var inLibraries: Gate? = null
 
+    /** What a library that is being unpacked does first. */
+    @Volatile private var unpacking: () -> Unit = {}
+
+    @Volatile private var libraryCount = LIBRARIES
+
     /** Which threads began a rewrite. */
     private val rewriters = CopyOnWriteArrayList<String>()
+
+    /** The priorities at which work was done. */
+    private val priorities = CopyOnWriteArraySet<Int>()
 
     private val context = object : ContextWrapper(guest) {
         override fun getApplicationContext(): Context = this
@@ -79,12 +89,16 @@ class FirstStartTest {
         override val grace = 0L
         override val pace = 0L
 
-        override fun hindrance(): String? = problem.also { asked++ }
+        override fun hindrance(): String? {
+            asked++
+            priorities += Process.getThreadPriority(Process.myTid())
+            return problem
+        }
 
-        override fun library(app: ApkInfo, folder: File): Boolean {
-            val index = folder.list().orEmpty().size
+        override fun library(app: ApkInfo, folder: File, index: Int): Boolean {
             if (index == 1) inLibraries?.pass()
-            if (index == LIBRARIES) return false
+            if (index >= libraryCount) return false
+            unpacking()
             folder.mkdirs()
             File(folder, "lib$index.so").writeText(app.path)
             return true
@@ -128,7 +142,7 @@ class FirstStartTest {
 
     private fun notes() = File(guest.filesDir, "first").list().orEmpty().sorted()
     private fun classPaths(app: ApkInfo, files: File = guest.filesDir) = File(files, "dex/${File(app.path).nameWithoutExtension}")
-        .listFiles().orEmpty().filter { File(it, ".ok").isFile }
+        .listFiles().orEmpty().filter { File(it, ".ok").isFile && !it.name.startsWith(".tmp-") }
 
     /** What is in the making: folders that become whole by getting their name. */
     private fun halves(files: File = guest.filesDir) =
@@ -205,6 +219,17 @@ class FirstStartTest {
             preparing.starting("nobody")
             awaitEnd()
         }
+    }
+
+    /** A thread asks whether it may go on, and hears of the start that takes the work over. */
+    @Test
+    fun aStartIsNoReasonToStopItsOwnWork() {
+        lateinit var spare: Spare
+        spare = Spare {
+            spare.hurry()
+            false
+        }
+        spare.check()
     }
 
     /** A start waits for no library: it unpacks what is missing itself. */
@@ -360,6 +385,81 @@ class FirstStartTest {
             assertEquals(emptyList<String>(), libraries(gone))
         }
         assertEquals(emptyList<String>(), notes())
+    }
+
+    /**
+     * With the library in front an added game takes four threads, before other
+     * background work. Once something else is in front it is one thread behind
+     * everything else, as it always was.
+     */
+    @Test
+    fun anAddedGameIsPreparedFastWhileTheLibraryIsInFront() {
+        val go = Semaphore(0)
+        val arrived = Semaphore(0)
+        val threads = CopyOnWriteArrayList<Int>()
+        unpacking = {
+            threads += Process.myTid()
+            arrived.release()
+            go.tryAcquire(20, TimeUnit.SECONDS)
+        }
+        fun arrive(count: Int) = assertTrue("$count at once", arrived.tryAcquire(count, 20, TimeUnit.SECONDS))
+        fun noMore(why: String) {
+            Thread.sleep(50)
+            assertEquals(why, 0, arrived.availablePermits())
+        }
+        fun priorities(count: Int) = threads.takeLast(count).map { Process.getThreadPriority(it) }.distinct()
+        libraryCount = 9
+        val preparing = process()
+        val game = game("com.a")
+        preparing.added(game)
+        arrive(1)
+        noMore("the library is not in front")
+        assertEquals(listOf(Process.THREAD_PRIORITY_BACKGROUND), priorities(1))
+
+        preparing.libraryInFront(true)
+        assertEquals(listOf(Spare.QUICK), priorities(1))
+        go.release()
+        arrive(4)
+        noMore("four are enough")
+        assertEquals(4, threads.takeLast(4).distinct().size)
+        assertEquals(listOf(Spare.QUICK), priorities(4))
+
+        preparing.libraryInFront(false)
+        assertEquals(listOf(Process.THREAD_PRIORITY_BACKGROUND), priorities(4))
+        go.release(4)
+        arrive(1)
+        noMore("something else is in front")
+        assertEquals(listOf(Process.THREAD_PRIORITY_BACKGROUND), priorities(1))
+
+        // The game's own start gets all of it.
+        preparing.libraryInFront(true)
+        go.release()
+        arrive(3)
+        preparing.starting(game.packageName)
+        assertEquals(listOf(Process.THREAD_PRIORITY_DEFAULT), priorities(3))
+        go.release(3)
+        awaitEnd()
+        assertEquals("each of them once", 9, threads.size)
+        assertEquals(9, libraries(game).size)
+    }
+
+    /** A class path that an update of the container made out of date: its Play button is not the next one to be tapped. */
+    @Test
+    fun onlyAnAddedGameIsPreparedFast() {
+        val old = game("com.a")
+        val now = start(old)
+        assertTrue(now.renameTo(File(now.parentFile, "0".repeat(16))))
+        val preparing = process()
+        preparing.libraryInFront(true)
+        preparing.resume(listOf(old))
+        await("made again") { classPaths(old).any { it.name == now.name } }
+        awaitEnd()
+        // The first is that of the thread before it has anything to do.
+        assertEquals(setOf(Process.THREAD_PRIORITY_DEFAULT, Process.THREAD_PRIORITY_BACKGROUND), priorities.toSet())
+        priorities.clear()
+        preparing.added(game("com.b"))
+        await("prepared") { notes().isEmpty() }
+        assertEquals(setOf(Process.THREAD_PRIORITY_DEFAULT, Spare.QUICK), priorities.toSet())
     }
 
     private companion object {

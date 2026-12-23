@@ -58,9 +58,10 @@ std::string Deflate(const std::string& bytes) {
     return out;
 }
 
-// An archive with one library, lib/armeabi-v7a/libmain.so.
-void WriteArchive(const fs::path& path, const std::string& library, bool deflated) {
-    const std::string name = "lib/armeabi-v7a/libmain.so";
+// An archive with one library, lib/armeabi-v7a/<file>.
+void WriteArchive(const fs::path& path, const std::string& library, bool deflated,
+                  const std::string& file = "libmain.so") {
+    const std::string name = "lib/armeabi-v7a/" + file;
     const std::string data = deflated ? Deflate(library) : library;
     const auto crc = static_cast<std::uint32_t>(
         crc32(0, reinterpret_cast<const Bytef*>(library.data()), static_cast<uInt>(library.size())));
@@ -227,8 +228,8 @@ int main(int argc, char** argv) {
     const auto prepare = [&](const fs::path& archive) {
         armbat::GuestApk apk;
         std::string error;
-        return apk.Open(archive.string(), &error) && apk.PrepareNativeLibrary(ahead.string(), &error) &&
-               error.empty();
+        return apk.Open(archive.string(), &error) && apk.PrepareNativeLibrary(0, ahead.string(), &error) &&
+               !apk.PrepareNativeLibrary(1, ahead.string(), &error) && error.empty();
     };
     // The start's own thread empties the folder.
     const auto emptied = [&] {
@@ -240,7 +241,9 @@ int main(int argc, char** argv) {
     };
     const bool made = prepare(one);
     const struct stat unpacked = About(ready);
-    check("ahead", made && Contents(ready) == first && !prepare(one), "one library, once");
+    check("ahead",
+          made && Contents(ready) == first && prepare(one) && About(ready).st_ino == unpacked.st_ino,
+          "one library, once");
     const double taken_ms = extract(one, true);
     check("ahead_taken", Contents(file) == first && About(file).st_ino == unpacked.st_ino,
           std::to_string(taken_ms) + " ms");
@@ -249,6 +252,29 @@ int main(int argc, char** argv) {
     extract(one, true);
     check("ahead_kept", About(file).st_ino == unpacked.st_ino, "the second start");
     emptied();
+
+    // A start that comes in the middle of it takes what is being unpacked.
+    extract(small);
+    stamped();
+    {
+        std::thread maker([&] { prepare(one); });
+        const auto begun = [&] {
+            return fs::exists(ahead) && fs::directory_iterator(ahead, ignored) != fs::directory_iterator();
+        };
+        for (int i = 0; i < 100000 && !begun(); ++i) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        // It keeps its number when it gets its name.
+        std::uint64_t making = 0;
+        for (const auto& entry : fs::directory_iterator(ahead, ignored)) {
+            making = About(entry.path()).st_ino;
+        }
+        extract(one, true);
+        maker.join();
+        check("ahead_awaited", Contents(file) == first && About(file).st_ino == making, "");
+        emptied();
+        stamped();
+    }
 
     // What was unpacked is not what the archive holds now.
     const auto prepare_small = [&] {

@@ -9,6 +9,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
@@ -18,10 +19,15 @@ import kotlin.concurrent.thread
  * opened, one whose preparing was cut short, or whose class path an update of
  * the container made out of date.
  *
+ * While the library is in front, a game that was added is prepared fast
+ * ([Spare.quick]): its Play button is the next one to be tapped. Everything
+ * else is done on what nobody else wants.
+ *
  * Nothing waits for this and nothing trusts it. A start makes what is missing
  * itself, and checks what is there as it checks the work of an earlier start.
  * When it finds its class path half made, that work is hurried and becomes the
- * start's own ([Spare]); it does not wait for the libraries.
+ * start's own ([Spare]). Of the libraries it waits for those that are being
+ * unpacked at that moment, and unpacks the rest itself.
  *
  * What is still to do is a file per game in `files/first`, so a process that
  * ends in the middle leaves work for the next one and nothing else.
@@ -46,9 +52,9 @@ internal class FirstStart(private val context: Context, private val phone: Phone
 
         open fun room(): Long = context.filesDir.usableSpace
 
-        /** Unpacks one more library of [app] into [folder]; false when all are there. */
-        open fun library(app: ApkInfo, folder: File): Boolean =
-            when (GuestNatives.prepareLibrary(app.path, ApkSplits.paths(app.path).toTypedArray(), folder.path)) {
+        /** Unpacks library [index] of [app] into [folder] unless it is there; false when there are no more than that. */
+        open fun library(app: ApkInfo, folder: File, index: Int): Boolean =
+            when (GuestNatives.prepareLibrary(app.path, ApkSplits.paths(app.path).toTypedArray(), folder.path, index)) {
                 1 -> true
                 0 -> false
                 else -> throw IOException("a library of ${app.packageName} cannot be unpacked")
@@ -76,6 +82,7 @@ internal class FirstStart(private val context: Context, private val phone: Phone
     private var worker: Thread? = null
     private var playing: String? = null
     private var current: Pair<Job, Spare>? = null
+    private var inFront = false
 
     /** The archives this process asked [GuestDex.isOutdated] about. */
     private val looked = HashSet<String>()
@@ -118,6 +125,12 @@ internal class FirstStart(private val context: Context, private val phone: Phone
                 folder.deleteRecursively()
             }
         }
+    }
+
+    /** The library came to the front ([shown]) or left it. */
+    fun libraryInFront(shown: Boolean) = synchronized(lock) {
+        inFront = shown
+        current?.let { (job, spare) -> spare.quick = shown && job.libraries }
     }
 
     /** A game starts. Its own preparing now serves the start, any other's makes room. */
@@ -194,7 +207,8 @@ internal class FirstStart(private val context: Context, private val phone: Phone
                     worker = null
                     return
                 }
-                (next to Spare { mayGoOn(next) }).takeIf { why == null }?.also { current = it }
+                val spare = Spare { mayGoOn(next) }.apply { quick = inFront && next.libraries }
+                (next to spare).takeIf { why == null }?.also { current = it }
             } ?: continue
             told = null
             var done = true
@@ -248,19 +262,32 @@ internal class FirstStart(private val context: Context, private val phone: Phone
         val folder = File(libraries, app.packageName)
         // One that a process left half written.
         folder.listFiles { file -> ".tmp-" in file.name }?.forEach { it.delete() }
-        var count = 0
-        // A start that waited for the class path takes the libraries that are there, and unpacks the rest itself.
-        while (!spare.hurried) {
-            spare.check()
-            if (!phone.library(app, folder)) {
-                break
-            }
-            count++
-        }
-        if (spare.hurried) {
-            return
-        }
+        val count = unpack(app, folder, spare) ?: return
         ArmbatLog.i(TAG, "first start: ${app.packageName} $count libraries ready in ${SystemClock.elapsedRealtime() - ready} ms")
+    }
+
+    /** All libraries of [app], on several threads while the work is quick; how many, or null when a start does the rest. */
+    private fun unpack(app: ApkInfo, folder: File, spare: Spare): Int? {
+        val next = AtomicInteger()
+        val count = AtomicInteger()
+        while (!spare.hurried) {
+            val lanes = if (spare.quick) LANES else 1
+            val ended = Crew(lanes, spare).map(List(lanes) { it }) {
+                // Quick no longer, or again: with as many threads as that takes.
+                while (!spare.hurried && spare.quick == (lanes > 1)) {
+                    spare.check()
+                    if (!phone.library(app, folder, next.getAndIncrement())) {
+                        return@map true
+                    }
+                    count.incrementAndGet()
+                }
+                false
+            }
+            if (ended.any { it }) {
+                return count.get()
+            }
+        }
+        return null
     }
 
     /** What [hindrance] said last, and when. */
@@ -295,6 +322,9 @@ internal class FirstStart(private val context: Context, private val phone: Phone
         private const val TAG = "Armbat"
         private const val WITH_LIBRARIES = "libraries"
         private const val STAMPS = ".stamps"
+
+        /** Threads that unpack while the work is quick. Each has a whole library in memory. */
+        private const val LANES = 4
 
         @Volatile
         private var shared: FirstStart? = null

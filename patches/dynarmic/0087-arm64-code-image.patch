@@ -785,7 +785,7 @@ diff --git a/src/dynarmic/backend/arm64/code_image.cpp b/src/dynarmic/backend/ar
 new file mode 100644
 --- /dev/null
 +++ b/src/dynarmic/backend/arm64/code_image.cpp
-@@ -0,0 +1,1024 @@
+@@ -0,0 +1,1028 @@
 +/* Throwback32 file, GPL-3.0-or-later; see LICENSE. See code_image.h.
 + *
 + * The file, in this order:
@@ -860,7 +860,8 @@ new file mode 100644
 +    u64 body_hash;  // of all that follows the head
 +    A32::SavedMark journal;
 +    u32 format;
-+    std::array<bool, 4> config;  // ImageConfig's two
++    std::array<bool, 3> config;  // ImageConfig's two
++    bool full;                   // there was no room for some blocks
 +    u32 slot_bits;
 +    u32 blocks;
 +    u32 named;
@@ -1156,6 +1157,7 @@ new file mode 100644
 +    image->leave = head.leave;
 +    image->longest = head.longest;
 +    image->config = {head.config[0], head.config[1]};
++    image->full = head.full;
 +    image->journal = head.journal;
 +    image->stubs = {head.stubs.begin(), head.stubs.end()};
 +    image->unit_states = std::make_unique<std::atomic<u8>[]>(head.units);
@@ -1574,6 +1576,7 @@ new file mode 100644
 +            break;
 +        }
 +    }
++    const bool full = kept < order.size();
 +    order.resize(kept);
 +    if (order.empty()) {
 +        return false;
@@ -1583,6 +1586,7 @@ new file mode 100644
 +    head.magic = kMagic;
 +    head.format = kFormat;
 +    head.config = {config.cycle_counting, config.fast_dispatch};
++    head.full = full;
 +    head.key = key;
 +    head.journal = journal.Mark();
 +    head.blocks = static_cast<u32>(order.size());
@@ -1814,7 +1818,7 @@ diff --git a/src/dynarmic/backend/arm64/code_image.h b/src/dynarmic/backend/arm6
 new file mode 100644
 --- /dev/null
 +++ b/src/dynarmic/backend/arm64/code_image.h
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,245 @@
 +/* Throwback32 file, GPL-3.0-or-later; see LICENSE.
 + *
 + * A code image: the blocks of a saved file (common/saved_code.h) as one piece
@@ -1882,6 +1886,7 @@ new file mode 100644
 +    A32::SavedMark Journal() const override { return journal; }
 +    std::size_t Blocks() const override { return blocks; }
 +    std::size_t InUse() const override { return in_use.load(std::memory_order_relaxed); }
++    bool Full() const override { return full; }
 +    bool Sound() const override;
 +    void Invalidate(u32 start, std::size_t length) override;
 +
@@ -2013,6 +2018,7 @@ new file mode 100644
 +    std::size_t file_bytes = 0;
 +    std::size_t ways_out = 0;  // of the killed ones: from `base`
 +    u32 blocks = 0;            // with code
++    bool full = false;
 +    u32 named = 0;             // all records
 +    u32 units = 0;
 +    u32 slot_mask = 0;
@@ -2792,7 +2798,7 @@ diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_co
 +    }
 +    const std::size_t have = image != nullptr ? image->InUse() : 0;
 +    const std::size_t fresh = saved->Indexed() + saved->Written();
-+    if (fresh < impl->image_tried + std::max<std::size_t>(1000, have / 10)) {
++    if (fresh < impl->image_tried + NewBlocksForAnImage(have, image != nullptr && image->Full())) {
 +        return ImageUpdate::Current;
 +    }
 +    impl->image_tried = fresh;
@@ -2826,7 +2832,7 @@ diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_co
 diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
 --- a/src/dynarmic/common/shared_code.h
 +++ b/src/dynarmic/common/shared_code.h
-@@ -84,6 +84,29 @@ struct SharedBlock {
+@@ -84,6 +84,42 @@ struct SharedBlock {
  };
  
  class SavedCode;
@@ -2849,14 +2855,27 @@ diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code
 +    virtual std::size_t Blocks() const = 0;
 +    /// Those in parts that this run got to and could use.
 +    virtual std::size_t InUse() const = 0;
++    /// There was no room for some blocks, so there is none for new ones.
++    virtual bool Full() const = 0;
 +    /// Sums the whole file and says if it is what was written.
 +    virtual bool Sound() const = 0;
 +    virtual void Invalidate(u32 start, std::size_t length) = 0;
 +};
++
++/// How many blocks beside an image that has `have` are worth a new one. Each is
++/// loaded, copied to every thread that runs it and linked at every start: 1.7 to
++/// 3.4 us and two copies of it, as measured on a phone. A new image takes 1.5 us
++/// a block, once, on a core that nobody else wants, and 0.3 KB of writes. The
++/// second start of a game brings some 4% new blocks and a later one 0.2%, so
++/// with 10% those 4% stayed beside for dozens of starts. A full image gets no
++/// better, only other blocks.
++inline std::size_t NewBlocksForAnImage(std::size_t have, bool full) {
++    return std::max<std::size_t>(1000, have / (full ? 10 : 50));
++}
  
  struct SharedCode::Impl {
      Impl(bool verify, std::function<void(const std::string&)> report)
-@@ -97,7 +120,25 @@ struct SharedCode::Impl {
+@@ -97,7 +133,25 @@ struct SharedCode::Impl {
  
      /// Saved translations (SaveTo), set once and owned here; null until then.
      std::atomic<SavedCode*> saved{nullptr};
@@ -2883,7 +2902,7 @@ diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code
  
      /// Bumped by every invalidation. A block translated across a bump may hold
      /// code from before it and is not published.
-@@ -162,7 +203,15 @@ struct SharedCode::Impl {
+@@ -162,7 +216,15 @@ struct SharedCode::Impl {
  
      void Invalidate(u32 start, std::size_t length);
  

@@ -8,8 +8,9 @@ import kotlin.concurrent.thread
 
 /**
  * Work done before anybody waits for it: on spare cores, and only while
- * [goOn] says so. Once somebody does wait ([hurry]) it is as good as theirs:
- * full priority, and nothing stops it any more.
+ * [goOn] says so. While somebody is likely to wait soon it can be [quick].
+ * Once somebody does wait ([hurry]) it is as good as theirs: full priority,
+ * and nothing stops it any more.
  */
 class Spare(private val goOn: () -> Boolean = { true }) {
 
@@ -18,19 +19,35 @@ class Spare(private val goOn: () -> Boolean = { true }) {
 
     private val threads = HashSet<Int>()
 
+    /** Whether it may take several cores, and go before what else is done in the background. */
+    @Volatile
+    var quick = false
+        @Synchronized set(value) {
+            field = value
+            threads.forEach { Process.setThreadPriority(it, priority) }
+        }
+
     @Volatile
     var hurried = false
         private set
 
+    private val priority
+        get() = when {
+            hurried -> Process.THREAD_PRIORITY_DEFAULT
+            quick -> QUICK
+            else -> Process.THREAD_PRIORITY_BACKGROUND
+        }
+
     @Synchronized
     fun hurry() {
         hurried = true
-        threads.forEach { Process.setThreadPriority(it, Process.THREAD_PRIORITY_DEFAULT) }
+        threads.forEach { Process.setThreadPriority(it, priority) }
     }
 
     /** Called between two pieces of work. */
     fun check() {
-        if (!hurried && !goOn()) {
+        // Asked again: a start that comes meanwhile is a reason to stop, but not for what it needs itself.
+        if (!hurried && !goOn() && !hurried) {
             throw Stopped()
         }
     }
@@ -42,7 +59,7 @@ class Spare(private val goOn: () -> Boolean = { true }) {
         synchronized(this) {
             threads += thread
             if (!hurried) {
-                Process.setThreadPriority(thread, Process.THREAD_PRIORITY_BACKGROUND)
+                Process.setThreadPriority(thread, priority)
             }
         }
         try {
@@ -51,6 +68,15 @@ class Spare(private val goOn: () -> Boolean = { true }) {
             synchronized(this) { threads -= thread }
             Process.setThreadPriority(thread, before)
         }
+    }
+
+    internal companion object {
+        /**
+         * Behind the screen, which runs at the default, and before
+         * [Process.THREAD_PRIORITY_BACKGROUND]: from there on Android up to 12
+         * leaves a thread only the slow cores.
+         */
+        const val QUICK = Process.THREAD_PRIORITY_BACKGROUND / 2
     }
 }
 

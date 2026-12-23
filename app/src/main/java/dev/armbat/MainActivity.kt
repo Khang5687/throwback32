@@ -373,6 +373,7 @@ class MainActivity : ComponentActivity() {
             hideSystemNav()
         } else {
             alive = guest.alivePath
+            FirstStart.of(this).libraryInFront(true)
         }
         onResumed?.invoke()
         resumes++
@@ -405,6 +406,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         guest.pause()
+        FirstStart.of(this).libraryInFront(false)
         super.onPause()
     }
 

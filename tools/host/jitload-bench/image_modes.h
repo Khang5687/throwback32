@@ -1030,6 +1030,42 @@ int ImageCheck(const std::string& file, const std::vector<u64>& trace) {
         g_pages[page] = 1;
         say("a page that is not mapped", 1);
     }
+    {
+        // 7% more blocks than the image has: worth a new one, unless the image
+        // had no room for all that there were.
+        constexpr std::ptrdiff_t kHave = 15'000, kMore = 1'100;
+        if (static_cast<std::ptrdiff_t>(trace.size()) < kHave + kMore) {
+            Wrong("too few blocks for a second image", trace.size());
+        }
+        const std::string more = file + ".more";
+        const std::vector<u64> some(trace.begin(), trace.begin() + kHave);
+        const std::vector<u64> all(trace.begin(), trace.begin() + kHave + kMore);
+        for (const bool full : {false, true}) {
+            FirstLaunch(more, some);
+            if (full) {
+                const auto config = CodeImage::Open(ImageFile(more), 1)->Config();
+                CodeImage::Write(ImageFile(more), 1, config, A32::SavedReader{more, 1}, LiveGuestCode, 3 << 20);
+            }
+            const auto store = OpenStore(more, true);
+            Thread one{store};
+            GetAll(one, some);
+            const CodeImage& image = *ImageOf(store);
+            if (image.Full() != full) {
+                Wrong("the image does not know if it is full", image.Blocks());
+            }
+            using Update = A32::SharedCode::ImageUpdate;
+            if (store->UpdateImage(LiveGuestCode) != Update::Current) {
+                Wrong("a new image for no new blocks", full);
+            }
+            GetAll(one, all);
+            if (store->UpdateImage(LiveGuestCode) != (full ? Update::Current : Update::Written)) {
+                Wrong(full ? "a full image is made again" : "new blocks stay beside the image", image.InUse());
+            }
+            say(full ? "blocks in a full image" : "blocks in an image that was made again", image.Blocks());
+        }
+        ::unlink(more.c_str());
+        ::unlink(ImageFile(more).c_str());
+    }
     std::printf("image check passed\n");
     return 0;
 }

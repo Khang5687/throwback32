@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -635,6 +637,47 @@ void StampLibraries(const std::vector<WrittenLibrary>& written) {
     }
 }
 
+// The files that PrepareNativeLibrary is unpacking in this process right now: a
+// start that needs one waits for the rest of it and does not do it all again.
+// Never destroyed: exit() may come while they are at it.
+struct InTheMaking {
+    std::mutex mutex;
+    std::condition_variable less;
+    std::set<std::string> files;
+
+    static InTheMaking& Get() {
+        static InTheMaking* const one = new InTheMaking;
+        return *one;
+    }
+    static void Await(const std::string& file) {
+        InTheMaking& all = Get();
+        std::unique_lock lock(all.mutex);
+        all.less.wait(lock, [&] { return !all.files.contains(file); });
+    }
+};
+
+class Maker {
+public:
+    explicit Maker(std::string file) : file_(std::move(file)) {
+        InTheMaking& all = InTheMaking::Get();
+        const std::lock_guard lock(all.mutex);
+        all.files.insert(file_);
+    }
+    ~Maker() {
+        InTheMaking& all = InTheMaking::Get();
+        {
+            const std::lock_guard lock(all.mutex);
+            all.files.erase(file_);
+        }
+        all.less.notify_all();
+    }
+    Maker(const Maker&) = delete;
+    Maker& operator=(const Maker&) = delete;
+
+private:
+    const std::string file_;
+};
+
 }  // namespace
 
 bool GuestApk::Extract(const std::string& name, const std::string& host_path,
@@ -764,41 +807,42 @@ bool GuestApk::LoadNativeLibraries(DynamicLoader& dynamic, Elf32Loader& loader,
     return true;
 }
 
-bool GuestApk::PrepareNativeLibrary(const std::string& prepared, std::string* error) const {
+bool GuestApk::PrepareNativeLibrary(std::size_t index, const std::string& prepared, std::string* error) const {
     if (native_ != nullptr) {
-        return native_->PrepareNativeLibrary(prepared, error);
+        return native_->PrepareNativeLibrary(index, prepared, error);
     }
-    struct stat archive {};
-    if (::fstat(fd_, &archive) != 0) {
+    const std::vector<std::string> all = NativeLibraries();
+    if (index >= all.size()) {
         return false;
     }
+    const std::string& library = all[index];
+    const std::string entry_name = LibraryEntryName(*this, library);
+    const Entry* entry = Find(entry_name);
+    struct stat archive {};
+    if (entry == nullptr || ::fstat(fd_, &archive) != 0) {
+        if (error) *error = "cannot read '" + entry_name + "'";
+        return false;
+    }
+    WrittenLibrary file{LibrarySource(path_, archive, *entry), prepared + "/" + library,
+                        StampPath(prepared, library)};
+    const Maker maker(file.host_path);
     std::error_code ignored;
     std::filesystem::create_directories(prepared, ignored);
     std::filesystem::create_directories(prepared + ".stamps", ignored);
-    for (const std::string& library : NativeLibraries()) {
-        const std::string entry_name = LibraryEntryName(*this, library);
-        const Entry* entry = Find(entry_name);
-        if (entry == nullptr) {
-            continue;
-        }
-        WrittenLibrary file{LibrarySource(path_, archive, *entry), prepared + "/" + library,
-                            StampPath(prepared, library)};
-        if (AlreadyExtracted(file.source, file.host_path, file.stamp_path)) {
-            continue;
-        }
-        std::vector<std::uint8_t> image;
-        if (!Read(entry_name, &image, error) ||
-            !ReplaceFile(image, file.host_path, &file.about, error)) {
-            return false;
-        }
-        StampLibraries({file});
-        if (!AlreadyExtracted(file.source, file.host_path, file.stamp_path)) {
-            if (error) *error = "cannot stamp '" + file.host_path + "'";
-            return false;
-        }
+    if (AlreadyExtracted(file.source, file.host_path, file.stamp_path)) {
         return true;
     }
-    return false;
+    std::vector<std::uint8_t> image;
+    if (!Read(entry_name, &image, error) ||
+        !ReplaceFile(image, file.host_path, &file.about, error)) {
+        return false;
+    }
+    StampLibraries({file});
+    if (!AlreadyExtracted(file.source, file.host_path, file.stamp_path)) {
+        if (error) *error = "cannot stamp '" + file.host_path + "'";
+        return false;
+    }
+    return true;
 }
 
 bool GuestApk::ExtractNativeLibraries(const std::string& directory,
@@ -842,6 +886,9 @@ bool GuestApk::ExtractNativeLibraries(const std::string& directory,
             // Its stamp says that the file is whole and this very entry. The
             // move changes the file's times, so it gets a new stamp below.
             const std::string ahead = prepared + "/" + library;
+            if (!prepared.empty()) {
+                InTheMaking::Await(ahead);
+            }
             if (archive_known && !prepared.empty() &&
                 AlreadyExtracted(source, ahead, StampPath(prepared, library)) &&
                 ::rename(ahead.c_str(), host_path.c_str()) == 0 &&

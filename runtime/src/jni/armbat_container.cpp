@@ -379,14 +379,14 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
 // no lock and may run beside a start.
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_armbat_GuestNatives_prepareLibrary(JNIEnv* env, jobject /*self*/, jstring apk_path,
-                                            jobjectArray split_paths, jstring folder) {
+                                            jobjectArray split_paths, jstring folder, jint index) {
     armbat::GuestApk apk;
     std::string error;
     bool opened = apk.Open(StringOf(env, apk_path), &error);
     for (const std::string& split : StringsOf(env, split_paths)) {
         opened = opened && apk.AddSplit(split, &error);
     }
-    if (opened && apk.PrepareNativeLibrary(StringOf(env, folder), &error)) {
+    if (opened && apk.PrepareNativeLibrary(static_cast<std::size_t>(index), StringOf(env, folder), &error)) {
         return 1;
     }
     if (error.empty()) {
