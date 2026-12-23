@@ -1,0 +1,22 @@
+Make every code image anew, once
+
+The guest's linker put libc.so at one of two places by chance (bionic_boot.cpp,
+LoadInListedOrder); now it is always at the same one. An image made at the
+other place never fits again, and nothing would replace it: only blocks that no
+start has translated yet make a new image, and the saved file holds those of
+both places. Raising the format drops the old images; the saved translations
+stay, and a minute into the next start they become an image again.
+
+diff --git a/src/dynarmic/backend/arm64/code_image.cpp b/src/dynarmic/backend/arm64/code_image.cpp
+index dae0bdd4..b1406d29 100644
+--- a/src/dynarmic/backend/arm64/code_image.cpp
++++ b/src/dynarmic/backend/arm64/code_image.cpp
+@@ -59,7 +59,7 @@ namespace {
+ 
+ constexpr u64 kMagic = 0x31474d4943323354;  // "T32CIMG1"
+ // Raise it for every change of the file or of the code in it.
+-constexpr u32 kFormat = 4;
++constexpr u32 kFormat = 5;
+ constexpr std::size_t kCodeAlign = 16 * 1024;
+ constexpr std::size_t kStubBytes = 4 * 1024;
+ constexpr std::size_t kWayOutBytes = 6 * sizeof(u32);

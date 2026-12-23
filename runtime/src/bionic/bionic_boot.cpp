@@ -1,6 +1,7 @@
 // Modified for Throwback32: the auxiliary vector is recorded for the guest's /proc/self/auxv and carries AT_HWCAP2 (kGuestHwcap2); CopyString() puts a lasting string in guest malloc memory; the debug switch debug.armbat.guestenv adds one NAME=VALUE to the guest's environment. The guest environment names the i18n and tzdata modules and sets ICU_DATA for the sysroot ICU.
 // Also: the auxiliary vector carries AT_PHENT (the size of one program header), as every kernel sends it.
 // Also: the guest's environment carries TMPDIR (SetTempDirectory), the application's cache directory, as the platform sets it.
+// Also: the guest's linker loads libraries in the listed order (LoadInListedOrder), so that they lie at the same addresses at every start.
 #include "armbat/bionic_boot.h"
 
 #include <algorithm>
@@ -326,6 +327,42 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
     return true;
 }
 
+namespace {
+
+// Android 7's linker shuffles the libraries it is about to load
+// (find_libraries: addresses that cannot be guessed). libc.so and c.so, which
+// it needs, then lay in one of two orders, by chance, at every start, and
+// translated code kept from an earlier start fits only the addresses it was
+// made for: about every second start of a game loaded thousands of blocks one
+// by one instead of taking them from its code image. Android 6 and older
+// loaded them as listed, and so does this.
+//
+// The shuffle swaps task r4 with task arc4random_uniform(r4 + 1), for r4 from
+// the last to the first; the call becomes "that task is r4". The linker's
+// file (runtime/sysroot) stays as it is: this is its copy in memory, before
+// the first guest code.
+void LoadInListedOrder(GuestArena& arena, std::uint32_t linker_base) {
+    constexpr std::uint32_t kAt = 0x9eac;
+    constexpr std::uint8_t kShuffle[] = {
+        0x60, 0x1c,              // adds r0, r4, #1
+        0x35, 0xf0, 0x17, 0xff,  // bl arc4random_uniform
+        0x57, 0xf8, 0x28, 0x1c,  // ldr r1, [r7, #-40]: the list
+    };
+    constexpr std::uint8_t kListed[] = {
+        0x20, 0x46,  // mov r0, r4
+        0x00, 0xbf,  // nop
+        0x00, 0xbf,  // nop
+    };
+    void* const code = arena.Ptr(linker_base + kAt);
+    if (std::memcmp(code, kShuffle, sizeof(kShuffle)) != 0) {
+        ARMBAT_LOG_WARN("Armbat", "bionic: another linker: its libraries load in a random order");
+        return;
+    }
+    std::memcpy(code, kListed, sizeof(kListed));
+}
+
+}  // namespace
+
 bool BionicBoot::Boot(std::string* error) {
     if (booted_) {
         return true;
@@ -347,6 +384,7 @@ bool BionicBoot::Boot(std::string* error) {
                   &linker_entry, &linker_phdr, &linker_phnum, &local)) {
         return fail("linker: " + local);
     }
+    LoadInListedOrder(arena_, linker_base_);
     std::uint32_t boot_entry = 0;
     std::uint32_t boot_phdr = 0;
     std::uint32_t boot_phnum = 0;

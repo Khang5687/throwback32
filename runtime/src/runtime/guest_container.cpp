@@ -43,7 +43,10 @@
 // Also: StartNativeActivity takes the entry point's name (the manifest's android.app.func_name); NativeWindow answers the window's guest handle (the root module's NativeActivity shim).
 // Also: startup names the game for saved translations (SaveTranslations, code_cache/translations) and opens each of the archive's libraries in a fixed slot of a zone at the top of the mmap window (SetGuestLibraryZone, ElfLoadSpan), so it loads at the same address every run.
 // Also: SaveTranslations is called before bionic boots, so the boot's own blocks come from an earlier run too; symbol names are read from a mapped library (MappedFile) instead of a copy of the whole file; the contexts line says how long making them took and how much of it was building machines.
+// Also: a guest path on shared storage reaches its file however its capital letters are written (SharedStorageName).
 #include "armbat/guest_container.h"
+
+#include <strings.h>
 
 #include <chrono>
 #include <algorithm>
@@ -371,6 +374,54 @@ std::vector<unsigned char> ReadWholeFile(const std::string& path) {
     ::close(fd);
     bytes.resize(filled);
     return bytes;
+}
+
+// `path` with the capital letters the container knows its folder by. Shared
+// storage takes "android/obb" for "Android/obb" on every device, and Exient's
+// engine (Angry Birds Go) writes each path in small letters before it opens
+// it. The rules below compare letters, so its data file's path, given to it by
+// its Java half, was taken for a new name on /sdcard and put inside the
+// guest's folder a second time: the file was missing, and the game went on
+// without it into a null pointer.
+//
+// Only the folders these rules know are written anew: the guest's own shared
+// folder, Android/data, Android/obb, Android/media and the package below them.
+// The rest of a name is the file system's to compare.
+std::string SharedStorageName(const std::string& path, const std::string& shared_root,
+                              const std::string& package) {
+    // Whether `path` goes on at `at` with the whole folder name(s) `names`.
+    const auto goes_on = [&path](std::size_t at, std::string_view names) {
+        return path.size() - at >= names.size() &&
+               ::strncasecmp(path.c_str() + at, names.data(), names.size()) == 0 &&
+               (path.size() - at == names.size() || path[at + names.size()] == '/');
+    };
+    for (const std::string_view root : {std::string_view(shared_root), std::string_view("/sdcard"),
+                                        std::string_view("/storage/emulated/0"),
+                                        std::string_view("/storage/self/primary")}) {
+        if (root.empty() || !goes_on(0, root)) {
+            continue;
+        }
+        std::string name = path;
+        name.replace(0, root.size(), root);
+        std::size_t at = root.size() + 1;
+        if (at >= path.size() || !goes_on(at, "Android")) {
+            return name;
+        }
+        name.replace(at, 7, "Android");
+        at += 8;
+        for (const std::string_view kind : {"data", "obb", "media"}) {
+            if (at < path.size() && goes_on(at, kind)) {
+                name.replace(at, kind.size(), kind);
+                at += kind.size() + 1;
+                if (!package.empty() && at < path.size() && goes_on(at, package)) {
+                    name.replace(at, package.size(), package);
+                }
+                break;
+            }
+        }
+        return name;
+    }
+    return path;
 }
 
 // Replaces a small text file in the container's own directory. The files that
@@ -1257,7 +1308,8 @@ struct GuestContainer::Impl {
         kernel->SetPathMapper([this, host_data_dir, data_alias, cache_dir, cpu_info_path,
                                cpu_topology_path, guest_package, guest_obb_root,
                                guest_shared_root,
-                               host_shared_dir](const std::string& path) -> std::string {
+                               host_shared_dir](const std::string& given) -> std::string {
+            const std::string path = SharedStorageName(given, guest_shared_root, guest_package);
             // A library name resolved through the guest's class loader lands in
             // the container's stand-in directory, whose files are 64-bit: a
             // guest that resolves a name itself and hands the path to its own
