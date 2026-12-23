@@ -60,7 +60,8 @@ public:
         if (old != nullptr) {
             *old = DescribeLocked(which);
         }
-        timers_[which] = first == 0 ? Timer{} : Timer{Now(which) + first, interval};
+        // A CPU timer that is off keeps its interval, the real one does not.
+        timers_[which] = first != 0 ? Timer{Now(which) + first, interval} : Timer{0, which == 0 ? 0 : interval};
         if (first != 0 && !thread_.joinable()) {
             thread_ = std::thread([this] { Run(); });
         }

@@ -200,10 +200,20 @@ private:
     void TracePath(const std::string& guest_path, const std::string& host_path, int result);
     // The socket-name side of SetSocketDirectory: the guest's address becomes
     // the host node's (true when it did), and the host node's the guest's again.
-    bool RedirectSocketName(sockaddr_storage& address, socklen_t& length);
+    struct SocketName {
+        std::string guest;  // as the guest spelled it
+        std::string raw;    // the host path of that name
+        std::string node;   // where the node lives
+    };
+    bool RedirectSocketName(sockaddr_storage& address, socklen_t& length, SocketName* bound = nullptr);
     void RestoreSocketName(sockaddr_storage& address, socklen_t& length) const;
-    bool StaleSocketNode(int fd, const sockaddr_storage& address, socklen_t length) const;
+    bool StaleSocketNode(const sockaddr_storage& address, socklen_t length) const;
     int MakeGuestFifo(const std::string& guest_path, mode_t mode);
+    // The mapped path of a guest name, without the nodes that live elsewhere.
+    std::string RawPath(const std::string& guest_path) const;
+    void KeepNode(const std::string& raw, const std::string& node);
+    void ForgetNode(const std::string& node);
+    int RenameNode(const std::string& node, const std::string& guest_to);
 
     // Descriptor ownership. A guest descriptor is the host's descriptor number,
     // and the two spaces overlap: a guest that closes a number it was never
@@ -238,9 +248,9 @@ private:
     mutable std::mutex socket_names_mutex_;
     std::map<std::string, std::string> socket_names_;  // host node -> guest name
     std::string fifo_dir_;
-    mutable std::mutex fifo_paths_mutex_;
-    std::map<std::string, std::string> fifo_paths_;  // guest path -> host node
-    std::atomic<bool> has_fifo_paths_{false};
+    mutable std::mutex node_paths_mutex_;
+    std::map<std::string, std::string> node_paths_;  // mapped path -> node of a FIFO or socket
+    std::atomic<bool> has_node_paths_{false};
     ThreadSpawner thread_spawner_;
     // Startup visibility: the first time each syscall number is used, and the
     // first few clone() attempts. A launch that stalls is almost always a

@@ -34,6 +34,7 @@
 #include "armbat/log.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
 #include <net/if.h>
 #include <netdb.h>
@@ -84,7 +85,6 @@ namespace {
 
 constexpr std::uint32_t kSyscallSvc = 0;
 constexpr std::uint32_t kMaxPath = 4096;
-constexpr std::uint32_t kOLargeFile = 0x8000;  // 32-bit-only flag
 constexpr std::uint32_t kAtEmptyPath = 0x1000;
 
 // clone() flags used by bionic's pthreads and by everything that wraps it.
@@ -932,6 +932,39 @@ std::int32_t StoreGuestStat(GuestArena& arena, std::uint32_t number, std::uint32
     return 0;
 }
 
+// The open flags whose numbers differ between processors. On an ARM host the two
+// columns are the same.
+struct OpenFlag {
+    int guest;
+    int host;
+};
+constexpr OpenFlag kOpenFlags[] = {
+    {0x4000, O_DIRECTORY},
+    {0x8000, O_NOFOLLOW},
+    {0x10000, O_DIRECT},
+#if defined(__x86_64__)
+    {0x20000, 0x8000},  // O_LARGEFILE, which the 64-bit headers call 0
+#else
+    {0x20000, 0x20000},
+#endif
+};
+
+int HostOpenFlags(std::uint32_t guest) {
+    int host = static_cast<int>(guest) & ~0x3C000;
+    for (const OpenFlag& flag : kOpenFlags) {
+        host |= (static_cast<int>(guest) & flag.guest) != 0 ? flag.host : 0;
+    }
+    return host;
+}
+
+int GuestOpenFlags(int host) {
+    int guest = host & ~0x3C000;
+    for (const OpenFlag& flag : kOpenFlags) {
+        guest |= (host & flag.host) != 0 ? flag.guest : 0;
+    }
+    return guest;
+}
+
 std::uint64_t Split64(std::uint32_t low, std::uint32_t high) {
     return static_cast<std::uint64_t>(low) | (static_cast<std::uint64_t>(high) << 32);
 }
@@ -950,43 +983,35 @@ bool IsRegularFile(int fd) {
 // parsing the stale tail as mesh data until a heap pointer reached a string
 // length and killed the loading thread. Answer regular files in full; pipes,
 // sockets and ttys keep their own semantics, where a short answer is the answer.
-ssize_t ReadFully(int fd, void* out, std::size_t count) {
-    auto* bytes = static_cast<std::uint8_t*>(out);
+ssize_t ReadFully(int fd, iovec* piece, int left, const off_t* offset) {
+    const bool whole = IsRegularFile(fd);
     std::size_t done = 0;
-    while (done < count) {
-        const ssize_t got = ::read(fd, bytes + done, count - done);
+    for (;;) {
+        const ssize_t got = offset != nullptr
+                                ? ::preadv(fd, piece, left, *offset + static_cast<off_t>(done))
+                                : ::readv(fd, piece, left);
+        if (!whole) {
+            return got;
+        }
         if (got < 0) {
             if (errno == EINTR) {
                 continue;
             }
             return done == 0 ? -1 : static_cast<ssize_t>(done);
         }
-        if (got == 0) {
-            break;
-        }
         done += static_cast<std::size_t>(got);
-    }
-    return static_cast<ssize_t>(done);
-}
-
-ssize_t PreadFully(int fd, void* out, std::size_t count, off_t offset) {
-    auto* bytes = static_cast<std::uint8_t*>(out);
-    std::size_t done = 0;
-    while (done < count) {
-        const ssize_t got = ::pread(fd, bytes + done, count - done,
-                                    offset + static_cast<off_t>(done));
-        if (got < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return done == 0 ? -1 : static_cast<ssize_t>(done);
+        std::size_t moved = static_cast<std::size_t>(got);
+        while (left != 0 && moved >= piece->iov_len) {
+            moved -= piece->iov_len;
+            ++piece;
+            --left;
         }
-        if (got == 0) {
-            break;
+        if (got == 0 || left == 0) {
+            return static_cast<ssize_t>(done);
         }
-        done += static_cast<std::size_t>(got);
+        piece->iov_base = static_cast<char*>(piece->iov_base) + moved;
+        piece->iov_len -= moved;
     }
-    return static_cast<ssize_t>(done);
 }
 
 // How much of `count` at `address` the guest actually mapped. A kernel copies a
@@ -1009,42 +1034,18 @@ std::uint32_t MappedPrefix(const GuestArena& arena, std::uint32_t address,
         std::min<std::uint64_t>(room, static_cast<std::uint64_t>(count)));
 }
 
-// read() as the host kernel would have answered it: fill the mapped prefix,
-// complete the request for a regular file, and report EFAULT only when the data
-// would have run past the mapping.
-std::int32_t ReadInto(int fd, GuestArena& arena, std::uint32_t buffer, std::uint32_t count) {
-    const std::uint32_t length = MappedPrefix(arena, buffer, count);
-    if (length == 0) {
-        return count == 0 ? 0 : -EFAULT;
-    }
-    const ssize_t result = IsRegularFile(fd) ? ReadFully(fd, arena.Ptr(buffer), length)
-                                             : ::read(fd, arena.Ptr(buffer), length);
-    if (result < 0) {
-        return -errno;
-    }
-    if (length != count && static_cast<std::uint32_t>(result) == length) {
-        return -EFAULT;
-    }
-    return ClampSize(result);
+// `length` bytes at guest `address` for a host call. Where the guest has no
+// memory the host has none either (GuestArena), so the kernel itself stops
+// there: with the bytes moved so far, or with EFAULT when there are none.
+iovec HostPiece(GuestArena& arena, std::uint32_t address, std::uint32_t length) {
+    return {arena.Ptr(address), static_cast<std::size_t>(std::min<std::uint64_t>(length, arena.Size() - address))};
 }
 
-std::int32_t PreadInto(int fd, GuestArena& arena, std::uint32_t buffer, std::uint32_t count,
-                       std::uint64_t offset) {
-    const std::uint32_t length = MappedPrefix(arena, buffer, count);
-    if (length == 0) {
-        return count == 0 ? 0 : -EFAULT;
-    }
-    const ssize_t result =
-        IsRegularFile(fd)
-            ? PreadFully(fd, arena.Ptr(buffer), length, static_cast<off_t>(offset))
-            : ::pread(fd, arena.Ptr(buffer), length, static_cast<off_t>(offset));
-    if (result < 0) {
-        return -errno;
-    }
-    if (length != count && static_cast<std::uint32_t>(result) == length) {
-        return -EFAULT;
-    }
-    return ClampSize(result);
+std::int32_t ReadInto(int fd, GuestArena& arena, std::uint32_t buffer, std::uint32_t count,
+                      const off_t* offset) {
+    iovec piece = HostPiece(arena, buffer, count);
+    const ssize_t result = ReadFully(fd, &piece, 1, offset);
+    return result < 0 ? -errno : ClampSize(result);
 }
 
 // The guest's 32-bit `struct epoll_event`: 4 bytes of events and an 8-byte
@@ -1173,55 +1174,57 @@ constexpr std::size_t kHostCmsgHeader = 16;
 // A message with more segments than this is not a game's write path but a broken
 // length; refusing keeps the allocation bounded.
 constexpr std::uint32_t kMaxIoVecs = 1024;
-// A receive's host control buffer: twice the guest's capacity covers the wider
-// framing of every message that fits the guest's; the cap bounds a broken length.
-constexpr std::size_t kMaxHostControl = 64 * 1024;
+// A receive's host control buffer: every descriptor one message can carry (253)
+// and the few small records beside them. The guest's own room cuts it.
+constexpr std::size_t kHostControl = 8 * 1024;
 
 std::size_t AlignUp(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
-bool TranslateGuestIoVecs(GuestArena& arena, std::uint32_t iov, std::uint32_t count,
-                          std::vector<iovec>& host) {
-    host.clear();
-    if (count == 0) {
-        return true;
+// The guest's pieces for a host call (HostPiece): 0 or the call's error.
+std::int32_t HostPieces(GuestArena& arena, std::uint32_t iov, std::uint32_t count, std::vector<iovec>& host) {
+    if (count > kMaxIoVecs) {
+        return -EINVAL;
     }
-    if (count > kMaxIoVecs || !arena.IsMapped(iov, count * sizeof(GuestIoVec))) {
-        return false;
+    if (count != 0 && !arena.IsMapped(iov, count * sizeof(GuestIoVec))) {
+        return -EFAULT;
     }
     host.resize(count);
     for (std::uint32_t index = 0; index < count; ++index) {
         GuestIoVec guest{};
         std::memcpy(&guest, arena.Ptr(iov + index * sizeof(GuestIoVec)), sizeof(guest));
-        if (guest.length != 0 && !arena.IsMapped(guest.base, guest.length)) {
-            host.clear();
-            return false;
+        if (guest.length > INT32_MAX) {
+            return -EINVAL;
         }
-        host[index].iov_base = guest.length != 0 ? arena.Ptr(guest.base) : nullptr;
-        host[index].iov_len = guest.length;
+        host[index] = HostPiece(arena, guest.base, guest.length);
     }
-    return true;
+    return 0;
 }
 
-bool BuildHostControl(GuestArena& arena, std::uint32_t control, std::uint32_t length,
-                      std::vector<char>& host) {
+// A send's control data in the host's framing: 0 or the call's error.
+std::int32_t BuildHostControl(GuestArena& arena, std::uint32_t control, std::uint32_t length,
+                              std::vector<char>& host) {
     host.clear();
-    if (control == 0 || length == 0) {
-        return true;
+    if (length == 0) {
+        return 0;
     }
     if (!arena.IsMapped(control, length)) {
-        return false;
+        return -EFAULT;
     }
     const char* guest = reinterpret_cast<const char*>(arena.Ptr(control));
     std::size_t offset = 0;
-    while (offset + kGuestCmsgHeader <= length) {
+    while (offset < length) {
+        // Bytes left over are a message too, and a broken one.
+        if (length - offset < kGuestCmsgHeader) {
+            return -EINVAL;
+        }
         std::uint32_t guest_length = 0;
         std::int32_t level = 0;
         std::int32_t type = 0;
         std::memcpy(&guest_length, guest + offset, sizeof(guest_length));
-        if (guest_length < kGuestCmsgHeader || offset + guest_length > length) {
-            break;
+        if (guest_length < kGuestCmsgHeader || guest_length > length - offset) {
+            return -EINVAL;
         }
         std::memcpy(&level, guest + offset + 4, sizeof(level));
         std::memcpy(&type, guest + offset + 8, sizeof(type));
@@ -1236,50 +1239,104 @@ bool BuildHostControl(GuestArena& arena, std::uint32_t control, std::uint32_t le
                     data_length);
         offset += AlignUp(guest_length, 4);
     }
-    return true;
+    return 0;
 }
 
-// Turns the host's ancillary data back into the guest's framing. Returns the
-// number of bytes written into the guest buffer; a short buffer is the guest's
-// MSG_CTRUNC, never a fault. *consumed is how far into the host data the
-// delivered messages reach: descriptors past it never reach the guest.
+// Turns the host's ancillary data back into the guest's framing, as the kernel
+// writes it for a 32-bit program: what does not fit is cut and *truncated set,
+// and of the passed descriptors the guest gets as many as fit. `passed` hears
+// of each descriptor and whether the guest got it. Returns the bytes used.
 std::uint32_t BuildGuestControl(GuestArena& arena, const void* control, std::size_t length,
                                 std::uint32_t destination, std::uint32_t capacity, bool* truncated,
-                                std::size_t* consumed) {
+                                const std::function<void(int fd, bool delivered)>& passed) {
     *truncated = false;
-    *consumed = 0;
-    if (control == nullptr || length < kHostCmsgHeader || destination == 0 || capacity == 0) {
-        return 0;
-    }
     const char* host = static_cast<const char*>(control);
     char* guest = reinterpret_cast<char*>(arena.Ptr(destination));
-    std::size_t offset = 0;
     std::size_t written = 0;
-    while (offset + kHostCmsgHeader <= length) {
+    for (std::size_t offset = 0; offset + kHostCmsgHeader <= length;) {
         const auto* header = reinterpret_cast<const cmsghdr*>(host + offset);
         if (header->cmsg_len < kHostCmsgHeader || offset + header->cmsg_len > length) {
             break;
         }
-        const std::size_t data_length = header->cmsg_len - kHostCmsgHeader;
-        const std::size_t start = AlignUp(written, 4);
-        const std::size_t needed = start + kGuestCmsgHeader + data_length;
-        if (needed > capacity) {
-            *truncated = true;
-            break;
-        }
-        std::uint32_t guest_length = static_cast<std::uint32_t>(kGuestCmsgHeader + data_length);
-        std::int32_t level = header->cmsg_level;
-        std::int32_t type = header->cmsg_type;
-        std::memcpy(guest + start, &guest_length, sizeof(guest_length));
-        std::memcpy(guest + start + 4, &level, sizeof(level));
-        std::memcpy(guest + start + 8, &type, sizeof(type));
-        std::memcpy(guest + start + kGuestCmsgHeader, host + offset + kHostCmsgHeader,
-                    data_length);
-        written = needed;
+        const char* data = host + offset + kHostCmsgHeader;
+        std::size_t data_length = header->cmsg_len - kHostCmsgHeader;
         offset += AlignUp(static_cast<std::size_t>(header->cmsg_len), 8);
-        *consumed = offset;
+        const bool socket_level = header->cmsg_level == SOL_SOCKET;
+        const std::size_t left = capacity - written;
+        std::size_t room = left < kGuestCmsgHeader ? 0 : left - kGuestCmsgHeader;
+        if (socket_level && header->cmsg_type == SCM_RIGHTS) {
+            room &= ~(sizeof(int) - 1);
+            for (std::size_t at = 0; at + sizeof(int) <= data_length; at += sizeof(int)) {
+                int fd = -1;
+                std::memcpy(&fd, data + at, sizeof(fd));
+                passed(fd, at + sizeof(int) <= room);
+            }
+            if (room == 0) {
+                *truncated = true;
+                continue;
+            }
+        } else if (left < kGuestCmsgHeader) {
+            *truncated = true;
+            continue;
+        }
+        // The times of SO_TIMESTAMP, SO_TIMESTAMPNS and SO_TIMESTAMPING are
+        // pairs of longs.
+        std::int32_t times[6];
+        if (socket_level && (header->cmsg_type == SO_TIMESTAMP || header->cmsg_type == SO_TIMESTAMPNS ||
+                             header->cmsg_type == SO_TIMESTAMPING)) {
+            std::int64_t wide[6] = {};
+            data_length = std::min(data_length, sizeof(wide));
+            std::memcpy(wide, data, data_length);
+            std::copy(std::begin(wide), std::end(wide), times);
+            data = reinterpret_cast<const char*>(times);
+            data_length /= 2;
+        }
+        const std::size_t copied = std::min(data_length, room);
+        *truncated = *truncated || copied != data_length;
+        const auto guest_length = static_cast<std::uint32_t>(kGuestCmsgHeader + copied);
+        const std::int32_t level = header->cmsg_level;
+        const std::int32_t type = header->cmsg_type;
+        std::memcpy(guest + written, &guest_length, sizeof(guest_length));
+        std::memcpy(guest + written + 4, &level, sizeof(level));
+        std::memcpy(guest + written + 8, &type, sizeof(type));
+        std::memcpy(guest + written + kGuestCmsgHeader, data, copied);
+        written += std::min(left, AlignUp(guest_length, 4));
     }
     return static_cast<std::uint32_t>(written);
+}
+
+// An address the guest gives a call: 0 or the call's error.
+std::int32_t LoadSockaddr(const GuestArena& arena, std::uint32_t address, std::uint32_t length,
+                          sockaddr_storage* host) {
+    if (length > sizeof(*host)) {
+        return -EINVAL;
+    }
+    if (length != 0 && !arena.IsMapped(address, length)) {
+        return -EFAULT;
+    }
+    std::memcpy(host, arena.Ptr(address), length);
+    return 0;
+}
+
+// An address a call gives the guest: as much as fits its buffer, then the
+// address's own length, which tells the guest what was cut.
+std::int32_t StoreSockaddr(GuestArena& arena, const sockaddr_storage& host, socklen_t length,
+                           std::uint32_t address, std::uint32_t length_address) {
+    std::int32_t room = 0;
+    if (!arena.IsMapped(length_address, sizeof(room))) {
+        return -EFAULT;
+    }
+    std::memcpy(&room, arena.Ptr(length_address), sizeof(room));
+    if (room < 0) {
+        return -EINVAL;
+    }
+    const std::uint32_t copied = std::min<std::uint32_t>(static_cast<std::uint32_t>(room), length);
+    if (copied != 0 && !arena.IsMapped(address, copied)) {
+        return -EFAULT;
+    }
+    std::memcpy(arena.Ptr(address), &host, copied);
+    std::memcpy(arena.Ptr(length_address), &length, sizeof(length));
+    return 0;
 }
 
 
@@ -1720,20 +1777,6 @@ bool GuestKernel::WriteGuest(std::uint32_t address, const void* data, std::size_
     return true;
 }
 
-std::string GuestKernel::MapPath(const std::string& guest_path) const {
-    if (has_fifo_paths_.load(std::memory_order_acquire)) {
-        const std::lock_guard lock(fifo_paths_mutex_);
-        const auto found = fifo_paths_.find(guest_path);
-        if (found != fifo_paths_.end()) {
-            return found->second;
-        }
-    }
-    if (path_mapper_) {
-        return path_mapper_(guest_path);
-    }
-    return guest_path;
-}
-
 void GuestKernel::RegisterGuestFd(int fd) {
     TrackGuestFd(fd);
 }
@@ -1804,6 +1847,37 @@ std::string JoinGuestPath(const std::string& base, const std::string& name) {
 
 }  // namespace
 
+std::string GuestKernel::RawPath(const std::string& guest_path) const {
+    return path_mapper_ ? path_mapper_(guest_path) : guest_path;
+}
+
+std::string GuestKernel::MapPath(const std::string& guest_path) const {
+    std::string host = RawPath(guest_path);
+    if (has_node_paths_.load(std::memory_order_acquire) && !host.empty() && host[0] == '/') {
+        const std::lock_guard lock(node_paths_mutex_);
+        const auto found = node_paths_.find(JoinGuestPath(host, ""));
+        if (found != node_paths_.end()) {
+            return found->second;
+        }
+    }
+    return host;
+}
+
+// From now on the guest's name `raw` (a mapped path) is the node `node`.
+void GuestKernel::KeepNode(const std::string& raw, const std::string& node) {
+    const std::lock_guard lock(node_paths_mutex_);
+    node_paths_.insert_or_assign(JoinGuestPath(raw, ""), node);
+    has_node_paths_.store(true, std::memory_order_release);
+}
+
+// The node is gone: its name is an ordinary one again.
+void GuestKernel::ForgetNode(const std::string& node) {
+    if (has_node_paths_.load(std::memory_order_acquire)) {
+        const std::lock_guard lock(node_paths_mutex_);
+        std::erase_if(node_paths_, [&](const auto& entry) { return entry.second == node; });
+    }
+}
+
 std::string GuestKernel::ResolveGuestPath(std::string guest_path) const {
     // A relative name is relative to the guest's working directory, never to
     // the host's, which is not part of the contract. The directory starts as
@@ -1838,6 +1912,17 @@ std::string NodeNameHash(const std::string& name) {
     return text;
 }
 
+// Why no node can be made for the mapped path `raw`: a file is there already,
+// or its folder is not. 0 when one can.
+int NameTaken(const std::string& raw) {
+    struct stat status {};
+    if (::lstat(raw.c_str(), &status) == 0) {
+        return -EEXIST;
+    }
+    const std::string folder = raw.substr(0, raw.rfind('/') + 1);
+    return ::stat(folder.c_str(), &status) == 0 ? 0 : -errno;
+}
+
 }  // namespace
 
 void GuestKernel::SetFifoDirectory(std::string directory) {
@@ -1851,22 +1936,52 @@ void GuestKernel::SetFifoDirectory(std::string directory) {
 // earlier process made is found again by the guest's next mkfifo (EEXIST),
 // which is how Realm and other users of named pipes start.
 int GuestKernel::MakeGuestFifo(const std::string& guest_path, mode_t mode) {
-    const std::string host = fifo_dir_ + "/" + NodeNameHash(guest_path);
-    const int result = ::mknod(host.c_str(), mode, 0) == 0 ? 0 : -errno;
-    if (result == 0 || result == -EEXIST) {
-        bool first = false;
-        {
-            const std::lock_guard lock(fifo_paths_mutex_);
-            first = fifo_paths_.insert_or_assign(guest_path, host).second;
-            has_fifo_paths_.store(true, std::memory_order_release);
-        }
-        if (first) {
-            ARMBAT_LOG_INFO("Armbat", "fifo: guest path %s lives at %s", guest_path.c_str(),
-                            host.c_str());
-        }
+    // One name however it is spelled, and whichever of its folder's names it uses.
+    const std::string raw = JoinGuestPath(RawPath(guest_path), "");
+    const std::string host = fifo_dir_ + "/" + NodeNameHash(raw);
+    const int taken = NameTaken(raw);
+    const int result = taken != 0 ? taken : ::mknod(host.c_str(), mode, 0) == 0 ? 0 : -errno;
+    if (taken == 0 && (result == 0 || result == -EEXIST)) {
+        KeepNode(raw, host);
+        ARMBAT_LOG_INFO("Armbat", "fifo: guest path %s lives at %s", guest_path.c_str(), host.c_str());
     }
     TracePath(guest_path, host, result);
     return result;
+}
+
+// rename() of a FIFO or socket: the node keeps to its folder, under the hash of
+// the new name.
+int GuestKernel::RenameNode(const std::string& node, const std::string& guest_to) {
+    const std::string raw = JoinGuestPath(RawPath(guest_to), "");
+    const std::string target = node.substr(0, node.rfind('/') + 1) + NodeNameHash(raw);
+    const std::string replaced = MapPath(guest_to);
+    if (replaced == node) {
+        return 0;
+    }
+    struct stat status {};
+    struct stat moved {};
+    if (::lstat(replaced.c_str(), &status) == 0) {
+        if (S_ISDIR(status.st_mode)) {
+            return -EISDIR;
+        }
+        // Two names of one file: the kernel leaves both.
+        if (::lstat(node.c_str(), &moved) == 0 && moved.st_ino == status.st_ino && moved.st_dev == status.st_dev) {
+            return 0;
+        }
+    }
+    if (const int taken = NameTaken(raw); taken != 0 && taken != -EEXIST) {
+        return taken;
+    }
+    if (::rename(node.c_str(), target.c_str()) != 0) {
+        return -errno;
+    }
+    if (replaced != target) {
+        ::unlink(replaced.c_str());
+    }
+    ForgetNode(replaced);
+    ForgetNode(node);
+    KeepNode(raw, target);
+    return 0;
 }
 
 void GuestKernel::SetSocketDirectory(std::string directory) {
@@ -1881,7 +1996,7 @@ void GuestKernel::SetSocketDirectory(std::string directory) {
     socket_dir_ = std::move(directory);
 }
 
-bool GuestKernel::RedirectSocketName(sockaddr_storage& address, socklen_t& length) {
+bool GuestKernel::RedirectSocketName(sockaddr_storage& address, socklen_t& length, SocketName* bound) {
     constexpr socklen_t kPathOffset = offsetof(sockaddr_un, sun_path);
     if (socket_dir_.empty() || address.ss_family != AF_UNIX || length <= kPathOffset) {
         return false;
@@ -1894,15 +2009,13 @@ bool GuestKernel::RedirectSocketName(sockaddr_storage& address, socklen_t& lengt
     if (name.empty() || unix_address.sun_path[0] == '\0' || name.compare(0, 5, "/dev/") == 0) {
         return false;
     }
-    const std::string guest = GuestPathAt(AT_FDCWD, name);
-    const std::string host = socket_dir_ + "/" + NodeNameHash(guest);
-    bool first = false;
-    {
+    const std::string raw = JoinGuestPath(RawPath(GuestPathAt(AT_FDCWD, name)), "");
+    const std::string host = socket_dir_ + "/" + NodeNameHash(raw);
+    if (bound != nullptr) {
+        *bound = {name, raw, host};
+    } else {
         const std::lock_guard lock(socket_names_mutex_);
-        first = socket_names_.emplace(host, name).second;
-    }
-    if (first) {
-        ARMBAT_LOG_INFO("Armbat", "socket: guest name %s lives at %s", guest.c_str(), host.c_str());
+        socket_names_.emplace(host, name);
     }
     std::memset(unix_address.sun_path, 0, sizeof(unix_address.sun_path));
     std::memcpy(unix_address.sun_path, host.data(), host.size());
@@ -1937,14 +2050,12 @@ void GuestKernel::RestoreSocketName(sockaddr_storage& address, socklen_t& length
 
 // A node in the socket directory that nothing listens on is left over from an
 // earlier run (or a guest that closed its listener): the guest unlinks its own
-// name before it binds again, which never reaches this node.
-bool GuestKernel::StaleSocketNode(int fd, const sockaddr_storage& address, socklen_t length) const {
-    int type = 0;
-    socklen_t type_length = sizeof(type);
-    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_length) != 0) {
-        return false;
-    }
-    const int probe = ::socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
+// name before it binds again, which never reaches this node. A datagram socket
+// asks: at a stream socket it gets EPROTOTYPE, where a stream one would leave
+// the listener a caller to accept, or take a socket that is bound and not
+// listening yet for a dead one.
+bool GuestKernel::StaleSocketNode(const sockaddr_storage& address, socklen_t length) const {
+    const int probe = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (probe < 0) {
         return false;
     }
@@ -2263,103 +2374,58 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t buffer = args[1];
         const std::uint32_t count = std::min<std::uint32_t>(args[2], INT32_MAX);
-        return ReadInto(fd, arena_, buffer, count);
+        return ReadInto(fd, arena_, buffer, count, nullptr);
     }
 
     case kSysWrite: {
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t buffer = args[1];
         const std::uint32_t count = std::min<std::uint32_t>(args[2], INT32_MAX);
-        if (count != 0 && !arena_.IsMapped(buffer, count)) {
-            return -EFAULT;
-        }
-        if (IsLogSocket(fd)) {
+        const bool readable = count != 0 && arena_.IsMapped(buffer, count);
+        if (readable && IsLogSocket(fd)) {
             ForwardLogRecord(arena_.Ptr(buffer), count);
             return ClampSize(count);
         }
-        if ((fd == 1 || fd == 2) && count != 0) {
+        if (readable && (fd == 1 || fd == 2)) {
             ForwardStdio(fd,
                          std::string_view(reinterpret_cast<const char*>(arena_.Ptr(buffer)), count));
         }
-        const ssize_t result = ::write(fd, arena_.Ptr(buffer), count);
+        const iovec piece = HostPiece(arena_, buffer, count);
+        const ssize_t result = ::write(fd, piece.iov_base, piece.iov_len);
         return result < 0 ? -errno : ClampSize(result);
     }
 
     case kSysWritev:
     case kSysReadv: {
         const int fd = static_cast<int>(args[0]);
-        const std::uint32_t vector_address = args[1];
-        const std::uint32_t vector_count = std::min<std::uint32_t>(args[2], 1024);
-        if (vector_count != 0 &&
-            !arena_.IsMapped(vector_address, vector_count * sizeof(GuestIoVec))) {
-            return -EFAULT;
+        std::vector<iovec> pieces;
+        if (const std::int32_t error = HostPieces(arena_, args[1], args[2], pieces); error != 0) {
+            return error;
         }
-        // Guest iovecs are 8 bytes; the host's iovec is 16. Gather/scatter through
-        // one contiguous host buffer instead of rebuilding the vector array.
-        std::vector<GuestIoVec> guest_vectors(vector_count);
-        if (vector_count != 0) {
-            std::memcpy(guest_vectors.data(), arena_.Ptr(vector_address),
-                        vector_count * sizeof(GuestIoVec));
-        }
-        std::size_t total = 0;
-        std::vector<std::uint32_t> lengths(guest_vectors.size(), 0);
-        bool clamped = false;
-        for (std::size_t index = 0; index < guest_vectors.size(); ++index) {
-            const GuestIoVec& vector = guest_vectors[index];
-            if (number == kSysWritev) {
-                if (!arena_.IsMapped(vector.base, vector.length)) {
-                    return -EFAULT;
-                }
-                lengths[index] = vector.length;
-            } else {
-                // A read only fails where the data really reaches the unmapped
-                // tail, the same rule as read() itself.
-                lengths[index] = MappedPrefix(arena_, vector.base, vector.length);
-                if (lengths[index] == 0 && vector.length != 0) {
-                    return -EFAULT;
-                }
-                clamped = clamped || lengths[index] != vector.length;
-            }
-            total += lengths[index];
-        }
-        std::vector<char> buffer(total);
-        std::size_t offset = 0;
-        if (number == kSysWritev) {
-            for (const GuestIoVec& vector : guest_vectors) {
-                if (vector.length != 0) {
-                    std::memcpy(buffer.data() + offset, arena_.Ptr(vector.base), vector.length);
-                }
-                offset += vector.length;
-            }
-            if (IsLogSocket(fd)) {
-                ForwardLogRecord(buffer.data(), buffer.size());
-                return ClampSize(static_cast<ssize_t>(buffer.size()));
-            }
-            if ((fd == 1 || fd == 2) && !buffer.empty()) {
-                ForwardStdio(fd, std::string_view(buffer.data(), buffer.size()));
-            }
-            const ssize_t result = ::write(fd, buffer.data(), buffer.size());
+        if (number == kSysReadv) {
+            const ssize_t result = ReadFully(fd, pieces.data(), static_cast<int>(pieces.size()), nullptr);
             return result < 0 ? -errno : ClampSize(result);
         }
-        const ssize_t result = IsRegularFile(fd) ? ReadFully(fd, buffer.data(), buffer.size())
-                                                 : ::read(fd, buffer.data(), buffer.size());
-        if (result < 0) {
-            return -errno;
-        }
-        for (std::size_t index = 0; index < guest_vectors.size(); ++index) {
-            const std::size_t chunk =
-                std::min<std::size_t>(lengths[index],
-                                      static_cast<std::size_t>(result) - offset);
-            if (chunk == 0) {
-                break;
+        const bool log = IsLogSocket(fd);
+        if (log || fd == 1 || fd == 2) {
+            std::string text;
+            for (const iovec& piece : pieces) {
+                const auto address = static_cast<std::uint32_t>(static_cast<std::byte*>(piece.iov_base) - arena_.Ptr(0));
+                if (piece.iov_len != 0 && !arena_.IsMapped(address, piece.iov_len)) {
+                    return -EFAULT;
+                }
+                text.append(static_cast<const char*>(piece.iov_base), piece.iov_len);
             }
-            std::memcpy(arena_.Ptr(guest_vectors[index].base), buffer.data() + offset, chunk);
-            offset += chunk;
+            if (log) {
+                ForwardLogRecord(text.data(), text.size());
+                return ClampSize(static_cast<ssize_t>(text.size()));
+            }
+            if (!text.empty()) {
+                ForwardStdio(fd, text);
+            }
         }
-        if (clamped && static_cast<std::size_t>(result) == total && total != 0) {
-            return -EFAULT;
-        }
-        return ClampSize(result);
+        const ssize_t result = ::writev(fd, pieces.data(), static_cast<int>(pieces.size()));
+        return result < 0 ? -errno : ClampSize(result);
     }
 
     case kSysPread64:
@@ -2372,15 +2438,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // bionic's pread64 stub loads exactly those two registers from the
         // caller's stack; reading r3:r4 instead asks the kernel for an offset of
         // (garbage << 0), which happily returns zero bytes at end of file.
-        const std::uint64_t offset = Split64(args[4], args[5]);
+        const auto offset = static_cast<off_t>(Split64(args[4], args[5]));
         if (number == kSysPread64) {
-            return PreadInto(fd, arena_, buffer, count, offset);
+            return ReadInto(fd, arena_, buffer, count, &offset);
         }
-        if (count != 0 && !arena_.IsMapped(buffer, count)) {
-            return -EFAULT;
-        }
-        const ssize_t result = ::pwrite(fd, arena_.Ptr(buffer), count,
-                                       static_cast<off_t>(offset));
+        const iovec piece = HostPiece(arena_, buffer, count);
+        const ssize_t result = ::pwrite(fd, piece.iov_base, piece.iov_len, offset);
         return result < 0 ? -errno : ClampSize(result);
     }
 
@@ -2393,8 +2456,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
 
-        int flags = static_cast<int>(args[with_directory ? 2 : 1]);
-        flags &= ~static_cast<int>(kOLargeFile);
+        const int flags = HostOpenFlags(args[with_directory ? 2 : 1]);
         const int mode = static_cast<int>(args[with_directory ? 3 : 2]);
         const int directory = with_directory ? static_cast<int>(args[0]) : AT_FDCWD;
         path = GuestPathAt(directory, std::move(path));
@@ -2681,7 +2743,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int result = at ? ::unlinkat(directory, host_path.c_str(), flags)
                               : ::unlink(host_path.c_str());
         TracePath(path, host_path, result == 0 ? 0 : -errno);
-        return result == 0 ? 0 : -errno;
+        if (result != 0) {
+            return -errno;
+        }
+        ForgetNode(host_path);
+        return 0;
     }
 
     case kSysRename:
@@ -2695,12 +2761,32 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         const std::string host_from = MapPath(GuestPathAt(from_directory, from));
-        const std::string host_to = MapPath(GuestPathAt(to_directory, to));
+        const std::string guest_to = GuestPathAt(to_directory, to);
+        if (host_from != RawPath(GuestPathAt(from_directory, from))) {
+            return RenameNode(host_from, guest_to);
+        }
+        const std::string node_to = MapPath(guest_to);
+        // A name whose node lives elsewhere (a FIFO, a socket) gives way to the
+        // file, which goes to the name itself.
+        const bool replaces = node_to != host_from && node_to != RawPath(guest_to);
+        const std::string host_to = replaces ? RawPath(guest_to) : node_to;
+        struct stat source {};
+        if (replaces && ::fstatat(from_directory, host_from.c_str(), &source, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISDIR(source.st_mode)) {
+            return -ENOTDIR;
+        }
         const int result =
             at ? ::renameat(from_directory, host_from.c_str(), to_directory, host_to.c_str())
                : ::rename(host_from.c_str(), host_to.c_str());
         TracePath(from, host_from, result == 0 ? 0 : -errno);
-        return result == 0 ? 0 : -errno;
+        if (result != 0) {
+            return -errno;
+        }
+        if (replaces) {
+            ::unlink(node_to.c_str());
+            ForgetNode(node_to);
+        }
+        return 0;
     }
 
     case kSysChmod:
@@ -2782,7 +2868,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         const std::string host_path = MapPath(ResolveGuestPath(path));
-        return ::truncate(host_path.c_str(), static_cast<off_t>(args[1])) == 0 ? 0 : -errno;
+        return ::truncate(host_path.c_str(), static_cast<std::int32_t>(args[1])) == 0 ? 0 : -errno;
     }
 
     case kSysTruncate64: {
@@ -2989,9 +3075,6 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysGetpgid: {
         const std::int32_t pid = args[0] == 0 ? GuestSelfPid() : static_cast<std::int32_t>(args[0]);
-        if (pid < 0) {
-            return -EINVAL;
-        }
         if (const std::int32_t group = GuestProcessGroup(pid); group != 0) {
             return group;
         }
@@ -3200,12 +3283,18 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysGettimeofday: {
         const std::uint32_t buffer = args[0];
-        if (buffer != 0 && !arena_.IsMapped(buffer, sizeof(GuestTimeval))) {
+        const std::uint32_t zone = args[1];
+        struct timezone host_zone {};
+        if ((buffer != 0 && !arena_.IsMapped(buffer, sizeof(GuestTimeval))) ||
+            (zone != 0 && !arena_.IsMapped(zone, sizeof(host_zone)))) {
             return -EFAULT;
         }
         timeval host{};
-        if (::gettimeofday(&host, nullptr) != 0) {
+        if (::gettimeofday(&host, &host_zone) != 0) {
             return -errno;
+        }
+        if (zone != 0) {
+            std::memcpy(arena_.Ptr(zone), &host_zone, sizeof(host_zone));
         }
         if (buffer != 0) {
             const GuestTimeval guest{static_cast<std::int32_t>(host.tv_sec),
@@ -3703,12 +3792,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     case kSysConnect: {
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t address = args[1];
-        const std::uint32_t length = std::min<std::uint32_t>(args[2], sizeof(sockaddr_un));
-        if (length < 2 || !arena_.IsMapped(address, length)) {
-            return -EFAULT;
-        }
+        const std::uint32_t length = args[2];
         sockaddr_storage storage{};
-        std::memcpy(&storage, arena_.Ptr(address), length);
+        if (const std::int32_t error = LoadSockaddr(arena_, address, length, &storage); error != 0) {
+            return error;
+        }
         const auto& guest = reinterpret_cast<const sockaddr_un&>(storage);
         // bionic's async-safe logger (the linker, libc fatal paths) connects a
         // datagram socket to logd and writev()s a binary record. The container
@@ -3741,22 +3829,31 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     case kSysBind: {
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t address = args[1];
-        const std::uint32_t length = std::min<std::uint32_t>(args[2], sizeof(sockaddr_storage));
-        if (length < 2 || !arena_.IsMapped(address, length)) {
-            return -EFAULT;
-        }
+        const std::uint32_t length = args[2];
         sockaddr_storage guest{};
-        std::memcpy(&guest, arena_.Ptr(address), length);
-        socklen_t host_length = length;
-        const bool redirected = RedirectSocketName(guest, host_length);
-        const sockaddr* const host = reinterpret_cast<const sockaddr*>(&guest);
-        if (::bind(fd, host, host_length) == 0) {
-            return 0;
+        if (const std::int32_t error = LoadSockaddr(arena_, address, length, &guest); error != 0) {
+            return error;
         }
-        const int error = errno;
-        if (redirected && error == EADDRINUSE && StaleSocketNode(fd, guest, host_length)) {
-            ::unlink(reinterpret_cast<const sockaddr_un&>(guest).sun_path);
+        socklen_t host_length = length;
+        SocketName name;
+        const bool redirected = RedirectSocketName(guest, host_length, &name);
+        const sockaddr* const host = reinterpret_cast<const sockaddr*>(&guest);
+        if (!redirected) {
             return ::bind(fd, host, host_length) == 0 ? 0 : -errno;
+        }
+        if (const int taken = NameTaken(name.raw); taken != 0) {
+            return taken == -EEXIST ? -EADDRINUSE : taken;
+        }
+        int error = ::bind(fd, host, host_length) == 0 ? 0 : errno;
+        if (error == EADDRINUSE && StaleSocketNode(guest, host_length)) {
+            ::unlink(name.node.c_str());
+            error = ::bind(fd, host, host_length) == 0 ? 0 : errno;
+        }
+        if (error == 0) {
+            KeepNode(name.raw, name.node);
+            const std::lock_guard lock(socket_names_mutex_);
+            socket_names_.insert_or_assign(name.node, name.guest);
+            ARMBAT_LOG_INFO("Armbat", "socket: guest name %s lives at %s", name.guest.c_str(), name.node.c_str());
         }
         return -error;
     }
@@ -3767,55 +3864,28 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysAccept:
     case kSysAccept4: {
-        const int fd = static_cast<int>(args[0]);
         const std::uint32_t address = args[1];
-        const std::uint32_t length_address = args[2];
-        std::uint32_t length = 0;
-        if (length_address != 0) {
-            if (!arena_.IsMapped(length_address, sizeof(std::uint32_t))) {
-                return -EFAULT;
-            }
-            std::memcpy(&length, arena_.Ptr(length_address), sizeof(length));
-            if (length > sizeof(sockaddr_storage) ||
-                (length != 0 && address != 0 && !arena_.IsMapped(address, length))) {
-                return -EFAULT;
-            }
-        }
         sockaddr_storage peer{};
         socklen_t peer_length = sizeof(peer);
-        const int accepted =
-            number == kSysAccept4
-                ? ::accept4(fd, length != 0 ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
-                            length != 0 ? &peer_length : nullptr, static_cast<int>(args[3]))
-                : ::accept(fd, length != 0 ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
-                           length != 0 ? &peer_length : nullptr);
+        const int accepted = ::accept4(static_cast<int>(args[0]), reinterpret_cast<sockaddr*>(&peer),
+                                       &peer_length, number == kSysAccept4 ? static_cast<int>(args[3]) : 0);
         if (accepted < 0) {
             return -errno;
         }
-        TrackGuestFd(accepted);
-        if (length != 0) {
+        if (address != 0) {
             RestoreSocketName(peer, peer_length);
-            std::memcpy(arena_.Ptr(address), &peer,
-                        std::min<std::uint32_t>(peer_length, length));
-            std::memcpy(arena_.Ptr(length_address), &peer_length, sizeof(peer_length));
+            if (const std::int32_t error = StoreSockaddr(arena_, peer, peer_length, address, args[2]); error != 0) {
+                ::close(accepted);
+                return error;
+            }
         }
+        TrackGuestFd(accepted);
         return accepted;
     }
 
     case kSysGetsockname:
     case kSysGetpeername: {
         const int fd = static_cast<int>(args[0]);
-        const std::uint32_t address = args[1];
-        const std::uint32_t length_address = args[2];
-        std::uint32_t length = 0;
-        if (!arena_.IsMapped(length_address, sizeof(std::uint32_t))) {
-            return -EFAULT;
-        }
-        std::memcpy(&length, arena_.Ptr(length_address), sizeof(length));
-        if (length > sizeof(sockaddr_storage) ||
-            (length != 0 && !arena_.IsMapped(address, length))) {
-            return -EFAULT;
-        }
         sockaddr_storage local{};
         socklen_t local_length = sizeof(local);
         const int result =
@@ -3826,9 +3896,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -errno;
         }
         RestoreSocketName(local, local_length);
-        std::memcpy(arena_.Ptr(address), &local, std::min<std::uint32_t>(local_length, length));
-        std::memcpy(arena_.Ptr(length_address), &local_length, sizeof(local_length));
-        return 0;
+        return StoreSockaddr(arena_, local, local_length, args[1], args[2]);
     }
 
     case kSysSetsockopt: {
@@ -3836,11 +3904,47 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int level = static_cast<int>(args[1]);
         const int option = static_cast<int>(args[2]);
         const std::uint32_t value = args[3];
-        const std::uint32_t length = std::min<std::uint32_t>(args[4], 256);
-        if (length != 0 && !arena_.IsMapped(value, length)) {
-            return -EFAULT;
+        const std::uint32_t length = args[4];
+        // The options whose structure holds a long, a pointer or an address
+        // that a 64-bit host aligns to 8 bytes.
+        const bool timeout = level == SOL_SOCKET && (option == SO_RCVTIMEO || option == SO_SNDTIMEO);
+        const bool filter = level == SOL_SOCKET && option == SO_ATTACH_FILTER;
+        const bool group = (level == IPPROTO_IP || level == IPPROTO_IPV6) &&
+                           option >= MCAST_JOIN_GROUP && option <= MCAST_LEAVE_SOURCE_GROUP;
+        if (timeout || filter || group) {
+            const bool two = group && option != MCAST_JOIN_GROUP && option != MCAST_LEAVE_GROUP;
+            const std::uint32_t size = !group ? 8 : two ? 260 : 132;
+            if (length < size || (filter && length != size)) {
+                // The wrong length for the host's structure too: its error to give.
+                return ::setsockopt(fd, level, option, arena_.Ptr(value), std::min(length, size - 1)) == 0
+                           ? 0
+                           : -errno;
+            }
+            if (!arena_.IsMapped(value, size)) {
+                return -EFAULT;
+            }
+            std::uint32_t words[2];
+            std::memcpy(words, arena_.Ptr(value), sizeof(words));
+            alignas(8) char host[264] = {};
+            socklen_t host_length = 16;
+            if (timeout) {
+                const timeval time{static_cast<std::int32_t>(words[0]), static_cast<std::int32_t>(words[1])};
+                std::memcpy(host, &time, sizeof(time));
+            } else if (filter) {
+                sock_fprog program{};
+                program.len = static_cast<unsigned short>(words[0]);
+                program.filter = reinterpret_cast<sock_filter*>(arena_.Ptr(words[1]));
+                std::memcpy(host, &program, sizeof(program));
+            } else {
+                std::memcpy(host, words, 4);
+                std::memcpy(host + 8, arena_.Ptr(value + 4), size - 4);
+                host_length = size + 4;
+            }
+            return ::setsockopt(fd, level, option, host, host_length) == 0 ? 0 : -errno;
         }
-        return ::setsockopt(fd, level, option, arena_.Ptr(value), length) == 0 ? 0 : -errno;
+        return ::setsockopt(fd, level, option, arena_.Ptr(value), static_cast<socklen_t>(length)) == 0
+                   ? 0
+                   : -errno;
     }
 
     case kSysGetsockopt: {
@@ -3849,94 +3953,80 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int option = static_cast<int>(args[2]);
         const std::uint32_t value = args[3];
         const std::uint32_t length_address = args[4];
-        std::uint32_t length = 0;
-        if (!arena_.IsMapped(length_address, sizeof(std::uint32_t))) {
+        if (!arena_.IsMapped(length_address, sizeof(socklen_t))) {
             return -EFAULT;
         }
+        socklen_t length = 0;
         std::memcpy(&length, arena_.Ptr(length_address), sizeof(length));
-        if (length > 256 || (length != 0 && !arena_.IsMapped(value, length))) {
-            return -EFAULT;
-        }
-        socklen_t local_length = static_cast<socklen_t>(length);
-        if (::getsockopt(fd, level, option, arena_.Ptr(value), &local_length) != 0) {
+        if (level == SOL_SOCKET && (option == SO_RCVTIMEO || option == SO_SNDTIMEO)) {
+            timeval time{};
+            socklen_t time_length = sizeof(time);
+            if (static_cast<std::int32_t>(length) < 0) {
+                return -EINVAL;
+            }
+            if (::getsockopt(fd, level, option, &time, &time_length) != 0) {
+                return -errno;
+            }
+            const std::int32_t guest[2] = {static_cast<std::int32_t>(time.tv_sec),
+                                           static_cast<std::int32_t>(time.tv_usec)};
+            length = std::min<socklen_t>(length, sizeof(guest));
+            if (length != 0 && !arena_.IsMapped(value, length)) {
+                return -EFAULT;
+            }
+            std::memcpy(arena_.Ptr(value), guest, length);
+        } else if (::getsockopt(fd, level, option, arena_.Ptr(value), &length) != 0) {
             return -errno;
         }
-        std::memcpy(arena_.Ptr(length_address), &local_length, sizeof(local_length));
+        std::memcpy(arena_.Ptr(length_address), &length, sizeof(length));
         return 0;
     }
 
     case kSysSend:
     case kSysRecv: {
-        const int fd = static_cast<int>(args[0]);
-        const std::uint32_t buffer = args[1];
-        const std::uint32_t length = std::min<std::uint32_t>(args[2], INT32_MAX);
+        const iovec piece = HostPiece(arena_, args[1], args[2]);
         const int flags = static_cast<int>(args[3]);
-        if (length != 0 && !arena_.IsMapped(buffer, length)) {
-            return -EFAULT;
-        }
         const ssize_t result = number == kSysSend
-                                   ? ::send(fd, arena_.Ptr(buffer), length, flags)
-                                   : ::recv(fd, arena_.Ptr(buffer), length, flags);
-        return result < 0 ? -errno : static_cast<std::int32_t>(result);
+                                   ? ::send(static_cast<int>(args[0]), piece.iov_base, piece.iov_len, flags)
+                                   : ::recv(static_cast<int>(args[0]), piece.iov_base, piece.iov_len, flags);
+        return result < 0 ? -errno : ClampSize(result);
     }
 
     case kSysSendto:
     case kSysRecvfrom: {
-        const bool sending = number == kSysSendto;
         const int fd = static_cast<int>(args[0]);
-        const std::uint32_t buffer = args[1];
-        const std::uint32_t length = std::min<std::uint32_t>(args[2], INT32_MAX);
+        const iovec piece = HostPiece(arena_, args[1], args[2]);
         const int flags = static_cast<int>(args[3]);
         const std::uint32_t address = args[4];
-        if (length != 0 && !arena_.IsMapped(buffer, length)) {
-            return -EFAULT;
-        }
         sockaddr_storage peer{};
-        socklen_t peer_length = 0;
-        if (sending) {
-            peer_length = static_cast<socklen_t>(
-                std::min<std::uint32_t>(args[5], sizeof(sockaddr_storage)));
+        if (number == kSysSendto) {
             // A netlink request goes out unaddressed: the family is already in
             // the header, and the kernel routes it to itself. Treating the empty
             // address as a fault left getifaddrs() with no answer at all.
-            if (address == 0 && peer_length == 0) {
-                const ssize_t result =
-                    ::sendto(fd, arena_.Ptr(buffer), length, flags, nullptr, 0);
-                return result < 0 ? -errno : static_cast<std::int32_t>(result);
+            socklen_t peer_length = address == 0 ? 0 : args[5];
+            if (const std::int32_t error = LoadSockaddr(arena_, address, peer_length, &peer); error != 0) {
+                return error;
             }
-            if (peer_length < 2 || !arena_.IsMapped(address, peer_length)) {
-                return -EFAULT;
-            }
-            std::memcpy(&peer, arena_.Ptr(address), peer_length);
             RedirectSocketName(peer, peer_length);
-            const ssize_t result = ::sendto(fd, arena_.Ptr(buffer), length, flags,
-                                            reinterpret_cast<const sockaddr*>(&peer), peer_length);
-            return result < 0 ? -errno : static_cast<std::int32_t>(result);
+            const ssize_t result =
+                ::sendto(fd, piece.iov_base, piece.iov_len, flags,
+                         address == 0 ? nullptr : reinterpret_cast<const sockaddr*>(&peer), peer_length);
+            return result < 0 ? -errno : ClampSize(result);
         }
-        const std::uint32_t length_address = args[5];
-        if (length_address != 0) {
-            if (!arena_.IsMapped(length_address, sizeof(std::uint32_t))) {
-                return -EFAULT;
-            }
-            std::memcpy(&peer_length, arena_.Ptr(length_address), sizeof(peer_length));
-            if (peer_length > sizeof(sockaddr_storage) ||
-                (peer_length != 0 && address != 0 && !arena_.IsMapped(address, peer_length))) {
-                return -EFAULT;
-            }
-        }
-        const ssize_t result =
-            ::recvfrom(fd, arena_.Ptr(buffer), length, flags,
-                       length_address != 0 ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
-                       length_address != 0 ? &peer_length : nullptr);
+        socklen_t peer_length = sizeof(peer);
+        const ssize_t result = ::recvfrom(fd, piece.iov_base, piece.iov_len, flags,
+                                          reinterpret_cast<sockaddr*>(&peer), &peer_length);
         if (result < 0) {
             return -errno;
         }
-        if (length_address != 0) {
-            std::memcpy(arena_.Ptr(address), &peer, peer_length);
-            std::memcpy(arena_.Ptr(length_address), &peer_length, sizeof(peer_length));
+        if (address != 0) {
+            RestoreSocketName(peer, peer_length);
+            if (const std::int32_t error = StoreSockaddr(arena_, peer, peer_length, address, args[5]); error != 0) {
+                return error;
+            }
         }
-        return static_cast<std::int32_t>(result);
+        return ClampSize(result);
     }
+
 
     case kSysSendmsg:
     case kSysRecvmsg: {
@@ -3951,22 +4041,28 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         std::memcpy(&guest, arena_.Ptr(message_address), sizeof(guest));
 
         std::vector<iovec> iov;
-        if (!TranslateGuestIoVecs(arena_, guest.iov, guest.iov_length, iov)) {
-            return -EFAULT;
+        if (guest.iov_length > kMaxIoVecs) {
+            return -EMSGSIZE;
+        }
+        if (const std::int32_t error = HostPieces(arena_, guest.iov, guest.iov_length, iov); error != 0) {
+            return error;
         }
         // On a send the address is the peer; on a receive it is the buffer the
         // peer is copied into. The guest's copy is read only when sending, and
         // only its capacity matters when receiving.
         sockaddr_storage address{};
         socklen_t address_length = 0;
-        if (guest.name != 0 && guest.name_length != 0) {
+        if (guest.name != 0) {
+            if (static_cast<std::int32_t>(guest.name_length) < 0) {
+                return -EINVAL;
+            }
             address_length =
                 static_cast<socklen_t>(std::min<std::uint32_t>(guest.name_length, sizeof(address)));
-            if (!arena_.IsMapped(guest.name, address_length)) {
-                return -EFAULT;
-            }
             if (sending) {
-                std::memcpy(&address, arena_.Ptr(guest.name), address_length);
+                if (const std::int32_t error = LoadSockaddr(arena_, guest.name, address_length, &address); error != 0) {
+                    return error;
+                }
+                RedirectSocketName(address, address_length);
             }
         }
         // A receive's buffer holds nothing yet: only its capacity matters, and
@@ -3976,21 +4072,20 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // descriptor and set MSG_CTRUNC; Gecko's IPC passes handles that way.
         std::vector<char> control;
         if (sending) {
-            if (!BuildHostControl(arena_, guest.control, guest.control_length, control)) {
-                return -EFAULT;
+            if (const std::int32_t error = BuildHostControl(arena_, guest.control, guest.control_length, control);
+                error != 0) {
+                return error;
             }
         } else if (guest.control != 0 && guest.control_length != 0) {
             if (!arena_.IsMapped(guest.control, guest.control_length)) {
                 return -EFAULT;
             }
-            control.assign(std::min<std::size_t>(std::size_t{guest.control_length} * 2 + 16,
-                                                 kMaxHostControl),
-                           0);
+            control.assign(kHostControl, 0);
         }
 
         msghdr host{};
         host.msg_name = guest.name != 0 ? &address : nullptr;
-        host.msg_namelen = address_length;
+        host.msg_namelen = sending || guest.name == 0 ? address_length : sizeof(address);
         host.msg_iov = iov.empty() ? nullptr : iov.data();
         host.msg_iovlen = iov.size();
         host.msg_control = control.empty() ? nullptr : control.data();
@@ -4006,50 +4101,31 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
 
         std::uint32_t guest_flags = static_cast<std::uint32_t>(host.msg_flags);
-        if (guest.name != 0) {
-            const socklen_t copied = static_cast<socklen_t>(
-                std::min<std::size_t>(host.msg_namelen, guest.name_length));
-            if (copied != 0) {
-                std::memcpy(arena_.Ptr(guest.name), &address, copied);
-            }
-            std::memcpy(arena_.Ptr(message_address + offsetof(GuestMsghdr, name_length)), &copied,
-                        sizeof(copied));
-        }
-        if (guest.control != 0 && guest.control_length != 0) {
+        std::uint32_t written = 0;
+        if (!control.empty()) {
             bool truncated = false;
-            std::size_t consumed = 0;
-            const std::uint32_t written =
-                BuildGuestControl(arena_, host.msg_control, host.msg_controllen, guest.control,
-                                  guest.control_length, &truncated, &consumed);
-            std::memcpy(arena_.Ptr(message_address + offsetof(GuestMsghdr, control_length)),
-                        &written, sizeof(written));
+            written = BuildGuestControl(arena_, host.msg_control, host.msg_controllen, guest.control,
+                                        guest.control_length, &truncated, [this](int passed, bool delivered) {
+                                            // One the guest's buffer cannot hold would stay open in
+                                            // this process forever.
+                                            if (delivered) {
+                                                TrackGuestFd(passed);
+                                            } else {
+                                                ::close(passed);
+                                            }
+                                        });
             if (truncated) {
                 guest_flags |= MSG_CTRUNC;
             }
-            // Descriptors the guest received are its own; ones its buffer could
-            // not hold would otherwise stay open in this process forever.
-            const char* bytes = static_cast<const char*>(host.msg_control);
-            std::size_t offset = 0;
-            while (bytes != nullptr && offset + kHostCmsgHeader <= host.msg_controllen) {
-                const auto* header = reinterpret_cast<const cmsghdr*>(bytes + offset);
-                if (header->cmsg_len < kHostCmsgHeader ||
-                    offset + header->cmsg_len > host.msg_controllen) {
-                    break;
-                }
-                if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
-                    const std::size_t count = (header->cmsg_len - kHostCmsgHeader) / sizeof(int);
-                    for (std::size_t index = 0; index < count; ++index) {
-                        int fd = -1;
-                        std::memcpy(&fd, bytes + offset + kHostCmsgHeader + index * sizeof(int),
-                                    sizeof(fd));
-                        if (offset < consumed) {
-                            TrackGuestFd(fd);
-                        } else if (fd >= 0) {
-                            ::close(fd);
-                        }
-                    }
-                }
-                offset += AlignUp(static_cast<std::size_t>(header->cmsg_len), 8);
+        }
+        std::memcpy(arena_.Ptr(message_address + offsetof(GuestMsghdr, control_length)), &written,
+                    sizeof(written));
+        if (guest.name != 0) {
+            RestoreSocketName(address, host.msg_namelen);
+            if (const std::int32_t error = StoreSockaddr(arena_, address, host.msg_namelen, guest.name,
+                                                         message_address + offsetof(GuestMsghdr, name_length));
+                error != 0) {
+                return error;
             }
         }
         std::memcpy(arena_.Ptr(message_address + offsetof(GuestMsghdr, flags)), &guest_flags,
@@ -4120,11 +4196,14 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     // an explicit conversion or every event lands in the wrong field.
     case kSysEpollCtl: {
         const std::uint32_t address = args[3];
-        if (!arena_.IsMapped(address, sizeof(GuestEpollEvent))) {
-            return -EFAULT;
-        }
         GuestEpollEvent guest{};
-        std::memcpy(&guest, arena_.Ptr(address), sizeof(guest));
+        // A delete has no event: the kernel does not look at the pointer.
+        if (static_cast<int>(args[1]) != EPOLL_CTL_DEL) {
+            if (!arena_.IsMapped(address, sizeof(guest))) {
+                return -EFAULT;
+            }
+            std::memcpy(&guest, arena_.Ptr(address), sizeof(guest));
+        }
         epoll_event host{};
         host.events = guest.events;
         host.data.u64 = guest.data;
@@ -4258,35 +4337,47 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     // the container, except for the standard streams every program may redirect.
     case kSysDup2:
     case kSysDup3: {
+        const int source = static_cast<int>(args[0]);
         const int target = static_cast<int>(args[1]);
+        const int flags = number == kSysDup3 ? static_cast<int>(args[2]) : 0;
+        if ((flags & ~O_CLOEXEC) != 0 || (number == kSysDup3 && source == target)) {
+            return -EINVAL;
+        }
         if (target < 0) {
             return -EBADF;
         }
-        if (target > 2) {
-            if (!IsGuestFd(target)) {
-                return -EBADF;
-            }
-            ForgetGuestFd(target);
+        if (source == target) {
+            const bool own = target <= 2 || IsGuestFd(target);
+            return own && ::fcntl(target, F_GETFD) >= 0 ? target : -EBADF;
         }
-        const int result = number == kSysDup2
-                               ? ::dup2(static_cast<int>(args[0]), target)
-                               : ::dup3(static_cast<int>(args[0]), target,
-                                        static_cast<int>(args[2]));
-        if (result < 0) {
+        if (target > 2 && !IsGuestFd(target)) {
+            // A free number is the guest's to take. F_DUPFD never replaces, so
+            // one the host holds, or opens this very moment, is left alone.
+            const int taken = ::fcntl(source, flags != 0 ? F_DUPFD_CLOEXEC : F_DUPFD, target);
+            if (taken == target) {
+                TrackGuestFd(target);
+                return target;
+            }
+            if (taken >= 0) {
+                ::close(taken);
+            }
+            return taken < 0 && errno == EMFILE ? -EMFILE : -EBADF;
+        }
+        if (::dup3(source, target, flags) < 0) {
+            // The target is still open, and still the guest's.
             return -errno;
         }
-        if (static_cast<int>(args[0]) != target) {
-            ReleaseGuestEpoll(target, CallingMachine(machine_), "replaced by dup2/dup3");
-        }
-        TrackGuestFd(result);
+        log_sockets_.erase(target);
+        ReleaseGuestEpoll(target, CallingMachine(machine_), "replaced by dup2/dup3");
+        TrackGuestFd(target);
         // Both calls answer the new descriptor, as the kernel does.
-        return result;
+        return target;
     }
 
     case kSysPipe:
     case kSysPipe2: {
         int fds[2] = {-1, -1};
-        if (::pipe2(fds, number == kSysPipe2 ? static_cast<int>(args[1]) : 0) != 0) {
+        if (::pipe2(fds, number == kSysPipe2 ? HostOpenFlags(args[1]) : 0) != 0) {
             return -errno;
         }
         if (!arena_.IsMapped(args[0], sizeof(fds))) {
@@ -4316,7 +4407,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // 32-bit offsets, and the arm `*64` variants are 12/13/14 with 64-bit
         // offsets. bionic on a 32-bit ABI upgrades leveldb's F_SETLK to F_SETLK64,
         // so both shapes have to be understood.
-        const bool wide = command >= 12 && command <= 14;
+        // A lock of the open file (F_OFD_GETLK/SETLK/SETLKW, 36/37/38) always
+        // comes in the 64-bit shape.
+        const bool open_file = command >= 36 && command <= 38;
+        const bool wide = (command >= 12 && command <= 14) || open_file;
         const bool locking = (command >= 5 && command <= 7) || wide;
         if (locking) {
             const std::uint32_t size = wide ? 32 : 16;
@@ -4350,13 +4444,17 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 lock.l_len = length;
             }
             lock.l_pid = pid;
-            const int request = command == 5 || command == 12
+            const int request = open_file ? command
+                                : command == 5 || command == 12
                                     ? F_GETLK
                                     : (command == 7 || command == 14 ? F_SETLKW : F_SETLK);
             if (::fcntl(fd, request, &lock) < 0) {
                 return -errno;
             }
-            if (request == F_GETLK) {
+            if (request == F_GETLK || request == F_OFD_GETLK) {
+                if (!wide && (lock.l_start > INT32_MAX || lock.l_len > INT32_MAX)) {
+                    return -EOVERFLOW;
+                }
                 // The kernel answers with the lock that blocks the request, or
                 // F_UNLCK; the guest reads it back through the same structure.
                 const std::int16_t answer_type = lock.l_type;
@@ -4381,9 +4479,13 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
             return 0;
         }
-        const int result = ::fcntl(fd, command, static_cast<int>(pointer));
+        const int result = ::fcntl(
+            fd, command, command == F_SETFL ? HostOpenFlags(pointer) : static_cast<int>(pointer));
         if (result < 0) {
             return -errno;
+        }
+        if (command == F_GETFL) {
+            return GuestOpenFlags(result);
         }
         // A duplicated descriptor is a new guest descriptor, and one the guest
         // never learns about cannot be closed.
@@ -4404,6 +4506,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // 40 -- the name comes first and the union starts at 16 on both.
         constexpr std::uint32_t kFionread = 0x541B;
         constexpr std::uint32_t kFionbio = 0x5421;
+        constexpr std::uint32_t kFionclex = 0x5450;
+        constexpr std::uint32_t kFioclex = 0x5451;
         constexpr std::uint32_t kSiocgifaddr = 0x8915;
         constexpr std::uint32_t kSiocgifbrdaddr = 0x8919;
         constexpr std::uint32_t kSiocgifnetmask = 0x891B;
@@ -4464,7 +4568,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return -EFAULT;
             }
             ifreq host{};
-            std::memcpy(host.ifr_name, arena_.Ptr(argument), IFNAMSIZ);
+            std::memcpy(&host, arena_.Ptr(argument), kGuestIfreqSize);
             host.ifr_name[IFNAMSIZ - 1] = '\0';
             if (::ioctl(fd, static_cast<unsigned long>(request), &host) != 0) {
                 return -errno;
@@ -4473,15 +4577,18 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                         reinterpret_cast<const char*>(&host) + IFNAMSIZ, 16);
             return 0;
         }
+        case kFioclex:
+        case kFionclex:
+            return ::ioctl(fd, static_cast<unsigned long>(request)) == 0 ? 0 : -errno;
         default:
-            return -ENOTTY;
+            return ::fcntl(fd, F_GETFD) < 0 ? -EBADF : -ENOTTY;
         }
     }
 
     case kSysFtruncate: {
-        const std::uint64_t length = args[1];
-        return ::ftruncate(static_cast<int>(args[0]), static_cast<off_t>(length)) == 0 ? 0
-                                                                                       : -errno;
+        return ::ftruncate(static_cast<int>(args[0]), static_cast<std::int32_t>(args[1])) == 0
+                   ? 0
+                   : -errno;
     }
 
     case kSysGetrandom: {
@@ -4490,7 +4597,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (length != 0 && !arena_.IsMapped(buffer, length)) {
             return -EFAULT;
         }
-        const ssize_t result = ::getrandom(arena_.Ptr(buffer), length, args[2] & 0x7u);
+        const ssize_t result = ::getrandom(arena_.Ptr(buffer), length, args[2]);
         return result < 0 ? -errno : ClampSize(result);
     }
 
@@ -4613,66 +4720,24 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     case kSysProcessVmReadv: {
         // Only this process: Unity's crash reporter reads its own stack and
         // heap through it, and with ENOSYS it falls back to a memcpy from
-        // address zero. A remote range that is not mapped ends the copy there,
-        // as the kernel's does: the bytes so far, or EFAULT for none.
+        // address zero. The host's own call copies, so a range that is not
+        // mapped, on either side, ends the copy where the kernel ends it.
+        // Another process's addresses are not this arena's: no such process.
         const std::int32_t pid = static_cast<std::int32_t>(args[0]);
         const std::int32_t fake = guest_ptrace::CurrentPid();
-        if (pid != static_cast<std::int32_t>(::getpid()) && (fake == 0 || pid != fake)) {
-            return -ESRCH;
-        }
-        if (args[5] != 0) {
-            return -EINVAL;
-        }
+        const bool self = pid == static_cast<std::int32_t>(::getpid()) || (fake != 0 && pid == fake);
         std::vector<iovec> local;
-        if (args[2] > kMaxIoVecs || args[4] > kMaxIoVecs) {
-            return -EINVAL;
+        std::vector<iovec> remote;
+        std::int32_t error = args[5] != 0 ? -EINVAL : HostPieces(arena_, args[1], args[2], local);
+        if (error == 0) {
+            error = HostPieces(arena_, args[3], args[4], remote);
         }
-        if (!TranslateGuestIoVecs(arena_, args[1], args[2], local)) {
-            return -EFAULT;
+        if (error != 0) {
+            return error;
         }
-        const std::uint32_t remote_count = args[4];
-        if (remote_count != 0 && !arena_.IsMapped(args[3], remote_count * sizeof(GuestIoVec))) {
-            return -EFAULT;
-        }
-        constexpr std::uint32_t kPage = 4096;
-        std::size_t local_index = 0;
-        std::size_t local_offset = 0;
-        std::uint32_t copied = 0;
-        bool fault = false;
-        bool full = false;
-        for (std::uint32_t r = 0; r < remote_count && !fault && !full; ++r) {
-            GuestIoVec remote{};
-            std::memcpy(&remote, arena_.Ptr(args[3] + r * sizeof(GuestIoVec)), sizeof(remote));
-            std::uint32_t address = remote.base;
-            std::uint32_t left = remote.length;
-            while (left != 0) {
-                while (local_index < local.size() && local_offset == local[local_index].iov_len) {
-                    ++local_index;
-                    local_offset = 0;
-                }
-                if (local_index == local.size()) {
-                    full = true;
-                    break;
-                }
-                const std::size_t chunk =
-                    std::min<std::size_t>({left, kPage - (address & (kPage - 1)),
-                                           local[local_index].iov_len - local_offset});
-                if (!arena_.IsMapped(address, static_cast<std::uint32_t>(chunk))) {
-                    fault = true;
-                    break;
-                }
-                std::memcpy(static_cast<char*>(local[local_index].iov_base) + local_offset,
-                            arena_.Ptr(address), chunk);
-                local_offset += chunk;
-                address += static_cast<std::uint32_t>(chunk);
-                left -= static_cast<std::uint32_t>(chunk);
-                copied += static_cast<std::uint32_t>(chunk);
-            }
-        }
-        if (copied == 0 && fault) {
-            return -EFAULT;
-        }
-        return static_cast<std::int32_t>(copied);
+        const long result = ::syscall(__NR_process_vm_readv, self ? ::getpid() : INT_MAX, local.data(),
+                                      local.size(), remote.data(), remote.size(), 0ul);
+        return result < 0 ? -errno : ClampSize(result);
     }
 
     case kSysClockNanosleep: {
@@ -4904,7 +4969,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // unwritten, the thread's priority was whatever its stack held.
         const std::int32_t priority = 0;
         if (!arena_.IsMapped(args[1], sizeof(priority))) {
-            return -EINVAL;
+            return args[1] == 0 ? -EINVAL : -EFAULT;
         }
         std::memcpy(arena_.Ptr(args[1]), &priority, sizeof(priority));
         return 0;
@@ -5021,8 +5086,14 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     case kSysStatfs64:
     case kSysFstatfs64: {
         const bool from_fd = number == kSysFstatfs64;
-        const std::uint32_t buffer = args[1];
-        if (!arena_.IsMapped(buffer, sizeof(GuestStatfs))) {
+        // The size of the caller's structure comes before its address: bionic's
+        // 88 bytes, or the 84 without the padding at the end.
+        const std::uint32_t size = args[1];
+        const std::uint32_t buffer = args[2];
+        if (size != 84 && size != sizeof(GuestStatfs)) {
+            return -EINVAL;
+        }
+        if (!arena_.IsMapped(buffer, size)) {
             return -EFAULT;
         }
         struct statvfs host{};
@@ -5050,7 +5121,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         guest.files_free = host.f_ffree;
         guest.name_length = static_cast<std::uint32_t>(host.f_namemax);
         guest.fragment_size = static_cast<std::uint32_t>(host.f_frsize);
-        std::memcpy(arena_.Ptr(buffer), &guest, sizeof(guest));
+        std::memcpy(arena_.Ptr(buffer), &guest, size);
         return 0;
     }
 
@@ -5076,11 +5147,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
             std::memcpy(&value, arena_.Ptr(args[1]), sizeof(value));
         }
-        if (args[2] != 0 && !arena_.IsMapped(args[2], sizeof(old))) {
-            return -EFAULT;
-        }
         result = GuestSetitimer(which, args[1] != 0 ? &value : nullptr, &old);
         if (result == 0 && args[2] != 0) {
+            // The timer is set by now, as with the kernel's own EFAULT.
+            if (!arena_.IsMapped(args[2], sizeof(old))) {
+                return -EFAULT;
+            }
             std::memcpy(arena_.Ptr(args[2]), &old, sizeof(old));
         }
         return result;
@@ -5103,9 +5175,6 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (!arena_.IsMapped(new_value, sizeof(GuestItimerspec))) {
             return -EFAULT;
         }
-        if (old_value != 0 && !arena_.IsMapped(old_value, sizeof(GuestItimerspec))) {
-            return -EFAULT;
-        }
         GuestItimerspec guest{};
         std::memcpy(&guest, arena_.Ptr(new_value), sizeof(guest));
         struct itimerspec host{};
@@ -5116,6 +5185,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -errno;
         }
         if (old_value != 0) {
+            if (!arena_.IsMapped(old_value, sizeof(GuestItimerspec))) {
+                return -EFAULT;
+            }
             const GuestItimerspec out{FromHostTimespec(previous.it_interval),
                                       FromHostTimespec(previous.it_value)};
             std::memcpy(arena_.Ptr(old_value), &out, sizeof(out));
@@ -5472,41 +5544,17 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
     case kSysPreadv:
     case kSysPwritev: {
         const int fd = static_cast<int>(args[0]);
-        if (args[2] > kMaxIoVecs) {
-            return -EINVAL;
-        }
         std::vector<iovec> iov;
-        if (!TranslateGuestIoVecs(arena_, args[1], args[2], iov)) {
-            return -EFAULT;
-        }
-        if (number == kSysVmsplice) {
-            const ssize_t result = ::vmsplice(fd, iov.data(), iov.size(), args[3]);
-            return result < 0 ? -errno : ClampSize(result);
+        if (const std::int32_t error = HostPieces(arena_, args[1], args[2], iov); error != 0) {
+            return error;
         }
         // The one 64-bit offset that is not a register pair: low word, then high.
         const auto offset = static_cast<off_t>(Split64(args[3], args[4]));
-        if (number == kSysPwritev) {
-            const ssize_t result =
-                ::pwritev(fd, iov.data(), static_cast<int>(iov.size()), offset);
-            return result < 0 ? -errno : ClampSize(result);
-        }
-        if (!IsRegularFile(fd)) {
-            const ssize_t result = ::preadv(fd, iov.data(), static_cast<int>(iov.size()), offset);
-            return result < 0 ? -errno : ClampSize(result);
-        }
-        // A regular file answers in full, as for read (ReadFully).
-        ssize_t total = 0;
-        for (const iovec& part : iov) {
-            const ssize_t got = PreadFully(fd, part.iov_base, part.iov_len, offset + total);
-            if (got < 0) {
-                return total == 0 ? -errno : ClampSize(total);
-            }
-            total += got;
-            if (static_cast<std::size_t>(got) != part.iov_len) {
-                break;
-            }
-        }
-        return ClampSize(total);
+        const ssize_t result =
+            number == kSysVmsplice  ? ::vmsplice(fd, iov.data(), iov.size(), args[3])
+            : number == kSysPwritev ? ::pwritev(fd, iov.data(), static_cast<int>(iov.size()), offset)
+                                    : ReadFully(fd, iov.data(), static_cast<int>(iov.size()), &offset);
+        return result < 0 ? -errno : ClampSize(result);
     }
 
     // Several messages in one call: each is a sendmsg or recvmsg, and an error
