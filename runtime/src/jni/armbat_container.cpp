@@ -6,6 +6,7 @@
 // Also: GuestNatives.prepareLibrary unpacks a library of an archive that was not started yet.
 // Also: GuestNatives.exiting ends the process first thing in exit(); GuestNatives.finishTranslations saves the last translations before a kill.
 // Also: GuestNatives.libraryLoaded and loadGuestFile take the class loader the library is loaded for (LibraryEntryScope).
+// Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough).
 #include <jni.h>
 
 #include <android/log.h>
@@ -408,6 +409,14 @@ Java_dev_armbat_GuestNatives_registerNatives(JNIEnv* env, jobject /*self*/, jobj
     std::string text;
     try {
         const auto started = std::chrono::steady_clock::now();
+        // Called by GuestNatives, so this asks the app's own class loader.
+        jclass const ui = env->FindClass("dev/armbat/GuestUi");
+        if (ui == nullptr) {
+            env->ExceptionClear();
+            ARMBAT_LOG_WARN("Armbat", "jni: no GuestUi, a native show() stays the platform's");
+        }
+        g_container->Jni().ShowThrough(env, ui);
+        env->DeleteLocalRef(ui);
         text = g_container->Jni().RegisterExports(env, loader);
         const auto registered = std::chrono::steady_clock::now();
         ARMBAT_LOG_INFO("Armbat", "startup: natives registered at %lld ms",

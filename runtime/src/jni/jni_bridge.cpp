@@ -7,6 +7,7 @@
 // Also: a guest JNI call takes no lock and allocates nothing in the bridge: reference, method and field tables whose entries never move are read without refs_mutex (a call used to index a vector another thread could be growing), a method's signature is parsed once when its id is made, and the method's name is put into words only for a log line.
 // Also: Choreographer.postFrameCallback and Display.getRefreshRate called from native code follow the guest's frame rate while the panel is faster (armbat/frame_pacing.h).
 // Also: a library's entry finds classes on the loader the library is loaded for first (LibraryEntryScope); RegisterNatives, IsInstanceOf, IsAssignableFrom, NewObjectArray and a nonvirtual call on a null class are answered here, ART ends the process for one.
+// Also: a guest's native show() of a Dialog or a Toast goes to the container's own (ShowThrough), as the app's dex rewrite sends the ones in dex.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -687,9 +688,10 @@ struct JniBridge::Impl {
         char returns = 'V';             // first letter of the result's descriptor
         std::size_t result_at = 0;      // where that descriptor starts; 0 for none
         bool is_get_file_data = false;  // named getFileDataBytes, see CallThrough
-        // Looks like one of the calls that count the panel's refreshes, see PacedCall.
-        enum class Paced : std::uint8_t { kNo, kPost, kPostDelayed, kRemove, kRate };
-        Paced paced = Paced::kNo;
+        // One of the calls the bridge may answer itself, see SpecialCall.
+        enum class Special : std::uint8_t { kNo, kPost, kPostDelayed, kRemove, kRate, kShow };
+        Special special = Special::kNo;
+        jmethodID shown_by = nullptr;  // kShow: the static method of ui_class called instead
 
         const char* ResultDescriptor() const {
             return result_at != 0 ? signature.c_str() + result_at : nullptr;
@@ -794,6 +796,14 @@ struct JniBridge::Impl {
 
     jobject loader = nullptr;
     jmethodID loader_load_class = nullptr;
+
+    // Set by ShowThrough: Dialog.show and Toast.show and what takes them.
+    struct Shown {
+        jmethodID original = nullptr;
+        jmethodID instead = nullptr;
+    };
+    Shown shown[2];
+    jclass ui_class = nullptr;
 
     std::vector<std::function<void(HleCall&)>> jni_calls;
     std::vector<std::function<void(HleCall&)>> vm_calls;
@@ -2907,7 +2917,14 @@ struct JniBridge::Impl {
             ref.signature = signature;
             ref.is_static = is_static;
             ref.is_get_file_data = name == "getFileDataBytes";
-            ref.paced = PacedKind(name, signature);
+            ref.special = SpecialKind(name, signature);
+            // A subclass without a show() of its own has the same method.
+            for (const Shown& each : shown) {
+                if (each.instead != nullptr && each.original == method) {
+                    ref.special = MethodRef::Special::kShow;
+                    ref.shown_by = each.instead;
+                }
+            }
             ParseSignature(ref);
         });
         method_ids.emplace(method, id);
@@ -2928,17 +2945,47 @@ struct JniBridge::Impl {
         return id;
     }
 
-    static MethodRef::Paced PacedKind(const std::string& name, const std::string& signature) {
-        using Paced = MethodRef::Paced;
+    static MethodRef::Special SpecialKind(const std::string& name, const std::string& signature) {
+        using Special = MethodRef::Special;
         return name == "postFrameCallback" && signature == "(Landroid/view/Choreographer$FrameCallback;)V"
-                   ? Paced::kPost
+                   ? Special::kPost
                : name == "postFrameCallbackDelayed" &&
                        signature == "(Landroid/view/Choreographer$FrameCallback;J)V"
-                   ? Paced::kPostDelayed
+                   ? Special::kPostDelayed
                : name == "removeFrameCallback" && signature == "(Landroid/view/Choreographer$FrameCallback;)V"
-                   ? Paced::kRemove
-               : name == "getRefreshRate" && signature == "()F" ? Paced::kRate
-                                                                 : Paced::kNo;
+                   ? Special::kRemove
+               : name == "getRefreshRate" && signature == "()F" ? Special::kRate
+                                                                 : Special::kNo;
+    }
+
+    void ShowThrough(JNIEnv* env, jclass ui) {
+        const std::lock_guard lock(refs_mutex);
+        if (ui_class != nullptr) {
+            env->DeleteGlobalRef(ui_class);
+        }
+        ui_class = ui != nullptr ? static_cast<jclass>(env->NewGlobalRef(ui)) : nullptr;
+        static constexpr const char* kTypes[] = {"android/app/Dialog", "android/widget/Toast"};
+        for (std::size_t i = 0; i < std::size(shown); ++i) {
+            shown[i] = Shown{};
+            if (ui_class == nullptr) {
+                continue;
+            }
+            Shown found;
+            if (jclass const type = env->FindClass(kTypes[i])) {
+                found.original = env->GetMethodID(type, "show", "()V");
+                if (found.original != nullptr) {
+                    const std::string signature = std::string("(L") + kTypes[i] + ";)V";
+                    found.instead = env->GetStaticMethodID(ui_class, "show", signature.c_str());
+                }
+                env->DeleteLocalRef(type);
+            }
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                ARMBAT_LOG_WARN("Armbat", "jni: a native %s.show() stays the platform's", kTypes[i]);
+                continue;
+            }
+            shown[i] = found;
+        }
     }
 
     // Reads the parameter letters and the result out of a method signature.
@@ -3831,31 +3878,32 @@ struct JniBridge::Impl {
         return is;
     }
 
+    // True: answered here, the platform is not called.
+    //
     // An engine that counts refreshes through Java (Unity's own frame pacing
     // posts a Choreographer callback from native code) gets the guest's rate
-    // while the panel is faster (armbat/frame_pacing.h). True: answered here,
-    // the platform is not called.
-    static bool PacedCall(HleCall& call, JNIEnv* env, const MethodRef& ref, jobject object,
-                          const jvalue* values) {
-        using Paced = MethodRef::Paced;
+    // while the panel is faster (armbat/frame_pacing.h). A dialog or a toast a
+    // library shows is shown by the container (ShowThrough).
+    bool SpecialCall(HleCall& call, JNIEnv* env, const MethodRef& ref, jobject object, const jvalue* values) {
+        using Special = MethodRef::Special;
         if (env->ExceptionCheck()) {
             return false;
         }
-        switch (ref.paced) {
-            case Paced::kPost:
-            case Paced::kPostDelayed:
+        switch (ref.special) {
+            case Special::kPost:
+            case Special::kPostDelayed:
                 if (!pacing::PanelOutruns() || !IsA(env, object, "android/view/Choreographer") ||
                     !pacing::PostJavaFrame(env, object, values[0].l,
-                                           ref.paced == Paced::kPostDelayed ? values[1].j : 0)) {
+                                           ref.special == Special::kPostDelayed ? values[1].j : 0)) {
                     return false;
                 }
                 call.Return(0);
                 return true;
-            case Paced::kRemove:
+            case Special::kRemove:
                 // The platform may have it too, from before the panel's change.
                 pacing::RemoveJavaFrame(env, values[0].l);
                 return false;
-            case Paced::kRate: {
+            case Special::kRate: {
                 if (!IsA(env, object, "android/view/Display") && !IsA(env, object, "android/view/Display$Mode")) {
                     return false;
                 }
@@ -3867,7 +3915,15 @@ struct JniBridge::Impl {
                 call.Return(std::bit_cast<std::uint32_t>(pacing::ReportedRate(rate)));
                 return true;
             }
-            case Paced::kNo:
+            case Special::kShow: {
+                // What it throws stays pending for the guest, as show()'s would.
+                jvalue receiver{};
+                receiver.l = object;
+                env->CallStaticVoidMethodA(ui_class, ref.shown_by, &receiver);
+                call.Return(0);
+                return true;
+            }
+            case Special::kNo:
                 break;
         }
         return false;
@@ -3941,8 +3997,8 @@ struct JniBridge::Impl {
                                     call.Machine().Reg(2), call.Machine().Reg(3));
             }
         }
-        if (ref.paced != MethodRef::Paced::kNo && family == 0 &&
-            PacedCall(call, env, ref, object, values.data())) {
+        if (ref.special != MethodRef::Special::kNo && family == 0 &&
+            SpecialCall(call, env, ref, object, values.data())) {
             return;
         }
         const MethodRef* const previous = current_call;
@@ -4946,6 +5002,8 @@ void JniBridge::DropGuestException(const char* where) {
 }
 
 void JniBridge::ReleaseThreadReferences() { impl_->ReleaseThreadRefs(); }
+
+void JniBridge::ShowThrough(JNIEnv* env, jclass ui) { impl_->ShowThrough(env, ui); }
 
 jobject JniBridge::ResolveGuestObject(std::uint32_t handle) const { return impl_->Resolve(handle); }
 

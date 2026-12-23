@@ -1,5 +1,6 @@
 // Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access; GuestObject hands a platform call's Java result to the guest; BindExports binds the entry points of a library file loaded at run time; MemoryNote reports the direct-buffer mirrors for the once-a-minute memory line.
 // Also: LibraryEntryScope takes the class loader the library is loaded for.
+// Also: ShowThrough sends a guest's native show() of a Dialog or a Toast to the container.
 #pragma once
 
 #include <jni.h>
@@ -45,6 +46,15 @@ public:
     // loaded at run time (GuestContainer::OpenGuestFile), the same way and
     // through the same class loader RegisterExports used. Must follow it.
     std::string BindExports(JNIEnv* env, const std::vector<GuestContainer::GuestExport>& exports);
+
+    // Sends a guest's native Dialog.show() and Toast.show() calls to the static
+    // show(Dialog) and show(Toast) of `ui`, where the app also sends the calls
+    // in the archive's dex (GuestUi): Google's native Play Games library shows
+    // its "Get Google Play services" box from C++. A show() a class of the
+    // archive's defines itself, and a nonvirtual call, stay as they are. Null
+    // sends nothing. Goes for methods looked up from now on, so it comes before
+    // any code of the archive.
+    void ShowThrough(JNIEnv* env, jclass ui);
 
     // "mirrors=N mirror_kib=K": the direct buffers copied into the arena,
     // for the container's once-a-minute memory line.
