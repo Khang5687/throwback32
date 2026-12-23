@@ -24,13 +24,11 @@ import java.util.Collections
  * translation. Both texts must come from one availability pair; one name
  * alone is not a Google box.
  *
- * Known gap: only dialogs that reach [GuestUi.show] are seen. Google's support
- * `DialogFragment.onStart()` is rewritten in the game's dex, so Stack and
- * Rolling Sky come through here; a platform `android.app.DialogFragment` whose
- * `show()` lives in the framework does not. The clue is a Google box on screen
- * with no line from this file. If a game needs that path, rewrite Google
- * library's `ErrorDialogFragment.show(FragmentManager, String)` call in
- * [GuestDex]; do not add a window watcher here.
+ * Dialogs arrive by the two paths Google uses. A direct Dialog.show() is
+ * seen by [GuestUi.show]; a platform or support ErrorDialogFragment's
+ * show(FragmentManager, String) is rewritten by [GuestDex] into
+ * [GuestUi.show]. Stack's availability box takes the platform-fragment
+ * path. No window watcher and no rewriting of a game's own fragments.
  */
 internal object GuestPlayBox {
     private const val TAG = "Armbat"
@@ -194,15 +192,21 @@ internal object GuestPlayBox {
      * so its caller shows it; the supported-app contract leaves YouTube's box
      * on screen.
      */
-    fun handle(dialog: Dialog): Boolean {
-        val match = match(dialog)
+    fun handle(dialog: Dialog): Boolean = handle(dialog, match(dialog))
+
+    /**
+     * [match] may already have been read by a fragment path that must decide
+     * whether to cancel or show; read it once.
+     */
+    fun handle(dialog: Dialog, match: Match): Boolean {
         if (match.kind == Kind.NONE) return false
         val game = game(dialog).ifEmpty { dialog.javaClass.name }
         when (match.kind) {
             Kind.AVAILABILITY -> {
                 ArmbatLog.i(TAG, "play box: $game availability dialog closed (${match.names})")
-                // Back's path: the game hears OnCancelListener, and no
-                // purchase, account or sign-in box is ever cancelled here.
+                // Back's path. For a plain dialog this calls the game's
+                // OnCancelListener; a Google fragment holds that listener
+                // itself and GuestUi calls its onCancel right after.
                 dialog.cancel()
                 note(dialog)
                 return true

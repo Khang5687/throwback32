@@ -310,6 +310,15 @@ object GuestDex {
     private const val ACTIVITY_CLASS = "Landroid/app/Activity;"
     private const val DIALOG_CLASS = "Landroid/app/Dialog;"
     private const val TOAST_CLASS = "Landroid/widget/Toast;"
+    private const val FRAGMENT_MANAGER_CLASS = "Landroid/app/FragmentManager;"
+    private const val SUPPORT_FRAGMENT_MANAGER_CLASS = "Landroid/support/v4/app/FragmentManager;"
+    private const val ANY_CLASS = "Ljava/lang/Object;"
+    // Google Play services' own error fragments. Their show(FragmentManager,
+    // String) is called by GooglePlayServicesUtil, not a framework dialog
+    // path; a game-owned DialogFragment.show is left exactly as it is.
+    private const val GOOGLE_ERROR_FRAGMENT_CLASS = "Lcom/google/android/gms/common/ErrorDialogFragment;"
+    private const val GOOGLE_SUPPORT_ERROR_FRAGMENT_CLASS =
+        "Lcom/google/android/gms/common/SupportErrorDialogFragment;"
     private val UI_METHODS = setOf("showDialog", "show")
 
     /** Every framework class some call of which [redirect] moves; it looks at no other. */
@@ -1472,6 +1481,16 @@ object GuestDex {
         CALLS.any { redirect(ImmutableInstruction35c(it, 0, 0, 0, 0, 0, 0, reference), lineage) != null } ||
             RANGE_CALLS.any { redirect(ImmutableInstruction3rc(it, 0, 0, reference), lineage) != null }
 
+    /** Only Google's two error fragments, with their manager and tag. */
+    private fun isGoogleErrorFragmentShow(reference: MethodReference, parameters: List<String>): Boolean =
+        reference.name == "show" && reference.returnType == "V" &&
+            when (reference.definingClass) {
+                GOOGLE_ERROR_FRAGMENT_CLASS -> parameters == listOf(FRAGMENT_MANAGER_CLASS, STRING_CLASS)
+                GOOGLE_SUPPORT_ERROR_FRAGMENT_CLASS ->
+                    parameters == listOf(SUPPORT_FRAGMENT_MANAGER_CLASS, STRING_CLASS)
+                else -> false
+            }
+
     /** The [GuestUi] call for a guest's showDialog/show, or null. */
     private fun uiRedirect(
         instruction: Instruction,
@@ -1485,6 +1504,36 @@ object GuestDex {
             return null
         }
         val parameters = reference.parameterTypes.map { it.toString() }
+        if (isGoogleErrorFragmentShow(reference, parameters)) {
+            // The Google classes live in the game's dex, so the helper takes
+            // Object for both the fragment and the manager. It calls the
+            // fragment's own onCancel after GuestPlayBox closes the dialog.
+            val target = ImmutableMethodReference(
+                GUEST_UI,
+                "show",
+                listOf(ANY_CLASS, ANY_CLASS, STRING_CLASS),
+                "V",
+            )
+            return when (instruction) {
+                is Instruction35c -> ImmutableInstruction35c(
+                    Opcode.INVOKE_STATIC,
+                    instruction.registerCount,
+                    instruction.registerC,
+                    instruction.registerD,
+                    instruction.registerE,
+                    instruction.registerF,
+                    instruction.registerG,
+                    target,
+                )
+                is Instruction3rc -> ImmutableInstruction3rc(
+                    Opcode.INVOKE_STATIC_RANGE,
+                    instruction.startRegister,
+                    instruction.registerCount,
+                    target,
+                )
+                else -> null
+            }
+        }
         val candidates = when (reference.name) {
             "showDialog" -> when {
                 parameters == listOf("I") && reference.returnType == "V" -> listOf(ACTIVITY_CLASS)
