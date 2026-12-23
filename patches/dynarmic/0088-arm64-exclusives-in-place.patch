@@ -1077,7 +1077,7 @@ index 91daadf..6f295b3 100644
 +    static constexpr unsigned kStripeBits = 10;
 +    static constexpr size_t kStripeCount = size_t{1} << kStripeBits;
 +    static constexpr unsigned kGroupBits = 4;
-+    // Two instructions in emitted code. Groups less than 16 KiB apart never share.
++    // Two instructions in emitted code. Groups of one 16 KiB block never share.
 +    static constexpr size_t StripeIndex(VAddr address) {
 +        return ((address ^ (address >> kStripeBits)) >> kGroupBits) % kStripeCount;
      }
