@@ -6,6 +6,7 @@
 // Also: a guest FindClass the archive's class loader cannot answer falls back to ART's own lookup, which inside a JNI_OnLoad uses the loading library's class loader (Play services' DroidGuard library, loaded by a DexClassLoader, registers natives on its own classes).
 // Also: a guest JNI call takes no lock and allocates nothing in the bridge: reference, method and field tables whose entries never move are read without refs_mutex (a call used to index a vector another thread could be growing), a method's signature is parsed once when its id is made, and the method's name is put into words only for a log line.
 // Also: Choreographer.postFrameCallback and Display.getRefreshRate called from native code follow the guest's frame rate while the panel is faster (armbat/frame_pacing.h).
+// Also: a library's entry finds classes on the loader the library is loaded for first (LibraryEntryScope); RegisterNatives, IsInstanceOf, IsAssignableFrom, NewObjectArray and a nonvirtual call on a null class are answered here, ART ends the process for one.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -537,8 +538,9 @@ bool SplitJavaSymbol(const std::string& symbol, std::vector<std::string>* segmen
     return segments->size() >= 2;
 }
 
-// Open LibraryEntryScopes on this thread.
+// Open LibraryEntryScopes on this thread, and the class loader of the innermost.
 thread_local int g_library_entries = 0;
+thread_local jobject g_entry_loader = nullptr;
 
 // True when `type` comes from the boot class path, the only place the
 // platform hides members in. Android's Class.getClassLoader() answers the
@@ -649,12 +651,14 @@ void DetachHostThread() {
     g_vm->DetachCurrentThread();
 }
 
-LibraryEntryScope::LibraryEntryScope() {
+LibraryEntryScope::LibraryEntryScope(jobject loader) : outer_(g_entry_loader) {
     ++g_library_entries;
+    g_entry_loader = loader;
 }
 
 LibraryEntryScope::~LibraryEntryScope() {
     --g_library_entries;
+    g_entry_loader = outer_;
 }
 
 struct JniBridge::Impl {
@@ -2068,7 +2072,11 @@ struct JniBridge::Impl {
 
         add(JNI_IDX(FindClass), [this](HleCall& call) {
             const std::string name = ArgString(call, call.Arg(1));
-            jclass type = GuestClass(name);
+            // Inside a library's entry the loader the library is loaded for comes first.
+            jclass type = g_entry_loader != nullptr ? GuestClass(name, g_entry_loader) : nullptr;
+            if (type == nullptr) {
+                type = GuestClass(name, loader);
+            }
             // Not on the archive's loader: ART's own lookup, which inside a JNI_OnLoad uses the loading
             // library's class loader (a library a DexClassLoader loads registers on that loader's classes).
             if (type == nullptr && HostEnv() != nullptr) {
@@ -2106,18 +2114,25 @@ struct JniBridge::Impl {
 
         add(JNI_IDX(IsAssignableFrom), [this](HleCall& call) {
             JNIEnv* env = HostEnv();
-            call.Return(env->IsAssignableFrom(static_cast<jclass>(Resolve(call.Arg(1))),
-                                              static_cast<jclass>(Resolve(call.Arg(2))))
-                            ? 1
-                            : 0);
+            const jclass from = static_cast<jclass>(Resolve(call.Arg(1)));
+            const jclass to = static_cast<jclass>(Resolve(call.Arg(2)));
+            if (from == nullptr || to == nullptr) {
+                MissingClass("IsAssignableFrom", std::string(), std::string());
+                call.Return(0);
+                return;
+            }
+            call.Return(env->IsAssignableFrom(from, to) ? 1 : 0);
         });
 
         add(JNI_IDX(IsInstanceOf), [this](HleCall& call) {
             JNIEnv* env = HostEnv();
-            call.Return(env->IsInstanceOf(Resolve(call.Arg(1)),
-                                          static_cast<jclass>(Resolve(call.Arg(2))))
-                            ? 1
-                            : 0);
+            const jclass type = static_cast<jclass>(Resolve(call.Arg(2)));
+            if (type == nullptr) {
+                MissingClass("IsInstanceOf", std::string(), std::string());
+                call.Return(0);
+                return;
+            }
+            call.Return(env->IsInstanceOf(Resolve(call.Arg(1)), type) ? 1 : 0);
         });
 
         add(JNI_IDX(IsSameObject), [this](HleCall& call) {
@@ -2740,6 +2755,11 @@ struct JniBridge::Impl {
             const std::size_t bytes =
                 length > 0 ? static_cast<std::size_t>(length) * sizeof(void*) + 16 : 0;
             const jclass element = static_cast<jclass>(Resolve(call.Arg(2)));
+            if (element == nullptr) {
+                MissingClass("NewObjectArray", std::string(), std::string());
+                call.Return(0);
+                return;
+            }
             const jobject array = env->NewObjectArray(length, element, Resolve(call.Arg(3)));
             call.Return(Handle(env, array, bytes));
         });
@@ -3353,9 +3373,9 @@ struct JniBridge::Impl {
                             signature.c_str());
     }
 
-    jclass GuestClass(const std::string& name) {
+    jclass GuestClass(const std::string& name, jobject class_loader) {
         JNIEnv* env = HostEnv();
-        if (env == nullptr || loader == nullptr) {
+        if (env == nullptr || class_loader == nullptr) {
             return nullptr;
         }
         // ClassLoader.loadClass cannot resolve array descriptors ([B,
@@ -3375,7 +3395,7 @@ struct JniBridge::Impl {
             return nullptr;
         }
         jstring text = env->NewStringUTF(BinaryName(name).c_str());
-        jobject type = env->CallStaticObjectMethod(class_class, for_name, text, JNI_FALSE, loader);
+        jobject type = env->CallStaticObjectMethod(class_class, for_name, text, JNI_FALSE, class_loader);
         env->DeleteLocalRef(text);
         env->DeleteLocalRef(class_class);
         if (env->ExceptionCheck()) {
@@ -3396,6 +3416,15 @@ struct JniBridge::Impl {
         UnsealTrampolines();
         const jclass type = static_cast<jclass>(Resolve(call.Arg(1)));
         const std::uint32_t count = call.Arg(3);
+        if (type == nullptr) {
+            std::uint32_t name = 0;
+            MissingClass("RegisterNatives",
+                         count != 0 && call.CopyIn(call.Arg(2), &name, sizeof(name)) ? ArgString(call, name)
+                                                                                     : std::string(),
+                         " and " + std::to_string(count) + " in all");
+            SealTrampolines();
+            return static_cast<std::uint32_t>(JNI_ERR);
+        }
         std::vector<JNINativeMethod> table;
         std::vector<std::string> names;
         std::vector<std::string> signatures;
@@ -3873,7 +3902,7 @@ struct JniBridge::Impl {
             return;
         }
         const MethodRef& ref = method_refs[method_id - 1];
-        if (ref.method == nullptr || (family == 2 ? type == nullptr : object == nullptr)) {
+        if (ref.method == nullptr || (family != 0 && type == nullptr) || (family != 2 && object == nullptr)) {
             ARMBAT_LOG_ERROR("Armbat",
                                 "jni: call %s on null receiver (family=%d)", ref.signature.c_str(),
                                 family);
@@ -4472,7 +4501,7 @@ struct JniBridge::Impl {
                     type = known->second;
                     type_name = descriptor;
                 } else {
-                    jclass found = GuestClass(descriptor);
+                    jclass found = GuestClass(descriptor, loader);
                     classes.emplace(descriptor, found);
                     if (found != nullptr) {
                         type = found;

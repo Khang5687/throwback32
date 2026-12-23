@@ -376,6 +376,89 @@ std::string FindsClasses(prop::Random& random) {
     return java.misuse;
 }
 
+// A library's entry finds the classes of the loader the library is loaded for,
+// also when one entry loads the next library for another loader, and nobody
+// finds them after it (Netflix's libe272.so).
+std::string FindsClassesOfTheEntrysLoader(prop::Random& random) {
+    Guest& guest = *g_guest;
+    Java& java = J();
+    static int made = 0;
+    struct Loader {
+        Object* object;
+        Class* type;
+    };
+    std::vector<Loader> loaders;
+    for (std::uint32_t i = 1 + random.Below(3); i != 0; --i) {
+        Object* const object = java.New("java/lang/ClassLoader");
+        Class* const type = java.AddClass("own/Class" + std::to_string(++made));
+        type->only_on = object;
+        loaders.push_back({object, type});
+    }
+    std::string wrong;
+    const auto look = [&](const Loader* inside) {
+        for (const Loader& loader : loaders) {
+            guest.WriteBytes(Guest::kMemory, loader.type->name.c_str(), loader.type->name.size() + 1);
+            const std::uint32_t handle = guest.Env(JNI_ENTRY(FindClass), {Guest::kMemory}).low;
+            const Object* const want = &loader == inside ? loader.type->object : nullptr;
+            if (guest.Behind(handle) != want) {
+                wrong = want != nullptr ? "a class of the entry's loader was not found"
+                                        : "a class of a loader the library is not loaded for was found";
+            }
+        }
+        // The archive's own stay in sight.
+        const Class* const own = random.Pick(g_classes);
+        guest.WriteBytes(Guest::kMemory, own->name.c_str(), own->name.size() + 1);
+        if (guest.Behind(guest.Env(JNI_ENTRY(FindClass), {Guest::kMemory}).low) != own->object) {
+            wrong = "a class of the archive's was not found";
+        }
+    };
+    const std::function<void(std::size_t)> enter = [&](std::size_t depth) {
+        const Loader* const inside = depth < loaders.size() ? &loaders[depth] : nullptr;
+        const jobject reference = inside != nullptr ? java.Refer(inside->object) : nullptr;
+        {
+            const armbat::LibraryEntryScope scope(reference);
+            look(inside);
+            if (inside != nullptr) {
+                enter(depth + 1);
+                look(inside);
+            }
+        }
+    };
+    enter(0);
+    look(nullptr);
+    java.pending = nullptr;
+    return !wrong.empty() ? wrong : java.misuse;
+}
+
+// The class was not found and the guest asks on with null. ART ends the process
+// for each of these.
+std::string NullClasses(prop::Random& random) {
+    Guest& guest = *g_guest;
+    Java& java = J();
+    const Class* const type = random.Pick(g_classes);
+    const std::uint32_t known = guest.Handle(type->object);
+    guest.WriteBytes(Guest::kMemory + 16, "member", 7);
+    guest.WriteBytes(Guest::kMemory + 32, "()V", 4);
+    guest.Write(Guest::kMemory, Guest::kMemory + 16);
+    guest.Write(Guest::kMemory + 4, Guest::kMemory + 32);
+    guest.Write(Guest::kMemory + 8, Guest::kMemory + 64);
+    const std::uint32_t count = random.Below(2);
+    if (guest.Env(JNI_ENTRY(RegisterNatives), {0, Guest::kMemory, count}).low != static_cast<std::uint32_t>(JNI_ERR)) {
+        return "RegisterNatives on no class did not fail";
+    }
+    if (guest.Env(JNI_ENTRY(IsInstanceOf), {known, 0}).low != 0) {
+        return "an object is an instance of no class";
+    }
+    const bool first = random.Chance(50);
+    if (guest.Env(JNI_ENTRY(IsAssignableFrom), {first ? 0 : known, first ? known : 0}).low != 0) {
+        return "no class was assignable";
+    }
+    if (guest.Env(JNI_ENTRY(NewObjectArray), {random.Below(4), 0, 0}).low != 0) {
+        return "an array of no class was made";
+    }
+    return java.misuse;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -391,6 +474,8 @@ int main(int argc, char** argv) {
               [](prop::Random& random) { return BindsEachSymbol(random, true); });
         Check("a hidden member is found for a library's entry only", 300, HiddenMembers);
         Check("FindClass finds what Android finds", 200, FindsClasses);
+        Check("a library's entry finds the classes it is loaded for", 200, FindsClassesOfTheEntrysLoader);
+        Check("a null class never reaches Android", 50, NullClasses);
     });
     std::fflush(stdout);
     std::_Exit(prop::Finish());  // the container's threads are still parked

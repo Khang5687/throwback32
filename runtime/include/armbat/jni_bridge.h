@@ -1,4 +1,5 @@
 // Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access; GuestObject hands a platform call's Java result to the guest; BindExports binds the entry points of a library file loaded at run time; MemoryNote reports the direct-buffer mirrors for the once-a-minute memory line.
+// Also: LibraryEntryScope takes the class loader the library is loaded for.
 #pragma once
 
 #include <jni.h>
@@ -112,13 +113,22 @@ void DetachHostThread();
 // platform hides from applications are refused (JNA's Boolean.value). While a
 // scope is open, a lookup the check refuses is made again from a native thread
 // with no Java frames, which the runtime trusts as it trusts the platform's.
+//
+// `loader` is the class loader the library is loaded for, when it is known: the
+// entry's FindClass asks it first, as the platform's does. An archive may load
+// a library from a class of a loader it made itself, and the classes the entry
+// names are then on that one (Netflix's libe272.so). A reference of the calling
+// thread's, valid while the scope is open.
 class LibraryEntryScope {
 public:
-    LibraryEntryScope();
+    explicit LibraryEntryScope(jobject loader = nullptr);
     ~LibraryEntryScope();
 
     LibraryEntryScope(const LibraryEntryScope&) = delete;
     LibraryEntryScope& operator=(const LibraryEntryScope&) = delete;
+
+private:
+    jobject outer_;
 };
 
 // The bridge of the running container. There is one guest world per process, and

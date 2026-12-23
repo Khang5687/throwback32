@@ -1,6 +1,7 @@
 // Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection); setReadOnlyDexEnforced() applies the platform's read-only rule for dynamically loaded dex files by the archive's target SDK.
 // Also: create() takes the native activity's saved state and saveState() answers the next one; keyRefused() brings back a key the archive's native loop left alone.
 // Also: prepareLibrary() unpacks a library before the first start.
+// Also: libraryLoaded() and loadGuestFile() take the class loader the library is loaded for.
 package dev.armbat
 
 import android.app.Activity
@@ -71,8 +72,11 @@ internal object GuestNatives {
      * Answers the version the archive returned, or -1 when the library has no
      * pending entry. Throws [UnsatisfiedLinkError] when the entry refuses, the
      * way a failed load fails on the platform.
+     *
+     * [loader] is the class loader the library is loaded for
+     * ([GuestLibraries.requester]): the entry finds its classes there first.
      */
-    external fun libraryLoaded(name: String): Int
+    external fun libraryLoaded(name: String, loader: ClassLoader?): Int
 
     /**
      * Loads an ARMv7 library file the archive's Java side System.loads by
@@ -82,8 +86,9 @@ internal object GuestNatives {
      * on this thread. A file loaded before is not loaded again.
      *
      * Answers null when the file is loaded, else the reason it is not.
+     * [loader] is as for [libraryLoaded].
      */
-    external fun loadGuestFile(path: String): String?
+    external fun loadGuestFile(path: String, loader: ClassLoader?): String?
 
     /**
      * Starts the archive's native activity. Mirrors what android.app.NativeActivity
