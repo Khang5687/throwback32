@@ -1,14 +1,23 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 import dalvik.system.InMemoryDexClassLoader;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URL;
-import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 
 /** A game's own network code, run by main.cpp after InstallJavaFixes (java-fixes-test.sh). */
 public final class Game {
@@ -31,23 +40,11 @@ public final class Game {
     public static int play(boolean fixed, int dexLoads) throws Exception {
         check("the dex was loaded " + dexLoads + " times", InMemoryDexClassLoader.loads == dexLoads);
 
-        // Asphalt 8's installer: new URL(...).openConnection() on the http address of its data. Nothing
-        // connects here; the kind of connection and its address are what the fix decides.
-        for (String host : new String[] {ASKED, ASKED.replace(".com/", ".com:80/")}) {
-            URLConnection data = new URL("http://" + host).openConnection();
-            check("http://" + host.substring(0, 24) + " opens as " + data.getURL().getProtocol(),
-                    (data instanceof HttpsURLConnection) == fixed
-                            && data.getURL().toString().equals(fixed ? "https://" + ASKED : "http://" + host));
-        }
-        Proxy proxy = new Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved("proxy.example", 3128));
-        check("the same through a proxy",
-                new URL("http://" + ASKED).openConnection(proxy) instanceof HttpsURLConnection == fixed);
-
-        // Every other address stays the platform's, down to the URL object the connection reports.
-        for (String address : new String[] {"http://not-dl.gameloft.com/x", "http://dl.gameloft.com:8080/x",
+        // Nothing connects here: every address opens as the game wrote it, down to the URL object.
+        for (String address : new String[] {"http://" + ASKED, "http://dl.gameloft.com:8080/x",
                 "http://user@example.com/a?b#c"}) {
             URL url = new URL(address);
-            check(address + " is left alone", url.openConnection().getURL() == url && url.getDefaultPort() == 80);
+            check(address + " opens as it is", url.openConnection().getURL() == url && url.getDefaultPort() == 80);
         }
         check("https is left alone", new URL("https://" + ASKED).openConnection() instanceof HttpsURLConnection);
         try {
@@ -57,25 +54,86 @@ public final class Game {
             check("a null proxy is refused as before", true);
         }
 
-        // A whole exchange with a plain http server.
-        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.createContext("/", exchange -> {
-            byte[] body = ("got " + exchange.getRequestURI()).getBytes(StandardCharsets.UTF_8);
-            exchange.sendResponseHeaders(200, body.length);
-            exchange.getResponseBody().write(body);
-            exchange.close();
-        });
-        server.start();
-        URL plain = new URL("http://127.0.0.1:" + server.getAddress().getPort() + "/a?b=c");
-        HttpURLConnection connection = (HttpURLConnection) plain.openConnection();
-        String body = new String(connection.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        server.stop(0);
-        check("a plain http download works: " + body, body.equals("got /a?b=c") && connection.getResponseCode() == 200);
+        SSLContext tls = tls();
+        HttpsURLConnection.setDefaultSSLSocketFactory(tls.getSocketFactory());
+        InetSocketAddress any = new InetSocketAddress(InetAddress.getLoopbackAddress(), 0);
+        HttpServer plain = HttpServer.create(any, 0);
+        HttpsServer secure = HttpsServer.create(any, 0);
+        secure.setHttpsConfigurator(new HttpsConfigurator(tls));
+        String http = "http://127.0.0.1:" + plain.getAddress().getPort();
+        String https = "https://127.0.0.1:" + secure.getAddress().getPort();
+        plain.createContext("/file", Game::file);
+        secure.createContext("/file", Game::file);
+        plain.createContext("/asphalt8", exchange -> redirect(exchange, https + "/file?a8"));
+        plain.createContext("/cars", exchange -> redirect(exchange, "/file?cars"));
+        plain.start();
+        secure.start();
+
+        check("a plain http download works", read(http + "/file?b=c").equals("200 got /file?b=c from " + http));
+        check("from http to http, as Android does",
+                read(http + "/cars").equals("200 got /file?cars from " + http));
+        check("from http to https: " + (fixed ? "followed" : "left to the game"), read(http + "/asphalt8")
+                .equals(fixed ? "200 got /file?a8 from " + https : "301  from " + http));
+
+        // This proxy is the plain server, which cannot tunnel: asked to, it refuses, and that shows the way taken.
+        Proxy proxy = new Proxy(Proxy.Type.HTTP, plain.getAddress());
+        HttpURLConnection proxied = (HttpURLConnection) new URL("http://proxied.example/asphalt8").openConnection(proxy);
+        String answer;
+        try {
+            answer = "" + proxied.getResponseCode();
+        } catch (IOException refused) {
+            answer = refused.getMessage();
+        }
+        check("the same through a proxy: " + answer, fixed ? answer.contains("tunnel through proxy") : answer.equals("301"));
+        plain.stop(0);
+        secure.stop(0);
 
         // A game may set its own factory (OkHttp does); it may do so once, and ours must not be that once.
         URL.setURLStreamHandlerFactory(protocol -> null);
         check("the game can still set its own handler factory",
-                !(new URL("http://" + ASKED).openConnection() instanceof HttpsURLConnection));
+                new URL("http://" + ASKED).openConnection().getClass().getName().startsWith("sun."));
         return failures;
+    }
+
+    /** What a game gets: the code, the body, and the server its connection names afterwards. */
+    private static String read(String address) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+        try (InputStream body = connection.getInputStream()) {
+            String text = new String(body.readAllBytes(), StandardCharsets.UTF_8);
+            URL last = connection.getURL();
+            return connection.getResponseCode() + " " + text + " from " + last.getProtocol() + "://" + last.getAuthority();
+        }
+    }
+
+    private static void file(HttpExchange exchange) throws IOException {
+        byte[] body = ("got " + exchange.getRequestURI()).getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(200, body.length);
+        exchange.getResponseBody().write(body);
+        exchange.close();
+    }
+
+    private static void redirect(HttpExchange exchange, String location) throws IOException {
+        exchange.getResponseHeaders().set("Location", location);
+        exchange.sendResponseHeaders(301, -1);
+        exchange.close();
+    }
+
+    /** Serves with, and trusts, the certificate java-fixes-test.sh made. */
+    private static SSLContext tls() throws Exception {
+        char[] password = "tb32test".toCharArray();
+        KeyStore keys = KeyStore.getInstance("PKCS12");
+        try (InputStream file = new FileInputStream(System.getenv("TB32_TEST_KEYS"))) {
+            keys.load(file, password);
+        }
+        KeyManagerFactory own = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        own.init(keys, password);
+        KeyStore trusted = KeyStore.getInstance("PKCS12");
+        trusted.load(null, null);
+        trusted.setCertificateEntry("server", keys.getCertificate("server"));
+        TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trust.init(trusted);
+        SSLContext tls = SSLContext.getInstance("TLS");
+        tls.init(own.getKeyManagers(), trust.getTrustManagers(), null);
+        return tls;
     }
 }

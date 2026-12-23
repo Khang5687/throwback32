@@ -239,8 +239,8 @@ Release (a bad update reaches every installed copy at once, and the URL is baked
   (`sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`); CI does. CI runs it on every push
   (`module-check`).
 - `sh tools/java-fixes-test.sh`: no phone. Runs the Java fixes and the code that installs them (`design.md`,
-  "Java fixes") in a JVM against what a game does: a listed game's dead http address opens over https, and
-  nothing changes for any other address or app.
+  "Java fixes") in a JVM against what a game does: a listed game is taken from http to https when its server
+  sends it there, and nothing changes for any other answer or app.
 - `python3 tools/check-update-json.py [--zip <zip>] [--tag module-v<version>]`: the release gate (Updates).
 - `tools/msoak.sh <package> <minutes> [tap file]`: play test of one 32-bit game (pid, fps, memory, crashes,
   screenshots, proof that it runs in our zygote), plus the 64-bit check below before and after.

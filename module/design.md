@@ -232,9 +232,12 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
   the app's classes and ours never see each other. It runs on a thread of its own, because ART trusts a JNI
   lookup from a thread without a Java frame (`GetJniAccessContext`, `art/runtime/jni/jni_internal.cc`), so
   hidden API rules do not refuse `URL.handlers` or `ActivityThread.currentApplication`.
-- **http.** `java.net.URL.handlers["http"]` is replaced by a handler that asks GuestHttp first and calls the
-  platform's for everything else. Not `URL.setURLStreamHandlerFactory`: a process may call it once, and the
-  game's own call would throw.
+- **http.** `java.net.URL.handlers["http"]` is replaced by a handler that opens with the platform's and hands the
+  connection to GuestHttp, which also follows a redirect from http to https. Android refuses that one step; every
+  other is still its own. Not `URL.setURLStreamHandlerFactory`: a process may call it once, and the game's own call
+  would throw. No server is named, but only listed games get it. In the container app every guest does: its dex is
+  rewritten anyway. Here an app that needs no fix would load a dex at each start, one that handles such a redirect
+  itself would no longer see it, and a live app may look for foreign code in its process.
 - **Frame rate.** An activity callback asks the window for the rate and its display mode, 60 unless the user
   picked another. The choice is the switch file `debug.armbat.framerate` in the game's own data folder, written by
   the app through `su`: the game has to read it, and an app cannot read another app's files.

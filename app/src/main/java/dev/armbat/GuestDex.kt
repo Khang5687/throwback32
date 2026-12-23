@@ -294,7 +294,7 @@ object GuestDex {
     private const val RESTRICTIONS_MANAGER_CLASS = "Landroid/content/RestrictionsManager;"
     private const val GUEST_RESTRICTIONS = "Ldev/armbat/GuestRestrictions;"
 
-    // Game servers whose http address only redirects to https ([GuestHttp]).
+    // Follows a redirect from http to https ([GuestHttp]).
     private const val URL_CLASS = "Ljava/net/URL;"
     private const val GUEST_HTTP = "Ldev/armbat/GuestHttp;"
 
@@ -1137,7 +1137,7 @@ object GuestDex {
      *
      * URL.openConnection(): HttpURLConnection follows no redirect from http to
      *   https, which is all some game servers still answer (Asphalt 8's data);
-     *   [GuestHttp] opens those as https.
+     *   [GuestHttp] follows that one too.
      *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,

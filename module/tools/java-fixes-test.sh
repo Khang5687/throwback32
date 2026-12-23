@@ -2,7 +2,8 @@
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Tests the root module's Java fixes on the PC: builds the dex (src/fixes/build.sh), then runs the file that
 # installs it on the phone (src/runtime/java_fixes.cpp) in a JVM and does what a game does (java-fixes/Game.java):
-# a listed game's dead http address opens over https, and nothing else changes, for it or for any other app.
+# a listed game is taken from http to https when its server sends it there, and nothing else changes, for it or for
+# any other app.
 # Needs a JDK (11 or later), g++ and the Android SDK and NDK. Usage: java-fixes-test.sh [work dir]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -27,9 +28,14 @@ g++ -std=c++20 -Wall -Wextra -I"$root/runtime/host/include" \
     -o "$work/java-fixes-test" "$here/java-fixes/main.cpp" "$root/module/src/runtime/java_fixes.cpp" \
     -L"$jdk/lib/server" -Wl,-rpath,"$jdk/lib/server" -ljvm -pthread
 
+# The https server's own certificate, for this run.
+rm -f "$work/server.p12"
+keytool -genkeypair -alias server -keyalg EC -dname CN=localhost -ext san=dns:localhost,ip:127.0.0.1 -validity 2 \
+    -storetype PKCS12 -storepass tb32test -keystore "$work/server.p12" 2>/dev/null
+
 bad=0
 run() {
-  "$work/java-fixes-test" "$work/fixes.dex" "$work/game" "$work/fixes:$android" "$@" || bad=1
+  TB32_TEST_KEYS="$work/server.p12" "$work/java-fixes-test" "$work/fixes.dex" "$work/game" "$work/fixes:$android" "$@" || bad=1
 }
 run com.gameloft.android.ANMP.GloftA8HM 1 1
 run com.example.game 0 0

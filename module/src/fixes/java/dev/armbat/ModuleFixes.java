@@ -31,7 +31,7 @@ public final class ModuleFixes {
     private ModuleFixes() {
     }
 
-    /** The process's http handler: GuestHttp's addresses, then {@code platform}, the one it replaces. */
+    /** The process's http handler: {@code platform}, the one it replaces, and GuestHttp around what that opens. */
     public static URLStreamHandler http(URLStreamHandler platform) throws NoSuchMethodException {
         return new HttpHandler(platform);
     }
@@ -122,14 +122,12 @@ public final class ModuleFixes {
 
         @Override
         protected URLConnection openConnection(URL url) throws IOException {
-            URL address = GuestHttp.address(url);
-            return address == url ? platform(open, url) : address.openConnection();
+            return GuestHttp.following(platform(open, url), null);
         }
 
         @Override
         protected URLConnection openConnection(URL url, Proxy proxy) throws IOException {
-            URL address = url == null ? null : GuestHttp.address(url);
-            return address == url ? platform(openWithProxy, url, proxy) : address.openConnection(proxy);
+            return GuestHttp.following(platform(openWithProxy, url, proxy), proxy);
         }
 
         @Override

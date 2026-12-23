@@ -24,13 +24,15 @@ namespace {
 
 struct Fixes {
     std::string_view package;  // ending in '.': every package that starts with it
-    bool http;                 // ModuleFixes.http: servers that moved to https
+    bool http;                 // ModuleFixes.http: follows a redirect from http to https
     bool web_view;             // ModuleFixes.webView: what WebView pages had in their era
     bool telephony;            // ModuleFixes.telephony: the network type without READ_PHONE_STATE
 };
 
+// Listed games only, http too: an app may show or follow such a redirect itself, a live app may look for foreign
+// code in its process, and one that needs no fix would load our dex at each start for nothing.
 constexpr Fixes kFixes[] = {
-    // dl.gameloft.com (Asphalt 8's 1.4 GB of data); UtilsNetworkStateReceiver asks for the network type.
+    // http: Asphalt 8's 1.4 GB of data. telephony: UtilsNetworkStateReceiver asks for the network type.
     {"com.gameloft.", true, false, true},
     {"it.greenaddress.cordova", false, true, false},  // its pages need applicationCache
 };
