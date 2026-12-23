@@ -373,7 +373,8 @@ std::string FileStatus(prop::Random& random) {
     const int fd = kind == 2 ? -1 : ::open(name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     const std::uint32_t form = random.Below(fd < 0 ? 5 : 7);
     struct stat want {};
-    const bool follows = form == 0 || form == 2;
+    // A descriptor is the file behind a link: /dev/ptmx is one in many containers.
+    const bool follows = form == 0 || form == 2 || form >= 5;
     const int answer = (follows ? ::stat : ::lstat)(name.c_str(), &want) == 0 ? 0 : -errno;
     std::pair<std::int32_t, std::int32_t> got{0, answer};
     std::string broke;

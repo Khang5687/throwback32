@@ -496,6 +496,17 @@ std::string Addresses(prop::Random& random) {
     std::string broke;
     if (form < 2) {
         got = both.Ask(form == 0 ? 286 : 287, form == 0 ? 367 : 368, {fd, name, length_at});
+        // A name that cannot be written: Linux 6.18 has written its length by
+        // then, older ones have not. Both are right, any other length is not.
+        if (got.first == -EFAULT && got.second == -EFAULT && name == 0 && length_at == kLength) {
+            for (void* const side : {both.guest.At(kLength), both.host.At(kLength)}) {
+                const std::uint32_t left = Read32(side);
+                if (left != room && left != there.length) {
+                    broke = Text("left the length %u, not %u or %u", left, room, there.length);
+                }
+            }
+            both.Word(kLength, room);
+        }
     } else {
         const std::uint32_t flags = form == 3 && random.Chance(50) ? SOCK_NONBLOCK | SOCK_CLOEXEC : 0;
         const std::int32_t ours = both.guest.Call(form == 2 ? 285 : 366, {fd, name, length_at, flags});
