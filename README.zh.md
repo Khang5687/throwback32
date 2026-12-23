@@ -80,6 +80,7 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 |---|---|
 | Adobe Acrobat Reader | 登录画面 |
 | Angry Birds（愤怒的小鸟） | 关卡中，带“玩法说明”提示框 |
+| Angry Birds Go 1.0.1（愤怒的小鸟 GO） | 比赛中，需添加数据文件 |
 | Angry Birds Rio（愤怒的小鸟 里约） | 主菜单 |
 | Angry Birds Star Wars（愤怒的小鸟 星球大战） | 主菜单 |
 | Asphalt 8: Airborne（狂野飙车 8） | 比赛中，需打开**离线游玩** |
@@ -133,7 +134,7 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 
 | 游戏/应用 | 到达 |
 |---|---|
-| Angry Birds Go（愤怒的小鸟 GO） | 关闭并回到游戏列表 |
+| Angry Birds Go 2.9.1（愤怒的小鸟 GO） | 关闭并回到游戏列表 |
 | Clash of Clans（部落冲突） | 黑屏上的“有可用更新”提示框 |
 | FIFA Mobile | 黑屏上的“无网络”提示框 |
 | Netflix | 报错后关闭 |

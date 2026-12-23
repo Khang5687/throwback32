@@ -24,11 +24,12 @@ import java.util.Collections
  * translation. Both texts must come from one availability pair; one name
  * alone is not a Google box.
  *
- * Dialogs arrive by the two paths Google uses. A direct Dialog.show() is
- * seen by [GuestUi.show]; a platform or support ErrorDialogFragment's
- * show(FragmentManager, String) is rewritten by [GuestDex] into
- * [GuestUi.show]. Stack's availability box takes the platform-fragment
- * path. No window watcher and no rewriting of a game's own fragments.
+ * Dialogs arrive by the three paths Google uses. [GuestDex] sends a
+ * Dialog.show() in the game's dex, and the show(FragmentManager, String) of
+ * a platform or support ErrorDialogFragment, to [GuestUi.show]. The JNI
+ * bridge (jni_bridge.cpp) sends a Dialog.show() called from native code there
+ * too: Google's games library libgpg.so shows Stack's box that way. No window
+ * watcher and no rewriting of a game's own fragments.
  */
 internal object GuestPlayBox {
     private const val TAG = "Armbat"

@@ -85,6 +85,7 @@ buttons. It did not log in or play.
 |---|---|
 | Adobe Acrobat Reader | Sign-in screen |
 | Angry Birds | In a level, with the "how to play" box |
+| Angry Birds Go 1.0.1 | In a race, with the data file added |
 | Angry Birds Rio | Main menu |
 | Angry Birds Star Wars | Main menu |
 | Asphalt 8: Airborne | In a race, with **Play offline** on |
@@ -138,7 +139,7 @@ buttons. It did not log in or play.
 
 | Game/app | Gets to |
 |---|---|
-| Angry Birds Go | Closes back to the game list |
+| Angry Birds Go 2.9.1 | Closes back to the game list |
 | Clash of Clans | "Update is available" box on a black screen |
 | FIFA Mobile | "No network" box on a black screen |
 | Netflix | Closes with an error |
