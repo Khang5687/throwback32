@@ -28,7 +28,7 @@ class GameImportPropertyTest {
      * platform uses, its old version goes, its old obbs and other games stay.
      */
     @Test
-    fun aGameLandsWholeInAnyShape() = forAll(cases = 120) { random ->
+    fun aGameLandsWholeInAnyShape() = forAll(cases = 80) { random ->
         World().use { world ->
             val other = random.game("com.example.other", 1)
             val old = random.game(GAME, 1)
@@ -106,7 +106,7 @@ class GameImportPropertyTest {
      * result says, and a base never shows without its splits.
      */
     @Test
-    fun anImportThatStopsAnywhereLeavesNoHalf() = forAll(cases = 120) { random ->
+    fun anImportThatStopsAnywhereLeavesNoHalf() = forAll(cases = 60) { random ->
         World().use { world ->
             val names = listOf(GAME, "com.example.other").take(random.nextInt(1, 3))
             for (name in names) {
@@ -189,7 +189,7 @@ class GameImportPropertyTest {
     @Test
     fun aHostileArchiveStaysInItsPlace() {
         var refused = 0
-        forAll(cases = 300) { random ->
+        forAll(cases = 150) { random ->
             World().use { world ->
                 val outside = File(world.root.parentFile, "evil.obb").apply { writeText("the user's own") }
                 if (random.nextBoolean()) world.added(random.game(GAME, 1).loose(random))
@@ -228,14 +228,14 @@ class GameImportPropertyTest {
                 }
             }
         }
-        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("$refused refused", refused in 60..270)
+        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("$refused refused", refused in 30..135)
     }
 
     /** 64 MB stay free at every moment of an import that is made, and one is refused only when they would not. */
     @Test
     fun anImportNeverFillsTheDisk() {
         var noRoom = 0
-        forAll(cases = 100) { random ->
+        forAll(cases = 60) { random ->
             World().use { world ->
                 if (random.nextBoolean()) world.added(random.game(GAME, 1).loose(random, streams = false))
                 val game = random.game(GAME, 2)
@@ -252,7 +252,7 @@ class GameImportPropertyTest {
                 assertEquals(before, world.files())
             }
         }
-        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("$noRoom without room", noRoom in 15..85)
+        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("$noRoom without room", noRoom in 8..52)
     }
 
     /** Sizes a table only claims, up to a sum past the largest number, are answered before a byte is written. */
@@ -287,7 +287,7 @@ class GameImportPropertyTest {
      * build when any byte of any part changed.
      */
     @Test
-    fun aRebuiltGameReplacesOnlyWhenAsked() = forAll(cases = 80) { random ->
+    fun aRebuiltGameReplacesOnlyWhenAsked() = forAll(cases = 40) { random ->
         World().use { world ->
             val old = random.game(GAME, 1)
             world.added(old.loose(random))

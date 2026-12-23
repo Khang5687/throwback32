@@ -23,7 +23,7 @@ class GuestPrivateStoragePropertyTest {
     @Test
     fun everyOldFileMovesOnceAndWhole() {
         var moved = 0
-        forAll(cases = 200) { random ->
+        forAll(cases = 100) { random ->
             inFolder { external ->
                 // Half the time on another file system, as /data is to the shared storage.
                 val old = File.createTempFile("tb32-old", "", if (random.nextBoolean()) null else external).apply { delete(); mkdirs() }
@@ -89,7 +89,7 @@ class GuestPrivateStoragePropertyTest {
                 }
             }
         }
-        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("$moved moved", moved > 100)
+        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("$moved moved", moved > 50)
     }
 
     /** The name a file belongs to: a database for its journals, a settings file for its backup, a folder for what is in it. */

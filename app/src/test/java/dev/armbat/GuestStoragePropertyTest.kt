@@ -95,7 +95,10 @@ class GuestStoragePropertyTest {
                     repeat(6) {
                         when (random.nextInt(3)) {
                             0 -> granted = random.nextBoolean()
-                            1 -> made = GuestStorage.usePrivateTree()
+                            1 -> {
+                                assertTrue("the tree that needs no access is not made", GuestStorage.usePrivateTree())
+                                made = true
+                            }
                             else -> own.deleteRecursively().also { made = false }
                         }
                         val mode = if (granted) AppOpsManager.MODE_ALLOWED else AppOpsManager.MODE_ERRORED
