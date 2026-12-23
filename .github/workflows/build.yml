@@ -97,6 +97,15 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
 
+      # Robolectric downloads its Android jars itself, outside Gradle's cache;
+      # one failed download fails every test that needs them.
+      - name: Robolectric cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('app/build.gradle.kts') }}
+          restore-keys: robolectric-
+
       - name: Signing key
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -134,7 +143,12 @@ jobs:
           fi
 
       - name: Unit tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest
+        run: |
+          ./gradlew --no-daemon :app:testDebugUnitTest && exit 0
+          # Only a failed download is worth a second try.
+          grep -rlq MavenArtifactFetcher app/build/test-results/testDebugUnitTest || exit 1
+          sleep 60
+          ./gradlew --no-daemon :app:testDebugUnitTest
 
       - name: Build release APK
         # The release package is dev.throwback32; the repository variable
