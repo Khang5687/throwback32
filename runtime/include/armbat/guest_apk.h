@@ -128,10 +128,18 @@ public:
 
     // Extracts every arm32 library into `directory` and returns them in archive
     // order. Used by the bionic runtime, where the guest's own linker performs
-    // the load and the container only has to provide the files.
+    // the load and the container only has to provide the files. A library that
+    // PrepareNativeLibrary put into `prepared` is moved from there instead.
     bool ExtractNativeLibraries(const std::string& directory,
                                 std::vector<ExtractedNative>* libraries,
-                                std::string* error) const;
+                                std::string* error,
+                                const std::string& prepared = {}) const;
+
+    // Unpacks the first arm32 library that is not in `prepared` yet, ahead of
+    // the start that will need it. One a call, so that the caller can stop in
+    // between; safe beside an ExtractNativeLibraries that takes from the same
+    // folder. False when none is left, and with `error` set when one failed.
+    bool PrepareNativeLibrary(const std::string& prepared, std::string* error) const;
 
 private:
     // The entry an asset name stands for: assets/<name>, or <name> itself when

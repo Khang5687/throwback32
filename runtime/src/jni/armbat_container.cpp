@@ -3,6 +3,7 @@
 // Also: loadArchive gives the VM the archive's target SDK (not below 26) before any of its code runs, so the platform's non-SDK interface lists answer the archive as a device answers it.
 // Also: loadArchive turns off the platform's compat changes that close the max-target-p and max-target-q lists (and meta-reflection) for an archive that targets below them, as the zygote does for an application.
 // Also: GuestNatives.create takes the native activity's saved state and saveState answers the next one; a key the archive's native loop left alone comes back through GuestNatives.keyRefused.
+// Also: GuestNatives.prepareLibrary unpacks a library of an archive that was not started yet.
 #include <jni.h>
 
 #include <android/log.h>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "armbat/frame_pacing.h"
+#include "armbat/guest_apk.h"
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
 #include "armbat/guest_kernel.h"
@@ -117,6 +119,17 @@ std::string StringOf(JNIEnv* env, jstring value) {
     std::string text(chars);
     env->ReleaseStringUTFChars(value, chars);
     return text;
+}
+
+std::vector<std::string> StringsOf(JNIEnv* env, jobjectArray values) {
+    std::vector<std::string> texts;
+    const jsize count = values != nullptr ? env->GetArrayLength(values) : 0;
+    for (jsize index = 0; index < count; ++index) {
+        auto* item = static_cast<jstring>(env->GetObjectArrayElement(values, index));
+        texts.push_back(StringOf(env, item));
+        env->DeleteLocalRef(item);
+    }
+    return texts;
 }
 
 // Maps every ARMv7 library of the archive once. A second visit would map a
@@ -336,13 +349,7 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
     if (apk.empty()) {
         return env->NewStringUTF("error: missing APK path\n");
     }
-    std::vector<std::string> splits;
-    const jsize split_count = split_paths != nullptr ? env->GetArrayLength(split_paths) : 0;
-    for (jsize index = 0; index < split_count; ++index) {
-        auto* item = static_cast<jstring>(env->GetObjectArrayElement(split_paths, index));
-        splits.push_back(StringOf(env, item));
-        env->DeleteLocalRef(item);
-    }
+    const std::vector<std::string> splits = StringsOf(env, split_paths);
 
     InstallLogSink();
     // Before the archive's libraries are mapped: their initializers are the
@@ -362,6 +369,28 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
         g_container->Jni().DropGuestException("before the native entry point returned");
     }
     return env->NewStringUTF(text.c_str());
+}
+
+// One library of an archive that nobody started yet, unpacked for the start to
+// come (GuestApk::PrepareNativeLibrary). It touches no guest world, so it takes
+// no lock and may run beside a start.
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_prepareLibrary(JNIEnv* env, jobject /*self*/, jstring apk_path,
+                                            jobjectArray split_paths, jstring folder) {
+    armbat::GuestApk apk;
+    std::string error;
+    bool opened = apk.Open(StringOf(env, apk_path), &error);
+    for (const std::string& split : StringsOf(env, split_paths)) {
+        opened = opened && apk.AddSplit(split, &error);
+    }
+    if (opened && apk.PrepareNativeLibrary(StringOf(env, folder), &error)) {
+        return 1;
+    }
+    if (error.empty()) {
+        return 0;
+    }
+    ARMBAT_LOG_WARN("Armbat", "first start: %s", error.c_str());
+    return -1;
 }
 
 // Binds the archive's Java_* entry points to its classes. The guest loader is
