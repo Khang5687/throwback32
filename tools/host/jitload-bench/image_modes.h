@@ -883,25 +883,49 @@ int ImageCheck(const std::string& file, const std::vector<u64>& trace) {
         if (open()->Trusted() || !open()->Trusted() || !open()->Sound()) {
             Wrong("an image is trusted at the wrong time", 0);
         }
-        struct stat about {};
-        ::stat(image_file.c_str(), &about);
-        {
+        // Changes the file and leaves its time of change alone.
+        const auto quietly = [&](bool damage, bool long_ago) {
+            struct stat about {};
             const int fd = ::open(image_file.c_str(), O_RDWR);
+            ::fstat(fd, &about);
+            const auto middle = static_cast<off_t>(good_image.size() / 2);
             u8 byte;
-            (void)!::pread(fd, &byte, 1, static_cast<off_t>(good_image.size() / 2));
-            byte ^= 4;
-            (void)!::pwrite(fd, &byte, 1, static_cast<off_t>(good_image.size() / 2));
+            (void)!::pread(fd, &byte, 1, middle);
+            byte ^= damage ? 4 : 0;
+            (void)!::pwrite(fd, &byte, 1, middle);
+            if (long_ago) {
+                constexpr u64 kNever = 0;
+                (void)!::pwrite(fd, &kNever, sizeof(kNever), 16);  // Head::summed
+            }
             const timespec times[2]{about.st_mtim, about.st_mtim};
             ::futimens(fd, times);
             ::close(fd);
+        };
+        // Every start summed 85 MB a minute into the game. Once a week is
+        // enough for what only the flash can have done.
+        using Update = A32::SharedCode::ImageUpdate;
+        quietly(false, true);
+        {
             const auto store = OpenStore(file, true);
-            Thread thread{store};
-            if (!ImageOf(store)->Trusted() || ImageOf(store)->Sound() || store->UpdateImage(LiveGuestCode) != A32::SharedCode::ImageUpdate::Failed
-                || ::access(image_file.c_str(), F_OK) == 0) {
-                Wrong("damage behind the clock's back was not found", 0);
+            if (!ImageOf(store)->Trusted() || !ImageOf(store)->SumDue() || store->UpdateImage(LiveGuestCode) != Update::Current) {
+                Wrong("an image that nobody summed for long is not due, or not sound", 0);
             }
         }
-        say("damage that no write did, found and the image dropped", 1);
+        if (const auto image = open(); !image->Trusted() || image->SumDue()) {
+            Wrong("an image that was just summed is due again", 0);
+        }
+        for (const bool due : {false, true}) {
+            quietly(!due, due);  // the damage of the first round stays
+            const auto store = OpenStore(file, true);
+            if (!ImageOf(store)->Trusted() || ImageOf(store)->SumDue() != due || ImageOf(store)->Sound()) {
+                Wrong("damage behind the clock's back was not found", due);
+            }
+            if (store->UpdateImage(LiveGuestCode) != (due ? Update::Failed : Update::Current)
+                || (::access(image_file.c_str(), F_OK) != 0) != due) {
+                Wrong(due ? "a damaged image was not dropped" : "the image was summed before its time", due);
+            }
+        }
+        say("damage that no write did, found within a week and the image dropped", 1);
         say("damaged images", kDamages);
         say("    refused whole", refused);
         say("    blocks of the others not given", lost);
@@ -1068,6 +1092,66 @@ int ImageCheck(const std::string& file, const std::vector<u64>& trace) {
     }
     std::printf("image check passed\n");
     return 0;
+}
+
+// ---- ahead-check, the part with an image ----
+
+// Beside an image, threads ahead made 229 blocks in 190 s of a game and 30 were
+// asked for. They wait until enough blocks are new; without an image they do not.
+void CheckAheadBesideAnImage(const std::string& file, const std::vector<u64>& trace) {
+    constexpr size_t kLimit = A32::SharedCode::Impl::kNewBeforeAhead;
+    if (trace.size() < 5 * kLimit) {
+        Wrong("too few blocks for an image and enough new ones", trace.size());
+    }
+    const std::vector<u64> known(trace.begin(), trace.end() - 3 * static_cast<std::ptrdiff_t>(kLimit));
+    FirstLaunch(file, known);
+    const auto made = [] { return GetTranslationStats().ahead_made; };
+    Checker checker;
+    for (const bool image : {true, false}) {
+        if (!image) {
+            ::unlink(file.c_str());
+        }
+        const auto store = OpenStore(file, image);
+        if ((ImageOf(store) != nullptr) != image) {
+            Wrong("there is an image, or none, at the wrong time", image);
+        }
+        const std::atomic<u32>& asked = store->impl->new_blocks;
+        Thread guest{store};
+        AheadThreads ahead{store, 2};
+        const u64 before = made();
+        auto next = trace.begin();
+        const auto ask_until = [&](size_t limit) {
+            for (; next != trace.end() && asked < limit; ++next) {
+                guest.space->GetOrEmit(IR::LocationDescriptor{*next});
+            }
+        };
+        ask_until(kLimit - 1);
+        if (asked != kLimit - 1) {
+            Wrong("the trace has too few new blocks", asked);
+        }
+        // On a busy machine the threads may get their first turn late.
+        const auto wait_for_more_than = [&](u64 count, int most_ms) {
+            for (int i = 0; i < most_ms && made() - before <= count; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            return made() - before;
+        };
+        const u64 early = wait_for_more_than(0, image ? 50 : 10'000);
+        if (image && early != 0) {
+            Wrong("blocks were made ahead beside an image, for a few new ones", early);
+        }
+        ask_until(trace.size());
+        const u64 all = wait_for_more_than(early, 10'000);
+        if (all == early || (!image && early == 0)) {
+            Wrong("nothing was made ahead when there was enough to do", image);
+        }
+        const std::vector<u64> ran(trace.begin(), next);
+        checker.Check(guest, ran, image ? "beside an image, with threads ahead" : "without one, with threads ahead");
+        std::printf("  %s: %llu blocks made ahead for the first %zu new ones, %llu for %u\n", image ? "beside an image" : "without an image",
+                    static_cast<unsigned long long>(early), kLimit - 1, static_cast<unsigned long long>(all), asked.load());
+    }
+    ::unlink(file.c_str());
+    ::unlink(ImageFile(file).c_str());
 }
 
 // ---- image-races ----

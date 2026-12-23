@@ -251,9 +251,67 @@ private:
     std::size_t count_;
 };
 
+// One UTF-16 unit in modified UTF-8: zero and the halves of a pair like any
+// other unit.
+void AppendUnit(std::string* out, unsigned unit) {
+    if (unit != 0 && unit < 0x80) {
+        *out += static_cast<char>(unit);
+    } else if (unit < 0x800) {
+        *out += static_cast<char>(0xC0 | (unit >> 6));
+        *out += static_cast<char>(0x80 | (unit & 0x3F));
+    } else {
+        *out += static_cast<char>(0xE0 | (unit >> 12));
+        *out += static_cast<char>(0x80 | ((unit >> 6) & 0x3F));
+        *out += static_cast<char>(0x80 | (unit & 0x3F));
+    }
+}
+
+bool IsAscii(const std::string& text) {
+    unsigned char bits = 0;
+    for (const char c : text) {
+        bits |= static_cast<unsigned char>(c);
+    }
+    return bits < 0x80;
+}
+
+// The guest's bytes as modified UTF-8, with the characters ART reads in them.
+// ART takes any lead byte for as many bytes as its top bits ask and never looks
+// at the marks of the others; only a sequence the text ends in the middle of is
+// a '?' (art/runtime/jni/jni_internal.cc, VisitUtf8Chars). With CheckJNI on,
+// which a debuggable app has, it ends the process for such a text instead
+// (Angry Birds Go's "StatusCode \374"), so it never gets one.
+std::string ModifiedUtf8(const std::string& bytes) {
+    std::string text;
+    text.reserve(bytes.size() + 8);
+    for (std::size_t at = 0; at < bytes.size();) {
+        const auto byte = [&](std::size_t i) { return static_cast<unsigned char>(bytes[at + i]); };
+        const unsigned lead = byte(0);
+        const std::size_t size = lead < 0x80 ? 1 : (lead & 0x20) == 0 ? 2 : (lead & 0x10) == 0 ? 3 : 4;
+        if (size > bytes.size() - at) {
+            text += '?';
+            break;
+        }
+        unsigned code = size == 1 ? lead : lead & (size == 2 ? 0x1F : 0x0F);
+        for (std::size_t i = 1; i < size; ++i) {
+            code = (code << 6) | (byte(i) & 0x3F);
+        }
+        if (size == 4) {
+            AppendUnit(&text, ((code >> 10) + 0xD7C0) & 0xFFFF);
+            code = (code & 0x3FF) + 0xDC00;
+        }
+        AppendUnit(&text, code);
+        at += size;
+    }
+    return text;
+}
+
+// A text argument of a guest JNI call, fit to hand to ART.
 std::string ArgString(HleCall& call, std::uint32_t address) {
     std::string text;
     call.ReadCString(address, text, 0xffffffffu);
+    if (!IsAscii(text)) {
+        text = ModifiedUtf8(text);
+    }
     return text;
 }
 
@@ -375,16 +433,7 @@ bool DecodeUnicodeEscape(const std::string& text, std::size_t at, std::string* o
         }
         value = value * 16 + digit;
     }
-    if (value < 0x80) {
-        *out += static_cast<char>(value);
-    } else if (value < 0x800) {
-        *out += static_cast<char>(0xC0 | (value >> 6));
-        *out += static_cast<char>(0x80 | (value & 0x3F));
-    } else {
-        *out += static_cast<char>(0xE0 | (value >> 12));
-        *out += static_cast<char>(0x80 | ((value >> 6) & 0x3F));
-        *out += static_cast<char>(0x80 | (value & 0x3F));
-    }
+    AppendUnit(out, value);
     return true;
 }
 

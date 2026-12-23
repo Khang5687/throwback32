@@ -1,6 +1,7 @@
 // Modified for Throwback32: serves the fast-call shims, the system-property library, the newer-libc library (libthrowback32_compat.so), the AAudio shim and the libGLESv3, libmediandk and libcamera2ndk shims; serves the libvulkan shim only while the Vulkan bridge is on.
 // Also: serves the libnativewindow shim and ICU (libicuuc.so, libicui18n.so, built from third_party/icu).
 // Also: serves c.so (runtime/guest/newer.c), a dependency of the guest's libc.so, and the libOpenMAXAL, libamidi, libbinder_ndk, libneuralnetworks, libnativehelper, libsync and libicu shims.
+// Also: the processes of one app write the files one after another (SysrootLock).
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -153,6 +155,32 @@ bool FileSize(const std::string& path, std::uint32_t* size) {
     return true;
 }
 
+// One process at a time in the sysroot directory. An app may start several at
+// once, each with a world of its own, and on the first launch each found the
+// files missing: they wrote to one temporary name, one renamed it away and the
+// other's rename failed, so that process had no guest world (Rolling Sky right
+// after its install, three processes). The system lets go of the lock when its
+// holder dies.
+class SysrootLock {
+public:
+    explicit SysrootLock(const std::string& directory)
+        : fd_(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {
+        while (fd_ >= 0 && ::flock(fd_, LOCK_EX) != 0 && errno == EINTR) {
+        }
+    }
+    ~SysrootLock() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+    SysrootLock(const SysrootLock&) = delete;
+    SysrootLock& operator=(const SysrootLock&) = delete;
+
+private:
+    int fd_;
+};
+
+// The caller holds the SysrootLock.
 bool WriteFile(const std::string& path, const void* data, std::uint32_t size, std::string* error) {
     // A partially written file from an interrupted run must never be treated as
     // the real library: write to a temporary name and rename over it.
@@ -211,6 +239,7 @@ bool GuestSysroot::Materialize(std::string* error) {
         return false;
     }
 
+    const SysrootLock lock(directory_);
     for (const Image& image : kImages) {
         const std::string path = directory_ + "/" + image.relative_path;
         std::uint32_t existing = 0;

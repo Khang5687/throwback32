@@ -1122,7 +1122,8 @@ private:
 
 // Starts the threads that translate ahead of the guest's (dynarmic
 // Jit::TranslateAhead), once for each store of shared blocks. They sleep while
-// the guest meets no new code. In a first start they make two thirds of the
+// the guest meets no new code, and with a code image until a thousand blocks
+// were new (SharedCode::Impl::WorthAhead). In a first start they make two thirds of the
 // blocks that a guest thread would have stopped for. Nothing that goes wrong
 // here is worth the game: it runs without them. They live until the process
 // ends, so they hold nothing that a machine owns.

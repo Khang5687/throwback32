@@ -1,0 +1,189 @@
+Do no work for nothing beside a code image
+
+In 190 s of a game that had its code image, threads made 229 blocks ahead and 30
+of them were asked for (26 ms). And a minute into every such start the whole
+image was summed, 85 MB in 16 ms, though nothing came of it.
+
+Beside an image nothing is now made ahead before a thousand blocks were new to
+the run (SharedCode::Impl::WorthAhead). What a guest thread makes until then is
+noted as before, so it is not made again after that. Without an image nothing
+changes.
+
+The sum is there for damage that no write did (code_image.cpp, "Damage"). It is
+done when the last one was a week ago: the head holds the time of it, so the
+image's format is raised.
+
+diff --git a/src/dynarmic/backend/arm64/code_image.cpp b/src/dynarmic/backend/arm64/code_image.cpp
+index 289556d..dae0bdd 100644
+--- a/src/dynarmic/backend/arm64/code_image.cpp
++++ b/src/dynarmic/backend/arm64/code_image.cpp
+@@ -13,7 +13,8 @@
+  * is done only when the file may have been touched since it was last known to be
+  * good: the head holds the file's time of change, which Write() and Open() set,
+  * and any write to the file moves the one and not the other. What no write did,
+- * flash that lost a bit, Sound() finds while the game runs.
++ * flash that lost a bit, Sound() finds while the game runs. It reads the whole
++ * file (16 ms for 85 MB), so only when the last time was a week ago (SumDue()).
+  */
+ 
+ #include "dynarmic/backend/arm64/code_image.h"
+@@ -58,7 +59,7 @@ namespace {
+ 
+ constexpr u64 kMagic = 0x31474d4943323354;  // "T32CIMG1"
+ // Raise it for every change of the file or of the code in it.
+-constexpr u32 kFormat = 3;
++constexpr u32 kFormat = 4;
+ constexpr std::size_t kCodeAlign = 16 * 1024;
+ constexpr std::size_t kStubBytes = 4 * 1024;
+ constexpr std::size_t kWayOutBytes = 6 * sizeof(u32);
+@@ -69,8 +70,9 @@ constexpr u64 kNeverHere = u64{2 | 4} << 32;
+ 
+ struct Head {
+     u64 magic;
+-    u64 stamp;  // the file's time of change when it was known to be good
+-    u64 hash;   // of this head with 0 here and for the stamp
++    u64 stamp;   // the file's time of change when it was known to be good
++    u64 summed;  // when all of it was last summed, or written
++    u64 hash;    // of this head with 0 here and for those two
+     u64 key;
+     u64 file_bytes;
+     u64 body_hash;  // of all that follows the head
+@@ -159,6 +161,7 @@ u64 Checksum(const u8* at, std::size_t size) {
+ u64 HeadHash(Head head) {
+     head.hash = 0;
+     head.stamp = 0;
++    head.summed = 0;
+     return Checksum(reinterpret_cast<const u8*>(&head), sizeof(head));
+ }
+ 
+@@ -182,6 +185,15 @@ bool Stamp(int fd, const timespec& now) {
+ u64 StampOf(const timespec& now) {
+     return static_cast<u64>(now.tv_sec) * 1'000'000'000 + static_cast<u64>(now.tv_nsec);
+ }
++/// Puts down that the file is good as of `now`, and when it was summed.
++void MarkGood(int fd, const timespec& now, u64 summed) {
++    static_assert(offsetof(Head, summed) == offsetof(Head, stamp) + sizeof(u64));
++    const std::array<u64, 2> times{StampOf(now), summed};
++    if (::pwrite(fd, times.data(), sizeof(times), offsetof(Head, stamp)) == sizeof(times)) {
++        Stamp(fd, now);
++    }
++}
++constexpr u64 kSumEvery = u64{7 * 24 * 3600} * 1'000'000'000;
+ 
+ struct File {
+     explicit File(int fd) : fd(fd) {}
+@@ -359,10 +371,9 @@ std::unique_ptr<CodeImage> CodeImage::Open(const std::string& path, u64 key) {
+     // folder goes by that). If only one of the two gets done, or another
+     // process does the same, it is summed again: they are not equal then.
+     const timespec now = Now();
+-    const u64 stamp = StampOf(now);
+-    if (::pwrite(fd, &stamp, sizeof(stamp), offsetof(Head, stamp)) == sizeof(stamp)) {
+-        Stamp(fd, now);
+-    }
++    const u64 summed = image->trusted ? head.summed : StampOf(now);
++    MarkGood(fd, now, summed);
++    image->sum_due = StampOf(now) - summed >= kSumEvery;  // a clock that was set back too
+     const Tables at{head};
+     const auto table = [&]<typename T>(const T*& to, std::size_t offset) { to = reinterpret_cast<const T*>(bytes + offset); };
+     table(image->slots, at.slots);
+@@ -605,7 +616,12 @@ bool CodeImage::Sound() const {
+     SCOPE_EXIT { ::munmap(file, file_bytes); };
+     Head head;
+     std::memcpy(&head, file, sizeof(head));
+-    return head.hash == HeadHash(head) && head.file_bytes == file_bytes && BodyHash(static_cast<const u8*>(file), head) == head.body_hash;
++    if (head.hash != HeadHash(head) || head.file_bytes != file_bytes || BodyHash(static_cast<const u8*>(file), head) != head.body_hash) {
++        return false;
++    }
++    const timespec now = Now();
++    MarkGood(mapping.fd, now, StampOf(now));
++    return true;
+ }
+ 
+ std::vector<unsigned> CodeImage::FaultedIn(u64 descriptor) {
+@@ -1098,6 +1114,7 @@ bool CodeImage::Write(const std::string& path, u64 key, A32::ImageConfig config,
+     head.body_hash = BodyHash(out, head);
+     const timespec now = Now();
+     head.stamp = StampOf(now);
++    head.summed = head.stamp;
+     head.hash = HeadHash(head);
+     std::memcpy(out, &head, sizeof(head));
+ 
+diff --git a/src/dynarmic/backend/arm64/code_image.h b/src/dynarmic/backend/arm64/code_image.h
+index d462356..eeb29da 100644
+--- a/src/dynarmic/backend/arm64/code_image.h
++++ b/src/dynarmic/backend/arm64/code_image.h
+@@ -68,6 +68,7 @@ public:
+     std::size_t Blocks() const override { return blocks; }
+     std::size_t InUse() const override { return in_use.load(std::memory_order_relaxed); }
+     bool Full() const override { return full; }
++    bool SumDue() const override { return sum_due; }
+     bool Sound() const override;
+     void Invalidate(u32 start, std::size_t length) override;
+ 
+@@ -216,6 +217,7 @@ private:
+     u32 leave = 0;  // where a way out goes
+     u32 longest = 0;
+     bool trusted = false;
++    bool sum_due = false;
+     A32::ImageConfig config;
+     A32::SavedMark journal;
+     std::vector<u32> stubs;  // by LinkTarget
+diff --git a/src/dynarmic/common/shared_code.cpp b/src/dynarmic/common/shared_code.cpp
+index ee214fc..5eedf3f 100644
+--- a/src/dynarmic/common/shared_code.cpp
++++ b/src/dynarmic/common/shared_code.cpp
+@@ -167,7 +167,7 @@ SharedCode::ImageUpdate SharedCode::UpdateImage(const GuestCode& guest_code) {
+     const CodeImageBase* const image = impl->image.load();
+     if (image != nullptr && !impl->image_looked_at) {
+         impl->image_looked_at = true;
+-        if (!image->Sound()) {
++        if (image->SumDue() && !image->Sound()) {
+             // This run has taken its chances; the next one starts without.
+             ::unlink(ImagePath(impl->saved_path).c_str());
+             return ImageUpdate::Failed;
+@@ -200,6 +200,7 @@ SharedCode::Impl::Claim SharedCode::Impl::ClaimOrWait(u64 descriptor, std::chron
+             return Claim::Copy;
+         }
+         in_flight.insert(descriptor);
++        new_blocks.fetch_add(1, std::memory_order_relaxed);
+         if (Ahead* const store = ahead.load(std::memory_order_acquire)) {
+             store->Note(descriptor);
+         }
+@@ -248,7 +249,7 @@ bool SharedCode::Impl::Publish(PackedBlock::Ptr block, u64 started_epoch) {
+ 
+ void SharedCode::Impl::LookAhead(std::span<const PackedBlock::Link> links, std::size_t depth) {
+     Ahead* const store = ahead.load(std::memory_order_acquire);
+-    if (depth >= kAheadDepth || store == nullptr) {
++    if (depth >= kAheadDepth || store == nullptr || !WorthAhead()) {
+         return;
+     }
+     for (const PackedBlock::Link& link : links) {
+diff --git a/src/dynarmic/common/shared_code.h b/src/dynarmic/common/shared_code.h
+index 209b787..47abce5 100644
+--- a/src/dynarmic/common/shared_code.h
++++ b/src/dynarmic/common/shared_code.h
+@@ -109,6 +109,8 @@ public:
+     virtual std::size_t InUse() const = 0;
+     /// There was no room for some blocks, so there is none for new ones.
+     virtual bool Full() const = 0;
++    /// Whether it is long ago that Sound() looked at the file.
++    virtual bool SumDue() const = 0;
+     /// Sums the whole file and says if it is what was written.
+     virtual bool Sound() const = 0;
+     virtual void Invalidate(u32 start, std::size_t length) = 0;
+@@ -263,6 +265,15 @@ struct SharedCode::Impl {
+     };
+     /// Null as long as nobody makes blocks ahead.
+     std::atomic<Ahead*> ahead{nullptr};
++    /// A start with an image meets a few hundred new blocks, spread over
++    /// minutes, and of what was made ahead of those one in eight was asked for.
++    /// More new blocks than this mean that there is a part of the game, or a
++    /// version of it, that the image does not have.
++    static constexpr u32 kNewBeforeAhead = 1000;
++    std::atomic<u32> new_blocks{0};  // that a Jit asked for and nobody had
++    bool WorthAhead() const {
++        return image.load(std::memory_order_acquire) == nullptr || new_blocks.load(std::memory_order_relaxed) >= kNewBeforeAhead;
++    }
+     /// To be made ahead. `depth` 0: a guest thread says so, which may be lost.
+     void LookAhead(std::span<const PackedBlock::Link> links, std::size_t depth);
+     /// What to make next, the nearest first and the newest of those. Waits for it.

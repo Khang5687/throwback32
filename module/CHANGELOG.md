@@ -24,6 +24,9 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - Older Unity games that showed their menu but ignored every tap take touch now (Stack).
 - A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when
   that fails. Before, the module reported success and the library was missing (Facebook).
+- A game that starts several processes at once right after its install no longer loses the race to unpack our system
+  files and closes (seen in Rolling Sky; not yet seen fixed on a phone). When the libraries of a game do not load, the
+  game is told so, with the reason.
 - GreenAddress's pages get the browser feature Chrome removed (`applicationCache`).
 - Video ads show their picture in games that turn hardware drawing off (Unity games do). It also takes work off
   the processor. Not yet seen on a phone.

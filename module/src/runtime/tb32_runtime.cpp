@@ -463,6 +463,12 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
                g_cache_dir.c_str());
         const std::string report = container->LoadApk(apk, g_cache_dir, target_sdk, &error, splits);
         ARMBAT_LOG_TEXT(armbat::LogLevel::Info, "Armbat", report);
+        // The app hears it from System.loadLibrary. It used to be told that the load went well, and met
+        // "No implementation found" at its first native method, which says nothing about the cause.
+        if (!container->LibrariesLoaded()) {
+            SetError("guest libraries of " + apk + " not loaded: " + (error.empty() ? "it has none" : error));
+            return false;
+        }
         if (!error.empty()) {
             RT_WARN("LoadApk reported: %s", error.c_str());
         }
