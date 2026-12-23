@@ -2,6 +2,7 @@
 // Also: Class.getDeclaredField goes through GuestReflection; UserManager.getApplicationRestrictions(String) and RestrictionsManager.getManifestRestrictions go through GuestRestrictions; DexFile.loadClass and loadClassBinaryName go through GuestDexFiles, so a dex the guest opens as a DexFile gets the run-time rewrite too.
 // Also: Environment.isExternalStorageManager (both forms) goes through GuestEnvironment.
 // Also: URL.openConnection() goes through GuestHttp.
+// Also: the classes to change are found in the raw dex (GuestDexScan.suspects), the dex files of an archive are rewritten side by side, and an import prepares them ahead (Spare), which a launch takes over.
 package dev.armbat
 
 import android.content.Context
@@ -9,8 +10,9 @@ import android.os.Build
 import android.os.SystemClock
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.Opcodes
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
 import com.android.tools.smali.dexlib2.iface.ClassDef
-import com.android.tools.smali.dexlib2.iface.DexFile
 import com.android.tools.smali.dexlib2.iface.Field
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction12x
@@ -36,6 +38,8 @@ import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
 import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
 import com.android.tools.smali.dexlib2.immutable.ImmutableField
 import com.android.tools.smali.dexlib2.immutable.value.ImmutableStringEncodedValue
+import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
+import com.android.tools.smali.dexlib2.writer.pool.DexPool
 import com.android.tools.smali.dexlib2.rewriter.DexRewriter
 import com.android.tools.smali.dexlib2.rewriter.FieldRewriter
 import com.android.tools.smali.dexlib2.rewriter.InstructionRewriter
@@ -306,9 +310,86 @@ object GuestDex {
     private const val ACTIVITY_CLASS = "Landroid/app/Activity;"
     private const val DIALOG_CLASS = "Landroid/app/Dialog;"
     private const val TOAST_CLASS = "Landroid/widget/Toast;"
+    private val UI_METHODS = setOf("showDialog", "show")
 
-    /** One lock per archive root, so a launch and import prewarm cannot race. */
-    private val locks = ConcurrentHashMap<String, Any>()
+    /** Every framework class some call of which [redirect] moves; it looks at no other. */
+    private val MOVED_CLASSES = setOf(
+        VIDEO_VIEW_CLASS,
+        RUNTIME_CLASS,
+        ALARM_MANAGER_CLASS,
+        ACTIVITY_MANAGER_CLASS,
+        NOTIFICATION_BUILDER_CLASS,
+        NOTIFICATION_MANAGER_CLASS,
+        GEOCODER_CLASS,
+        SHORTCUT_MANAGER_CLASS,
+        ACCOUNT_MANAGER_CLASS,
+        WEB_CHROME_CLIENT_CLASS,
+        CLASS_CLASS,
+        USER_MANAGER_CLASS,
+        RESTRICTIONS_MANAGER_CLASS,
+        URL_CLASS,
+        DEX_FILE_CLASS,
+        PENDING_INTENT_CLASS,
+        ENVIRONMENT_CLASS,
+        PROCESS_CLASS,
+        SYSTEM_CLASS,
+        APPLICATION_CLASS,
+        LOG_CLASS,
+    )
+
+    private val CALLS = listOf(
+        Opcode.INVOKE_VIRTUAL,
+        Opcode.INVOKE_SUPER,
+        Opcode.INVOKE_DIRECT,
+        Opcode.INVOKE_STATIC,
+        Opcode.INVOKE_INTERFACE,
+    )
+    private val RANGE_CALLS = listOf(
+        Opcode.INVOKE_VIRTUAL_RANGE,
+        Opcode.INVOKE_SUPER_RANGE,
+        Opcode.INVOKE_DIRECT_RANGE,
+        Opcode.INVOKE_STATIC_RANGE,
+        Opcode.INVOKE_INTERFACE_RANGE,
+    )
+
+    /**
+     * One per archive root: its monitor is held by whoever builds the class
+     * path, so a launch and an import that prepares cannot race. A launch does
+     * not wait at the import's pace: it hurries the work first ([Spare]).
+     */
+    private class Gate {
+        private var waiting = 0
+        private val ahead = HashSet<Spare>()
+
+        fun <T> pass(spare: Spare?, work: () -> T): T {
+            enter(spare)
+            try {
+                return synchronized(this) { work() }
+            } finally {
+                leave(spare)
+            }
+        }
+
+        private val door = Any()
+
+        private fun enter(spare: Spare?) = synchronized(door) {
+            if (spare == null) {
+                waiting++
+                ahead.forEach { it.hurry() }
+            } else {
+                ahead += spare
+                if (waiting > 0) {
+                    spare.hurry()
+                }
+            }
+        }
+
+        private fun leave(spare: Spare?) = synchronized(door) {
+            if (spare == null) waiting-- else ahead -= spare
+        }
+    }
+
+    private val gates = ConcurrentHashMap<String, Gate>()
 
     private data class DexEntry(val name: String, val crc: Long, val size: Long)
 
@@ -322,6 +403,9 @@ object GuestDex {
      * rewriter and the platform dex, not the container APK, so a rebuilt
      * container that changed neither loads the same directory. A new
      * directory takes its rewrite from [GuestDexStore] when one exists.
+     *
+     * [spare] is set by an import that prepares a game nobody started yet: the
+     * work then ends with [Spare.Stopped] when it has to, and leaves nothing.
      */
     fun prepare(
         host: Context,
@@ -331,6 +415,7 @@ object GuestDex {
         obb: File,
         onStage: ((LaunchStage) -> Unit)? = null,
         withoutCode: Boolean = false,
+        spare: Spare? = null,
     ): List<File> {
         val apk = File(apkPath)
         val entries = dexEntries(apk)
@@ -344,8 +429,21 @@ object GuestDex {
         val root = File(host.filesDir, "dex/${apk.nameWithoutExtension}")
         val paths = paths(host, data, obb)
         val key = cacheKey(packageName, paths, platformDexDigest(host), entries)
-        val lock = locks.computeIfAbsent(root.absolutePath) { Any() }
-        return synchronized(lock) {
+        val gate = gates.computeIfAbsent(root.absolutePath) { Gate() }
+        // Several dex files are at different stages at once: the screen shows the furthest.
+        val steps = Any()
+        var reached = LaunchStage.DEX
+        val onStep: ((LaunchStage) -> Unit)? = onStage?.let { show ->
+            { stage ->
+                synchronized(steps) {
+                    if (stage > reached) {
+                        reached = stage
+                        show(stage)
+                    }
+                }
+            }
+        }
+        return gate.pass(spare) {
             val directory = File(root, key)
             val names = entries.map { it.name } + PLATFORM_DEX
             val started = SystemClock.elapsedRealtime()
@@ -360,15 +458,42 @@ object GuestDex {
                     "Armbat",
                     "dex cache: hit ${entries.size} files in ${SystemClock.elapsedRealtime() - started} ms",
                 )
-                return@synchronized files
+                return@pass files
             }
-            val files = build(host, apk, packageName, paths, root, directory, entries, onStage)
+            val files = build(host, apk, packageName, paths, root, directory, entries, onStep, spare)
+            val ahead = when {
+                spare == null -> ""
+                spare.hurried -> ", begun ahead of the start that waited for it"
+                else -> ", ahead of the first start"
+            }
             ArmbatLog.i(
                 "Armbat",
-                "dex cache: built ${entries.size} files in ${SystemClock.elapsedRealtime() - started} ms",
+                "dex cache: built ${entries.size} files in ${SystemClock.elapsedRealtime() - started} ms$ahead",
             )
             files
         }
+    }
+
+    /** Whether [prepare] made this archive's class path once, and has to make it again: the container is another build now. */
+    internal fun isOutdated(host: Context, apkPath: String, packageName: String): Boolean = runCatching {
+        val apk = File(apkPath)
+        val root = File(host.filesDir, "dex/${apk.nameWithoutExtension}")
+        if (root.list().isNullOrEmpty()) {
+            return false
+        }
+        val entries = dexEntries(apk)
+        val paths = paths(host, GuestStorage.dataDir(packageName), GuestStorage.obbDir(packageName))
+        val directory = File(root, cacheKey(packageName, paths, platformDexDigest(host), entries))
+        !isComplete(directory, entries.map { it.name } + PLATFORM_DEX)
+    }.getOrDefault(false)
+
+    /** Takes away the class paths made for the archives [apkPaths] of a game, and its rewrites. */
+    internal fun forget(host: Context, packageName: String, apkPaths: List<String>) {
+        for (path in apkPaths) {
+            val root = File(host.filesDir, "dex/${File(path).nameWithoutExtension}")
+            gates.computeIfAbsent(root.absolutePath) { Gate() }.pass(Spare()) { root.deleteRecursively() }
+        }
+        GuestDexStore.forget(host, packageName)
     }
 
     /** What [rewriteDynamic] rewrites against: the running archive's inputs. */
@@ -429,7 +554,7 @@ object GuestDex {
             if (!directory.isDirectory && !directory.mkdirs()) {
                 throw IOException("Cannot create ${directory.absolutePath}")
             }
-            val stored = storedRewrite(inputs.host, inputs.packageName, inputs.paths, listOf(file), null)
+            val stored = storedRewrite(inputs.host, inputs.packageName, inputs.paths, listOf(file), Crew(1), null)
             if (stored.isEmpty()) {
                 writeSizes(marker, emptyList())
                 return@synchronized null
@@ -456,12 +581,13 @@ object GuestDex {
         packageName: String,
         paths: Paths,
         files: List<File>,
+        crew: Crew,
         onStage: ((LaunchStage) -> Unit)?,
     ): List<File> {
         if (packageName.isEmpty() || files.isEmpty()) {
             return emptyList()
         }
-        val name = GuestDexStore.name(packageName, contentKey(packageName, paths.external, files))
+        val name = GuestDexStore.name(packageName, contentKey(packageName, paths.external, files, crew))
         GuestDexStore.find(host, name)?.let { stored ->
             ArmbatLog.i("Armbat", "dex store: $name reused, ${stored.size} patches")
             return stored
@@ -469,9 +595,9 @@ object GuestDex {
         val rules = rules(packageName, paths.external, DATA_TOKEN, OBB_TOKEN, CPU_INFO_TOKEN, EXTERNAL_TOKEN)
         // A class in one dex may extend a class in another, and the lineage
         // reads them all.
-        val lineage = Lineage(files)
+        val lineage = Lineage(files, crew)
         return GuestDexStore.publish(host, name) { staging ->
-            for (file in files) {
+            crew.map(files) { file ->
                 rewrite(file, packageName, rules, lineage, File(staging, PATCH_PREFIX + file.name), onStage)
             }
         }
@@ -485,7 +611,7 @@ object GuestDex {
      * which the rewrite holds as stand-ins, except where a dex already names a
      * path inside this install's tree: that rule keeps the path as it is.
      */
-    private fun contentKey(packageName: String, external: String, files: List<File>): String {
+    private fun contentKey(packageName: String, external: String, files: List<File>, crew: Crew): String {
         val digest = MessageDigest.getInstance("SHA-256")
         fun add(text: String) = digest.update("$text|".toByteArray(Charsets.UTF_8))
         add("v$CACHE_VERSION")
@@ -493,10 +619,14 @@ object GuestDex {
         add(Build.FINGERPRINT)
         add(packageName)
         add(GuestLog.tags.sorted().joinToString(","))
-        for (file in files) {
+        val each = crew.map(files) { file ->
+            val bytes = file.readBytes()
+            hex(MessageDigest.getInstance("SHA-256").digest(bytes)) to GuestDexScan.containsAny(bytes, listOf(external))
+        }
+        for ((file, about) in files.zip(each)) {
             add(file.name)
-            add(GuestDexStore.sha256(file))
-            if (GuestDexScan.containsAny(file, listOf(external))) {
+            add(about.first)
+            if (about.second) {
                 add("external=$external")
             }
         }
@@ -548,9 +678,20 @@ object GuestDex {
                         }
                     }
             })
-            DexFileFactory.writeDexFile(target.absolutePath, rewriter.dexFileRewriter.rewrite(dex))
+            write(target, dex.opcodes, dex.classes.map { rewriter.classDefRewriter.rewrite(it) })
         }
         target.setReadOnly()
+    }
+
+    /**
+     * Writes a dex of `classes`. A rewriter's classes are lazy and the writer
+     * walks them many times, so each is made once first; and the file is
+     * written whole, not piece by piece where each belongs.
+     */
+    private fun write(target: File, opcodes: Opcodes, classes: List<ClassDef>) {
+        val store = MemoryDataStore()
+        DexPool.writeTo(store, ImmutableDexFile(opcodes, classes.map(ImmutableClassDef::of)))
+        target.outputStream().use { it.write(store.buffer, 0, store.size) }
     }
 
     private fun hex(bytes: ByteArray): String = buildString(bytes.size * 2) {
@@ -577,45 +718,14 @@ object GuestDex {
             return null
         }
         onStage?.invoke(LaunchStage.DEX_READ)
-        if (!GuestDexScan.containsAny(
-                file,
-                rules.map { it.first } +
-                    listOf(
-                        PENDING_INTENT_CLASS,
-                        ENVIRONMENT_CLASS,
-                        DEX_CLASS_LOADER_CLASS,
-                        IN_MEMORY_DEX_CLASS_LOADER_CLASS,
-                        REMOTE_VIEWS_CLASS,
-                        DEX_FILE_CLASS,
-                        VIDEO_VIEW_CLASS,
-                        PROCESS_CLASS,
-                        SYSTEM_CLASS,
-                        RUNTIME_CLASS,
-                        WEB_CHROME_CLIENT_CLASS,
-                        "show",
-                        "getDeclaredField",
-                        "openConnection",
-                        ACCOUNT_MANAGER_CLASS,
-                        USER_MANAGER_CLASS,
-                        RESTRICTIONS_MANAGER_CLASS,
-                        "Landroid/app/",
-                        TOAST_CLASS,
-                        GEOCODER_CLASS,
-                        SHORTCUT_MANAGER_CLASS,
-                    ) + listOfNotNull(LOG_CLASS.takeIf { GuestLog.tags.isNotEmpty() }),
-            )
-        ) {
-            ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
-            return null
-        }
-        val dex: DexFile = try {
+        val dex = try {
             // null: the instructions of the format the file names.
             DexFileFactory.loadDexFile(file, null)
         } catch (error: Exception) {
             ArmbatLog.w("Armbat", "dex ${file.name} not readable: $error")
             return null
         }
-        val changed = dex.classes.filter { type -> classChanges(type, rules, lineage) }
+        val changed = suspects(dex, rules, lineage).filter { type -> classChanges(type, rules, lineage) }
         if (changed.isEmpty()) {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
             return null
@@ -733,15 +843,12 @@ object GuestDex {
                     moved.annotations, moved.fields, moved.methods.filter { it.name != "<init>" } + constructors,
                 )
             }
-        val rewritten = ImmutableDexFile(
+        write(
+            patch,
             dex.opcodes,
             rewriteAll(rest, CONSTRUCTOR_SUBSTITUTES) +
                 rewriteAll(keepsInMemory, CONSTRUCTOR_SUBSTITUTES - IN_MEMORY_DEX_CLASS_LOADER_CLASS),
         )
-        patch.delete()
-        // The rewriter is lazy: the actual walk and the file write both happen
-        // inside writeDexFile.
-        DexFileFactory.writeDexFile(patch.absolutePath, rewritten)
         onStage?.invoke(LaunchStage.DEX_WRITE)
         ArmbatLog.i(
             "Armbat",
@@ -787,12 +894,21 @@ object GuestDex {
         return false
     }
 
+    /** Every class of `dex` that [classChanges] says yes to, and few others. */
+    internal fun suspects(dex: DexBackedDexFile, rules: List<Pair<String, String>>, lineage: Lineage): Collection<ClassDef> {
+        val sizes = IntArray(256) { dex.opcodes.getOpcodeByValue(it)?.format?.size ?: 0 }
+        val wanted = GuestDexScan.Wanted(rules.map { it.first }, CONSTRUCTOR_SUBSTITUTES.keys, MOVED_CLASSES, UI_METHODS)
+        val found = GuestDexScan.suspects(dex.buffer.buf, wanted, sizes) { moves(dex.methodSection[it], lineage) }
+            ?: return dex.classes
+        return found.indices.filter { found[it] }.map { dex.classSection[it] }
+    }
+
     /**
      * Whether the rewrite changes any instruction of `type`: the same tests
      * the instruction rewriter applies. A DexClassLoader constructor is only
      * rewritten after its allocation, so the allocation alone marks the class.
      */
-    private fun classChanges(
+    internal fun classChanges(
         type: com.android.tools.smali.dexlib2.iface.ClassDef,
         rules: List<Pair<String, String>>,
         lineage: Lineage,
@@ -908,15 +1024,19 @@ object GuestDex {
         directory: File,
         entries: List<DexEntry>,
         onStage: ((LaunchStage) -> Unit)?,
+        spare: Spare?,
     ): List<File> {
         val temporary = File(root, "$TEMPORARY_PREFIX${System.nanoTime()}-${android.os.Process.myPid()}")
         temporary.deleteRecursively()
         if (!temporary.mkdirs()) {
             throw IOException(host.getString(R.string.error_dex_create, temporary.path))
         }
+        // A dex takes its own size twice while it is rewritten, and the classes
+        // made of it some more.
+        val crew = Crew.of(3 * (entries.maxOfOrNull { it.size } ?: 0), spare)
         try {
             ZipFile(apk).use { zip ->
-                for (entry in entries) {
+                crew.map(entries) { entry ->
                     val target = File(temporary, entry.name)
                     val source = zip.getEntry(entry.name)
                         ?: throw IOException(host.getString(R.string.error_dex_missing, entry.name))
@@ -928,9 +1048,8 @@ object GuestDex {
             // Every dex is out before the first rewrite: a class in one may
             // extend a class in another, and the lineage reads them all.
             val dexFiles = entries.map { File(temporary, it.name) }
-            for (stored in storedRewrite(host, packageName, paths, dexFiles, onStage)) {
-                instantiate(stored, File(temporary, stored.name), paths)
-            }
+            val patches = storedRewrite(host, packageName, paths, dexFiles, crew, onStage)
+            crew.map(patches) { stored -> instantiate(stored, File(temporary, stored.name), paths) }
             dexFiles.forEach { it.setReadOnly() }
             val platform = File(temporary, PLATFORM_DEX)
             host.assets.open(PLATFORM_DEX).use { input ->
@@ -956,7 +1075,7 @@ object GuestDex {
             root.listFiles()?.forEach { sibling ->
                 // Another process's build in progress is left alone; one that
                 // died long ago is not.
-                val building = sibling.name.startsWith(TEMPORARY_PREFIX) &&
+                val building = sibling.name.startsWith(TEMPORARY_PREFIX) && GuestDexStore.isInWork(sibling) &&
                     now - sibling.lastModified() < STALE_BUILD_MS
                 if (sibling != directory && !building) {
                     sibling.deleteRecursively()
@@ -1161,6 +1280,9 @@ object GuestDex {
         val reference = (instruction as? ReferenceInstruction)?.reference
             as? MethodReference ?: return null
         uiRedirect(instruction, reference, lineage)?.let { return it }
+        if (reference.definingClass !in MOVED_CLASSES) {
+            return null
+        }
         // Which instance calls move, and through which opcode: a VideoView or
         // Runtime call from a subclass's invoke-super stays a super call, while
         // for WebChromeClient the super call is the only one that moves.
@@ -1345,6 +1467,11 @@ object GuestDex {
         }
     }
 
+    /** Whether [redirect] moves any call of the method. */
+    private fun moves(reference: MethodReference, lineage: Lineage): Boolean =
+        CALLS.any { redirect(ImmutableInstruction35c(it, 0, 0, 0, 0, 0, 0, reference), lineage) != null } ||
+            RANGE_CALLS.any { redirect(ImmutableInstruction3rc(it, 0, 0, reference), lineage) != null }
+
     /** The [GuestUi] call for a guest's showDialog/show, or null. */
     private fun uiRedirect(
         instruction: Instruction,
@@ -1352,6 +1479,9 @@ object GuestDex {
         lineage: Lineage,
     ): Instruction? {
         if (instruction.opcode != Opcode.INVOKE_VIRTUAL && instruction.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
+            return null
+        }
+        if (reference.name !in UI_METHODS) {
             return null
         }
         val parameters = reference.parameterTypes.map { it.toString() }
@@ -1403,19 +1533,15 @@ object GuestDex {
      * a call site needs it; the chain ends at a class the archive does not
      * define, which the container's class loader knows.
      */
-    internal class Lineage(private val files: List<File>) {
-        private val supers: Map<String, String?> by lazy {
-            val map = HashMap<String, String?>()
-            for (file in files) {
-                val dex = runCatching { DexFileFactory.loadDexFile(file, null) }
-                    .getOrNull() ?: continue
-                for (type in dex.classes) {
-                    map.putIfAbsent(type.type, type.superclass)
-                }
+    internal class Lineage(private val files: List<File>, private val crew: Crew = Crew(1)) {
+        /** What the classes of each dex extend. A class in two of them is the first one's. */
+        private val supers: List<Map<String, String?>> by lazy {
+            crew.map(files) { file ->
+                val dex = runCatching { DexFileFactory.loadDexFile(file, null) }.getOrNull()
+                HashMap<String, String?>().apply { dex?.classes?.forEach { putIfAbsent(it.type, it.superclass) } }
             }
-            map
         }
-        private val answers = HashMap<Pair<String, String>, Boolean>()
+        private val answers = ConcurrentHashMap<Pair<String, String>, Boolean>()
 
         fun extends(type: String, framework: String): Boolean =
             answers.getOrPut(type to framework) { walk(type, framework) }
@@ -1426,12 +1552,13 @@ object GuestDex {
                 if (current == framework) {
                     return true
                 }
-                if (!supers.containsKey(current)) {
+                val dex = supers.firstOrNull { current in it }
+                if (dex == null) {
                     val loaded = platformClass(current) ?: return false
                     val target = platformClass(framework) ?: return false
                     return target.isAssignableFrom(loaded)
                 }
-                current = supers[current] ?: return false
+                current = dex[current] ?: return false
             }
             return false
         }
