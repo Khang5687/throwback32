@@ -419,6 +419,9 @@ void WriterLoop() {
     std::uint64_t position = 0;
 
     while (true) {
+        // Read before the records are taken: one written just before LogStop
+        // may come after this round's last look at the queue.
+        const bool stop = state.stop.load(std::memory_order_acquire);
         const std::uint32_t dropped = queue.dropped.exchange(0, std::memory_order_relaxed);
         if (dropped != 0) {
             char note[96];
@@ -458,7 +461,7 @@ void WriterLoop() {
         state.consumed.store(position, std::memory_order_release);
         state.flush_cv.notify_all();
 
-        if (state.stop.load(std::memory_order_acquire)) {
+        if (stop) {
             return;
         }
         queue.wake.store(false, std::memory_order_release);
