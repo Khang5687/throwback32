@@ -80,6 +80,8 @@
 #include "armbat/guest_stdio.h"
 #include "armbat/refused_imports.h"
 
+#include "../hle/shadow_pages.h"
+
 namespace armbat {
 namespace {
 
@@ -1041,10 +1043,120 @@ iovec HostPiece(GuestArena& arena, std::uint32_t address, std::uint32_t length) 
     return {arena.Ptr(address), static_cast<std::size_t>(std::min<std::uint64_t>(length, arena.Size() - address))};
 }
 
-std::int32_t ReadInto(int fd, GuestArena& arena, std::uint32_t buffer, std::uint32_t count,
-                      const off_t* offset) {
-    iovec piece = HostPiece(arena, buffer, count);
-    const ssize_t result = ReadFully(fd, &piece, 1, offset);
+// The pieces as the host kernel may touch them. Mapped Vulkan memory can be
+// page tracked (shadow_pages.h): its pages are protected, and the kernel
+// answers EFAULT where the guest's own access would fault and go on. Such parts
+// go through a buffer here, and this thread copies them, with those faults.
+// Opening the pages for the call instead would not hold: another thread's
+// submit protects them again, also while the call waits for data, and a
+// datagram or an eventfd's count that hits EFAULT is gone, so asking again is
+// no way out either. Pieces without tracked bytes stay as they are.
+class KernelPieces {
+public:
+    // `fills`: the call writes to the pieces, and Done() hands it to the guest.
+    KernelPieces(GuestArena& arena, iovec* pieces, std::size_t count, bool fills)
+        : arena_(arena), pieces_(pieces), count_(count), fills_(fills) {
+        std::size_t at = 0;  // of the whole transfer
+        for (std::size_t i = 0; i < count; ++i) {
+            auto* data = static_cast<std::byte*>(pieces[i].iov_base);
+            std::size_t left = pieces[i].iov_len;
+            std::size_t before = 0;
+            std::size_t tracked = 0;
+            while (shadow_pages::FindTracked(data, left, &before, &tracked)) {
+                if (pieces_ == pieces) {
+                    split_.reserve(count + 2);
+                    split_.assign(pieces, pieces + i);
+                    pieces_ = nullptr;
+                }
+                Add(data, before);
+                Lend(data + before, tracked, at + before);
+                data += before + tracked;
+                at += before + tracked;
+                left -= before + tracked;
+            }
+            if (pieces_ != pieces) {
+                Add(data, left);
+            }
+            at += left;
+        }
+        if (pieces_ != pieces) {
+            pieces_ = split_.data();
+            count_ = split_.size();
+        }
+    }
+    ~KernelPieces() {
+        for (const Lent& lent : lent_) {
+            ::munmap(lent.map, lent.map_length);
+        }
+    }
+    KernelPieces(const KernelPieces&) = delete;
+    KernelPieces& operator=(const KernelPieces&) = delete;
+
+    iovec* Data() { return pieces_; }
+    int Count() const { return static_cast<int>(count_); }
+
+    // After the call moved `result` bytes (or failed, errno set): the guest gets
+    // what the kernel wrote. Returns `result`.
+    ssize_t Done(ssize_t result) {
+        for (const Lent& lent : lent_) {
+            if (!fills_ || result <= static_cast<ssize_t>(lent.at)) {
+                break;
+            }
+            const std::size_t length = std::min(lent.length, static_cast<std::size_t>(result) - lent.at);
+            // The guest may have freed it while the call waited.
+            if (!arena_.IsMapped(static_cast<std::uint32_t>(lent.guest - arena_.Ptr(0)), length)) {
+                errno = EFAULT;
+                return -1;
+            }
+            std::memcpy(lent.guest, lent.host, length);
+        }
+        return result;
+    }
+
+private:
+    struct Lent {
+        std::byte* guest;
+        std::byte* host;
+        std::size_t length;
+        std::size_t at;
+        void* map;
+        std::size_t map_length;
+    };
+
+    void Add(std::byte* data, std::size_t length) {
+        if (length != 0) {
+            split_.push_back({data, length});
+        }
+    }
+
+    // A mapping of its own: only the pages the call reaches cost memory, a pipe
+    // may keep them after vmsplice, and the buffer sits in its page as the
+    // guest's does, which O_DIRECT files ask for.
+    void Lend(std::byte* guest, std::size_t length, std::size_t at) {
+        const std::size_t skew = reinterpret_cast<std::uintptr_t>(guest) % shadow_pages::PageSize();
+        void* const map = ::mmap(nullptr, skew + length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        std::byte* host = guest;  // without memory the kernel's EFAULT stands
+        if (map != MAP_FAILED) {
+            host = static_cast<std::byte*>(map) + skew;
+            if (!fills_) {
+                std::memcpy(host, guest, length);
+            }
+            lent_.push_back({guest, host, length, at, map, skew + length});
+        }
+        Add(host, length);
+    }
+
+    GuestArena& arena_;
+    iovec* pieces_;
+    std::size_t count_;
+    const bool fills_;
+    std::vector<Lent> lent_;
+    std::vector<iovec> split_;
+};
+
+std::int32_t ReadInto(int fd, GuestArena& arena, iovec* pieces, std::size_t count, const off_t* offset) {
+    KernelPieces host(arena, pieces, count, true);
+    const ssize_t result = host.Done(ReadFully(fd, host.Data(), host.Count(), offset));
     return result < 0 ? -errno : ClampSize(result);
 }
 
@@ -2407,7 +2519,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t buffer = args[1];
         const std::uint32_t count = std::min<std::uint32_t>(args[2], INT32_MAX);
-        return ReadInto(fd, arena_, buffer, count, nullptr);
+        iovec piece = HostPiece(arena_, buffer, count);
+        return ReadInto(fd, arena_, &piece, 1, nullptr);
     }
 
     case kSysWrite: {
@@ -2423,8 +2536,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             ForwardStdio(fd,
                          std::string_view(reinterpret_cast<const char*>(arena_.Ptr(buffer)), count));
         }
-        const iovec piece = HostPiece(arena_, buffer, count);
-        const ssize_t result = ::write(fd, piece.iov_base, piece.iov_len);
+        iovec piece = HostPiece(arena_, buffer, count);
+        KernelPieces host(arena_, &piece, 1, false);
+        const ssize_t result = ::writev(fd, host.Data(), host.Count());
         return result < 0 ? -errno : ClampSize(result);
     }
 
@@ -2436,8 +2550,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return error;
         }
         if (number == kSysReadv) {
-            const ssize_t result = ReadFully(fd, pieces.data(), static_cast<int>(pieces.size()), nullptr);
-            return result < 0 ? -errno : ClampSize(result);
+            return ReadInto(fd, arena_, pieces.data(), pieces.size(), nullptr);
         }
         const bool log = IsLogSocket(fd);
         if (log || fd == 1 || fd == 2) {
@@ -2457,7 +2570,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 ForwardStdio(fd, text);
             }
         }
-        const ssize_t result = ::writev(fd, pieces.data(), static_cast<int>(pieces.size()));
+        KernelPieces host(arena_, pieces.data(), pieces.size(), false);
+        const ssize_t result = ::writev(fd, host.Data(), host.Count());
         return result < 0 ? -errno : ClampSize(result);
     }
 
@@ -2473,10 +2587,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // (garbage << 0), which happily returns zero bytes at end of file.
         const auto offset = static_cast<off_t>(Split64(args[4], args[5]));
         if (number == kSysPread64) {
-            return ReadInto(fd, arena_, buffer, count, &offset);
+            iovec piece = HostPiece(arena_, buffer, count);
+            return ReadInto(fd, arena_, &piece, 1, &offset);
         }
-        const iovec piece = HostPiece(arena_, buffer, count);
-        const ssize_t result = ::pwrite(fd, piece.iov_base, piece.iov_len, offset);
+        iovec piece = HostPiece(arena_, buffer, count);
+        KernelPieces host(arena_, &piece, 1, false);
+        const ssize_t result = ::pwritev(fd, host.Data(), host.Count(), offset);
         return result < 0 ? -errno : ClampSize(result);
     }
 
@@ -4019,21 +4135,25 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysSend:
     case kSysRecv: {
-        const iovec piece = HostPiece(arena_, args[1], args[2]);
+        iovec piece = HostPiece(arena_, args[1], args[2]);
         const int flags = static_cast<int>(args[3]);
-        const ssize_t result = number == kSysSend
-                                   ? ::send(static_cast<int>(args[0]), piece.iov_base, piece.iov_len, flags)
-                                   : ::recv(static_cast<int>(args[0]), piece.iov_base, piece.iov_len, flags);
+        KernelPieces pieces(arena_, &piece, 1, number == kSysRecv);
+        msghdr host{};
+        host.msg_iov = pieces.Data();
+        host.msg_iovlen = pieces.Count();
+        const ssize_t result = pieces.Done(number == kSysSend ? ::sendmsg(static_cast<int>(args[0]), &host, flags)
+                                                              : ::recvmsg(static_cast<int>(args[0]), &host, flags));
         return result < 0 ? -errno : ClampSize(result);
     }
 
     case kSysSendto:
     case kSysRecvfrom: {
         const int fd = static_cast<int>(args[0]);
-        const iovec piece = HostPiece(arena_, args[1], args[2]);
+        iovec piece = HostPiece(arena_, args[1], args[2]);
         const int flags = static_cast<int>(args[3]);
         const std::uint32_t address = args[4];
         sockaddr_storage peer{};
+        msghdr host{};
         if (number == kSysSendto) {
             // A netlink request goes out unaddressed: the family is already in
             // the header, and the kernel routes it to itself. Treating the empty
@@ -4046,20 +4166,26 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return -ENETUNREACH;
             }
             RedirectSocketName(peer, peer_length);
-            const ssize_t result =
-                ::sendto(fd, piece.iov_base, piece.iov_len, flags,
-                         address == 0 ? nullptr : reinterpret_cast<const sockaddr*>(&peer), peer_length);
+            KernelPieces pieces(arena_, &piece, 1, false);
+            host.msg_name = address == 0 ? nullptr : &peer;
+            host.msg_namelen = peer_length;
+            host.msg_iov = pieces.Data();
+            host.msg_iovlen = pieces.Count();
+            const ssize_t result = ::sendmsg(fd, &host, flags);
             return result < 0 ? -errno : ClampSize(result);
         }
-        socklen_t peer_length = sizeof(peer);
-        const ssize_t result = ::recvfrom(fd, piece.iov_base, piece.iov_len, flags,
-                                          reinterpret_cast<sockaddr*>(&peer), &peer_length);
+        KernelPieces pieces(arena_, &piece, 1, true);
+        host.msg_name = &peer;
+        host.msg_namelen = sizeof(peer);
+        host.msg_iov = pieces.Data();
+        host.msg_iovlen = pieces.Count();
+        const ssize_t result = pieces.Done(::recvmsg(fd, &host, flags));
         if (result < 0) {
             return -errno;
         }
         if (address != 0) {
-            RestoreSocketName(peer, peer_length);
-            if (const std::int32_t error = StoreSockaddr(arena_, peer, peer_length, address, args[5]); error != 0) {
+            RestoreSocketName(peer, host.msg_namelen);
+            if (const std::int32_t error = StoreSockaddr(arena_, peer, host.msg_namelen, address, args[5]); error != 0) {
                 return error;
             }
         }
@@ -4128,13 +4254,14 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         msghdr host{};
         host.msg_name = guest.name != 0 ? &address : nullptr;
         host.msg_namelen = sending || guest.name == 0 ? address_length : sizeof(address);
-        host.msg_iov = iov.empty() ? nullptr : iov.data();
-        host.msg_iovlen = iov.size();
+        KernelPieces pieces(arena_, iov.data(), iov.size(), !sending);
+        host.msg_iov = iov.empty() ? nullptr : pieces.Data();
+        host.msg_iovlen = pieces.Count();
         host.msg_control = control.empty() ? nullptr : control.data();
         host.msg_controllen = control.size();
         host.msg_flags = 0;
 
-        const ssize_t result = sending ? ::sendmsg(fd, &host, flags) : ::recvmsg(fd, &host, flags);
+        const ssize_t result = pieces.Done(sending ? ::sendmsg(fd, &host, flags) : ::recvmsg(fd, &host, flags));
         if (result < 0) {
             return -errno;
         }
@@ -4639,7 +4766,18 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (length != 0 && !arena_.IsMapped(buffer, length)) {
             return -EFAULT;
         }
-        const ssize_t result = ::getrandom(arena_.Ptr(buffer), length, args[2]);
+        std::size_t start = 0;
+        std::size_t tracked = 0;
+        std::vector<std::byte> bytes;
+        void* target = arena_.Ptr(buffer);
+        if (shadow_pages::FindTracked(target, length, &start, &tracked)) {
+            bytes.resize(length);
+            target = bytes.data();
+        }
+        const ssize_t result = ::getrandom(target, length, args[2]);
+        if (result > 0 && !bytes.empty()) {
+            std::memcpy(arena_.Ptr(buffer), bytes.data(), static_cast<std::size_t>(result));
+        }
         return result < 0 ? -errno : ClampSize(result);
     }
 
@@ -4777,8 +4915,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (error != 0) {
             return error;
         }
-        const long result = ::syscall(__NR_process_vm_readv, self ? ::getpid() : INT_MAX, local.data(),
-                                      local.size(), remote.data(), remote.size(), 0ul);
+        KernelPieces to(arena_, local.data(), local.size(), true);
+        KernelPieces from(arena_, remote.data(), remote.size(), false);
+        const long result = to.Done(::syscall(__NR_process_vm_readv, self ? ::getpid() : INT_MAX, to.Data(),
+                                              to.Count(), from.Data(), from.Count(), 0ul));
         return result < 0 ? -errno : ClampSize(result);
     }
 
@@ -5592,10 +5732,15 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         // The one 64-bit offset that is not a register pair: low word, then high.
         const auto offset = static_cast<off_t>(Split64(args[3], args[4]));
-        const ssize_t result =
-            number == kSysVmsplice  ? ::vmsplice(fd, iov.data(), iov.size(), args[3])
-            : number == kSysPwritev ? ::pwritev(fd, iov.data(), static_cast<int>(iov.size()), offset)
-                                    : ReadFully(fd, iov.data(), static_cast<int>(iov.size()), &offset);
+        if (number == kSysPreadv) {
+            return ReadInto(fd, arena_, iov.data(), iov.size(), &offset);
+        }
+        // vmsplice on a pipe's read end empties the pipe into the pieces.
+        const bool fills = number == kSysVmsplice && (::fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
+        KernelPieces host(arena_, iov.data(), iov.size(), fills);
+        const ssize_t result = host.Done(number == kSysVmsplice
+                                             ? ::vmsplice(fd, host.Data(), host.Count(), args[3])
+                                             : ::pwritev(fd, host.Data(), host.Count(), offset));
         return result < 0 ? -errno : ClampSize(result);
     }
 

@@ -44,7 +44,7 @@ constexpr std::uint8_t kVerifyWaits = 8;
 
 struct Slot {
     std::atomic<std::uintptr_t> begin{0};  // 0: free; written last on Track
-    std::uintptr_t end = 0;
+    std::atomic<std::uintptr_t> end{0};
     std::byte* other = nullptr;
     std::size_t length = 0;
     std::size_t pages = 0;
@@ -63,6 +63,7 @@ struct Slot {
 
 Slot g_slots[kSlots];
 std::atomic<int> g_high{0};  // slots below this may be in use
+std::atomic<int> g_used{0};  // slots in use
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 struct sigaction g_previous {};
 bool g_installed = false;
@@ -307,6 +308,7 @@ int Track(std::byte* guest, std::byte* other, std::size_t length, const std::uin
         s.dirty.store(0, std::memory_order_relaxed);
         s.clean.store(0, std::memory_order_relaxed);
         s.begin.store(begin, std::memory_order_release);
+        g_used.fetch_add(1, std::memory_order_relaxed);
         if (g_high.load(std::memory_order_relaxed) <= i) {
             g_high.store(i + 1, std::memory_order_release);
         }
@@ -330,6 +332,7 @@ void Untrack(int slot) {
         }
         Protect(reinterpret_cast<void*>(begin), s.pages * PageSize(), PROT_READ | PROT_WRITE);
         s.begin.store(0, std::memory_order_release);
+        g_used.fetch_sub(1, std::memory_order_relaxed);
         state = s.state;
         s.state = nullptr;
         s.gpu = nullptr;
@@ -476,6 +479,36 @@ void MarkGpuWritable(int slot, std::size_t offset, std::size_t length) {
             ++s.gpu_pages;
         }
     }
+}
+
+bool FindTracked(const void* address, std::size_t length, std::size_t* offset, std::size_t* count) {
+    if (g_used.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    const auto from = reinterpret_cast<std::uintptr_t>(address);
+    const std::uintptr_t to = from + length;
+    std::uintptr_t first = to;
+    std::uintptr_t last = to;
+    const int high = g_high.load(std::memory_order_acquire);
+    for (int i = 0; i < high; ++i) {
+        const Slot& s = g_slots[i];
+        if (const std::uintptr_t begin = s.begin.load(std::memory_order_acquire);
+            begin == 0 || begin >= first || s.end.load(std::memory_order_relaxed) <= from) {
+            continue;
+        }
+        // Without the lock a slot that changes hands could show the start of
+        // one range and the end of another.
+        const Lock lock;
+        const std::uintptr_t begin = s.begin.load(std::memory_order_relaxed);
+        const std::uintptr_t end = s.end.load(std::memory_order_relaxed);
+        if (begin != 0 && begin < first && end > from) {
+            first = std::max(begin, from);
+            last = std::min(end, to);
+        }
+    }
+    *offset = first - from;
+    *count = last - first;
+    return first != to;
 }
 
 Counters TakeCounters() {

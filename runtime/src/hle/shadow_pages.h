@@ -16,8 +16,10 @@
 // crash handler) answers these faults and passes every other fault down.
 // The handler only runs for faults inside a tracked range; nothing else in
 // the process changes. A host system call handed a stale or clean page gets
-// EFAULT instead of a fault, so a caller that lets the kernel touch tracked
-// memory has to switch tracking off for it.
+// EFAULT instead of a fault, and a submit on another thread can protect a page
+// again at any moment, also while the call waits. So the host kernel is never
+// handed tracked memory: FindTracked finds it, and the guest kernel gives the
+// call a buffer of its own (KernelPieces in guest_kernel.cpp).
 //
 // Only pages marked GPU-writable (MarkGpuWritable) can go stale on Expire:
 // the other copy of the rest changes only through Push. A write fault on a
@@ -87,6 +89,12 @@ void Expire(int slot);
 // From now on the GPU may write [offset, offset + length) of the other copy:
 // those pages go stale on Expire. A page never loses the mark.
 void MarkGpuWritable(int slot, std::size_t offset, std::size_t length);
+
+// The first tracked bytes in [address, address + length): where they start,
+// from `address`, and how many there are. False: none. Costs one relaxed load
+// while nothing is tracked. Any thread may ask, for memory whose tracking does
+// not start or end meanwhile.
+bool FindTracked(const void* address, std::size_t length, std::size_t* offset, std::size_t* count);
 
 // Reads and resets the counters (all slots).
 Counters TakeCounters();
