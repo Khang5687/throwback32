@@ -27,6 +27,10 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - A game that starts several processes at once right after its install no longer loses the race to unpack our system
   files and closes (seen in Rolling Sky; not yet seen fixed on a phone). When the libraries of a game do not load, the
   game is told so, with the reason.
+- About every second start of a game that had its translations saved still loaded thousands of them the slow way.
+  Android's own libraries lie at the same place at every start now, so the saved code always fits (not yet seen on a
+  phone). The first start after this update makes it anew once.
+- A game that writes the path of its data file in small letters finds it (Angry Birds Go; not yet seen on a phone).
 - GreenAddress's pages get the browser feature Chrome removed (`applicationCache`).
 - Video ads show their picture in games that turn hardware drawing off (Unity games do). It also takes work off
   the processor. Not yet seen on a phone.
