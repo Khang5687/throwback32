@@ -889,7 +889,7 @@ std::string InChild(const std::function<std::string()>& body) {
     std::fflush(stderr);
     const pid_t child = ::fork();
     if (child == 0) {
-        const rlimit none{0, 0};
+        const rlimit none{1, 1};  // at 0 a core_pattern that is a pipe still runs
         ::setrlimit(RLIMIT_CORE, &none);
         ::alarm(60);  // a run that never ends is a failure too
         const std::string text = body();

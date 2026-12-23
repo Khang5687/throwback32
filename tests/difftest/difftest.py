@@ -878,11 +878,19 @@ def run_reference(uc, case, want_memory=False):
     return result
 
 
+def no_core_dump():
+    """A limit of 1, not 0: where core_pattern is a pipe (Ubuntu's apport) the kernel starts that at 0 too, which
+    takes a second a death, and never at 1."""
+    hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+    if hard != 0:
+        resource.setrlimit(resource.RLIMIT_CORE, (1, hard))
+
+
 def reference_worker(args):
     """End states on the reference CPU, each with the status a v7 core
     (Cortex-A15) gives, which marks the ARMv8-only encodings."""
     blob, model, v7_model = args
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    no_core_dump()
     uc = reference_cpu(model)
     v7 = reference_cpu(v7_model)
     cases = [unpack_in(blob[i:i + IN_SIZE]) for i in range(0, len(blob), IN_SIZE)]
@@ -961,6 +969,7 @@ def run_ours(blob, harness, qemu, flags, dump=False):
 
 def ours_worker(args):
     blob, harness, qemu, flags = args
+    no_core_dump()
     return run_ours(blob, harness, qemu, flags)
 
 

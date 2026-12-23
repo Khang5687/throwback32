@@ -68,7 +68,7 @@ std::string InChild(const std::function<void()>& body) {
     std::fflush(stderr);
     const pid_t child = ::fork();
     if (child == 0) {
-        const rlimit none{0, 0};
+        const rlimit none{1, 1};  // at 0 a core_pattern that is a pipe still runs
         ::setrlimit(RLIMIT_CORE, &none);
         body();
         std::exit(0);

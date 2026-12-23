@@ -477,7 +477,7 @@ std::string Host(prop::Random& random) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const rlimit none{0, 0};
+    const rlimit none{1, 1};  // at 0 a core_pattern that is a pipe still runs
     ::setrlimit(RLIMIT_CORE, &none);
     g_folder = std::string(argc > 1 ? argv[1] : "/tmp") + "/threads_crash." + std::to_string(::getpid());
     std::filesystem::create_directories(g_folder);

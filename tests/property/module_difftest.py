@@ -39,10 +39,14 @@ def run_reference(model, case, want_memory=False):
 
 
 class Limits:
-    """The resource module for difftest.py: each process has its own core limit. The real one is 0 on many
-    computers, and then a worker that forgets to set it cannot be told from one that does."""
+    """The resource module for difftest.py: each process has its own core limit. The real one is 1 here already,
+    and then a worker that forgets to set it cannot be told from one that does."""
     RLIMIT_CORE = resource.RLIMIT_CORE
     core = 4096
+
+    @classmethod
+    def getrlimit(cls, what):
+        return (cls.core, 4096) if what == cls.RLIMIT_CORE else resource.getrlimit(what)
 
     @classmethod
     def setrlimit(cls, what, limits):
@@ -104,7 +108,7 @@ def dead_workers(random):
                 return "case %d has no crash mark on the reference: %s; %s" % (i, refs[i], case_now)
             if difftest.compare({}, refs[i], ours[i]):
                 return "case %d has no reference and still counts as a difference; %s" % (i, case_now)
-        elif refs[i] != {"status": difftest.ST_END, "number": number, "core": 0} or v7[i] != difftest.ST_UNDEF:
+        elif refs[i] != {"status": difftest.ST_END, "number": number, "core": 1} or v7[i] != difftest.ST_UNDEF:
             return "case %d got the reference's answer %s; %s" % (i, refs[i], case_now)
         if number in ours_dies:
             if ours[i]["status"] != difftest.ST_CRASH or not re.search(r"assert failed in %d$" % number, ours[i]["crash"]):
@@ -114,7 +118,8 @@ def dead_workers(random):
 
 
 signal.signal(signal.SIGALRM, give_up)
-resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+if resource.getrlimit(resource.RLIMIT_CORE)[1] != 0:
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))  # see no_core_dump
 multiprocessing.set_start_method("fork")  # the workers keep the stand-ins above; not the default since Python 3.14
 prop.check("a dead worker costs one case", 10, dead_workers)
 prop.finish()
