@@ -93,6 +93,7 @@ buttons. It did not log in or play.
 | Chrome | Welcome screen |
 | Create Your Frisk | In a fight, with a mod |
 | Dropbox | Sign-up screen |
+| Epic Citadel | Its first screen, with the data file added |
 | ES File Explorer | File list |
 | Facebook | Login |
 | Facebook Lite | Login |
@@ -112,6 +113,7 @@ buttons. It did not log in or play.
 | Opera Mini | Setup screen |
 | PicsArt | Explore tab |
 | Pixel Gun 3D | Loading screen, still loading at 90 s |
+| Plants vs. Zombies 2 | Welcome screen, with the data file added |
 | Pokémon GO | Sign-in screen |
 | Roblox | Login |
 | Rolling Sky | Main menu, with the Google Play services box closed |
@@ -130,7 +132,7 @@ buttons. It did not log in or play.
 | UC Browser | Terms screen |
 | Vector | Terms screen |
 | Viber | Phone number screen |
-| VLC | Main screen |
+| VLC | Plays a video |
 
 ### Not yet
 
@@ -138,17 +140,15 @@ buttons. It did not log in or play.
 |---|---|
 | Angry Birds Go | Closes back to the game list |
 | Clash of Clans | "Update is available" box on a black screen |
-| Epic Citadel | Download screen, no game |
 | FIFA Mobile | "No network" box on a black screen |
 | Netflix | Closes with an error |
-| Plants vs. Zombies 2 | "Download failed" screen, no game |
 | WhatsApp | "Phone date is inaccurate" box |
 | YouTube | "Needs Google Play services" box, then closes |
 
 ### Deeper tests
 
 A second list of 43 checks does one real thing in each app: plays a level,
-plays a file, runs a JIT. 37 of 43 pass. The app rows:
+plays a file, runs a JIT. 38 of 43 pass. The app rows:
 
 | Game/app | What the test did | Result |
 |---|---|---|
@@ -167,7 +167,7 @@ plays a file, runs a JIT. 37 of 43 pass. The app rows:
 | Spider-Man Unlimited | Runs a 3D level with swipes and sound | Pass |
 | SuperTuxKart | Races for 40 minutes, screen off and on mid-race | Pass |
 | Tiny Wings remake | Hills scroll, the bird flies | Pass |
-| VLC | Plays a test video | Partial: the player opens, no picture |
+| VLC | Plays a test video | Pass |
 | Xmp | Plays music, also in the background with its notification | Pass |
 
 The other rows are self-tests: JNI, threads, GLES, audio, network, WebView,
@@ -186,11 +186,13 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - **Asphalt 8** draws 30 frames a second. Its details screen has a **60 fps**
   switch, off by default: smoother, but races run about 5% slower than real
   time and the phone may get warmer.
-- **Plants vs. Zombies 2** cannot download its game files.
+- **Plants vs. Zombies 2** and **Epic Citadel** cannot download their game files
+  anymore. Add the `.obb` data file together with the APK.
 - **Netflix** closes at start. Its database library needs a system call
   Throwback32 does not have yet.
 - **ShootAR**: the game plays, but the camera picture behind it is black.
-- **VLC**: the video player opens, but shows no picture.
+- **VLC** stays black for about 2 minutes before its very first video, while it
+  makes a list of the phone's fonts. Leave it open. Later videos start at once.
 - Apps that keep playing after you close their last screen (music in the
   background) stop half a second later.
 - A crash in a game's native code closes the game, but no crash notice or
