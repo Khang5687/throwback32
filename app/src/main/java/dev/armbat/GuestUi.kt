@@ -77,8 +77,36 @@ object GuestUi {
         if (stuck()) {
             report("${dialog.javaClass.name}.show()")
         }
-        if (GuestPlayBox.handle(dialog)) return
+        val match = try {
+            GuestPlayBox.match(dialog)
+        } catch (error: Exception) {
+            logDirectFailure(dialog, "match", error)
+            null
+        }
+        if (match != null) {
+            val handled = try {
+                GuestPlayBox.handle(dialog, match)
+            } catch (error: Exception) {
+                logDirectFailure(dialog, "handle", error)
+                false
+            }
+            if (handled) return
+            if (match.kind == GuestPlayBox.Kind.NONE) {
+                GuestPlayBox.directLog(dialog, match)?.let { ArmbatLog.w(TAG, it) }
+            }
+        }
         dialog.show()
+    }
+
+    /** A failed match or handle must not swallow the game's dialog or its error. */
+    private fun logDirectFailure(dialog: Dialog, step: String, error: Throwable) {
+        val cause = (error as? InvocationTargetException)?.targetException ?: error
+        ArmbatLog.w(
+            TAG,
+            "play box: direct dialog $step failed: ${cause.javaClass.name}: ${cause.message}; " +
+                "dialog ${dialog.javaClass.name}; tid ${Process.myTid()} " +
+                "${Thread.currentThread().name}; showing dialog",
+        )
     }
 
     /**

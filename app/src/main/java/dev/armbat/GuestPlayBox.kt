@@ -58,16 +58,26 @@ internal object GuestPlayBox {
 
     enum class Kind { NONE, AVAILABILITY, NEEDS_GOOGLE }
 
+    /** Whether the cheap resource-name gate ran and what it answered. */
+    internal enum class NameGate { UNKNOWN, ABSENT, PRESENT }
+
     internal data class Match(
         val kind: Kind,
         val titleName: String? = null,
         val messageName: String? = null,
         val reason: String? = null,
+        val nameGate: NameGate = NameGate.UNKNOWN,
+        val nameGateCached: Boolean = false,
     ) {
         val names: String get() = "$titleName + $messageName"
     }
 
     private val NO_MATCH = Match(Kind.NONE)
+
+    /** Direct-dialog diagnostics: five matcher details and one absent-gate line per start. */
+    private val directLogs = java.util.WeakHashMap<Any, DirectLog>()
+
+    private data class DirectLog(var none: Int = 0, var absent: Boolean = false)
 
     /** The games this process has already shown the note for; one entry per game start. */
     private val noted: MutableSet<Any> =
@@ -94,8 +104,14 @@ internal object GuestPlayBox {
         val game = context.packageName.orEmpty()
         // Most games have none of Google's names. Leave their dialogs exactly
         // as they were: creating one here would run its onCreate twice.
-        if (!hasGoogleNames(context, resources, game)) {
-            return Match(Kind.NONE, reason = missingGoogleNames(context, game))
+        val names = hasGoogleNames(context, resources, game)
+        if (!names.present) {
+            return Match(
+                Kind.NONE,
+                reason = missingGoogleNames(context, game),
+                nameGate = NameGate.ABSENT,
+                nameGateCached = names.cached,
+            )
         }
         val created = runCatching { dialog.create() }
         if (created.isFailure) {
@@ -103,6 +119,8 @@ internal object GuestPlayBox {
             return Match(
                 Kind.NONE,
                 reason = "dialog create failed: ${error?.javaClass?.name}: ${error?.message}",
+                nameGate = NameGate.PRESENT,
+                nameGateCached = names.cached,
             )
         }
         val text = runCatching { dialog.window?.decorView?.let(::texts).orEmpty() }
@@ -111,20 +129,34 @@ internal object GuestPlayBox {
             return Match(
                 Kind.NONE,
                 reason = "reading dialog text failed: ${error?.javaClass?.name}: ${error?.message}",
+                nameGate = NameGate.PRESENT,
+                nameGateCached = names.cached,
             )
         }
         val texts = text.getOrDefault(emptyList())
         if (texts.isEmpty()) {
-            return Match(Kind.NONE, reason = "dialog has no text after create (package $game)")
+            return Match(
+                Kind.NONE,
+                reason = "dialog has no text after create (package $game)",
+                nameGate = NameGate.PRESENT,
+                nameGateCached = names.cached,
+            )
         }
         val match = match(texts) { name ->
             val id = resourceId(resources, game, name)
             if (id == 0) null else runCatching { resources.getString(id) }.getOrNull()
         }
-        if (match.kind != Kind.NONE) return match
+        if (match.kind != Kind.NONE) {
+            return match.copy(
+                nameGate = NameGate.PRESENT,
+                nameGateCached = names.cached,
+            )
+        }
         return match.copy(
             reason = "no Google pair for package $game in texts: " +
                 texts.joinToString(" | ").take(300),
+            nameGate = NameGate.PRESENT,
+            nameGateCached = names.cached,
         )
     }
 
@@ -147,16 +179,68 @@ internal object GuestPlayBox {
      * Application, so the answer is kept there; a different game under the
      * same container start is checked again.
      */
-    private fun hasGoogleNames(context: Context, resources: Resources, game: String): Boolean {
+    private fun hasGoogleNames(context: Context, resources: Resources, game: String): NameLookup {
         val start = startOf(context)
         synchronized(googleNames) {
-            googleNames[start]?.let { if (it.game == game) return it.present }
+            googleNames[start]?.let { if (it.game == game) return NameLookup(it.present, cached = true) }
         }
         val present = game.isNotEmpty() && GOOGLE_TITLES.any { resourceId(resources, game, it) != 0 }
         synchronized(googleNames) {
             googleNames[start] = GameNames(game, present)
         }
-        return present
+        return NameLookup(present, cached = false)
+    }
+
+    private data class NameLookup(val present: Boolean, val cached: Boolean)
+
+    /**
+     * One privacy-safe line for a direct dialog the matcher did not consume.
+     * A game with Google's names gets the reason and the resource names found,
+     * never its dialog text. A game without them gets one line per start, so a
+     * wrong resource gate cannot stay invisible. Null means the cap was hit.
+     */
+    internal fun directLog(dialog: Dialog, match: Match): String? {
+        if (match.kind != Kind.NONE) return null
+        val context = dialog.context
+        val game = context?.let { runCatching { it.packageName }.getOrNull() }.orEmpty()
+        val start = context?.let(::startOf)
+        val key = start ?: dialog
+        val state = synchronized(directLogs) {
+            directLogs[key] ?: DirectLog().also { directLogs[key] = it }
+        }
+        if (match.nameGate == NameGate.ABSENT) {
+            synchronized(directLogs) {
+                if (state.absent) return null
+                state.absent = true
+            }
+            val saved = if (match.nameGateCached) "saved absent" else "first lookup"
+            return "play box: no Google names for package '$game' ($saved); " +
+                "start ${start?.javaClass?.name}, context ${context?.javaClass?.name}; " +
+                "tid ${android.os.Process.myTid()} ${Thread.currentThread().name}"
+        }
+        synchronized(directLogs) {
+            if (state.none >= 5) return null
+            state.none++
+        }
+        val resources = context?.let { runCatching { it.resources }.getOrNull() }
+        val (titles, messages) = if (resources != null && match.nameGate == NameGate.PRESENT) {
+            foundNames(resources, game)
+        } else {
+            emptyList<String>() to emptyList()
+        }
+        val reason = match.reason?.substringBefore(" in texts: ").orEmpty()
+        return "play box: direct dialog not recognized: $reason; " +
+            "dialog ${dialog.javaClass.name}; context ${context?.javaClass?.name}; " +
+            "package $game; Google title names $titles, message names $messages; " +
+            "tid ${android.os.Process.myTid()} ${Thread.currentThread().name}; showing dialog"
+    }
+
+    /** Resource entry names only; the words a game shows are never logged. */
+    private fun foundNames(resources: Resources, game: String): Pair<List<String>, List<String>> {
+        val titles = GOOGLE_TITLES.filter { resourceId(resources, game, it) != 0 }
+        val messages = (AVAILABILITY.flatMap { it.second } + UNSUPPORTED_TEXT)
+            .filter { resourceId(resources, game, it) != 0 }
+        return titles to messages
     }
 
     private fun startOf(context: Context): Any =
@@ -247,12 +331,14 @@ internal object GuestPlayBox {
         val game = game(dialog).ifEmpty { dialog.javaClass.name }
         when (match.kind) {
             Kind.AVAILABILITY -> {
-                ArmbatLog.i(TAG, "play box: $game availability dialog closed (${match.names})")
                 // Back's path. For a plain dialog this calls the game's
                 // OnCancelListener; a Google fragment holds that listener
-                // itself and GuestUi calls its onCancel right after.
+                // itself and GuestUi calls its onCancel right after. Log after
+                // cancel so a throwing listener does not leave a false
+                // "closed" line ahead of the exception.
                 dialog.cancel()
                 note(dialog)
+                ArmbatLog.i(TAG, "play box: $game availability dialog closed (${match.names})")
                 return true
             }
             Kind.NEEDS_GOOGLE -> {
@@ -303,6 +389,9 @@ internal object GuestPlayBox {
         }
         synchronized(googleNames) {
             googleNames.clear()
+        }
+        synchronized(directLogs) {
+            directLogs.clear()
         }
         notifier = DEFAULT_NOTIFIER
     }
