@@ -6,10 +6,10 @@
 // libraries, so their imports of these names bind here instead of to bionic.
 // Each call takes one of three paths by length:
 //
-//   - below the per-function TB32_*_TRAP length: done right here, up to 32
-//     bytes at a time through NEON, whose registers the JIT moves with one load
-//     or store each. bionic's own code walks words or bytes and would cost a
-//     second call through a pointer;
+//   - below the per-function TB32_*_TRAP length: done right here through NEON,
+//     whose registers the JIT moves with one load or store each: q8 to q15 whole
+//     (the compiler takes those first), the others in halves. bionic's own code
+//     walks words or bytes and would cost a second call through a pointer;
 //   - from that length: a trap to runtime/src/hle/fast_calls.cpp, which works
 //     on the arena directly;
 //   - bionic's own function, through the pointer the constructor found, where
@@ -32,8 +32,8 @@
 #include <stdint.h>
 
 // Calls this long or longer go to the host.
-#define TB32_MEMCPY_TRAP 1024u
-#define TB32_MEMMOVE_TRAP 1024u
+#define TB32_MEMCPY_TRAP 2048u
+#define TB32_MEMMOVE_TRAP 2048u
 #define TB32_MEMSET_TRAP 2048u
 #define TB32_MEMCMP_TRAP 512u
 // memcmp from 16 bytes to this length stays here when both ranges are on one
@@ -92,16 +92,25 @@ __attribute__((constructor)) static void tb32_fastmem_init(void) {
     bionic_strlen = (length_fn)dlsym(libc, "strlen");
 }
 
+// Whether two ranges of `length` bytes, below 2^31, share one. The distance is
+// |a - b|, in assembly because the compiler writes that with a conditional
+// instruction: a translated block of its own.
 static int overlaps(const void* a, const void* b, size_t length) {
-    const uintptr_t left = (uintptr_t)a;
-    const uintptr_t right = (uintptr_t)b;
-    return left - right < length || right - left < length;
+    size_t distance;
+    size_t flipped;
+    __asm__(
+        "sub %[distance], %[a], %[b]\n"
+        "eor %[flipped], %[distance], %[distance], asr #31\n"
+        "sub %[distance], %[flipped], %[distance], asr #31\n"
+        : [distance] "=&r"(distance), [flipped] "=&r"(flipped)
+        : [a] "r"(a), [b] "r"(b));
+    return distance < length;
 }
 
 // Up to 64 bytes: all loaded, from both ends, before the first store, so the
 // ranges may overlap. Few branches rather than few bytes: a taken branch ends a
 // translated block.
-static void copy_small(unsigned char* to, const unsigned char* from, size_t length) {
+static inline __attribute__((always_inline)) void copy_small(unsigned char* to, const unsigned char* from, size_t length) {
     if (length >= 32) {
         const uint8x16_t a = vld1q_u8(from);
         const uint8x16_t b = vld1q_u8(from + 16);
@@ -129,56 +138,100 @@ static void copy_small(unsigned char* to, const unsigned char* from, size_t leng
     } else if (length != 0) {
         const unsigned char a = from[0];
         const unsigned char b = from[length / 2];
-        const unsigned char c = from[length - 1];
+        const unsigned char c = (from + length)[-1];
         to[0] = a;
         to[length / 2] = b;
-        to[length - 1] = c;
+        (to + length)[-1] = c;
     }
 }
 
-// More than 64 bytes, front to back. The last 32 bytes are loaded first and
+// The next three are assembly for its registers: the compiler moves them about
+// before a VST1 of four, and claims an alignment nobody promised.
+#define TB32_BLOCK_REGISTERS                                                                  \
+    "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28", \
+        "d29", "d30", "d31", "cc", "memory"
+
+// 65 to 128 bytes: also all loaded before the first store.
+static inline __attribute__((always_inline)) void copy_middle(unsigned char* to, const unsigned char* from,
+                                                              size_t length) {
+    const unsigned char* from_last;
+    __asm__ volatile(
+        "sub    %[length], %[length], #64\n"
+        "add    %[from_last], %[from], %[length]\n"
+        "add    %[length], %[to], %[length]\n"  // the last 64 bytes of `to`
+        "vld1.8 {d16-d19}, [%[from]]!\n"
+        "vld1.8 {d20-d23}, [%[from]]\n"
+        "vld1.8 {d24-d27}, [%[from_last]]!\n"
+        "vld1.8 {d28-d31}, [%[from_last]]\n"
+        "vst1.8 {d16-d19}, [%[to]]!\n"
+        "vst1.8 {d20-d23}, [%[to]]\n"
+        "vst1.8 {d24-d27}, [%[length]]!\n"
+        "vst1.8 {d28-d31}, [%[length]]\n"
+        : [to] "+r"(to), [from] "+r"(from), [length] "+r"(length), [from_last] "=&r"(from_last)
+        :
+        : TB32_BLOCK_REGISTERS);
+}
+
+// More than 128 bytes, front to back. The last 64 bytes are loaded first and
 // stored last, and each group is loaded before the one ahead of it is stored,
 // so this is also a correct memmove when the destination is below the source.
-static void copy_up(unsigned char* to, const unsigned char* from, size_t length) {
-    const uint8x16_t c = vld1q_u8(from + length - 32);
-    const uint8x16_t d = vld1q_u8(from + length - 16);
-    unsigned char* const last = to + length - 32;
-    do {
-        const uint8x16_t a = vld1q_u8(from);
-        const uint8x16_t b = vld1q_u8(from + 16);
-        vst1q_u8(to, a);
-        vst1q_u8(to + 16, b);
-        to += 32;
-        from += 32;
-    } while (to < last);
-    vst1q_u8(last, c);
-    vst1q_u8(last + 16, d);
+static inline __attribute__((always_inline)) void copy_up(unsigned char* to, const unsigned char* from,
+                                                          size_t length) {
+    const unsigned char* from_last;
+    __asm__ volatile(
+        "sub    %[length], %[length], #64\n"
+        "add    %[from_last], %[from], %[length]\n"
+        "add    %[length], %[to], %[length]\n"  // the last 64 bytes of `to`
+        "vld1.8 {d16-d19}, [%[from_last]]!\n"
+        "vld1.8 {d20-d23}, [%[from_last]]\n"
+        "1:\n"
+        "vld1.8 {d24-d27}, [%[from]]!\n"
+        "vld1.8 {d28-d31}, [%[from]]!\n"
+        "vst1.8 {d24-d27}, [%[to]]!\n"
+        "vst1.8 {d28-d31}, [%[to]]!\n"
+        "cmp    %[to], %[length]\n"
+        "blo    1b\n"
+        "vst1.8 {d16-d19}, [%[length]]!\n"
+        "vst1.8 {d20-d23}, [%[length]]\n"
+        : [to] "+r"(to), [from] "+r"(from), [length] "+r"(length), [from_last] "=&r"(from_last)
+        :
+        : TB32_BLOCK_REGISTERS);
 }
 
-// The same from the back: memmove when the destination is above the source.
-static void copy_down(unsigned char* to, const unsigned char* from, size_t length) {
-    const uint8x16_t a = vld1q_u8(from);
-    const uint8x16_t b = vld1q_u8(from + 16);
-    unsigned char* const first = to;
-    to += length;
-    from += length;
-    do {
-        to -= 32;
-        from -= 32;
-        const uint8x16_t c = vld1q_u8(from);
-        const uint8x16_t d = vld1q_u8(from + 16);
-        vst1q_u8(to, c);
-        vst1q_u8(to + 16, d);
-    } while (to > first + 32);
-    vst1q_u8(first, a);
-    vst1q_u8(first + 16, b);
+// The same from the back: memmove when the destination is above the source. The
+// first 64 bytes are loaded first and stored last.
+static inline __attribute__((always_inline)) void copy_down(unsigned char* to, const unsigned char* from,
+                                                            size_t length) {
+    const unsigned char* from_block;
+    __asm__ volatile(
+        "sub    %[length], %[length], #64\n"
+        "add    %[from_block], %[from], %[length]\n"
+        "add    %[length], %[to], %[length]\n"  // the block of `to` that is next
+        "vld1.8 {d16-d19}, [%[from]]!\n"
+        "vld1.8 {d20-d23}, [%[from]]\n"
+        "1:\n"
+        "vld1.8 {d24-d27}, [%[from_block]]!\n"
+        "vld1.8 {d28-d31}, [%[from_block]]\n"
+        "sub    %[from_block], %[from_block], #96\n"
+        "vst1.8 {d24-d27}, [%[length]]!\n"
+        "vst1.8 {d28-d31}, [%[length]]\n"
+        "sub    %[length], %[length], #96\n"
+        "cmp    %[length], %[to]\n"
+        "bhi    1b\n"
+        "vst1.8 {d16-d19}, [%[to]]!\n"
+        "vst1.8 {d20-d23}, [%[to]]\n"
+        : [to] "+r"(to), [from] "+r"(from), [length] "+r"(length), [from_block] "=&r"(from_block)
+        :
+        : TB32_BLOCK_REGISTERS);
 }
 
-static void move_bytes(void* destination, const void* source, size_t length) {
+static inline __attribute__((always_inline)) void move_bytes(void* destination, const void* source, size_t length) {
     unsigned char* to = (unsigned char*)destination;
     const unsigned char* from = (const unsigned char*)source;
     if (length <= 64) {
         copy_small(to, from, length);
+    } else if (length <= 128) {
+        copy_middle(to, from, length);
     } else if ((uintptr_t)to - (uintptr_t)from < length) {
         copy_down(to, from, length);
     } else {
@@ -186,17 +239,11 @@ static void move_bytes(void* destination, const void* source, size_t length) {
     }
 }
 
-void* memcpy(void* destination, const void* source, size_t length) {
-    if (length <= 64) {
-        copy_small((unsigned char*)destination, (const unsigned char*)source, length);
-        return destination;
-    }
-    if (length < TB32_MEMCPY_TRAP) {
-        if (!overlaps(destination, source, length)) {
-            copy_up((unsigned char*)destination, (const unsigned char*)source, length);
-            return destination;
-        }
-    } else if ((unsigned)tb32_trap("tb32_memcpy", (unsigned)destination, (unsigned)source, length) != 0) {
+// The calls that need another function. Not inline: the registers they save
+// would be saved in every short call too.
+__attribute__((noinline)) static void* memcpy_far(void* destination, const void* source, size_t length) {
+    if (length >= TB32_MEMCPY_TRAP &&
+        (unsigned)tb32_trap("tb32_memcpy", (unsigned)destination, (unsigned)source, length) != 0) {
         return destination;
     }
     if (bionic_memcpy != NULL) {
@@ -206,16 +253,40 @@ void* memcpy(void* destination, const void* source, size_t length) {
     return destination;
 }
 
-void* memmove(void* destination, const void* source, size_t length) {
-    if (length < TB32_MEMMOVE_TRAP) {
-        move_bytes(destination, source, length);
-        return destination;
-    }
+__attribute__((noinline)) static void* memmove_far(void* destination, const void* source, size_t length) {
     if ((unsigned)tb32_trap("tb32_memmove", (unsigned)destination, (unsigned)source, length) != 0) {
         return destination;
     }
     if (bionic_memmove != NULL) {
         return bionic_memmove(destination, source, length);
+    }
+    move_bytes(destination, source, length);
+    return destination;
+}
+
+void* memcpy(void* destination, const void* source, size_t length) {
+    if (length <= 64) {
+        copy_small((unsigned char*)destination, (const unsigned char*)source, length);
+        return destination;
+    }
+    if (length >= TB32_MEMCPY_TRAP || overlaps(destination, source, length)) {
+        return memcpy_far(destination, source, length);
+    }
+    if (length <= 128) {
+        copy_middle((unsigned char*)destination, (const unsigned char*)source, length);
+    } else {
+        copy_up((unsigned char*)destination, (const unsigned char*)source, length);
+    }
+    return destination;
+}
+
+void* memmove(void* destination, const void* source, size_t length) {
+    if (length <= 64) {
+        copy_small((unsigned char*)destination, (const unsigned char*)source, length);
+        return destination;
+    }
+    if (length >= TB32_MEMMOVE_TRAP) {
+        return memmove_far(destination, source, length);
     }
     move_bytes(destination, source, length);
     return destination;

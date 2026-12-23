@@ -1,0 +1,439 @@
+Make VLD1 and VST1 of a whole quad register one access
+
+A guest VLD1 of two D registers was two 64-bit loads, an address between them
+and a lane insert; a VST1 two stores. Compilers and hand-written copy loops
+move their bytes this way: a memmove of 256 bytes ran 279 host instructions.
+
+When the pair is one of q8 to q15, which have a host register each, the arm64
+backend now emits one LDR or STR of 128 bits (OptimizationFlag::QuadMemory).
+Only with fastmem. Where the memory does not allow it, two 64-bit callbacks do
+it in the old order: a fault in the second half leaves the first one done, at
+the address and with the registers it had before.
+
+VLDM, VSTM, VLDR and the registers below q8 stay as they were. The x86-64
+backend never gets the new opcodes. Both formats of saved code are raised: the
+flag's bit was already set in their keys.
+
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 8c19829b..7580ed4c 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -242,8 +242,10 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         }
+     }
+     const bool host_flags = conf.HasOptimization(OptimizationFlag::HostFlags);
++    // What EmitReadQuad and EmitWriteQuad can do.
++    const bool quad_memory = conf.HasOptimization(OptimizationFlag::QuadMemory) && GetPins().fprs && conf.fastmem_pointer;
+     CodeReader reader{conf.callbacks, A32::LocationDescriptor{descriptor}.PC(), read_words, most_read_words};
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, &reader, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors, host_flags, conf.HasOptimization(OptimizationFlag::VectorMemory)});
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, &reader, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, installed_coprocessors, host_flags, conf.HasOptimization(OptimizationFlag::VectorMemory), quad_memory});
+ 
+     read_all = !reader.missing;
+     if (only_ahead && !read_all) {
+diff --git a/src/dynarmic/backend/arm64/code_image.cpp b/src/dynarmic/backend/arm64/code_image.cpp
+index 1fbc570b..95eb2922 100644
+--- a/src/dynarmic/backend/arm64/code_image.cpp
++++ b/src/dynarmic/backend/arm64/code_image.cpp
+@@ -58,7 +58,7 @@ namespace {
+ 
+ constexpr u64 kMagic = 0x31474d4943323354;  // "T32CIMG1"
+ // Raise it for every change of the file or of the code in it.
+-constexpr u32 kFormat = 2;
++constexpr u32 kFormat = 3;
+ constexpr std::size_t kCodeAlign = 16 * 1024;
+ constexpr std::size_t kStubBytes = 4 * 1024;
+ constexpr std::size_t kWayOutBytes = 6 * sizeof(u32);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index b6d8c758..db6aa142 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -199,8 +199,8 @@ static bool WorksUnderAnyFpcr(IR::Opcode opcode) {
+     return within(IR::Opcode::A32SetCheckBit, IR::Opcode::A32SetGEFlagsCompressed)
+         || within(IR::Opcode::GetCarryFromOp, IR::Opcode::ZeroVector)
+         || within(IR::Opcode::FPVectorAbs16, IR::Opcode::FPVectorToUnsignedFixed64)
+-        || within(IR::Opcode::A32ReadMemory8, IR::Opcode::A32ReadMemory64)
+-        || within(IR::Opcode::A32WriteMemory8, IR::Opcode::A32WriteMemory64);
++        || within(IR::Opcode::A32ReadMemory8, IR::Opcode::A32ReadMemory128)
++        || within(IR::Opcode::A32WriteMemory8, IR::Opcode::A32WriteMemory128);
+ }
+ 
+ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32_memory.cpp
+index 9e8426e2..22ab6e5e 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32_memory.cpp
+@@ -44,6 +44,11 @@ void EmitIR<IR::Opcode::A32ReadMemory64>(oaknut::CodeGenerator& code, EmitContex
+     EmitReadMemory<64>(code, ctx, inst);
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::A32ReadMemory128>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    EmitReadQuad(code, ctx, inst);
++}
++
+ template<>
+ void EmitIR<IR::Opcode::A32ExclusiveReadMemory8>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     EmitExclusiveReadMemory<8>(code, ctx, inst);
+@@ -84,6 +89,11 @@ void EmitIR<IR::Opcode::A32WriteMemory64>(oaknut::CodeGenerator& code, EmitConte
+     EmitWriteMemory<64>(code, ctx, inst);
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::A32WriteMemory128>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    EmitWriteQuad(code, ctx, inst);
++}
++
+ template<>
+ void EmitIR<IR::Opcode::A32ExclusiveWriteMemory8>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     EmitExclusiveWriteMemory<8>(code, ctx, inst);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 5bd20be2..4eed0793 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -745,6 +745,37 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
+     code.l(*end);
+ }
+ 
++// Throwback32: the 128-bit accesses of A32 (OptimizationFlag::QuadMemory). The
++// guest made two of 64 bits, and where one instruction cannot do both, two
++// calls do them in that order. A block without fastmem (recompiled after a
++// fault) has only the calls, to the same wrapped functions: few blocks end up
++// there. The address wraps at 4 GiB in between, as the guest's does.
++template<typename Access, typename Calls>
++void EmitQuadAccess(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, Access access, Calls calls) {
++    const auto marker = ShouldFastmem(ctx, inst);
++    if (!marker) {
++        calls();
++        return;
++    }
++    SharedLabel end = GenSharedLabel();
++    const CodePtr location = code.xptr<CodePtr>();
++    access();
++    ctx.deferred_emits.emplace_back([&code, &ctx, marker = *marker, location, calls, end] {
++        ctx.ebi.fastmem_patch_info.emplace(
++            location - ctx.ebi.entry_point,
++            FastmemPatchInfo{
++                .marker = marker,
++                .fc = FakeCall{
++                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++                },
++                .recompile = ctx.conf.recompile_on_fastmem_failure,
++            });
++        calls();
++        code.B(*end);
++    });
++    code.l(*end);
++}
++
+ // Throwback32: LDREX and STREX in place, on the memory and the steps of
+ // ExclusiveMonitor::ReadAndMark and DoExclusiveOperation. A call would write
+ // all pinned guest registers to the state and read them back, twice for every
+@@ -1061,6 +1092,49 @@ void EmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR:
+     CallbackOnlyEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
+ }
+ 
++void EmitReadQuad(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++    auto Qvalue = ctx.reg_alloc.WriteQ(inst);
++    ctx.fpsr.Spill();
++    FastmemSpillFlags(ctx);
++    RegAlloc::Realize(Xaddr, Qvalue);
++
++    const auto calls = [&code, &ctx, inst, Xaddr = *Xaddr, Qvalue = *Qvalue] {
++        for (int half = 0; half < 2; half++) {
++            code.ADD(Wscratch0, Xaddr.toW(), half * 8);
++            EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(64));
++            // An abort leaves this half alone, as it does for a D register.
++            oaknut::Label served;
++            ctx.conf.emit_check_memory_abort(code, ctx, inst, served);
++            code.l(served);
++            code.MOV(Qvalue.Delem()[half], Xscratch0);
++        }
++    };
++    EmitQuadAccess(code, ctx, inst, [&] { code.LDR(Qvalue, Xfastmem, Xaddr->toW(), oaknut::IndexExt::UXTW); }, calls);
++}
++
++void EmitWriteQuad(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++    auto Qvalue = ctx.reg_alloc.ReadQ(args[2]);
++    ctx.fpsr.Spill();
++    FastmemSpillFlags(ctx);
++    RegAlloc::Realize(Xaddr, Qvalue);
++
++    const auto calls = [&code, &ctx, inst, Xaddr = *Xaddr, Qvalue = *Qvalue] {
++        for (int half = 0; half < 2; half++) {
++            code.ADD(Wscratch0, Xaddr.toW(), half * 8);
++            code.MOV(Xscratch1, Qvalue.Delem()[half]);
++            EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(64));
++            oaknut::Label served;
++            ctx.conf.emit_check_memory_abort(code, ctx, inst, served);
++            code.l(served);
++        }
++    };
++    EmitQuadAccess(code, ctx, inst, [&] { code.STR(Qvalue, Xfastmem, Xaddr->toW(), oaknut::IndexExt::UXTW); }, calls);
++}
++
+ template void EmitReadMemory<8>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+ template void EmitReadMemory<16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+ template void EmitReadMemory<32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.h b/src/dynarmic/backend/arm64/emit_arm64_memory.h
+index bfc6d71f..f87c3d5f 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.h
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.h
+@@ -28,5 +28,8 @@ template<size_t bitsize>
+ void EmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+ template<size_t bitsize>
+ void EmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
++// Throwback32: A32ReadMemory128 and A32WriteMemory128.
++void EmitReadQuad(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
++void EmitWriteQuad(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index 10707df0..0780c2b2 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -253,6 +253,7 @@ static bool WritesResultLast(IR::Inst& inst) {
+     case IR::Opcode::A32ReadMemory16:
+     case IR::Opcode::A32ReadMemory32:
+     case IR::Opcode::A32ReadMemory64:
++    case IR::Opcode::A32ReadMemory128:
+     case IR::Opcode::A32ExclusiveReadMemory8:
+     case IR::Opcode::A32ExclusiveReadMemory16:
+     case IR::Opcode::A32ExclusiveReadMemory32:
+diff --git a/src/dynarmic/backend/riscv64/emit_riscv64_a32_memory.cpp b/src/dynarmic/backend/riscv64/emit_riscv64_a32_memory.cpp
+index f9a3aabf..9f58b623 100644
+--- a/src/dynarmic/backend/riscv64/emit_riscv64_a32_memory.cpp
++++ b/src/dynarmic/backend/riscv64/emit_riscv64_a32_memory.cpp
+@@ -42,6 +42,11 @@ void EmitIR<IR::Opcode::A32ReadMemory64>(biscuit::Assembler&, EmitContext&, IR::
+     UNIMPLEMENTED();
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::A32ReadMemory128>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
+ template<>
+ void EmitIR<IR::Opcode::A32ExclusiveReadMemory8>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
+     UNIMPLEMENTED();
+@@ -82,6 +87,11 @@ void EmitIR<IR::Opcode::A32WriteMemory64>(biscuit::Assembler&, EmitContext&, IR:
+     UNIMPLEMENTED();
+ }
+ 
++template<>
++void EmitIR<IR::Opcode::A32WriteMemory128>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
+ template<>
+ void EmitIR<IR::Opcode::A32ExclusiveWriteMemory8>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
+     UNIMPLEMENTED();
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
+index f2919485..2b9c9089 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
+@@ -151,6 +151,10 @@ void A32EmitX64::EmitA32ReadMemory64(A32EmitContext& ctx, IR::Inst* inst) {
+     EmitMemoryRead<64, &A32::UserCallbacks::MemoryRead64>(ctx, inst);
+ }
+ 
++void A32EmitX64::EmitA32ReadMemory128(A32EmitContext&, IR::Inst*) {
++    ASSERT_FALSE("TranslationOptions::quad_accesses is for arm64");
++}
++
+ void A32EmitX64::EmitA32WriteMemory8(A32EmitContext& ctx, IR::Inst* inst) {
+     EmitMemoryWrite<8, &A32::UserCallbacks::MemoryWrite8>(ctx, inst);
+ }
+@@ -167,6 +171,10 @@ void A32EmitX64::EmitA32WriteMemory64(A32EmitContext& ctx, IR::Inst* inst) {
+     EmitMemoryWrite<64, &A32::UserCallbacks::MemoryWrite64>(ctx, inst);
+ }
+ 
++void A32EmitX64::EmitA32WriteMemory128(A32EmitContext&, IR::Inst*) {
++    ASSERT_FALSE("TranslationOptions::quad_accesses is for arm64");
++}
++
+ void A32EmitX64::EmitA32ClearExclusive(A32EmitContext&, IR::Inst*) {
+     code.mov(code.byte[r15 + offsetof(A32JitState, exclusive_state)], u8(0));
+ }
+diff --git a/src/dynarmic/common/saved_code.cpp b/src/dynarmic/common/saved_code.cpp
+index dd690504..776fac02 100644
+--- a/src/dynarmic/common/saved_code.cpp
++++ b/src/dynarmic/common/saved_code.cpp
+@@ -28,7 +28,7 @@ constexpr u64 kFileMagic = 0x45564153'32334254ull;  // "TB32SAVE"
+ // 1: fixed-size fields, code as linked (patch 0029). 2: varints, linked words
+ // as 0, each record compressed with LZ4 (0031). 3: regions of blocks as they
+ // are used (0040). A file in another format is started over.
+-constexpr u32 kFormat = 4;
++constexpr u32 kFormat = 5;  // 5: quad accesses (0093), only the code in it is different
+ constexpr std::size_t kHeaderSize = 32;
+ constexpr u32 kRegionMagic = 0x33474552;  // "REG3"
+ // A region is closed when it holds this much. LZ4 finds repeats 64 KB back, so
+diff --git a/src/dynarmic/frontend/A32/a32_ir_emitter.cpp b/src/dynarmic/frontend/A32/a32_ir_emitter.cpp
+index 343e521a..9a2418b3 100644
+--- a/src/dynarmic/frontend/A32/a32_ir_emitter.cpp
++++ b/src/dynarmic/frontend/A32/a32_ir_emitter.cpp
+@@ -259,6 +259,11 @@ IR::U64 IREmitter::ReadMemory64(const IR::U32& vaddr, IR::AccType acc_type) {
+     return current_location.EFlag() ? ByteReverseDual(value) : value;
+ }
+ 
++IR::U128 IREmitter::ReadMemory128(const IR::U32& vaddr, IR::AccType acc_type) {
++    ASSERT(!current_location.EFlag());
++    return Inst<IR::U128>(Opcode::A32ReadMemory128, ImmCurrentLocationDescriptor(), vaddr, IR::Value{acc_type});
++}
++
+ IR::U8 IREmitter::ExclusiveReadMemory8(const IR::U32& vaddr, IR::AccType acc_type) {
+     return Inst<IR::U8>(Opcode::A32ExclusiveReadMemory8, ImmCurrentLocationDescriptor(), vaddr, IR::Value{acc_type});
+ }
+@@ -329,6 +334,11 @@ void IREmitter::WriteMemory64(const IR::U32& vaddr, const IR::U64& value, IR::Ac
+     }
+ }
+ 
++void IREmitter::WriteMemory128(const IR::U32& vaddr, const IR::U128& value, IR::AccType acc_type) {
++    ASSERT(!current_location.EFlag());
++    Inst(Opcode::A32WriteMemory128, ImmCurrentLocationDescriptor(), vaddr, value, IR::Value{acc_type});
++}
++
+ IR::U32 IREmitter::ExclusiveWriteMemory8(const IR::U32& vaddr, const IR::U8& value, IR::AccType acc_type) {
+     return Inst<IR::U32>(Opcode::A32ExclusiveWriteMemory8, ImmCurrentLocationDescriptor(), vaddr, value, IR::Value{acc_type});
+ }
+diff --git a/src/dynarmic/frontend/A32/a32_ir_emitter.h b/src/dynarmic/frontend/A32/a32_ir_emitter.h
+index 9fde4f87..51aad86e 100644
+--- a/src/dynarmic/frontend/A32/a32_ir_emitter.h
++++ b/src/dynarmic/frontend/A32/a32_ir_emitter.h
+@@ -86,6 +86,7 @@ public:
+     IR::U16 ReadMemory16(const IR::U32& vaddr, IR::AccType acc_type);
+     IR::U32 ReadMemory32(const IR::U32& vaddr, IR::AccType acc_type);
+     IR::U64 ReadMemory64(const IR::U32& vaddr, IR::AccType acc_type);
++    IR::U128 ReadMemory128(const IR::U32& vaddr, IR::AccType acc_type);  // little endian only
+     IR::U8 ExclusiveReadMemory8(const IR::U32& vaddr, IR::AccType acc_type);
+     IR::U16 ExclusiveReadMemory16(const IR::U32& vaddr, IR::AccType acc_type);
+     IR::U32 ExclusiveReadMemory32(const IR::U32& vaddr, IR::AccType acc_type);
+@@ -95,6 +96,7 @@ public:
+     void WriteMemory16(const IR::U32& vaddr, const IR::U16& value, IR::AccType acc_type);
+     void WriteMemory32(const IR::U32& vaddr, const IR::U32& value, IR::AccType acc_type);
+     void WriteMemory64(const IR::U32& vaddr, const IR::U64& value, IR::AccType acc_type);
++    void WriteMemory128(const IR::U32& vaddr, const IR::U128& value, IR::AccType acc_type);  // little endian only
+     IR::U32 ExclusiveWriteMemory8(const IR::U32& vaddr, const IR::U8& value, IR::AccType acc_type);
+     IR::U32 ExclusiveWriteMemory16(const IR::U32& vaddr, const IR::U16& value, IR::AccType acc_type);
+     IR::U32 ExclusiveWriteMemory32(const IR::U32& vaddr, const IR::U32& value, IR::AccType acc_type);
+diff --git a/src/dynarmic/frontend/A32/translate/a32_translate.h b/src/dynarmic/frontend/A32/translate/a32_translate.h
+index 9bb2596d..3ebe5517 100644
+--- a/src/dynarmic/frontend/A32/translate/a32_translate.h
++++ b/src/dynarmic/frontend/A32/translate/a32_translate.h
+@@ -41,6 +41,10 @@ struct TranslationOptions {
+     /// VLDR, VSTR, VLDM and VSTM of doubleword registers are 64-bit memory
+     /// accesses and not two of 32 bits each.
+     bool vfp_doubleword_accesses = false;
++
++    /// VLD1 and VST1 of two D registers that are one of q8 to q15 are one
++    /// 128-bit memory access. The backend has to support them.
++    bool quad_accesses = false;
+ };
+ 
+ /**
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
+index b760888b..7d7ff024 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
+@@ -71,6 +71,18 @@ std::optional<std::tuple<size_t, size_t, size_t>> DecodeType(Imm<4> type, size_t
+     }
+     ASSERT_FALSE("Decode error");
+ }
++
++// Throwback32: TranslationOptions::quad_accesses. Whether D register `d + r` and
++// the next one of the `regs` from `d` on are such a pair.
++bool IsQuadAccess(const TranslatorVisitor& v, ExtReg d, size_t r, size_t regs) {
++    const size_t number = RegNumber(d) + r;
++    return v.options.quad_accesses && !v.ir.current_location.EFlag() && number >= 16 && number % 2 == 0 && r + 1 < regs;
++}
++
++ExtReg QuadOf(ExtReg d, size_t r) {
++    return ExtReg::Q0 + (RegNumber(d) + r) / 2;
++}
++
+ }  // namespace
+ 
+ bool TranslatorVisitor::v8_VST_multiple(bool D, Reg n, size_t Vd, Imm<4> type, size_t size, size_t align, Reg m) {
+@@ -102,6 +114,12 @@ bool TranslatorVisitor::v8_VST_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
+         // A single structure is 8 contiguous bytes per register, so one 64-bit
+         // store replaces 8/ebytes element stores plus the shift chain.
+         for (size_t r = 0; r < regs; r++) {
++            if (IsQuadAccess(*this, d, r, regs)) {
++                ir.WriteMemory128(address, ir.GetVector(QuadOf(d, r)), IR::AccType::NORMAL);
++                address = ir.Add(address, ir.Imm32(16));
++                r++;
++                continue;
++            }
+             ir.WriteMemory(64, address, ir.GetExtendedRegister(d + r), IR::AccType::NORMAL);
+             address = ir.Add(address, ir.Imm32(8));
+         }
+@@ -167,6 +185,12 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
+     IR::U32 address = ir.GetRegister(n);
+     if (nelem == 1) {
+         for (size_t r = 0; r < regs; r++) {
++            if (IsQuadAccess(*this, d, r, regs)) {
++                ir.SetVector(QuadOf(d, r), ir.ReadMemory128(address, IR::AccType::NORMAL));
++                address = ir.Add(address, ir.Imm32(16));
++                r++;
++                continue;
++            }
+             ir.SetExtendedRegister(d + r, ir.ReadMemory(64, address, IR::AccType::NORMAL));
+             address = ir.Add(address, ir.Imm32(8));
+         }
+diff --git a/src/dynarmic/interface/optimization_flags.h b/src/dynarmic/interface/optimization_flags.h
+index 0c118235..968a6ecb 100644
+--- a/src/dynarmic/interface/optimization_flags.h
++++ b/src/dynarmic/interface/optimization_flags.h
+@@ -74,6 +74,10 @@ enum class OptimizationFlag : std::uint32_t {
+     /// a neighbour, but D and Q values there are put together and taken apart.
+     /// This is a safe optimization.
+     PinSingles = 0x00004000,
++    /// Throwback32, arm64 A32: VLD1 and VST1 of a whole quad register that has a
++    /// pin (q8 to q15) are one 128-bit access and not two of 64 bits each.
++    /// This is a safe optimization.
++    QuadMemory = 0x00008000,
+ 
+     /// This is an UNSAFE optimization that reduces accuracy of fused multiply-add operations.
+     /// This unfuses fused instructions to improve performance on host CPUs without FMA support.
+diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
+index 50af036d..2b52ae38 100644
+--- a/src/dynarmic/ir/microinstruction.cpp
++++ b/src/dynarmic/ir/microinstruction.cpp
+@@ -65,6 +65,7 @@ bool Inst::IsSharedMemoryRead() const {
+     case Opcode::A32ReadMemory16:
+     case Opcode::A32ReadMemory32:
+     case Opcode::A32ReadMemory64:
++    case Opcode::A32ReadMemory128:
+     case Opcode::A64ReadMemory8:
+     case Opcode::A64ReadMemory16:
+     case Opcode::A64ReadMemory32:
+@@ -83,6 +84,7 @@ bool Inst::IsSharedMemoryWrite() const {
+     case Opcode::A32WriteMemory16:
+     case Opcode::A32WriteMemory32:
+     case Opcode::A32WriteMemory64:
++    case Opcode::A32WriteMemory128:
+     case Opcode::A64WriteMemory8:
+     case Opcode::A64WriteMemory16:
+     case Opcode::A64WriteMemory32:
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+index dd060e0a..e4f5dea2 100644
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -722,6 +722,7 @@ A32OPC(ReadMemory8,                                         U8,             U64,
+ A32OPC(ReadMemory16,                                        U16,            U64,            U32,            AccType                         )
+ A32OPC(ReadMemory32,                                        U32,            U64,            U32,            AccType                         )
+ A32OPC(ReadMemory64,                                        U64,            U64,            U32,            AccType                         )
++A32OPC(ReadMemory128,                                       U128,           U64,            U32,            AccType                         )
+ A32OPC(ExclusiveReadMemory8,                                U8,             U64,            U32,            AccType                         )
+ A32OPC(ExclusiveReadMemory16,                               U16,            U64,            U32,            AccType                         )
+ A32OPC(ExclusiveReadMemory32,                               U32,            U64,            U32,            AccType                         )
+@@ -730,6 +731,7 @@ A32OPC(WriteMemory8,                                        Void,           U64,
+ A32OPC(WriteMemory16,                                       Void,           U64,            U32,            U16,            AccType         )
+ A32OPC(WriteMemory32,                                       Void,           U64,            U32,            U32,            AccType         )
+ A32OPC(WriteMemory64,                                       Void,           U64,            U32,            U64,            AccType         )
++A32OPC(WriteMemory128,                                      Void,           U64,            U32,            U128,           AccType         )
+ A32OPC(ExclusiveWriteMemory8,                               U32,            U64,            U32,            U8,             AccType         )
+ A32OPC(ExclusiveWriteMemory16,                              U32,            U64,            U32,            U16,            AccType         )
+ A32OPC(ExclusiveWriteMemory32,                              U32,            U64,            U32,            U32,            AccType         )

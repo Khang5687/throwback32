@@ -319,7 +319,8 @@ std::string MemoryRule(prop::Random& random) {
         }
     }
     constexpr std::uint32_t kSpan = 0x3000;
-    static const std::vector<std::uint32_t> kEdges = {0, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+    static const std::vector<std::uint32_t> kEdges = {0,   4,   8,   16,  32,   64,   128,  192,
+                                                      256, 320, 512, 960, 1024, 1984, 2048, 4096};
     std::uint32_t size = random.Chance(60) ? random.Pick(kEdges) + random.Below(5) - 2 : random.Below(2500);
     size = size > kSpan / 2 ? 0 : size;
     // Often the last byte is the last one mapped.
@@ -334,7 +335,8 @@ std::string MemoryRule(prop::Random& random) {
     }
     std::uint32_t from = place();
     if (random.Chance(40)) {
-        from = std::min(kSpan - size, to + random.Below(160) - std::min(to, 80u));  // near, so mostly over it
+        // Near, so mostly over it: less than one block of a copy away, or two.
+        from = std::min(kSpan - size, to + random.Below(280) - std::min(to, 140u));
     }
     static std::uint8_t before[kSpan];
     std::uint64_t bits = 0;

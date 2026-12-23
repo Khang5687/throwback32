@@ -440,8 +440,10 @@ add_dependencies(armbat_core guest_compat)
 # libthrowback32_mem.so takes memcpy/memmove/memset/memcmp/strlen and traps long
 # calls to the host (src/hle/fast_calls.cpp); libthrowback32_math.so answers
 # sqrt/sqrtf/sqrtl with VSQRT and never traps. ARM state for the 24-bit SVC
-# immediate; no builtins so the fallback loops stay loops.
-set(_tb32_fast_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-marm" "-fno-builtin" "-Wl,-z,global")
+# immediate; no builtins so the fallback loops stay loops; no frame in a function
+# that calls none, where a push and a pop cost as much as a short copy.
+set(_tb32_fast_flags ${ARMBAT_GUEST_LINKED_FLAGS} "-marm" "-fno-builtin" "-momit-leaf-frame-pointer"
+    "-Wl,-z,global")
 foreach(_tb32_fast mem math)
     set(_tb32_fast_so "${_guest_lib_dir}/libthrowback32_${_tb32_fast}.so")
     set(_tb32_fast_header "${CMAKE_BINARY_DIR}/generated/guest_fast${_tb32_fast}.h")

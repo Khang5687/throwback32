@@ -838,9 +838,9 @@ struct Switch {
 constexpr Switch kSwitches[] = {
     {"0071 HostFlags", 0x40},    {"0072 BlockExits", 0x80}, {"0073 PinRegisters", 0x100},    {"0074 PinVectors", 0x200},
     {"0075 VectorMemory", 0x400}, {"0076 FpcrRuns", 0x800},  {"0077 ShiftedOperands", 0x1000},
-    {"0080 PinLowVectors", 0x2000}, {"0081 PinSingles", 0x4000},
+    {"0080 PinLowVectors", 0x2000}, {"0081 PinSingles", 0x4000},   {"0093 QuadMemory", 0x8000},
 };
-constexpr uint32_t kAllSwitches = 0x7FC0;
+constexpr uint32_t kAllSwitches = 0xFFC0;
 
 struct Variant {
     std::string name;

@@ -5,9 +5,11 @@
 //   - the guest half of tb32-crossing-bench (crossing_bench.cpp), which times
 //     the calls that need a Java runtime and a GLES library of its own;
 //   - a program (main, below) that times every other call by itself, on one
-//     thread and on four. throwback32-run calls it through the JIT; the same
-//     source built as a static program (TB32_STATIC: no JNI, no GLES) runs on
-//     the chip itself, in 32-bit code where it still has that mode.
+//     thread and on four, and three of them on two and eight too, which shows
+//     whether a call gets slower with every thread. throwback32-run calls it
+//     through the JIT; the same source built as a static program (TB32_STATIC:
+//     no JNI, no GLES) runs on the chip itself, in 32-bit code where it still
+//     has that mode.
 //     tools/bench/calls_bench.py puts the two side by side.
 //
 // Every loop checks its answers.
@@ -356,7 +358,15 @@ unsigned long long crossing_run(int kind, int count, int wall) {
 
 // ---- the program ------------------------------------------------------------
 
-enum { kThreads = 4, kRounds = 9, kWarm = 500 };
+enum { kRounds = 9, kWarm = 500 };
+
+// All of them for the calls of every_count(), every second one for the others.
+static const int kThreads[] = {1, 2, 4, 8};
+enum { kCounts = sizeof(kThreads) / sizeof(kThreads[0]), kMostThreads = 8 };
+
+static int every_count(int kind) {
+    return kind == kAtomicOwn || kind == kMutex || kind == kMove256;
+}
 
 static const struct {
     const char* name;
@@ -421,7 +431,7 @@ static void* work(void* argument) {
 // share to the end of the last one, by the clock on the wall; `wrong` counts
 // the threads and totals that are not right.
 static double measure(int kind, int count, int threads, int* wrong) {
-    struct worker workers[kThreads];
+    struct worker workers[kMostThreads];
     g_atomic = 0;
     g_locked = 0;
     g_ready = 0;
@@ -473,16 +483,17 @@ int main(int argc, char** argv) {
         while (count < 50000000 && measure(kind, count, 1, &wrong) < 0.004) {
             count *= 2;
         }
-        double best[2] = {1e9, 1e9};
+        const int step = every_count(kind) ? 1 : 2;
+        double best[kCounts] = {1e9, 1e9, 1e9, 1e9};
         for (int round = 0; round < kRounds; ++round) {
-            for (int many = 0; many < 2; ++many) {
-                const double took = measure(kind, count, many ? kThreads : 1, &wrong);
-                if (took < best[many]) best[many] = took;
+            for (int i = 0; i < kCounts; i += step) {
+                const double took = measure(kind, count, kThreads[i], &wrong);
+                if (took < best[i]) best[i] = took;
             }
         }
-        for (int many = 0; many < 2; ++many) {
-            printf("%s x%d %.2f %s\n", kCalls[c].name, many ? kThreads : 1,
-                   best[many] * 1e9 / count, wrong == 0 ? "right" : "wrong");
+        for (int i = 0; i < kCounts; i += step) {
+            printf("%s x%d %.2f %s\n", kCalls[c].name, kThreads[i], best[i] * 1e9 / count,
+                   wrong == 0 ? "right" : "wrong");
         }
         fflush(stdout);
         all_wrong += wrong;

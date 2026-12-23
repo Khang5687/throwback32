@@ -4,14 +4,18 @@
 // as before the instruction (but for the ones it loads, which the ARM manual
 // leaves unknown), and once the page is there the instruction runs again and
 // all ends as if the page had been there from the start. Boehm's collector and
-// every guest SIGSEGV handler live by this.
+// every guest SIGSEGV handler live by this. So does an access the host's page
+// refuses although the guest may make it: the callbacks do it, and it aborts
+// nothing. Without fastmem, with it, and with blocks that give it up.
 #include "property.h"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -134,6 +138,7 @@ constexpr Form kArmMemory[] = {
     {"vldm/vstm up s", "cccc11001xxxnnnnxxxx10100000xxxx"},
     {"vldm/vstm down s", "cccc11010x1xnnnnxxxx10100000xxxx"},
     {"vld/vst many", "111101000xx0nnnnxxxxxxxxxxxxxxxx"},
+    {"vld1/vst1 quads", "1111010001x0nnnnxxx0x010xx00xxxx"},  // q8 up: one host access each
     {"vld/vst one", "111101001xx0nnnnxxxxxxxxxxxxxxxx"},
 };
 constexpr Form kThumb32Memory[] = {
@@ -146,6 +151,7 @@ constexpr Form kThumb32Memory[] = {
     {"vldm/vstm up", "111011001xxxnnnnxxxx10110000xxx0"},
     {"vldm/vstm down", "111011010x1xnnnnxxxx10110000xxx0"},
     {"vld/vst many", "111110010xx0nnnnxxxxxxxxxxxxxxxx"},
+    {"vld1/vst1 quads", "1111100101x0nnnnxxx0x010xx00xxxx"},
     {"vld/vst one", "111110011xx0nnnnxxxxxxxxxxxxxxxx"},
 };
 
@@ -220,9 +226,31 @@ Access PutAccess(prop::Random& random, Program& program) {
     return {form.name, base};
 }
 
+// The guest's data as the translated code reaches it: the same memory as the
+// callbacks have, with the page at kEdge closed as the host pleases.
+class DirectMemory {
+public:
+    explicit DirectMemory(int file) {
+        void* const all = ::mmap(nullptr, std::size_t{1} << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        at = static_cast<std::uint8_t*>(all);
+        if (all == MAP_FAILED || ::mmap(at + kData, kDataEnd - kData, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, kData) == MAP_FAILED) {
+            std::perror("mmap");
+            std::exit(1);
+        }
+    }
+    void Protect(int protection) const {
+        if (::mprotect(at + kEdge, kDataEnd - kEdge, protection) != 0) {
+            std::perror("mprotect");
+            std::exit(1);
+        }
+    }
+
+    std::uint8_t* at;
+};
+
 class Machine {
 public:
-    explicit Machine(std::uint8_t* base) : base_(base), monitor_(1), env_(base) {
+    Machine(std::uint8_t* base, const DirectMemory* direct, bool recompile) : base_(base), direct_(direct), monitor_(1), env_(base) {
         Dynarmic::A32::UserConfig config{};
         config.callbacks = &env_;
         config.global_monitor = &monitor_;
@@ -230,6 +258,10 @@ public:
         config.always_little_endian = true;
         config.check_halt_on_memory_access = true;
         config.code_cache_size = 32 * 1024 * 1024;
+        if (direct != nullptr) {
+            config.fastmem_pointer = reinterpret_cast<std::uintptr_t>(direct->at);
+            config.recompile_on_fastmem_failure = recompile;
+        }
         jit_ = std::make_unique<Dynarmic::A32::Jit>(config);
         env_.jit = jit_.get();
         const std::uint32_t svc_arm = 0xEF000000;
@@ -239,6 +271,16 @@ public:
     }
 
     Env& env() { return env_; }
+    bool fastmem() const { return direct_ != nullptr; }
+
+    // Whether the page at kEdge is there. If it is, the host may refuse it.
+    void MapEdge(bool mapped, prop::Random& random) {
+        env_.edge_mapped = mapped;
+        if (direct_ != nullptr) {
+            const std::uint32_t kind = mapped ? random.Below(4) : 0;
+            direct_->Protect(kind == 0 ? PROT_NONE : kind == 1 ? PROT_READ : PROT_READ | PROT_WRITE);
+        }
+    }
 
     void Load(const std::vector<std::uint16_t>& code) {
         jit_->InvalidateCacheRange(at_, 0x1000);
@@ -279,6 +321,7 @@ private:
     }
 
     std::uint8_t* base_;
+    const DirectMemory* direct_;
     Dynarmic::ExclusiveMonitor monitor_;
     Env env_;
     std::unique_ptr<Dynarmic::A32::Jit> jit_;
@@ -329,6 +372,9 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
         PutWork(random, program);
     }
     const Access access = PutAccess(random, program);
+    if (machine.fastmem() && std::string(access.name) == "swp") {
+        return {};  // at an odd address the host's own exclusives are a SIGBUS; cpu_exclusive has them
+    }
     for (std::uint32_t i = random.Below(4); i > 0; --i) {
         PutWork(random, program);
     }
@@ -346,7 +392,7 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
     const auto fill = [&] { std::memcpy(base + kData, memory.data(), memory.size() * 4); };
 
     Env& env = machine.env();
-    env.edge_mapped = true;
+    machine.MapEdge(true, random);
     fill();
     machine.Set(program.start);
     machine.Run();
@@ -356,7 +402,7 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
     const State want = machine.Get();
     std::vector<std::uint8_t> want_memory(base + kData, base + kDataEnd);
 
-    env.edge_mapped = false;
+    machine.MapEdge(false, random);
     fill();
     machine.Set(program.start);
     machine.Run();
@@ -368,7 +414,7 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
     const std::vector<std::uint8_t> abort_memory(base + kData, base + kDataEnd);
 
     // One instruction at a time up to the one that aborted, then over it.
-    env.edge_mapped = true;
+    machine.MapEdge(true, random);
     fill();
     machine.Set(program.start);
     State before = machine.Get();
@@ -410,6 +456,7 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
 
     // The handler mapped the page and returned: the instruction runs again.
     std::memcpy(base + kData, abort_memory.data(), abort_memory.size());
+    machine.MapEdge(true, random);
     machine.Set(at_abort);
     machine.Run();
     if (!env.ended) {
@@ -427,15 +474,25 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
 }  // namespace
 
 int main() {
-    void* const memory = ::mmap(nullptr, kDataEnd, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    const int file = ::memfd_create("cpu_abort", MFD_CLOEXEC);
+    void* const memory = file < 0 || ::ftruncate(file, kDataEnd) != 0
+                             ? MAP_FAILED
+                             : ::mmap(nullptr, kDataEnd, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
     if (memory == MAP_FAILED) {
         std::perror("mmap");
         return 1;
     }
     auto* const base = static_cast<std::uint8_t*>(memory);
-    Machine machine(base);
+    const DirectMemory direct(file);
+    Machine calls(base, nullptr, false);
+    Machine faults(base, &direct, false);  // every time
+    Machine gives_up(base, &direct, true);
     prop::Check("a load or store that faults has not happened", 9000,
-                [&](prop::Random& random) { return OneAbort(machine, base, random); });
+                [&](prop::Random& random) { return OneAbort(calls, base, random); });
+    prop::Check("nor has one the translated code does itself", 9000,
+                [&](prop::Random& random) { return OneAbort(faults, base, random); });
+    prop::Check("nor one in a block that is made again without", 9000,
+                [&](prop::Random& random) { return OneAbort(gives_up, base, random); });
     std::printf("%d aborts\n", g_aborts);
     return prop::Finish();
 }

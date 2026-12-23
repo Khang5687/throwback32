@@ -40,7 +40,7 @@ $(OUT)/shim/oaknut/code_block.hpp: $(DYN)/externals/oaknut/include/oaknut/code_b
 
 $(OUT)/shim/dynarmic/backend/arm64/code_sync.h: $(SRC)/backend/arm64/code_sync.h
 	mkdir -p $(@D)
-	sed 's/defined(__APPLE__)/1/' $< > $@
+	sed '/__asm__ volatile/d; s/std::uint64_t ctr;/std::uint64_t ctr = 0;/' $< > $@
 
 $(OUT)/obj/lz4.o: third_party/lz4/lz4.c
 	mkdir -p $(@D)

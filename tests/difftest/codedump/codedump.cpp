@@ -54,6 +54,7 @@ struct ExceptionHandler::Impl final {};
 ExceptionHandler::ExceptionHandler() = default;
 ExceptionHandler::~ExceptionHandler() = default;
 void ExceptionHandler::Register(oaknut::CodeBlock&, std::size_t) {}
+void ExceptionHandler::Register(void*, std::size_t) {}
 bool ExceptionHandler::SupportsFastmem() const noexcept { return true; }
 void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)>) {}
 }  // namespace Dynarmic::Backend
