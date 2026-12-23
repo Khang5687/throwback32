@@ -426,9 +426,8 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         const std::uint32_t count = call.Arg(2);
         std::string value;
         call.ReadCString(call.Arg(1), value, 1 << 20);
-        std::vector<char> buffer(count, 0);
-        std::memcpy(buffer.data(), value.data(), std::min<std::size_t>(count, value.size()));
-        call.CopyOut(call.Arg(0), buffer.data(), count);
+        value.resize(count, '\0');
+        call.CopyOut(call.Arg(0), value.data(), count);
         call.Return(call.Arg(0));
     });
     registry.Add("strcat", [](HleCall& call) {
@@ -706,8 +705,8 @@ void RegisterExtraFunctions(HleRegistry& registry) {
         GuestTm input{};
         call.CopyIn(call.Arg(3), &input, sizeof(input));
         struct tm value = FromGuest(input);
-        std::vector<char> buffer(call.Arg(1), 0);
-        const std::size_t written = ::strftime(buffer.data(), buffer.size(), format.c_str(), &value);
+        std::vector<char> buffer(std::max(call.Arg(1), 1u), 0);  // never null, also for size 0
+        const std::size_t written = ::strftime(buffer.data(), call.Arg(1), format.c_str(), &value);
         if (written > 0) {
             call.CopyOut(call.Arg(0), buffer.data(), written + 1);
         }
