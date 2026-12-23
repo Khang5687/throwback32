@@ -14,6 +14,7 @@ static char g_given[16];
 static size_t g_given_size;
 static int g_main_in_create;
 static AInputQueue* g_queue;
+static int g_queues;
 
 static void* on_save(ANativeActivity* activity, size_t* size) {
     (void)activity;
@@ -26,6 +27,7 @@ static void* on_save(ANativeActivity* activity, size_t* size) {
 static void on_queue(ANativeActivity* activity, AInputQueue* queue) {
     (void)activity;
     g_queue = queue;
+    ++g_queues;
     AInputQueue_attachLooper(queue, ALooper_prepare(0), 1, NULL, NULL);
 }
 
@@ -51,6 +53,9 @@ int native_state_given(void) {
 // Whether the thread that ran onCreate was the guest's main thread. (The call
 // that asks runs on a lent thread context, which has an id of its own.)
 int native_state_main(void) { return g_main_in_create; }
+
+// How often an activity was handed an input queue.
+int native_state_queues(void) { return g_queues; }
 
 // Takes one event from the queue and finishes it. Its key code, or -1.
 int native_state_take(int handled) {

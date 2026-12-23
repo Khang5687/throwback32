@@ -11,6 +11,9 @@ import org.junit.Test
 /** The archive's screens: what one asks for from its own callback, and which process and orientation they get. */
 class GuestStepsTest {
     private val log = ArrayList<String>()
+
+    /** The step each first start came right after. */
+    private val firstStarts = ArrayList<String>()
     private val stack = ArrayDeque<Screen>()
     private val presence = GuestPresence { 0 }
 
@@ -24,6 +27,9 @@ class GuestStepsTest {
         }
 
         override fun onStart(again: Boolean) = step("start")
+        override fun onFirstStart() {
+            firstStarts += log.last()
+        }
         override fun onResume() = step("resume")
         override fun onFront() = Unit
         override fun onPause() = step("pause")
@@ -67,6 +73,23 @@ class GuestStepsTest {
         presence.hostStarted(alive = true)
         presence.hostResumed()
         requests.hold { stack.last().raise(presence, requests) }
+    }
+
+    /** The container never called onPostCreate, which Android calls once, after the first onStart. */
+    @Test
+    fun aScreenHasOneFirstStart() {
+        inFront(Screen("menu"))
+        leave()
+        comeBack()
+        assertEquals(listOf("menu start"), firstStarts)
+        assertEquals(listOf("menu start", "menu resume"), log)
+
+        // Opened after the player left: its start waits for the way back.
+        leave()
+        open(Screen("late"))
+        assertEquals(listOf("menu start"), firstStarts)
+        comeBack()
+        assertEquals(listOf("menu start", "late start"), firstStarts)
     }
 
     @Test

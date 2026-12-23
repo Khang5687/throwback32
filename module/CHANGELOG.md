@@ -21,7 +21,7 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
   installer refuses (Android 15 and newer: 6.0 and older).
 - A game that was not ready when Android handed it the screen gets the screen again, as in the app, instead of
   staying black (Spider-Man Unlimited; not yet seen on a phone under the module).
-- Older Unity games that showed their menu but ignored every tap take touch now (Stack). Not yet seen on a phone.
+- Older Unity games that showed their menu but ignored every tap take touch now (Stack).
 - A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when
   that fails. Before, the module reported success and the library was missing (Facebook).
 - GreenAddress's pages get the browser feature Chrome removed (`applicationCache`).
@@ -30,7 +30,8 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - 32-bit apps start faster from the second start on: the 32-bit system libraries are set up while Android still
   prepares the app. Not yet measured on a phone.
 - Apps built on NativeActivity (RetroArch, Minetest): Back works in apps that leave it to Android, and an app
-  that Android closed in the background gets the state it saved.
+  that Android closed in the background gets the state it saved. One that is closed and opened again while its
+  process lives takes touch again (not yet seen on a phone).
 - An app that asks Android whether it is 64-bit (`Process.is64Bit()`) now hears no.
 - Phones without OnePlus's 32-bit app slot (Pixel, Samsung, Xiaomi, other Android 14+ phones) can install the
   module. **Untested on all of them**: the installer says so and asks first (volume keys). The module then starts

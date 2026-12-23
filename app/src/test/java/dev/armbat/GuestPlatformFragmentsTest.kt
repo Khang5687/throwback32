@@ -50,6 +50,16 @@ class GuestPlatformFragmentsTest {
             fragmentManager.beginTransaction().add(Part(), "part").commit()
         }
 
+        override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+            super.onRestoreInstanceState(savedInstanceState)
+            calls += "restore ${savedInstanceState.getInt("level")}"
+        }
+
+        override fun onPostCreate(savedInstanceState: Bundle?) {
+            super.onPostCreate(savedInstanceState)
+            calls += "onPostCreate ${savedInstanceState?.getInt("level")}"
+        }
+
         override fun onResume() {
             super.onResume()
             calls += "onResume"
@@ -94,6 +104,21 @@ class GuestPlatformFragmentsTest {
 
         step(activity, "onDestroy")
         assertNull("the box is gone with its activity", box.dialog)
+    }
+
+    /** The container left onPostCreate out; the platform calls it after the state is back in the views. */
+    @Test
+    fun theFirstStartEndsWithOnPostCreate() {
+        for ((state, calls) in listOf(
+            null to listOf("onPostCreate null"),
+            Bundle().apply { putInt("level", 7) } to listOf("restore 7", "onPostCreate 7"),
+        )) {
+            val activity = Robolectric.buildActivity(Recorder::class.java).get()
+            step(activity, "onCreate")
+            step(activity, "onStart")
+            GuestLauncher.firstStart(activity, state)
+            assertEquals(calls, activity.calls)
+        }
     }
 
     /**

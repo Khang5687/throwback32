@@ -72,12 +72,16 @@ internal abstract class GuestSteps {
 
     /** It had its onStop: the next onStart follows an onRestart. */
     private var stopped = false
+    private var startedBefore = false
 
     /** The archive called finish(); the result still has to be handed back. */
     var finished = false
     var destroyed = false
 
     protected abstract fun onStart(again: Boolean)
+
+    /** Once, right after the first onStart: the saved state and onPostCreate. */
+    protected abstract fun onFirstStart()
     protected abstract fun onResume()
 
     /** After onResume: the window's focus and what else follows a resume. */
@@ -87,6 +91,10 @@ internal abstract class GuestSteps {
 
     fun start() {
         onStart(again = stopped)
+        if (!startedBefore) {
+            startedBefore = true
+            onFirstStart()
+        }
         stopped = false
         started = true
     }

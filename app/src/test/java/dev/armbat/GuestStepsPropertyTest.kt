@@ -26,6 +26,9 @@ class GuestStepsPropertyTest {
         inner class Screen(val number: Int) : GuestSteps() {
             var phase = Phase.CREATED
 
+            /** It had its first onStart and not yet what follows it. */
+            var first = false
+
             private fun step(what: String, from: Set<Phase>, to: Phase) {
                 log += "$number $what"
                 assertEquals("a callback inside another: $log", 0, inside)
@@ -50,11 +53,19 @@ class GuestStepsPropertyTest {
 
             override fun onStart(again: Boolean) {
                 assertEquals("$number onRestart: $log", phase == Phase.STOPPED, again)
+                first = phase == Phase.CREATED
                 step("start", setOf(Phase.CREATED, Phase.STOPPED), Phase.STARTED)
+            }
+
+            override fun onFirstStart() {
+                assertTrue("$number first start: $log", first)
+                first = false
+                step("first start", setOf(Phase.STARTED), Phase.STARTED)
             }
 
             override fun onResume() {
                 assertFalse("$number resumed after finish(): $log", finished)
+                assertFalse("$number resumed without its first start: $log", first)
                 assertTrue("$number resumed behind the library: $log", presence.front)
                 assertTrue("two resumed: $log", screens.none { it.phase == Phase.RESUMED })
                 step("resume", setOf(Phase.STARTED, Phase.PAUSED), Phase.RESUMED)

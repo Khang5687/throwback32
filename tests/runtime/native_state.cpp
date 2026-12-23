@@ -64,10 +64,16 @@ int main(int argc, char** argv) {
     container.StartNativeActivity(std::string());
     check("first_start_has_no_state", call("native_state_given") == 0);
     check("loading_thread_is_the_main_thread", call("native_state_main") == 1);
+    container.SetNativeInputQueue();
+    container.SetNativeInputQueue();
+    check("queue_is_given_once", call("native_state_queues") == 1);
     const std::vector<std::uint8_t> state = container.SaveNativeState();
     check("state_comes_out", std::string(state.begin(), state.end()) == "level7");
     container.StartNativeActivity(std::string(), "ANativeActivity_onCreate", state);
     check("state_goes_back_in", call("native_state_given") == 6);
+    // Closed with Back and opened again in the same process.
+    container.SetNativeInputQueue();
+    check("next_activity_gets_its_queue", call("native_state_queues") == 2);
 
     armbat::GuestInputQueue& queue = armbat::GuestInputQueue::Instance();
     queue.SetAnswerHandler(
@@ -94,7 +100,6 @@ int main(int argc, char** argv) {
     check("dropped_key_counts_as_taken", dropped && g_answers.size() == 2 && g_answers[1].ticket == 13 &&
                                              g_answers[1].handled && !press(4, 14));
 #else
-    container.SetNativeInputQueue();
     check("refused_key_is_reported", press(4, 11) && call("native_state_take", 0) == 4 &&
                                          g_answers.size() == 1 && g_answers[0].ticket == 11 &&
                                          !g_answers[0].handled);

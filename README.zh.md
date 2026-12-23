@@ -82,10 +82,14 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 | Angry Birds（愤怒的小鸟） | 关卡中，带“玩法说明”提示框 |
 | Angry Birds Rio（愤怒的小鸟 里约） | 主菜单 |
 | Angry Birds Star Wars（愤怒的小鸟 星球大战） | 主菜单 |
+| Asphalt 8: Airborne（狂野飙车 8） | 比赛中，需打开**离线游玩** |
 | Candy Crush Saga | 主菜单 |
 | Candy Crush Soda Saga | 主菜单 |
 | Chrome | 欢迎画面 |
+| Create Your Frisk | 战斗中，带模组 |
 | Dropbox | 注册画面 |
+| ES File Explorer（ES 文件浏览器） | 文件列表 |
+| Facebook | 登录 |
 | Facebook Lite | 登录 |
 | Firefox | 欢迎画面 |
 | Flappy Bird | 主菜单 |
@@ -128,11 +132,8 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 | 游戏/应用 | 到达 |
 |---|---|
 | Angry Birds Go（愤怒的小鸟 GO） | 关闭并回到游戏列表 |
-| Asphalt 8: Airborne（狂野飙车 8） | 加载画面，卡住 |
 | Clash of Clans（部落冲突） | 黑屏上的“有可用更新”提示框 |
 | Epic Citadel | 下载画面，没有游戏 |
-| ES File Explorer（ES 文件浏览器） | 标志画面，卡住 |
-| Facebook | 标志画面，卡住 |
 | FIFA Mobile | 黑屏上的“无网络”提示框 |
 | Netflix | 报错后关闭 |
 | Plants vs. Zombies 2（植物大战僵尸 2） | “下载失败”画面，没有游戏 |
@@ -171,7 +172,7 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 
 ## 已知问题
 
-- **Facebook** 在 0.1.3 及更早版本中停在标志画面：Throwback32 没有通知它的登录页面已经显示。0.1.3 之后的版本会通知它。我们还没有在手机上看到登录页面。
+- **Facebook** 在 0.1.3 及更早版本中停在标志画面。0.1.3 之后的版本会显示它的登录页面。我们没有登录。
 - **Asphalt 8（狂野飙车 8）** 的旧服务器没有回应时，会卡在年龄问题之后。请先让它下载完文件，再在详情页面打开**离线游玩**，然后重新启动。
 - **Asphalt 8（狂野飙车 8）** 每秒画 30 帧。它的详情页面有一个 **60 fps** 开关，默认关闭：画面更流畅，但比赛会比实际时间慢约 5%，手机也可能更热。
 - **Plants vs. Zombies 2（植物大战僵尸 2）** 无法下载游戏文件。

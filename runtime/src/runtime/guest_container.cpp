@@ -2040,6 +2040,9 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path, co
     // thread may still be starting the engine, so the pointer is only prepared
     // here. SetNativeInputQueue hands it over once the activity is resumed.
     impl_->native_input_queue = impl_->hle->AllocateData(8);
+    // Each activity gets its own: a game closed with Back and opened again in
+    // the same process otherwise never heard of its queue, and took no touch.
+    impl_->native_input_sent = false;
 
     char line[192];
     std::snprintf(line, sizeof(line), "native activity: on_create 0x%08x returned 0x%08x (%s)\n",

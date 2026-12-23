@@ -3,6 +3,7 @@
 // Also: dex the archive adds to its own loader's path by reflection gets its rewrite ahead of it (GuestDexElements).
 // Also: a guest's start of the "all files access" Settings screen is answered inside the container (startExternal), never shown for the container.
 // Also: the guest lifecycle moves the platform fragment manager as Activity.perform* does (platformFragments), so an android.app.DialogFragment shows its dialog.
+// Also: the guest's onPostCreate follows its first onStart (firstStart).
 // Also: the guest's onPostResume follows its onResume (platformFragments), and its DisplayManager answers the virtual screen as display 0 (GuestDisplays).
 // Also: the media read permissions the platform splits from READ_EXTERNAL_STORAGE are answered from all files access like their parent (STORAGE_FROM_ALL_FILES), so Unity 5's startup permission check finds nothing to ask.
 // Also: the dev launch takes `-e dev.armbat.type <mime>` with its data URI, as a file manager sends both (setDataAndType).
@@ -1417,6 +1418,8 @@ class GuestLauncher(private val host: Activity) {
         val frame: GuestFrame,
         /** The code the caller asked for this activity's result with. */
         val requestCode: Int,
+        /** The state a recreated process brings the activity back with. */
+        val savedState: Bundle?,
     ) : GuestSteps() {
         /**
          * The result as it stood when the archive called finish(). The platform
@@ -1432,6 +1435,8 @@ class GuestLauncher(private val host: Activity) {
             lifecycle(activity, "onStart")
             ArmbatLog.i(TAG, "lifecycle: onStart returned")
         }
+
+        override fun onFirstStart() = firstStart(activity, savedState)
 
         override fun onResume() {
             lifecycle(activity, "onResume")
@@ -2023,11 +2028,8 @@ class GuestLauncher(private val host: Activity) {
         if (presence.visible || start.savedState != null) {
             created.start()
         }
-        start.savedState?.let { state ->
-            // The platform restores the view hierarchy after onStart, and a
-            // result that waited for the activity arrives before onResume.
-            runCatching { lifecycle(created.activity, "onRestoreInstanceState", state) }
-                .onFailure { ArmbatLog.w(TAG, "guest restore: onRestoreInstanceState failed", it) }
+        if (start.savedState != null) {
+            // A result that waited for the activity arrives before onResume.
             deliverRestoredResults(created)
         }
         if (pending.waiting() || !created.raise(presence, pending)) {
@@ -2385,7 +2387,7 @@ class GuestLauncher(private val host: Activity) {
         // behind it. Registered first, the same finish() becomes the ordinary
         // "finish while creating" the queue already supports.
         val frame = GuestFrame(host, session.virtualWidth, session.virtualHeight, activity)
-        val hosted = Hosted(hostedInfo(archive), activity, window, frame, request.requestCode)
+        val hosted = Hosted(hostedInfo(archive), activity, window, frame, request.requestCode, request.savedState)
         session.stack.addLast(hosted)
         try {
             ArmbatLog.i(TAG, "lifecycle: onCreate calling ${activity.javaClass.name}")
@@ -3619,7 +3621,7 @@ class GuestLauncher(private val host: Activity) {
      * manager's part of perform*, and onPostResume ([platformFragments]).
      */
     private fun lifecycle(activity: Activity, name: String, argument: Any? = null) {
-        val takesBundle = name == "onCreate" || name == "onRestoreInstanceState"
+        val takesBundle = name == "onCreate"
         val method = if (takesBundle) {
             Activity::class.java.getDeclaredMethod(name, android.os.Bundle::class.java)
         } else {
@@ -4204,6 +4206,25 @@ class GuestLauncher(private val host: Activity) {
 
         private val ON_POST_RESUME: java.lang.reflect.Method by lazy {
             Activity::class.java.getDeclaredMethod("onPostResume").apply { isAccessible = true }
+        }
+
+        /**
+         * What follows an activity's first onStart, in the order of the
+         * platform's handleStartActivity: the saved state, when there is one,
+         * goes back into the views, then onPostCreate. AppCompat finishes its
+         * layout there, and a side menu sets up its button.
+         */
+        internal fun firstStart(activity: Activity, state: Bundle?) {
+            fun call(name: String) {
+                Activity::class.java.getDeclaredMethod(name, Bundle::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(activity, state)
+            }
+            if (state != null) {
+                runCatching { call("onRestoreInstanceState") }
+                    .onFailure { ArmbatLog.w(TAG, "guest restore: onRestoreInstanceState failed", it) }
+            }
+            call("onPostCreate")
         }
 
         @Suppress("DEPRECATION")

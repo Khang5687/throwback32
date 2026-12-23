@@ -87,10 +87,14 @@ buttons. It did not log in or play.
 | Angry Birds | In a level, with the "how to play" box |
 | Angry Birds Rio | Main menu |
 | Angry Birds Star Wars | Main menu |
+| Asphalt 8: Airborne | In a race, with **Play offline** on |
 | Candy Crush Saga | Main menu |
 | Candy Crush Soda Saga | Main menu |
 | Chrome | Welcome screen |
+| Create Your Frisk | In a fight, with a mod |
 | Dropbox | Sign-up screen |
+| ES File Explorer | File list |
+| Facebook | Login |
 | Facebook Lite | Login |
 | Firefox | Welcome screen |
 | Flappy Bird | Main menu |
@@ -133,11 +137,8 @@ buttons. It did not log in or play.
 | Game/app | Gets to |
 |---|---|
 | Angry Birds Go | Closes back to the game list |
-| Asphalt 8: Airborne | Loading screen, stuck |
 | Clash of Clans | "Update is available" box on a black screen |
 | Epic Citadel | Download screen, no game |
-| ES File Explorer | Logo screen, stuck |
-| Facebook | Logo screen, stuck |
 | FIFA Mobile | "No network" box on a black screen |
 | Netflix | Closes with an error |
 | Plants vs. Zombies 2 | "Download failed" screen, no game |
@@ -177,9 +178,8 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 
 ## Known issues
 
-- **Facebook** stays on its logo in 0.1.3 and older: Throwback32 never told
-  its login page that it was on screen. The release after 0.1.3 tells it. We
-  have not seen the login page on a phone yet.
+- **Facebook** stays on its logo in 0.1.3 and older. The release after 0.1.3
+  shows its login page. We did not log in.
 - **Asphalt 8** hangs after its age question while its old server does not
   answer. Let it download its files first, then turn on **Play offline** on its
   details screen and start it again.
