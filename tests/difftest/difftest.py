@@ -55,11 +55,10 @@ the 32-bit libraries of given APKs or ELF files (real compiler output):
 
 import argparse
 import collections
-import concurrent.futures
-import concurrent.futures.process
 import itertools
 import json
 import multiprocessing
+import multiprocessing.connection
 import os
 import platform
 import random
@@ -897,21 +896,40 @@ def reference_worker(args):
     return [(run_reference(uc, c), run_reference(v7, c)["status"]) for c in cases]
 
 
-def reference_alone(args):
-    """reference_worker in a process of its own. On aarch64 Unicorn 2.1.4 dies on
-    some words (SIGILL in its own generated code); halving finds those cases,
-    and they come back as ST_CRASH."""
-    blob, model, v7_model = args
-    with concurrent.futures.ProcessPoolExecutor(1) as pool:
-        try:
-            return pool.submit(reference_worker, args).result()
-        except concurrent.futures.process.BrokenProcessPool:
-            pass
-    count = len(blob) // IN_SIZE
-    if count == 1:
-        return [({"status": ST_CRASH}, ST_CRASH)]
-    half = count // 2 * IN_SIZE
-    return reference_alone((blob[:half], model, v7_model)) + reference_alone((blob[half:], model, v7_model))
+def _answer(sender, work, args):
+    try:
+        sender.send((work(args), None))
+    except Exception as error:
+        sender.send((None, error))
+
+
+def in_processes(tasks, jobs):
+    """[(work, args)], each in a process of its own, `jobs` at once: what work(args) returns, or None where the
+    process died. This thread starts them all: with a ProcessPoolExecutor in each of two threads a worker is
+    forked while the other thread holds a lock, and on Python 3.14 it then never ends."""
+    context = multiprocessing.get_context("fork")
+    answers = [None] * len(tasks)
+    waiting = list(enumerate(tasks))[::-1]
+    running = {}
+    while waiting or running:
+        while waiting and len(running) < jobs:
+            number, (work, args) = waiting.pop()
+            receiver, sender = context.Pipe(duplex=False)
+            process = context.Process(target=_answer, args=(sender, work, args), daemon=True)
+            process.start()
+            sender.close()  # the worker has the only one left, so its death ends the pipe
+            running[receiver] = number, process
+        for receiver in multiprocessing.connection.wait(list(running)):
+            number, process = running.pop(receiver)
+            try:
+                answers[number], error = receiver.recv()
+            except (EOFError, OSError):
+                error = None
+            receiver.close()
+            process.join()
+            if error:
+                raise error
+    return answers
 
 
 def unpack_in(raw):
@@ -1117,15 +1135,24 @@ def execute(blob, count, args, flags):
     shards = max(1, min(args.jobs, count // 200 or 1))
     per = (count + shards - 1) // shards
     chunks = [blob[i * per * IN_SIZE:(i + 1) * per * IN_SIZE] for i in range(shards)]
-    # Small pieces: one that holds a word Unicorn dies on runs again in halves.
-    piece = 100 * IN_SIZE
-    # Not multiprocessing.Pool: it waits for ever when a worker dies.
-    with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool, \
-            concurrent.futures.ThreadPoolExecutor(args.jobs) as threads:
-        ours_later = pool.map(ours_worker, [(c, args.harness, args.qemu, flags) for c in chunks])
-        refs_v7 = sum(threads.map(reference_alone, [(blob[i:i + piece], args.model, args.v7_model)
-                                                   for i in range(0, len(blob), piece)]), [])
-        ours = sum(ours_later, [])
+    answers = in_processes([(ours_worker, (c, args.harness, args.qemu, flags)) for c in chunks], args.jobs)
+    assert None not in answers, "a worker of ours died"
+    ours = sum(answers, [])
+    # On aarch64 Unicorn 2.1.4 dies on some words (SIGILL in its own generated code). Small pieces: one that
+    # holds such a word runs again in halves, down to the case, which comes back as ST_CRASH.
+    refs_v7 = [({"status": ST_CRASH}, ST_CRASH)] * count
+    pieces = [range(i, min(i + 100, count)) for i in range(0, count, 100)]
+    while pieces:
+        answers = in_processes([(reference_worker, (blob[p.start * IN_SIZE:p.stop * IN_SIZE], args.model, args.v7_model))
+                                for p in pieces], args.jobs)
+        halves = []
+        for piece, answer in zip(pieces, answers):
+            if answer is not None:
+                refs_v7[piece.start:piece.stop] = answer
+            elif len(piece) > 1:
+                middle = len(piece) // 2
+                halves += [piece[:middle], piece[middle:]]
+        pieces = halves
     refs = [r for r, _ in refs_v7]
     v7_status = [s for _, s in refs_v7]
     assert len(refs) == len(ours) == count, (len(refs), len(ours), count)

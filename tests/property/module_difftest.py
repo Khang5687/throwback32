@@ -120,6 +120,5 @@ def dead_workers(random):
 signal.signal(signal.SIGALRM, give_up)
 if resource.getrlimit(resource.RLIMIT_CORE)[1] != 0:
     resource.setrlimit(resource.RLIMIT_CORE, (1, 1))  # see no_core_dump
-multiprocessing.set_start_method("fork")  # the workers keep the stand-ins above; not the default since Python 3.14
 prop.check("a dead worker costs one case", 10, dead_workers)
 prop.finish()
