@@ -1093,6 +1093,7 @@ class MainActivity : ComponentActivity() {
             }
             devImport?.let { path ->
                 devImport = null
+                val start = android.os.SystemClock.elapsedRealtime()
                 val results = withContext(Dispatchers.IO) {
                     // A rebuilt test archive keeps its version: replace it
                     // when the bytes differ, or the old build keeps running.
@@ -1108,6 +1109,7 @@ class MainActivity : ComponentActivity() {
                     val pick = intent?.getBooleanExtra("import-pick", false) == true
                     library.import(files.map(PickedFile::of), replaceChanged = !pick)
                 }
+                ArmbatLog.i("Armbat", "import times: dev import ${android.os.SystemClock.elapsedRealtime() - start} ms")
                 for (result in results) {
                     val outcome = when (result) {
                         is ImportResult.Added -> (if (result.replaced) "replaced same-version file" else "added") +
