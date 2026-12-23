@@ -291,7 +291,11 @@ internal object ApkManifest {
             // The platform knows an attribute by its resource id; an
             // obfuscator may have emptied the name next to it.
             val nameIndex = bin.u32(at + 4)
-            val name = resources.getOrNull(nameIndex)?.let(ATTRIBUTE_IDS::get) ?: strings[nameIndex]
+            // One without an id is another namespace's or a slip of the pen,
+            // whatever it is called; only "package" and "split" have none.
+            val name = resources.getOrNull(nameIndex)?.let(ATTRIBUTE_IDS::get)
+                ?: strings[nameIndex].takeIf { bin.u32(at) == -1 && (resources.isEmpty() || it in PLAIN) }
+                ?: continue
             val raw = bin.u32(at + 8)
             val valueType = bin.u8(at + 15)
             val data = bin.u32(at + 16)
@@ -313,6 +317,9 @@ internal object ApkManifest {
 
     /** What a bundle tool writes into a base that needs its splits, for stores older than Android 11. */
     private const val SPLITS_REQUIRED_META = "com.android.vending.splits.required"
+
+    /** The attributes read here that have no namespace. */
+    private val PLAIN = setOf("package", "split")
 
     /** android.R.attr, for the attributes read here. */
     private val ATTRIBUTE_IDS = mapOf(

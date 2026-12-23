@@ -212,7 +212,7 @@ internal class GameImport(
             // A browser's second download is "main.1.com.x (1).obb"; the game
             // asks for the name without the number.
             val path = known?.let { it.groupValues[1] + ".obb" } ?: file.name
-            expansions += expansion(known?.groupValues?.get(2), path, data.size, packed = false) { data.stream() }
+            expansions += expansion(gameOf(file.name), path, data.size, packed = false) { data.stream() }
             return
         }
         val zip = ZipIndex.open(data)
@@ -300,14 +300,18 @@ internal class GameImport(
         val segments = path.split('/')
         for (index in 1 until segments.size - 2) {
             if (segments[index].equals("obb", true) && segments[index - 1].equals("Android", true) &&
-                PACKAGE.matches(segments[index + 1])
+                isPackage(segments[index + 1])
             ) {
                 return segments[index + 1] to segments.drop(index + 2).joinToString("/")
             }
         }
         val file = segments.last()
-        return if (file.endsWith(".obb", true)) OBB_NAME.matchEntire(file)?.groupValues?.get(2) to file else null
+        return if (file.endsWith(".obb", true)) gameOf(file) to file else null
     }
+
+    /** The game an expansion file's name says, or null when it says none: "main.3.data.obb" is as unnamed as "data.obb". */
+    private fun gameOf(file: String): String? =
+        OBB_NAME.matchEntire(file)?.groupValues?.get(2)?.takeIf(::isPackage)
 
     private fun expansion(
         packageName: String?,
@@ -317,7 +321,7 @@ internal class GameImport(
         open: () -> InputStream,
     ): Expansion {
         val safe = path.split('/').none { it.isEmpty() || it == "." || it == ".." || '\u0000' in it }
-        if (!safe || (packageName != null && !PACKAGE.matches(packageName))) {
+        if (!safe || (packageName != null && !isPackage(packageName))) {
             ArmbatLog.w(TAG, "import: refused the expansion path $packageName: $path")
             throw Refusal(ImportProblem.Unreadable)
         }
@@ -334,7 +338,7 @@ internal class GameImport(
         val zip = ZipIndex.open(data)
         val header = zip?.find(ApkManifest.FILE)?.let { ApkManifest.header(zip.readBytes(it, MAX_MANIFEST)) }
         // Both names become file names.
-        if (header == null || !PACKAGE.matches(header.packageName) ||
+        if (header == null || !isPackage(header.packageName) ||
             (header.split != null && !SPLIT.matches(header.split))
         ) {
             ArmbatLog.w(TAG, "import: $path is not a readable APK")
@@ -391,20 +395,21 @@ internal class GameImport(
         val header = set.base.header
         return when {
             header.minSdk != null && header.minSdk > sdk -> ImportProblem.NewerAndroid(header.minSdk)
-            set.abis.any { it in ARM32 } -> null
-            // Java only, unless the base says that something is missing.
-            set.abis.isEmpty() ->
-                if (header.splitsRequired && set.splits.isEmpty()) ImportProblem.Incomplete else null
+            // It runs, or is Java only, unless the base says that something is missing.
+            set.abis.isEmpty() || set.abis.any { it in ARM32 } ->
+                if (header.splitsRequired && set.splits.all(::foreign)) ImportProblem.Incomplete else null
             "arm64-v8a" in set.abis -> ImportProblem.Only64Bit
             else -> ImportProblem.OtherProcessor(set.abis.toList())
         }
     }
 
+    private fun foreign(split: Apk): Boolean = FOREIGN_SPLIT.containsMatchIn(split.header.split.orEmpty())
+
     /** The set of [candidates] to install, or a refusal that says why none runs here. */
     private fun fitting(candidates: List<Apk>): ApkSet {
         val chosen = choose(candidates)
         problem(chosen)?.let { throw Refusal(it) }
-        return ApkSet(chosen.base, chosen.splits.filterNot { FOREIGN_SPLIT.containsMatchIn(it.header.split.orEmpty()) })
+        return ApkSet(chosen.base, chosen.splits.filterNot(::foreign))
     }
 
     // ---- By reference ---------------------------------------------------
@@ -466,7 +471,8 @@ internal class GameImport(
         // The name carries the version, so a file of that name and size is
         // the same one.
         val wanted = expansions
-            .filter { it.packageName == game || it.packageName == null }
+            // One without a name goes to the game picked with it, not to one only another file names.
+            .filter { it.packageName == game || (it.packageName == null && candidates.isNotEmpty()) }
             .distinctBy { it.path }
             .filterNot { File(folder, it.path).let { file -> file.isFile && file.length() == it.size } }
 
@@ -749,6 +755,10 @@ internal class GameImport(
 
         private val ARM32 = setOf("armeabi-v7a", "armeabi")
         private val PACKAGE = Regex("""[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+""")
+
+        /** No file name is longer than 255, and the pattern runs out of stack on a name of thousands of parts. */
+        private fun isPackage(name: String): Boolean = name.length <= 255 && PACKAGE.matches(name)
+
         private val SPLIT = Regex("""[A-Za-z0-9_][A-Za-z0-9_.-]*""")
 
         /** A split that only holds another processor's libraries, of the base or of a feature. */

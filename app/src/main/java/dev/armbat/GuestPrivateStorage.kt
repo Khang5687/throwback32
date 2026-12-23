@@ -52,7 +52,9 @@ internal class GuestPrivateStorage(private val guestPackage: String, private val
             return File(name)
         }
         val file = File(dir(DATABASES), plainName(name))
-        adopt(DATABASES, name, DATABASE_COMPANIONS.map { name + it })
+        // Asked for by a journal's name, the database it belongs to comes with it.
+        val main = DATABASE_COMPANIONS.firstOrNull(name::endsWith)?.let(name::removeSuffix) ?: name
+        adopt(DATABASES, main, DATABASE_COMPANIONS.map { main + it })
         return file
     }
 
@@ -61,7 +63,8 @@ internal class GuestPrivateStorage(private val guestPackage: String, private val
         val dir = dir(SHARED_PREFS)
         // The platform files a null name as "null".
         val file = "$name.xml"
-        if (name == null || !isContainerPreferences(name)) {
+        // A name with a path in it moves nothing: the platform refuses it next.
+        if (name == null || (File.separatorChar !in name && !isContainerPreferences(name))) {
             adopt(SHARED_PREFS, file, listOf("$file.bak"))
         }
         return dir
