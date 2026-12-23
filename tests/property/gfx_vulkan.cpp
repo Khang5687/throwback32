@@ -645,8 +645,10 @@ PFN_vkVoidFunction D_GetInstanceProcAddr(VkInstance, const char* name) {
 
 }  // namespace
 
-// The bridge opens the platform's libvulkan: it is this file's.
-extern "C" void* dlopen(const char* name, int flags) noexcept {
+// The bridge opens the platform's libvulkan: it is this file's. Hidden: only
+// this program's own calls come here. ThreadSanitizer looks up the libc
+// functions with dlsym before it can run instrumented code like this.
+extern "C" [[gnu::visibility("hidden")]] void* dlopen(const char* name, int flags) noexcept {
     if (name != nullptr && std::string_view(name) == "libvulkan.so") {
         return &g_library;
     }
@@ -656,7 +658,7 @@ extern "C" void* dlopen(const char* name, int flags) noexcept {
     return (next != nullptr ? next : older)(name, flags);
 }
 
-extern "C" void* dlsym(void* library, const char* name) noexcept {
+extern "C" [[gnu::visibility("hidden")]] void* dlsym(void* library, const char* name) noexcept {
     if (library == &g_library) {
         return reinterpret_cast<void*>(&D_GetInstanceProcAddr);
     }

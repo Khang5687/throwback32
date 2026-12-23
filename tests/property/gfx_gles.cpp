@@ -664,7 +664,10 @@ void AddModels() {
 }  // namespace
 
 // The bridge opens the platform's GL libraries: those three are this file's.
-extern "C" void* dlopen(const char* name, int flags) noexcept {
+// Hidden: only this program's own calls come here. ThreadSanitizer looks up
+// the libc functions with dlsym before it can run instrumented code like this,
+// and died in it before main.
+extern "C" [[gnu::visibility("hidden")]] void* dlopen(const char* name, int flags) noexcept {
     const std::string_view wanted = name != nullptr ? name : "";
     if (wanted == "libGLESv2.so") {
         return &g_gles2_library;
@@ -681,7 +684,7 @@ extern "C" void* dlopen(const char* name, int flags) noexcept {
     return (next != nullptr ? next : older)(name, flags);
 }
 
-extern "C" void* dlsym(void* library, const char* name) noexcept {
+extern "C" [[gnu::visibility("hidden")]] void* dlsym(void* library, const char* name) noexcept {
     if (library == &g_gles2_library || library == &g_gles1_library) {
         return FindEntry(name, library == &g_gles1_library, false);
     }
