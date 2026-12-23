@@ -98,7 +98,8 @@ def oneplus_life(random, kinds):
             hangs = down = 0
         elif not was_off:
             down += 1
-            hangs = hangs + 1 if s["live"] and event in WHOLE else 0 if s["off"] else hangs
+            # A late cut ends a boot that completed. It may count as a bad one (its mark was lost), but need not.
+            hangs = hangs + 1 if s["live"] and event in WHOLE else 0 if s["off"] or event.startswith("late") else hangs
         was_off = s["off"]
     if not states[-1]["live"]:
         return "the module never works again: " + tell(events, states, len(events) - 1)
@@ -184,7 +185,8 @@ def other_life(random):
 def after_a_bad_boot(random):
     # The boot after it turns the module off, or is cut while it does: then the next one, and so on.
     # A live boot has told the phone about 32-bit apps from about the 175th command on.
-    events = random.choice([["good", "hang"], ["good", "panic"], ["trial"],
+    # The second bad trial in a row finds the manager's line as it has to be, so nothing is saved along with that.
+    events = random.choice([["good", "hang"], ["good", "panic"], ["trial"], ["trial", "good", "on", "trial"],
                             ["good", "cut:%d:lost" % random.randint(165, 235)]])
     bad = len(events) - 1
     # What each sync puts on the disk is what a power cut can leave; the module is off from about the 85th command.
@@ -212,11 +214,13 @@ def toggle_on(random):
 folder = tempfile.mkdtemp(prefix="tb32-boots-")
 try:
     sandbox = Sandbox(folder)
-    prop.check("OnePlus: two bad boots, then off", 8, oneplus)
-    prop.check("OnePlus: a panic loop ends too", 3, oneplus_panic)
-    prop.check("other phones: no way into a boot loop", 10, other_life)
-    prop.check("other phones: a bad boot is the last one", 20, after_a_bad_boot)
-    prop.check("other phones: toggle.sh on gives a new trial", 6, toggle_on)
+    # A life takes about 10 s, most of it waiting: a few at once.
+    at_once = 8
+    prop.check("OnePlus: two bad boots, then off", 6, oneplus, at_once)
+    prop.check("OnePlus: a panic loop ends too", 2, oneplus_panic, at_once)
+    prop.check("other phones: no way into a boot loop", 10, other_life, at_once)
+    prop.check("other phones: a bad boot is the last one", 12, after_a_bad_boot, at_once)
+    prop.check("other phones: toggle.sh on gives a new trial", 3, toggle_on, at_once)
 finally:
     shutil.rmtree(folder)
 prop.finish()

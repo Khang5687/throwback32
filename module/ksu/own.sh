@@ -13,7 +13,7 @@
 # A trial says nothing about a boot with the props set, so it never excuses one: a single live boot that did not
 # complete turns the module off, and only the owner turns it on again (then with a new trial).
 #
-# The marks. Each is on the disk (sync) before the thing it guards is done, and goes only after what replaces it
+# The marks. Each is on the disk (tb32_sync) before the thing it guards is done, and goes only after what replaces it
 # is on the disk too, so a power loss at any point leaves the careful answer.
 # slot_ok: the key that passed its trial.
 TB32_OWN_OK=$TB32_STATE/slot_ok
@@ -40,7 +40,7 @@ tb32_own_say() {
   grep -qxF "description=$2" "$1/module.prop" && return
   # On the disk before it takes the old one's place: without its module.prop the module is lost.
   sed "s|^description=.*|description=$2|" "$1/module.prop" > "$1/module.prop.new" || return
-  sync
+  tb32_sync "$1/module.prop.new"
   mv "$1/module.prop.new" "$1/module.prop"
 }
 
@@ -50,7 +50,7 @@ tb32_own_off() {
   rm -f "$TB32_OWN_OK"
   touch "$MODDIR/disable"
   tb32_own_say "$MODDIR" "OFF: $1 Turn it on again for a new try. Log: $TB32_LOG"
-  sync
+  tb32_sync "$MODDIR/disable" "$MODDIR/module.prop" "$TB32_OWN_OK"
   if [ ! -e "$MODDIR/disable" ]; then
     tb32_log "own: cannot turn the module off; it does nothing until that works"
     return
@@ -58,7 +58,7 @@ tb32_own_off() {
   rm -f "$TB32_OWN_LIVE" "$TB32_OWN_TRIAL" "$TB32_OWN_SHORT" "$TB32_STATE/boot_pending" \
     "$TB32_STATE/test_fail_boots" "$TB32_STATE/test_reboot"
   tb32_put "$TB32_STATE/fail_count" 0
-  sync
+  tb32_sync "$TB32_STATE/fail_count"
 }
 
 # --- installer ($MODPATH, ui_print and abort come from the root tool)
@@ -139,6 +139,7 @@ tb32_own_install() {
   echo "$phone" > "$MODPATH/own_slot"
   # New files, new trial. The pass goes first: without the marks it would be a yes to the next live boot.
   rm -f "$TB32_OWN_OK"
+  # The whole disk: the module's new files too, and no boot waits for it.
   sync
   rm -f "$TB32_OWN_LIVE" "$TB32_OWN_SHORT"
   tb32_own_say "$MODPATH" "32-bit ARM apps in a second arm64 zygote. UNTESTED on this phone. Reboot once for the trial, then once more to turn 32-bit apps on."
@@ -181,8 +182,8 @@ tb32_own_gate() {
   fi
   # After a trial boot that did not complete, what an earlier trial said is not enough any more.
   [ "$fails" -gt 0 ] && rm -f "$TB32_OWN_OK"
-  # Written now, not when the system gets to it: a panic must not take the guard's mark with it.
-  sync
+  # Written now, not when the system gets to it: a panic must not bring them back.
+  tb32_sync "$TB32_OWN_TRIAL" "$TB32_OWN_OK"
   return 0
 }
 
@@ -201,7 +202,7 @@ tb32_own_props() { echo "$TB32_PROPS" | grep -v '^ro\.vendor\.oplus\.'; }
 tb32_own_announce() {
   tb32_own_props | while IFS='=' read -r k v; do echo "$k=$(getprop "$k")"; done > "$TB32_OWN_SAVED"
   touch "$TB32_OWN_LIVE"
-  sync
+  tb32_sync "$TB32_OWN_LIVE"
   if [ ! -e "$TB32_OWN_LIVE" ]; then
     rm -f "$TB32_OWN_SAVED"
     tb32_log "own: cannot write to $TB32_STATE: 32-bit apps stay off this boot"
@@ -230,9 +231,9 @@ tb32_own_restore_props() {
 tb32_own_completed() {
   [ -e "$TB32_OWN_LIVE" ] || return # tb32_own_run gave up before: the module is off already
   tb32_put "$TB32_OWN_SHORT" $(($(tb32_own_short) + 1))
-  sync
+  tb32_sync "$TB32_OWN_SHORT"
   rm -f "$TB32_OWN_LIVE"
-  sync
+  tb32_sync "$TB32_OWN_LIVE"
   (sleep "${TB32_SETTLED_S:-120}" && rm -f "$TB32_OWN_SHORT") < /dev/null > /dev/null 2>&1 &
 }
 
@@ -242,9 +243,9 @@ tb32_own_trial() {
   sleep "${TB32_TRIAL_DELAY:-20}"
   # An old pass beside the mark would read as this trial's.
   rm -f "$TB32_OWN_OK"
-  sync
+  tb32_sync "$TB32_OWN_OK"
   touch "$TB32_OWN_TRIAL"
-  sync
+  tb32_sync "$TB32_OWN_TRIAL"
   if [ ! -e "$TB32_OWN_TRIAL" ]; then
     tb32_log "own: cannot write to $TB32_STATE: no trial"
     return
@@ -256,9 +257,9 @@ tb32_own_trial() {
     tb32_put "$TB32_OWN_OK" "$(cat "$TB32_OWN_KEYFILE")"
     tb32_own_say "$MODDIR" "Trial passed. REBOOT ONCE MORE to turn 32-bit apps on. (Untested on this phone.)"
     tb32_log "own: trial passed; the next boot announces 32-bit apps"
-    sync
+    tb32_sync "$TB32_OWN_OK" "$MODDIR/module.prop"
     rm -f "$TB32_OWN_TRIAL"
-    sync
+    tb32_sync "$TB32_OWN_TRIAL"
   else
     tb32_log "own: trial failed ($rc): module turned off (touch disable)"
     tb32_own_off "the second zygote does not start on this phone (code $rc)."

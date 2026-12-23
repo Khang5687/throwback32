@@ -146,6 +146,8 @@ for order in GGGGHGGGEGGHHGG HGGHEGGEHGGEEGH EGHGHGEGHHHGHHE HHEGHEHGHEEGEGE EGE
   EEHEHEEEEGGG; do
   run own-orders $order
 done
+run sync fsync
+run sync sync
 # Power loss: at every command in 5 parts, or at some.
 if [ "${TB32_FAKE_FULL:-}" = 1 ]; then from="1 2 3 4 5" step=5; else from=5 step=11; fi
 for writes in kept lost; do

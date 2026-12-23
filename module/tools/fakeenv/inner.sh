@@ -33,6 +33,7 @@ fake_phone() {
   cp "$MODSRC"/ksu/* "$M/"
   for f in tb32_launcher libtb32nb.so libtb32_runtime.so; do echo "$f" > "$M/bin/$f"; done
   for c in chcon resetprop getprop reboot cmd; do cp /stubs/stub.sh /fake/bin/$c; done
+  cp /stubs/disk.sh /fake/bin/fsync
 }
 # Commands a root tool puts on the PATH of its module scripts.
 tool_commands() {
@@ -1028,18 +1029,12 @@ scn_own_orders() {
   check "$n boots, $lives live, off $offs times: no hung live boot is forgotten$bad" [ -z "$bad" ]
 }
 
-# --- the power goes at any one command. sync, renamed in the module's scripts, copies /data/adb to /data/disk; a
-# cut then keeps every write, or loses all since the last sync.
+# --- the power goes at any one command. sync and fsync, renamed in the module's scripts, save to the fake disk
+# (disk.sh); a cut then keeps every write, or only what was saved.
+own_disk_names() { sed -i 's/^\( *\)sync$/\1fakesync/; s/^\( *\)fsync /\1fakefsync /' "$M"/*.sh; }
 own_disk() {
-  sed -i 's/^\( *\)sync$/\1fakesync/' "$M"/*.sh
-  cat > /fake/bin/fakesync << 'EOF'
-#!/busybox ash
-rm -rf /data/disk.new
-cp -a /data/adb /data/disk.new
-rm -rf /data/disk
-mv /data/disk.new /data/disk
-EOF
-  chmod 755 /fake/bin/fakesync
+  own_disk_names
+  for c in fakesync fakefsync fakeloss; do cp /stubs/disk.sh /fake/bin/$c; done
   power_off
   rm -rf /data/before
   cp -a /data/adb /data/before
@@ -1057,10 +1052,27 @@ cut_run() {
   # PS4 is expanded before each command.
   PS4='$(ash /stubs/cut.sh $$)' setsid ash -x "$2" > /data/boot.out 2>&1
   [ -e /data/was_cut ] || return 1
-  if [ "$3" = lost ]; then
-    rm -rf /data/adb
-    cp -a /data/disk /data/adb
-  fi
+  [ "$3" != lost ] || fakeloss
+}
+
+# scn_sync <fsync|sync>: what tb32_sync leaves on the disk, with fsync and in a shell that has none.
+scn_sync() {
+  own_phone pixel ksu
+  own_install scripted
+  own_boot cut
+  own_disk
+  [ $1 = fsync ] || rm /fake/bin/fakefsync
+  . $M/common.sh
+  echo old > $ST/changed; echo old > $ST/gone; echo old > $ST/moved.new; echo old > $M/other
+  fakesync
+  echo new > $ST/changed; echo new > $ST/made; mv $ST/moved.new $ST/moved; rm $ST/gone; echo new > $M/other
+  tb32_sync $ST/changed $ST/made $ST/moved $ST/gone
+  fakeloss
+  check "a changed and a new file are whole" [ "$(cat $ST/changed $ST/made | tr '\n' ' ')" = "new new " ]
+  check "a renamed file has only its new name" [ "$(cat $ST/moved)" = old -a ! -e $ST/moved.new ]
+  check "a removed file stays away" [ ! -e $ST/gone ]
+  if [ $1 = fsync ]; then other=old; else other=new; fi
+  check "another folder's file is the $other one" [ "$(cat $M/other)" = $other ]
 }
 
 # scn_own_power_loss <hung|trial|live> <kept|lost> <first> <step>: post-fs-data.sh after a live boot that hung, a

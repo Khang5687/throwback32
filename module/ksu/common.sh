@@ -40,6 +40,21 @@ tb32_log() {
 # tb32_put <file> <text>: the whole new content or the old one, never a file cut short by a power loss.
 tb32_put() { echo "$2" > "$1.new" && mv -f "$1.new" "$1"; }
 
+# tb32_sync <file>...: what was done to these files (written, renamed or removed) outlasts a power loss from here
+# on. Only them and their folders: plain sync also waits for all that other programs wrote, seconds after a big
+# install. The folder keeps the name, and on f2fs its fsync is a checkpoint, which flushes the drive too. fsync is
+# in the BusyBox of KernelSU, Magisk and APatch, and in Android's toybox. Paths without spaces.
+tb32_sync() {
+  _files= _folders=
+  for _f in "$@"; do
+    [ ! -e "$_f" ] || _files="$_files $_f"
+    case "$_folders " in *" ${_f%/*} "*) ;; *) _folders="$_folders ${_f%/*}" ;; esac
+  done
+  # shellcheck disable=SC2086
+  fsync $_files $_folders 2> /dev/null && return
+  sync
+}
+
 # 0 when the tango32 module is installed and not turned off: it owns the same service and file.
 tb32_tango32_on() {
   [ -d /data/adb/modules/tango32 ] || return 1

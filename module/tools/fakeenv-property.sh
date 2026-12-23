@@ -78,7 +78,7 @@ else
   take_update
 fi
 tool_files ksu
-own_disk
+own_disk || exit
 sync_stops
 quick
 fakesync
@@ -147,6 +147,6 @@ for event in $events; do
   esac
   power_off
   rm -f /data/zygote_mode /data/stop_at_pass /data/stop_sync
-  case $event in panic | *:lost | sync:*) fakeloss ;; *) fakesync ;; esac
+  case $event in panic | *:lost | sync:*) fakeloss || exit ;; *) fakesync ;; esac
   say_state "$event"
 done
