@@ -130,7 +130,8 @@ std::uint32_t TargetSdk(JNIEnv* env) {
 }
 
 // Thread.currentThread().getContextClassLoader(): the app's PathClassLoader on the main thread after bind. Only
-// the fallback when no Java_* export names a class the library's own loader knows (LibraryClassLoader).
+// the fallback when LibraryClassLoader finds none: an app with a sharedUserId, or in a process of another name,
+// has a loader there that knows no class of the app (LoadedApk.initializeJavaContextClassLoader).
 jobject ContextClassLoader(JNIEnv* env) {
     jclass thread_class = env->FindClass("java/lang/Thread");
     if (thread_class == nullptr) {
@@ -184,10 +185,73 @@ bool SplitJniName(const std::string& symbol, std::vector<std::string>* parts) {
     return parts->size() >= 2;
 }
 
+// The loader of the class JNI FindClass answers for `name`, null when there is no such class or it is a boot class.
+jobject LoaderOfClass(JNIEnv* env, const std::string& name, jmethodID get_loader, bool* found) {
+    jclass type = env->FindClass(name.c_str());
+    *found = type != nullptr;
+    if (type == nullptr) {
+        ClearException(env);
+        return nullptr;
+    }
+    jobject loader = env->CallObjectMethod(type, get_loader);
+    ClearException(env);
+    env->DeleteLocalRef(type);
+    return loader;
+}
+
+// The same from the Java class that called System.loadLibrary, whose loader the library belongs to: the first
+// class on the stack that is the app's.
+jobject CallerClassLoader(JNIEnv* env, jmethodID get_loader, std::string* from) {
+    jclass thread_class = env->FindClass("java/lang/Thread");
+    jclass frame_class = env->FindClass("java/lang/StackTraceElement");
+    jmethodID current = thread_class != nullptr
+                            ? env->GetStaticMethodID(thread_class, "currentThread", "()Ljava/lang/Thread;")
+                            : nullptr;
+    jmethodID get_stack = thread_class != nullptr ? env->GetMethodID(thread_class, "getStackTrace",
+                                                                     "()[Ljava/lang/StackTraceElement;")
+                                                  : nullptr;
+    jmethodID get_name = frame_class != nullptr ? env->GetMethodID(frame_class, "getClassName", "()Ljava/lang/String;")
+                                                : nullptr;
+    jobject loader = nullptr;
+    if (current != nullptr && get_stack != nullptr && get_name != nullptr) {
+        jobject thread = env->CallStaticObjectMethod(thread_class, current);
+        ClearException(env);
+        auto* stack = static_cast<jobjectArray>(env->CallObjectMethod(thread, get_stack));
+        ClearException(env);
+        const jsize count = stack != nullptr ? env->GetArrayLength(stack) : 0;
+        for (jsize i = 0; i < count && loader == nullptr; ++i) {
+            jobject frame = env->GetObjectArrayElement(stack, i);
+            auto* text = static_cast<jstring>(env->CallObjectMethod(frame, get_name));
+            ClearException(env);
+            const char* chars = text != nullptr ? env->GetStringUTFChars(text, nullptr) : nullptr;
+            if (chars != nullptr) {
+                std::string name = chars;
+                env->ReleaseStringUTFChars(text, chars);
+                std::replace(name.begin(), name.end(), '.', '/');
+                bool found = false;
+                loader = LoaderOfClass(env, name, get_loader, &found);
+                if (loader != nullptr) {
+                    *from = name;
+                }
+            }
+            ClearException(env);
+            env->DeleteLocalRef(text);
+            env->DeleteLocalRef(frame);
+        }
+        env->DeleteLocalRef(stack);
+        env->DeleteLocalRef(thread);
+    }
+    ClearException(env);
+    env->DeleteLocalRef(thread_class);
+    env->DeleteLocalRef(frame_class);
+    return loader;
+}
+
 // The class loader of the library ART is loading. ART runs JNI_OnLoad inside Runtime.nativeLoad with the
 // library's loader as the thread's class-loader override, and JNI FindClass answers through it there. So the
-// first class a Java_* export names that FindClass resolves to a non-boot class tells us the loader. Must run
-// inside HostJniOnLoad. `from` names the class that was used.
+// first class a Java_* export names that FindClass resolves to a non-boot class tells us the loader. A library may
+// have no such export (The Blockheads' first one has none): then the class that loads it does. Must run inside
+// HostJniOnLoad. `from` names the class that was used.
 jobject LibraryClassLoader(JNIEnv* env, std::string* from) {
     if (g_container == nullptr) {
         return nullptr;
@@ -211,28 +275,24 @@ jobject LibraryClassLoader(JNIEnv* env, std::string* from) {
         // The class part may hold underscores: the longest split first.
         for (std::size_t split = parts.size() - 1; split >= 1; --split) {
             if (++tries > 64) {
-                return nullptr;
+                return CallerClassLoader(env, get_loader, from);
             }
             std::string name;
             for (std::size_t i = 0; i < split; ++i) {
                 name += (i != 0 ? "/" : "") + parts[i];
             }
-            jclass type = env->FindClass(name.c_str());
-            if (type == nullptr) {
-                ClearException(env);
-                continue;
-            }
-            jobject loader = env->CallObjectMethod(type, get_loader);
-            ClearException(env);
-            env->DeleteLocalRef(type);
+            bool found = false;
+            jobject loader = LoaderOfClass(env, name, get_loader, &found);
             if (loader != nullptr) {
                 *from = name;
                 return loader;
             }
-            break;  // a boot class: try the next export
+            if (found) {
+                break;  // a boot class: try the next export
+            }
         }
     }
-    return nullptr;
+    return CallerClassLoader(env, get_loader, from);
 }
 
 std::string FileName(const std::string& path) {
