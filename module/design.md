@@ -257,7 +257,8 @@ in `tools/java-fixes-test.sh`.
   the thread of each window of the activity. An Apportable game's thread waits for a new surface then, which comes only
   after that: black for good, on a real phone too. From `onActivityPaused` to `onActivityResumed` such windows stand
   under another token in `WindowManagerGlobal.mParams`, so the platform passes them by, and `ThreadWindows` sends them
-  the same `setWindowStopped`, with 500 ms for the answer.
+  the same `setWindowStopped`, with 500 ms for the answer. `runtime/src/jni/platform_windows.cpp` finds the list for
+  the app and the module.
 
 ## Frame pacing
 

@@ -11,6 +11,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -18,7 +19,12 @@
 
 #include "../../src/runtime/java_fixes.h"
 
+namespace {
+bool g_thread_windows = false;
+}
+
 extern "C" int __android_log_print(int, const char* tag, const char* format, ...) {
+    g_thread_windows |= std::strstr(format, "does not wait for windows of the game's threads") != nullptr;
     va_list args;
     va_start(args, format);
     std::printf("    %s: ", tag);
@@ -81,6 +87,15 @@ int main(int argc, char** argv) {
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         return 1;
+    }
+    // What the phone runs for a game that draws itself. There is no Application here, so its windows are not watched
+    // after this; the platform's list of windows must still reach ThreadWindows.java.
+    if (std::strcmp(argv[4], "com.example.game") == 0) {
+        tb32::InstallGameWindows(vm, 60, [](JNIEnv*, jclass) -> jint { return 0; }, dex.data(), dex.size());
+        if (!g_thread_windows) {
+            std::printf("    the platform's list of windows was not found\n");
+            return 1;
+        }
     }
     return failures == 0 ? 0 : 1;
 }

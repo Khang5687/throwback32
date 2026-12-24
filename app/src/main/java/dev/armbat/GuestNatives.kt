@@ -1,6 +1,7 @@
 // Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection); setReadOnlyDexEnforced() applies the platform's read-only rule for dynamically loaded dex files by the archive's target SDK.
 // Also: create() takes the native activity's saved state and saveState() answers the next one; keyRefused() brings back a key the archive's native loop left alone.
 // Also: prepareLibrary() unpacks a library before the first start.
+// Also: threadWindows() finds the platform's list of windows.
 // Also: libraryLoaded() and loadGuestFile() take the class loader the library is loaded for; libraryLoaded() takes a path too.
 package dev.armbat
 
@@ -223,6 +224,13 @@ internal object GuestNatives {
      * thread. Null when the class has no such field. [GuestReflection] asks.
      */
     external fun trustedDeclaredField(type: Class<*>, name: String): java.lang.reflect.Field?
+
+    /**
+     * A [ThreadWindows] ([type]) of this process's windows, which logs to [log].
+     * The platform's list of them is looked up the same way. Throws when this
+     * Android has no such list.
+     */
+    external fun threadWindows(type: Class<ThreadWindows>, log: java.util.function.Consumer<String>): ThreadWindows
 
     /**
      * Whether ART refuses a writable dex file loaded at run time, as it does

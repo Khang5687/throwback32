@@ -1568,7 +1568,9 @@ class GuestLauncher(private val host: Activity) {
     private val frameRate = GuestFrameRate(host)
     private val mainCheck = MainThreadCheck { ArmbatLog.w(TAG, it) }
     // The archive's windows are the host's to the platform, which stops the host.
-    private val threadWindows = runCatching { ThreadWindows.ofThisProcess { ArmbatLog.i(TAG, it) } }
+    private val threadWindows = runCatching {
+        GuestNatives.threadWindows(ThreadWindows::class.java) { ArmbatLog.i(TAG, it) }
+    }
         .onFailure { ArmbatLog.w(TAG, "windows: the platform's list is not known: $it") }
         .getOrNull()
 

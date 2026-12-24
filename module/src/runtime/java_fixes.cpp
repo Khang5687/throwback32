@@ -12,10 +12,13 @@
 
 #include <android/log.h>
 
+#include <algorithm>
 #include <chrono>
 #include <iterator>
 #include <string_view>
 #include <thread>
+
+#include "armbat/platform_windows.h"
 
 namespace tb32 {
 namespace {
@@ -261,51 +264,23 @@ void InstallWebView(JNIEnv* env, jclass fixes) {
     }
 }
 
-// ThreadWindows.java gets the platform's list of windows, which its owner keeps in four fields.
+// ThreadWindows.java gets the platform's list of windows.
 void InstallThreadWindows(JNIEnv* env, jclass fixes) {
-    jclass type = env->FindClass("android/view/WindowManagerGlobal");
-    jclass root = env->FindClass("android/view/ViewRootImpl");
-    if (Threw(env, "WindowManagerGlobal")) {
+    armbat::PlatformWindows windows{};
+    if (const char* missing = armbat::FindPlatformWindows(env, windows); missing != nullptr) {
+        Threw(env, missing);
         return;
     }
-    const jmethodID get = env->GetStaticMethodID(type, "getInstance", "()Landroid/view/WindowManagerGlobal;");
-    if (Threw(env, "WindowManagerGlobal.getInstance")) {
-        return;
-    }
-    jobject global = env->CallStaticObjectMethod(type, get);
-    if (Threw(env, "the list of windows")) {
-        return;
-    }
-    static constexpr const char* kFields[][2] = {{"mLock", "Ljava/lang/Object;"},
-                                                 {"mViews", "Ljava/util/ArrayList;"},
-                                                 {"mRoots", "Ljava/util/ArrayList;"},
-                                                 {"mParams", "Ljava/util/ArrayList;"}};
-    jobject lists[std::size(kFields)];
-    for (std::size_t i = 0; i < std::size(kFields); ++i) {
-        const jfieldID field = env->GetFieldID(type, kFields[i][0], kFields[i][1]);
-        if (Threw(env, kFields[i][0])) {
-            return;
-        }
-        lists[i] = env->GetObjectField(global, field);
-    }
-    const jfieldID handler = env->GetFieldID(root, "mHandler", "Landroid/view/ViewRootImpl$ViewRootHandler;");
-    if (Threw(env, "ViewRootImpl.mHandler")) {
-        return;
-    }
-    const jmethodID set_stopped = env->GetMethodID(root, "setWindowStopped", "(Z)V");
-    if (Threw(env, "ViewRootImpl.setWindowStopped")) {
-        return;
-    }
-    const jmethodID install = env->GetStaticMethodID(
-        fixes, "threadWindows",
-        "(Ljava/lang/Object;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/lang/reflect/Field;"
-        "Ljava/lang/reflect/Method;)V");
+    const jmethodID install =
+        env->GetStaticMethodID(fixes, "threadWindows", "(" ARMBAT_PLATFORM_WINDOWS_TYPES ")V");
     if (Threw(env, "ModuleFixes.threadWindows")) {
         return;
     }
-    env->CallStaticVoidMethod(fixes, install, lists[0], lists[1], lists[2], lists[3],
-                              env->ToReflectedField(root, handler, JNI_FALSE),
-                              env->ToReflectedMethod(root, set_stopped, JNI_FALSE));
+    jvalue arguments[armbat::PlatformWindows::kCount];
+    std::transform(std::begin(windows.values), std::end(windows.values), arguments, [](jobject value) {
+        return jvalue{.l = value};
+    });
+    env->CallStaticVoidMethodA(fixes, install, arguments);
     if (!Threw(env, "the windows of other threads")) {
         FIX_LOG("java fixes: the main thread does not wait for windows of the game's threads");
     }

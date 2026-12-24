@@ -76,8 +76,9 @@ public final class ThreadWindows {
     /**
      * WindowManagerGlobal's {@code mLock}, {@code mViews}, {@code mRoots} and
      * {@code mParams} (one entry a window in each list), ViewRootImpl's
-     * {@code mHandler} and {@code setWindowStopped}. Hidden API: the module's
-     * java_fixes.cpp looks them up, the app uses {@link #ofThisProcess}.
+     * {@code mHandler} and {@code setWindowStopped}. Hidden API, refused to
+     * this app's own classes: native code looks them up and calls this
+     * (runtime/include/armbat/platform_windows.h).
      */
     public ThreadWindows(Object lock, List<View> views, List<?> roots, List<WindowManager.LayoutParams> params,
             Field handlerOf, Method setStopped, Consumer<String> log) {
@@ -90,28 +91,6 @@ public final class ThreadWindows {
         this.log = log;
         handlerOf.setAccessible(true);
         setStopped.setAccessible(true);
-    }
-
-    /** For a process that may look hidden API up. */
-    @SuppressWarnings("unchecked")
-    public static ThreadWindows ofThisProcess(Consumer<String> log) throws ReflectiveOperationException {
-        Class<?> type = Class.forName("android.view.WindowManagerGlobal");
-        Class<?> root = Class.forName("android.view.ViewRootImpl");
-        Object global = type.getMethod("getInstance").invoke(null);
-        return new ThreadWindows(
-                get(type, global, "mLock"),
-                (List<View>) get(type, global, "mViews"),
-                (List<?>) get(type, global, "mRoots"),
-                (List<WindowManager.LayoutParams>) get(type, global, "mParams"),
-                root.getDeclaredField("mHandler"),
-                root.getDeclaredMethod("setWindowStopped", boolean.class),
-                log);
-    }
-
-    private static Object get(Class<?> type, Object target, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
     }
 
     /** {@code activity} pauses: the platform may stop it next. */

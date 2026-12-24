@@ -82,6 +82,7 @@ add_library(armbat_core STATIC
     src/loader/dex_methods.cpp
     src/loader/relocations.cpp
     src/jni/jni_bridge.cpp
+    src/jni/platform_windows.cpp
     src/runtime/crash_handler.cpp
     src/runtime/handles.cpp
     src/runtime/linked_files.cpp
@@ -332,7 +333,7 @@ option(ARMBAT_SELFTEST_IN_APK "Embed the selftest suites and fixtures in the APK
 # The app's libraries; the host build has no app.
 if(NOT ARMBAT_HOST_BUILD)
     add_library(armbat_jni SHARED src/jni/armbat_jni.cpp src/jni/armbat_container.cpp
-        src/jni/linked_files_jni.cpp)
+        src/jni/linked_files_jni.cpp src/jni/thread_windows_jni.cpp)
     target_link_libraries(armbat_jni PRIVATE armbat_core log armbat_warnings)
     target_compile_options(armbat_jni PRIVATE
         -ffunction-sections -fdata-sections -fvisibility=hidden)

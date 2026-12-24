@@ -23,12 +23,13 @@ javac -nowarn -d "$work/fixes" -classpath "$android" "$here/java-fixes/android/u
     "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/OfflineNetwork.java" "$app/RateRetry.java" \
     "$app/ThreadWindows.java"
 javac -nowarn -d "$work/game" "$here/java-fixes/Game.java" "$here/java-fixes/dalvik/system/InMemoryDexClassLoader.java" \
-    "$here/java-fixes/android/net/"*.java "$here/java-fixes/android/os/"*.java
+    "$here/java-fixes/android/net/"*.java "$here/java-fixes/android/os/"*.java \
+    "$here/java-fixes/android/view/"*.java
 # The NDK's jni.h: the calls sit at the same places in the JVM's table.
 g++ -std=c++20 -Wall -Wextra -I"$root/runtime/host/include" \
     -DARMBAT_NDK_JNI_H="\"$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h\"" \
     -o "$work/java-fixes-test" "$here/java-fixes/main.cpp" "$root/module/src/runtime/java_fixes.cpp" \
-    -L"$jdk/lib/server" -Wl,-rpath,"$jdk/lib/server" -ljvm -pthread
+    "$root/runtime/src/jni/platform_windows.cpp" -I"$root/runtime/include" -L"$jdk/lib/server" -Wl,-rpath,"$jdk/lib/server" -ljvm -pthread
 
 # The https server's own certificate, for this run.
 rm -f "$work/server.p12"

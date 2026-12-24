@@ -44,7 +44,7 @@ class ThreadWindowsTest {
 
     @Before
     fun openWindow() {
-        windows = ThreadWindows.ofThisProcess(lines::add)
+        windows = threadWindows()
         game = Robolectric.buildActivity(Activity::class.java).setup()
         onGameThread { dialog = Dialog(game.get()).apply { setContentView(View(context)); show() } }
     }
@@ -66,10 +66,25 @@ class ThreadWindowsTest {
     private val platform = Class.forName("android.view.WindowManagerGlobal")
     private val global = platform.getMethod("getInstance").invoke(null)
 
+    private fun <T> list(name: String): T {
+        @Suppress("UNCHECKED_CAST")
+        return platform.getDeclaredField(name).apply { isAccessible = true }.get(global) as T
+    }
+
+    /** As the native lookup makes it (GuestNatives.threadWindows): the JVM has no hidden API rules. */
+    private fun threadWindows(): ThreadWindows {
+        val root = Class.forName("android.view.ViewRootImpl")
+        return ThreadWindows(
+            list("mLock"), list("mViews"), list("mRoots"), list("mParams"), root.getDeclaredField("mHandler"),
+            root.getDeclaredMethod("setWindowStopped", Boolean::class.javaPrimitiveType), lines::add,
+        )
+    }
+
     /** The game's window in one of the platform's lists. */
     private fun entry(name: String): Any {
-        fun list(name: String) = platform.getDeclaredField(name).apply { isAccessible = true }.get(global) as List<*>
-        return list(name)[list("mViews").indexOf(root)]!!
+        val views: List<View> = list("mViews")
+        val entries: List<Any> = list(name)
+        return entries[views.indexOf(root)]
     }
 
     private fun stopped(): Boolean = entry("mRoots").let {
