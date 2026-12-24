@@ -158,8 +158,9 @@ if(ARMBAT_HOST_BUILD)
         add_executable(tb32-prop-${_tb32_name} "${_tb32_source}")
         target_include_directories(tb32-prop-${_tb32_name} PRIVATE "${PROJECT_SOURCE_DIR}/runtime/src")
         target_include_directories(tb32-prop-${_tb32_name} PRIVATE "${PROJECT_SOURCE_DIR}/runtime/src/hle")
-        # Dynarmic's own headers (the saved blocks) include mcl and fmt.
+        # Dynarmic's own headers (the saved blocks, its IR) include mcl, fmt and boost.
         target_link_libraries(tb32-prop-${_tb32_name} PRIVATE armbat_core dynarmic merry::mcl fmt::fmt armbat_warnings)
+        target_include_directories(tb32-prop-${_tb32_name} SYSTEM PRIVATE "${Boost_INCLUDE_DIR}")
         # The media_* tests read the NDK's own headers (SLES, android, EGL); without the folder they print SKIP.
         if(EXISTS "${_tb32_ndk_include}/SLES")
             target_compile_options(tb32-prop-${_tb32_name} PRIVATE "SHELL:-idirafter ${_tb32_ndk_include}")

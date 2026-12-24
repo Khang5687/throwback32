@@ -6,7 +6,8 @@
 // all ends as if the page had been there from the start. Boehm's collector and
 // every guest SIGSEGV handler live by this. So does an access the host's page
 // refuses although the guest may make it: the callbacks do it, and it aborts
-// nothing. Without fastmem, with it, and with blocks that give it up.
+// nothing. Without fastmem, with it, and with blocks that give it up. And a load
+// that would fault does, also when its value is written over at once.
 #include "property.h"
 
 #include <sys/mman.h>
@@ -22,9 +23,14 @@
 #include <string>
 #include <vector>
 
+#include "dynarmic/frontend/A32/a32_location_descriptor.h"
+#include "dynarmic/frontend/A32/translate/a32_translate.h"
+#include "dynarmic/frontend/A32/translate/translate_callbacks.h"
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/ir/basic_block.h"
+#include "dynarmic/ir/opt/passes.h"
 
 namespace {
 
@@ -407,6 +413,15 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
     machine.Set(program.start);
     machine.Run();
     if (!env.aborted) {
+        // Alone in its block an instruction has nothing around it to drop it for.
+        fill();
+        machine.Set(program.start);
+        for (std::size_t i = 0; i < program.code.size() && !env.ended && !env.refused; ++i) {
+            machine.Step();
+            if (env.aborted) {
+                return std::string(access.name) + (program.thumb ? ", thumb" : ", arm") + ": faults alone, not in its block";
+            }
+        }
         return {};
     }
     ++g_aborts;
@@ -471,6 +486,64 @@ std::string OneAbort(Machine& machine, std::uint8_t* base, prop::Random& random)
     return {};
 }
 
+// The passes of the arm64 backend, which can be run on any host: a load whose
+// register the block writes again is not one to leave out, it may fault.
+struct Words final : Dynarmic::A32::TranslateCallbacks {
+    std::vector<std::uint32_t> code;
+
+    std::optional<std::uint32_t> MemoryReadCode(std::uint32_t at) override {
+        const std::size_t index = (at - kCode) / 4;
+        return index < code.size() ? code[index] : 0xEF000000u;  // svc
+    }
+    bool PreCodeReadHook(bool, std::uint32_t, Dynarmic::A32::IREmitter&) override { return true; }
+    void PreCodeTranslationHook(bool, std::uint32_t, Dynarmic::A32::IREmitter&) override {}
+    std::uint64_t GetTicksForCode(bool, std::uint32_t, std::uint32_t) override { return 1; }
+};
+
+std::string DeadLoads(prop::Random& random) {
+    struct Load {
+        const char* name;
+        std::uint32_t load;
+        std::uint32_t over;  // writes what it loaded
+        int reads;
+    };
+    static constexpr Load kLoads[] = {
+        {"ldr", 0xE5940000, 0xE3A00000, 1},           // ldr r0, [r4]; mov r0, #0
+        {"ldrb", 0xE5D40000, 0xE3A00000, 1},
+        {"ldrsh", 0xE1D400F0, 0xE3A00000, 1},
+        {"ldm", 0xE8940001, 0xE3A00000, 1},           // ldm r4, {r0}
+        {"vldr d0", 0xED940B00, 0xF2800010, 1},       // vldr d0, [r4]; vmov.i32 d0, #0
+        {"vld1 q8", 0xF4640A8F, 0xF2C00050, 1},       // vld1.32 {d16, d17}, [r4]; vmov.i32 q8, #0
+    };
+    const Load& form = kLoads[random.Below(std::size(kLoads))];
+    Words words;
+    for (std::uint32_t i = random.Below(3); i > 0; --i) {
+        words.code.push_back(0xE2855001);  // add r5, r5, #1
+    }
+    words.code.push_back(form.load);
+    for (std::uint32_t i = random.Below(3); i > 0; --i) {
+        words.code.push_back(0xE2866001);
+    }
+    words.code.push_back(form.over);
+    const Dynarmic::A32::LocationDescriptor at{kCode, Dynarmic::A32::PSR{0x10}, Dynarmic::A32::FPSCR{}};
+    Dynarmic::IR::Block block = Dynarmic::A32::Translate(
+        at, &words, {.arch_version = Dynarmic::A32::ArchVersion::v7, .vfp_doubleword_accesses = true, .quad_accesses = true});
+    namespace Opt = Dynarmic::Optimization;
+    Opt::PolyfillPass(block, {});
+    Opt::A32GetSetElimination(block, {.convert_nzc_to_nz = true, .memory_access_is_barrier = true, .forward_fpscr_flags = true});
+    Opt::DeadCodeElimination(block);
+    Opt::ConstantPropagation(block);
+    Opt::DeadCodeElimination(block);
+    int reads = 0;
+    for (const auto& inst : block) {
+        reads += inst.IsMemoryRead() ? 1 : 0;
+    }
+    if (reads != form.reads) {
+        return std::string(form.name) + ": " + std::to_string(reads) + " memory reads are left, not " + std::to_string(form.reads);
+    }
+    return {};
+}
+
 }  // namespace
 
 int main() {
@@ -493,6 +566,7 @@ int main() {
                 [&](prop::Random& random) { return OneAbort(faults, base, random); });
     prop::Check("nor one in a block that is made again without", 9000,
                 [&](prop::Random& random) { return OneAbort(gives_up, base, random); });
+    prop::Check("a load nobody reads is still a load", 200, DeadLoads);
     std::printf("%d aborts\n", g_aborts);
     return prop::Finish();
 }

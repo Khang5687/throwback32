@@ -1,0 +1,24 @@
+ir: a load whose value is written over in the same block is still done
+
+Dead code elimination took a memory read without uses away. On arm64, where the
+sets of guest registers are thinned out first (A32GetSetElimination), that is
+every load into a register the block writes again: `ldrb r0, [r4]; mov r0, #0`.
+The guest makes such a load for its fault. A null check, a probe of a page and
+a touch past the end of a file did nothing at all, and no signal came.
+
+A read of constant memory still goes: its uses are replaced and it is an
+Identity by the time this pass looks (A32ConstantMemoryReads).
+
+diff --git a/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp b/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
+--- a/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
++++ b/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
+@@ -14,7 +14,8 @@ void DeadCodeElimination(IR::Block& block) {
+     // We iterate over the instructions in reverse order.
+     // This is because removing an instruction reduces the number of uses for earlier instructions.
+     for (auto& inst : mcl::iterator::reverse(block)) {
+-        if (!inst.HasUses() && !inst.MayHaveSideEffects()) {
++        // Throwback32: a read may fault, and that is what some are there for.
++        if (!inst.HasUses() && !inst.MayHaveSideEffects() && !inst.IsMemoryRead()) {
+             inst.Invalidate();
+         }
+     }
