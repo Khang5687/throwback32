@@ -185,10 +185,10 @@ Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
   other phones use the module's own zygote, untested. See [Other phones](#other-phones).
 - **The first start of a 32-bit app is slower.** The translator sets up the 32-bit system libraries for it. From
   the second start on it does that while Android still prepares the app.
-- **Spider-Man Unlimited** (the copy we test) does not get into the game: a black screen, or a crash in the
-  app's own network check.
-- **GreenAddress** (an old wallet app) shows raw page text: it needs a browser feature Chrome removed. Not a
-  module problem.
+- **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: the file it downloads comes empty. With
+  its data file in place and **Play offline** on, it reaches its menu.
+- **GreenAddress** (an old wallet app) shows raw page text in 0.2.2 and older: it needs a browser feature Chrome
+  removed. The release after 0.2.2 gives it that feature. Not yet seen on a phone.
 - **Minetest 0.4** shows its menu but cannot save worlds to `/sdcard/Minetest`. Android 10 and newer keep an app
   like it out of that folder. "All files access" should let it in (not tried yet), once, as root:
   `appops set --uid net.minetest.minetest MANAGE_EXTERNAL_STORAGE allow`. In the Throwback32 app it saves.

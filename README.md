@@ -85,7 +85,7 @@ buttons. It did not log in or play.
 |---|---|
 | Adobe Acrobat Reader | Sign-in screen |
 | Angry Birds | In a level, with the "how to play" box |
-| Angry Birds Go 1.0.1 | In a race, with the data file added |
+| Angry Birds Go 1.0.1 | In a race, with the data file added. May need **Play offline** |
 | Angry Birds Rio | Main menu |
 | Angry Birds Star Wars | Main menu |
 | Asphalt 8: Airborne | In a race, with **Play offline** on |
@@ -189,6 +189,9 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
   time and the phone may get warmer.
 - **Plants vs. Zombies 2** and **Epic Citadel** cannot download their game files
   anymore. Add the `.obb` data file together with the APK.
+- **Angry Birds Go** 1.0.1 can stop at "Download failed" when it is online: a
+  file it downloads arrives empty. Add the `.obb` data file and turn on
+  **Play offline**.
 - **Netflix** closes at start in 0.1.3 and older. The release after 0.1.3 gets
   further, then Netflix says it cannot reach its service. We do not know why
   yet.
