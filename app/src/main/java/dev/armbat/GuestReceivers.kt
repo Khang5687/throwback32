@@ -532,6 +532,11 @@ internal object GuestReceivers {
     fun serviceFilters(apkPath: String?, packageName: String): Map<String, List<IntentFilter>> =
         readFilters(apkPath, packageName, "service").mapValues { (_, filters) -> filters.map { it.build() } }
 
+    /** The same of the `<receiver>` elements, for the package manager's queries without a class. */
+    @JvmStatic
+    fun receiverFilters(apkPath: String?, packageName: String): Map<String, List<IntentFilter>> =
+        readFilters(apkPath, packageName, "receiver").mapValues { (_, filters) -> filters.map { it.build() } }
+
     /**
      * The intent filters of the archive's `<activity>` elements, by class
      * name, for its implicit starts of its own activities (Viber starts its
