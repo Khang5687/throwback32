@@ -34,6 +34,10 @@ Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）。由脚本在租用的�
 
 OnePlus 13 上的 Subway Surfers（地铁跑酷），真人操作。图表显示帧时间。
 
+<img src="assets/clips/oneplus-13-helix-jump.webp" width="270" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Helix Jump，带帧时间图">
+
+OnePlus 13 上的 Helix Jump：先是首次启动和第二次启动的并排对比（2.5 倍速），然后是实际速度的游戏画面。由电脑上的脚本操作。
+
 </div>
 
 为了减小文件，这里的动图只有 20 到 24 fps。画面里的 fps 数字是游戏在手机上的实际速度。
@@ -84,12 +88,13 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 | Angry Birds Rio（愤怒的小鸟 里约） | 主菜单 |
 | Angry Birds Star Wars（愤怒的小鸟 星球大战） | 主菜单 |
 | Asphalt 8: Airborne（狂野飙车 8） | 比赛中，需打开**离线游玩** |
+| Batman: Arkham Origins（蝙蝠侠：阿卡姆起源） | 新手教程中，需添加数据文件并打开**离线游玩** |
 | Candy Crush Saga | 主菜单 |
 | Candy Crush Soda Saga | 主菜单 |
 | Chrome | 欢迎画面 |
 | Create Your Frisk | 战斗中，带模组 |
 | Dropbox | 注册画面 |
-| Epic Citadel | 首个画面，需添加数据文件 |
+| Epic Citadel | 小镇中，需添加数据文件 |
 | ES File Explorer（ES 文件浏览器） | 文件列表 |
 | Facebook | 登录 |
 | Facebook Lite | 登录 |
@@ -176,6 +181,7 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 - **Asphalt 8（狂野飙车 8）** 的旧服务器没有回应时，会卡在年龄问题之后。请先让它下载完文件，再在详情页面打开**离线游玩**，然后重新启动。
 - **Asphalt 8（狂野飙车 8）** 每秒画 30 帧。它的详情页面有一个 **60 fps** 开关，默认关闭：画面更流畅，但比赛会比实际时间慢约 5%，手机也可能更热。
 - **Plants vs. Zombies 2（植物大战僵尸 2）** 和 **Epic Citadel** 已无法下载游戏文件。请把 `.obb` 数据文件和 APK 一起添加。
+- **The Blockheads** 在应用中可以进入主菜单，但打开世界时会关闭；使用 root 模块时无法启动。我们正在修复。
 - **Angry Birds Go（愤怒的小鸟 GO）** 1.0.1 联网时会停在“Download failed”：下载到的文件是空的。请添加 `.obb` 数据文件，并打开**离线游玩**。
 - **Netflix** 会提示无法连接它的服务，然后关闭。原因还不清楚。
 - **Soul Knight（元气骑士）** 第一次启动时会关闭，使用 root 模块时也一样：游戏里的一个附加组件在找它还没有解压的文件。再启动一次就能玩。

@@ -4,6 +4,15 @@
 The module manager (KernelSU, Magisk, APatch) shows this file when it offers an update.
 `update.json` points at the newest zip; `tools/bump-update-json.sh` rewrites it at release time.
 
+## 0.2.4
+
+- Batman: Arkham Origins no longer closes at its start. The game is now offered only the kind of textures its data
+  file holds. A Google sign-in box comes first: tap Cancel.
+- A game that unpacks its main library itself is started with that library. Asphalt 8 1.6.0 closed after a few
+  seconds without it (not yet seen on a phone).
+- A rare crash when a game starts many threads while one of them takes a signal.
+- The Blockheads still does not start with the module.
+
 ## 0.2.3
 
 - Asphalt 8 has a **60 fps** switch in the Throwback32 app (the game's own limit is 30). It says what it costs first:

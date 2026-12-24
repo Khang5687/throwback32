@@ -1,0 +1,3 @@
+Fixes for crashes that players sent in. Thank you for the reports.
+Batman: Arkham Origins gets to its tutorial. Add its .obb data file and turn on Play offline.
+Fixed crashes in Battlepillars, Clash Of Zombies, City Run, Chroisen2 and Garden Rescue. We have no copy of these games, so please tell us if they work.

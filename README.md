@@ -35,6 +35,11 @@ Angry Birds on a Pixel 9 Pro XL. A script played it on a rented phone.
 
 Subway Surfers on a OnePlus 13, played by hand. The graph shows frame times.
 
+<img src="assets/clips/oneplus-13-helix-jump.webp" width="270" alt="Helix Jump playing in Throwback32 on a OnePlus 13 at 60 fps, with a frame time graph">
+
+Helix Jump on a OnePlus 13: the first and second start side by side at 2.5x
+speed, then play at real speed. A script on a PC played it.
+
 </div>
 
 The clips here run at 20 to 24 fps to keep the files small. The fps number in
@@ -89,12 +94,13 @@ buttons. It did not log in or play.
 | Angry Birds Rio | Main menu |
 | Angry Birds Star Wars | Main menu |
 | Asphalt 8: Airborne | In a race, with **Play offline** on |
+| Batman: Arkham Origins | In the tutorial, with the data file added and **Play offline** on |
 | Candy Crush Saga | Main menu |
 | Candy Crush Soda Saga | Main menu |
 | Chrome | Welcome screen |
 | Create Your Frisk | In a fight, with a mod |
 | Dropbox | Sign-up screen |
-| Epic Citadel | Its first screen, with the data file added |
+| Epic Citadel | In the town, with the data file added |
 | ES File Explorer | File list |
 | Facebook | Login |
 | Facebook Lite | Login |
@@ -190,6 +196,8 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: a
   file it downloads arrives empty. Add the `.obb` data file and turn on
   **Play offline**.
+- **The Blockheads** gets to its menu in the app, but closes when you open a
+  world. With the root module it does not start. We are working on it.
 - **Netflix** says it cannot reach its service, then closes. We do not know why
   yet.
 - **Soul Knight** closes the first time you start it, also with the root module.
