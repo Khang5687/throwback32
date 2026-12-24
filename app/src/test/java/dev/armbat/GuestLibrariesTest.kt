@@ -10,6 +10,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.FutureTask
 import java.util.function.Supplier
 
 /**
@@ -107,6 +108,9 @@ class GuestLibrariesTest {
         }
         // The archive's loader hands a question of the hidden class on.
         assertSame(hidden, hidden.asks(archive.make(HandsOn::class.java, container), "findLibrary").get())
-        assertNull("nobody but the container asks", container.get())
+        // On a thread of its own: Gradle's test worker, below this method, has a loader of its own too.
+        val alone = FutureTask { container.get() }
+        Thread(alone).start()
+        assertNull("nobody but the container asks", alone.get())
     }
 }
