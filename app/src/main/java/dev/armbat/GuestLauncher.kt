@@ -1566,6 +1566,7 @@ class GuestLauncher(private val host: Activity) {
     private var session: Session? = null
     private var hosted: Hosted? = null
     private val frameRate = GuestFrameRate(host)
+    private val mainCheck = MainThreadCheck { ArmbatLog.w(TAG, it) }
 
     /**
      * Activities of the archive the container already ended. The platform
@@ -3221,6 +3222,7 @@ class GuestLauncher(private val host: Activity) {
         presence.hostPaused()
         hosted?.let {
             settleDown(it, stop = false)
+            mainCheck.left()
         }
     }
 
