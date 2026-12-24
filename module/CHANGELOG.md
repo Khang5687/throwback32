@@ -25,7 +25,7 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when
   that fails. Before, the module reported success and the library was missing (Facebook).
 - A game that starts several processes at once right after its install no longer loses the race to unpack our system
-  files and closes (seen in Rolling Sky; not yet seen fixed on a phone). When the libraries of a game do not load, the
+  files and closes (Rolling Sky). When the libraries of a game do not load, the
   game is told so, with the reason.
 - About every second start of a game that had its translations saved still loaded thousands of them the slow way.
   Android's own libraries lie at the same place at every start now, so the saved code always fits (not yet seen on a
