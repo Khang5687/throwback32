@@ -7,9 +7,11 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Display;
+import android.view.View;
 import android.view.WindowManager;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.Proxy;
@@ -17,6 +19,7 @@ import java.net.URL;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -26,7 +29,7 @@ import java.util.Map;
  * go in through the platform's own seams. java_fixes.cpp loads this class
  * from memory, only in the processes that need it, and calls the entry points
  * below. What a fix does is the app's own code: GuestHttp, GuestWebView,
- * FrameRates, GuestSurfaces, FpsLimit, OfflineNetwork.
+ * FrameRates, GuestSurfaces, FpsLimit, OfflineNetwork, ThreadWindows.
  */
 public final class ModuleFixes {
     private ModuleFixes() {
@@ -101,6 +104,16 @@ public final class ModuleFixes {
     public static void gameWindows(Method currentApplication, float rate) {
         watch(currentApplication, new GameWindows(rate));
     }
+
+    /** ThreadWindows for the activities of {@link #gameWindows}, which follows; the arguments are its constructor's. */
+    public static void threadWindows(Object lock, List<View> views, List<?> roots,
+            List<WindowManager.LayoutParams> params, Field handlerOf, Method setStopped) {
+        threadWindows = new ThreadWindows(lock, views, roots, params, handlerOf, setStopped, line ->
+                ArmbatLog.INSTANCE.i("Armbat", line));
+    }
+
+    /** Null when the platform's list of windows could not be found. */
+    private static ThreadWindows threadWindows;
 
     /** How many EGL window surfaces the guest made so far (java_fixes.cpp registers it). */
     static native int windowSurfaces();
@@ -201,7 +214,17 @@ public final class ModuleFixes {
         }
 
         @Override
+        public void onActivityStarted(Activity activity) {
+            if (threadWindows != null) {
+                threadWindows.started(activity);
+            }
+        }
+
+        @Override
         public void onActivityResumed(Activity activity) {
+            if (threadWindows != null) {
+                threadWindows.restored(activity);
+            }
             float rate = ask(activity, "resumed");
             retries.computeIfAbsent(activity, it -> new RateRetry(it, line ->
                     ArmbatLog.INSTANCE.i("Armbat", "display: " + line))).asked(rate);
@@ -215,11 +238,24 @@ public final class ModuleFixes {
             if (retry != null) {
                 retry.stop();
             }
+            if (threadWindows != null) {
+                threadWindows.paused(activity);
+            }
+        }
+
+        @Override
+        public void onActivityStopped(Activity activity) {
+            if (threadWindows != null) {
+                threadWindows.stopped(activity);
+            }
         }
 
         @Override
         public void onActivityDestroyed(Activity activity) {
             retries.remove(activity);
+            if (threadWindows != null) {
+                threadWindows.restored(activity);
+            }
         }
 
         private float ask(Activity activity, String why) {

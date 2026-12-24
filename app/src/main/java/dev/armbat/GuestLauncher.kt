@@ -1567,6 +1567,10 @@ class GuestLauncher(private val host: Activity) {
     private var hosted: Hosted? = null
     private val frameRate = GuestFrameRate(host)
     private val mainCheck = MainThreadCheck { ArmbatLog.w(TAG, it) }
+    // The archive's windows are the host's to the platform, which stops the host.
+    private val threadWindows = runCatching { ThreadWindows.ofThisProcess { ArmbatLog.i(TAG, it) } }
+        .onFailure { ArmbatLog.w(TAG, "windows: the platform's list is not known: $it") }
+        .getOrNull()
 
     /**
      * Activities of the archive the container already ended. The platform
@@ -3216,10 +3220,14 @@ class GuestLauncher(private val host: Activity) {
     }
 
     /** The container is on its way to the screen; [resume] follows and brings the archive along. */
-    fun hostStarted() = presence.hostStarted(alive = session != null)
+    fun hostStarted() {
+        threadWindows?.started(host)
+        presence.hostStarted(alive = session != null)
+    }
 
     fun pause() {
         presence.hostPaused()
+        threadWindows?.paused(host)
         hosted?.let {
             settleDown(it, stop = false)
             mainCheck.left()
@@ -3232,6 +3240,7 @@ class GuestLauncher(private val host: Activity) {
      * ([busy]).
      */
     fun stop(busy: Boolean) {
+        threadWindows?.stopped(host)
         presence.hostStopped()
         hosted?.let { settleDown(it, stop = true) }
         if (over && !busy) {
@@ -3483,6 +3492,7 @@ class GuestLauncher(private val host: Activity) {
     )
 
     fun resume() {
+        threadWindows?.restored(host)
         presence.hostResumed()
         hideLateWindows()
         hosted?.let(::lift)

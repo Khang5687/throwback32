@@ -223,7 +223,7 @@ before us. The module logs it and stays idle.
 The container app rewrites a guest's Java calls (GuestDex). Here ART runs the installed app as it is, so a fix
 for the app's Java side goes in through a seam the platform has. `src/fixes/java` holds the module's side; the
 rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`, `FrameRates.java`,
-`GuestSurfaces.java`), so both modes follow one source. `src/fixes/build.sh` compiles them into one dex, which
+`GuestSurfaces.java`, `ThreadWindows.java`), so both modes follow one source. `src/fixes/build.sh` compiles them into one dex, which
 `libtb32_runtime.so` carries.
 
 - **Who gets it.** The packages in `kFixes` (`src/runtime/java_fixes.cpp`), games that play offline, and apps with a library linked against
@@ -253,6 +253,11 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
 
 A new per-game fix: a rule in the app's code, an entry point in `ModuleFixes.java`, a line in `kFixes`, and a case
 in `tools/java-fixes-test.sh`.
+- **Leaving a game with a window on its own thread.** Since Android 10 `Activity.performStop` waits, with no limit, for
+  the thread of each window of the activity. An Apportable game's thread waits for a new surface then, which comes only
+  after that: black for good, on a real phone too. From `onActivityPaused` to `onActivityResumed` such windows stand
+  under another token in `WindowManagerGlobal.mParams`, so the platform passes them by, and `ThreadWindows` sends them
+  the same `setWindowStopped`, with 500 ms for the answer.
 
 ## Frame pacing
 

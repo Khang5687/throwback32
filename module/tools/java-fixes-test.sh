@@ -20,7 +20,8 @@ sh "$root/module/src/fixes/build.sh" "$work/fixes.dex"
 # The same sources for the JVM, with this folder's Log in place of android.jar's, which only throws.
 javac -nowarn -d "$work/fixes" -classpath "$android" "$here/java-fixes/android/util/Log.java" \
     "$root/module/src/fixes/java/dev/armbat/"*.java "$app/FpsLimit.java" "$app/FrameRates.java" "$app/GuestHttp.java" \
-    "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/OfflineNetwork.java" "$app/RateRetry.java"
+    "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/OfflineNetwork.java" "$app/RateRetry.java" \
+    "$app/ThreadWindows.java"
 javac -nowarn -d "$work/game" "$here/java-fixes/Game.java" "$here/java-fixes/dalvik/system/InMemoryDexClassLoader.java" \
     "$here/java-fixes/android/net/"*.java "$here/java-fixes/android/os/"*.java
 # The NDK's jni.h: the calls sit at the same places in the JVM's table.

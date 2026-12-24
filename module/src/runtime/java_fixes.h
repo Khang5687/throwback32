@@ -21,7 +21,8 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
 // The windows of an app that draws with OpenGL or Vulkan itself, from now on. Each asks the panel for `rate`, or for
 // the default 60 when the panel does not have it or it is 0 (FrameRates.java): a 120 Hz panel runs a game that steps
 // its world once per frame at double speed. And an engine that missed its surface is told of it again
-// (GuestSurfaces.java); `window_surfaces` says how many EGL window surfaces the guest made so far.
+// (GuestSurfaces.java). And a window the game opened on a thread of its own does not hold the main thread when the game
+// is left (ThreadWindows.java). `window_surfaces` says how many EGL window surfaces the guest made so far.
 void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass), const void* dex,
                         std::size_t dex_size);
 
