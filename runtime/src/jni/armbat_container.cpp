@@ -6,7 +6,7 @@
 // Also: GuestNatives.prepareLibrary unpacks a library of an archive that was not started yet.
 // Also: GuestNatives.exiting ends the process first thing in exit(); GuestNatives.finishTranslations saves the last translations before a kill.
 // Also: GuestNatives.libraryLoaded and loadGuestFile take the class loader the library is loaded for (LibraryEntryScope).
-// Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough).
+// Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough), and its native PendingIntent factories to GuestPendingIntents (MakePendingThrough).
 // Also: GuestNatives.libraryLoaded takes the path a System.load gave (LateLibraryPath).
 #include <jni.h>
 
@@ -418,6 +418,13 @@ Java_dev_armbat_GuestNatives_registerNatives(JNIEnv* env, jobject /*self*/, jobj
         }
         g_container->Jni().ShowThrough(env, ui);
         env->DeleteLocalRef(ui);
+        jclass const pending = env->FindClass("dev/armbat/GuestPendingIntents");
+        if (pending == nullptr) {
+            env->ExceptionClear();
+            ARMBAT_LOG_WARN("Armbat", "jni: no GuestPendingIntents, a native PendingIntent stays the platform's");
+        }
+        g_container->Jni().MakePendingThrough(env, pending);
+        env->DeleteLocalRef(pending);
         text = g_container->Jni().RegisterExports(env, loader);
         const auto registered = std::chrono::steady_clock::now();
         ARMBAT_LOG_INFO("Armbat", "startup: natives registered at %lld ms",

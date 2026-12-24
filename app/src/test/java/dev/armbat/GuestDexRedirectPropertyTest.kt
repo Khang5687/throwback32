@@ -155,6 +155,7 @@ class GuestDexRedirectPropertyTest {
             "android.content.pm.ShortcutManager", "android.accounts.AccountManager", "android.webkit.WebChromeClient", "java.lang.Class",
             "android.os.UserManager", "android.content.RestrictionsManager", "java.net.URL", "dalvik.system.DexFile", "android.util.Log",
             "android.app.Dialog", "android.app.Activity", "android.widget.Toast", "android.app.Service", "java.lang.ClassLoader",
+            "android.content.pm.PackageItemInfo",
         )
 
         private const val STRING = "Ljava/lang/String;"

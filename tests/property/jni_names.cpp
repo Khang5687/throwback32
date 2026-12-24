@@ -556,6 +556,126 @@ std::string ShowsThroughTheContainer(prop::Random& random) {
     return java.misuse;
 }
 
+// A PendingIntent a library makes is made by the container's method of the same
+// name and signature, with what was passed; any other call, and every one
+// without a container's method, goes where it was sent. Battlepillars (Mono)
+// makes its Java calls from native code, where no dex rewrite sees them.
+std::string PendingThroughTheContainer(prop::Random& random) {
+    Guest& guest = *g_guest;
+    Java& java = J();
+    static int made = 0;
+    static const std::string one = "(Landroid/content/Context;ILandroid/content/Intent;I";
+    static const std::string some = "(Landroid/content/Context;I[Landroid/content/Intent;I";
+    static const std::string end = ")Landroid/app/PendingIntent;";
+    static const std::string bundle = "Landroid/os/Bundle;";
+    static const std::vector<std::pair<std::string, std::string>> factories = {
+        {"getActivity", one + end},   {"getActivity", one + bundle + end},
+        {"getActivities", some + end}, {"getActivities", some + bundle + end},
+        {"getBroadcast", one + end},  {"getService", one + end}, {"getForegroundService", one + end}};
+    Class* const pending = java.ClassOf("android/app/PendingIntent");
+    Class* const maker = java.AddClass("dev/armbat/GuestPendingIntents" + std::to_string(++made));
+    Class* const stranger = java.AddClass("game/Maker" + std::to_string(made));
+    const bool throws = random.Chance(20);
+    Object* const answer = random.Chance(20) ? nullptr : java.New("android/app/PendingIntent");
+    struct Seen {
+        const Method* method;
+        Object* on;
+        std::vector<jvalue> values;
+        std::vector<Object*> objects;
+    };
+    std::vector<Seen> calls;
+    // The bridge keeps what it learned of a method, so each case has new ones.
+    const auto add = [&](Class* owner, const std::string& name, const std::string& signature) -> const Method* {
+        owner->methods.emplace_front();
+        Method* const method = &owner->methods.front();
+        method->owner = owner;
+        method->name = name;
+        method->signature = signature;
+        method->is_static = true;
+        method->run = [&, method](Object* on, const jvalue* args) {
+            Seen seen{method, on, {}, {}};
+            for (int i = 0; i < 4; ++i) {
+                seen.values.push_back(args[i]);
+                seen.objects.push_back(i % 2 == 0 ? J().Get(args[i].l, "a factory") : nullptr);
+            }
+            calls.push_back(seen);
+            if (throws) {
+                J().Throw("java/lang/IllegalArgumentException", "one of FLAG_IMMUTABLE or FLAG_MUTABLE");
+                return jvalue{};
+            }
+            jvalue result{};
+            result.l = J().Refer(answer);
+            return result;
+        };
+        return method;
+    };
+    struct Case {
+        Class* type;
+        std::string name;
+        std::string signature;
+        const Method* original;
+        const Method* container;
+    };
+    std::vector<Case> all;
+    for (const auto& [name, signature] : factories) {
+        const Method* const own = add(pending, name, signature);
+        const Method* const ours = random.Chance(85) ? add(maker, name, signature) : nullptr;
+        all.push_back({pending, name, signature, own, ours});
+        all.push_back({stranger, name, signature, add(stranger, name, signature), nullptr});
+    }
+    const std::string near = one + "I" + end;
+    all.push_back({pending, "getBroadcast", near, add(pending, "getBroadcast", near), nullptr});
+    const bool there = random.Chance(80);
+    guest.jni.MakePendingThrough(&g_env, there ? static_cast<jclass>(java.Refer(maker->object)) : nullptr);
+    if (java.pending != nullptr) {
+        return "looking for the container's methods left an exception";
+    }
+    for (int i = 0; i < 6; ++i) {
+        const Case& each = random.Pick(all);
+        guest.WriteBytes(Guest::kMemory, each.name.c_str(), each.name.size() + 1);
+        guest.WriteBytes(Guest::kMemory + 64, each.signature.c_str(), each.signature.size() + 1);
+        const std::uint32_t type = guest.Handle(each.type->object);
+        const std::uint32_t method =
+            guest.Env(JNI_ENTRY(GetStaticMethodID), {type, Guest::kMemory, Guest::kMemory + 64}).low;
+        Object* const context = java.New("android/content/Context");
+        Object* const intent = java.New("android/content/Intent");
+        const std::uint32_t code = random.Below(1000);
+        const std::uint32_t flags = random.Chance(50) ? 0 : 1u << 28;
+        // A jvalue is eight bytes, a va_list's words are four.
+        const bool list = random.Chance(50);
+        const std::uint32_t step = list ? 4 : 8;
+        const std::uint32_t words[] = {guest.Handle(context), code, guest.Handle(intent), flags, 0};
+        for (std::uint32_t at = 0; at < 5; ++at) {
+            guest.Write(Guest::kMemory + 512 + at * step, words[at]);
+        }
+        calls.clear();
+        const std::uint32_t got = guest.Env(list ? JNI_ENTRY(CallStaticObjectMethodV) : JNI_ENTRY(CallStaticObjectMethodA),
+                                            {type, method, Guest::kMemory + 512}).low;
+        const Method* const want = there && each.container != nullptr ? each.container : each.original;
+        const std::string about = each.type->name + "." + each.name + each.signature + (there ? "" : " without a container's");
+        if (calls.size() != 1 || calls[0].method != want) {
+            return about + " went to " + (calls.empty() ? "nobody" : calls[0].method->owner->name);
+        }
+        if (calls[0].on != want->owner->object) {
+            return about + " was called on the wrong class, which CheckJNI ends the process for";
+        }
+        const Seen& seen = calls[0];
+        if (seen.objects[0] != context || seen.objects[2] != intent || seen.values[1].i != static_cast<jint>(code) ||
+            seen.values[3].i != static_cast<jint>(flags)) {
+            return about + " got other arguments";
+        }
+        if ((guest.Env(JNI_ENTRY(ExceptionCheck), {}).low != 0) != throws) {
+            return about + (throws ? ": the library does not see what it threw" : ": an exception nobody threw");
+        }
+        guest.Env(JNI_ENTRY(ExceptionClear), {});
+        if (!throws && (got == 0 ? nullptr : guest.Behind(got)) != answer) {
+            return about + " gave another PendingIntent";
+        }
+    }
+    guest.jni.MakePendingThrough(&g_env, nullptr);
+    return java.misuse;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -574,6 +694,7 @@ int main(int argc, char** argv) {
         Check("a library's entry finds the classes it is loaded for", 200, FindsClassesOfTheEntrysLoader);
         Check("a null class never reaches Android", 50, NullClasses);
         Check("a library's dialog is shown by the container", 300, ShowsThroughTheContainer);
+        Check("a library's PendingIntent is made by the container", 300, PendingThroughTheContainer);
     });
     std::fflush(stdout);
     std::_Exit(prop::Finish());  // the container's threads are still parked

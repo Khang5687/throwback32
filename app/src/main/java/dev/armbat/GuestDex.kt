@@ -1,6 +1,7 @@
 // Modified for Throwback32: prepare() can serve a dex-less NativeActivity archive; only the classes the rewrite changes are written, as a patch dex ahead of the untouched original; VideoView.setVideoPath/setVideoURI go through GuestMedia; a guest's Process.killProcess/sendSignal, System.exit and Runtime.exit/halt go through GuestProcess; WebChromeClient.onConsoleMessage super calls go through GuestWebConsole; Activity.showDialog, Dialog.show and Toast.show go through GuestUi; ActivityManager.getHistoricalProcessExitReasons/getRunningAppProcesses, Application.getProcessName and Process.myProcessName go through GuestProcess; new RemoteViews builds GuestRemoteViews, as new DexClassLoader builds GuestDexClassLoader, and Notification.Builder's custom view setters go through it; Log.isLoggable goes through GuestLog while the debug.armbat.javalog switch names tags, and the switch is part of the cache key; a rewritten range invoke keeps its first register and count in dexlib2's order (they were swapped, so a call on v18 became an 18-register call ART's verifier rejects); System.load and Runtime.load of a file path go through GuestLibraries; AlarmManager.cancel(PendingIntent) goes through GuestAlarms; new InMemoryDexClassLoader builds GuestInMemoryDexClassLoader, and a dex the guest loads at run time gets the same rewrite (rewriteDynamic); AlarmManager.canScheduleExactAlarms, setExact, setExactAndAllowWhileIdle and setAlarmClock with a PendingIntent go through GuestAlarms, and NotificationManager.notify through GuestNotifications; AccountManager's explicit account, user data, password and token calls go through GuestAccounts; rewrites are made against path stand-ins and kept by content and rewriter (GuestDexStore), so a rebuilt container or another build reuses them, and the launch cache key no longer names the container APK; Process.is64Bit and System.getenv(String) go through GuestProcess, which answers as the 32-bit process the guest is.
 // Also: Class.getDeclaredField goes through GuestReflection; UserManager.getApplicationRestrictions(String) and RestrictionsManager.getManifestRestrictions go through GuestRestrictions; DexFile.loadClass and loadClassBinaryName go through GuestDexFiles, so a dex the guest opens as a DexFile gets the run-time rewrite too.
 // Also: Environment.isExternalStorageManager (both forms) goes through GuestEnvironment.
+// Also: loadIcon of a PackageItemInfo (and of the classes made from it) goes through GuestIcons.
 // Also: URL.openConnection() goes through GuestHttp.
 // Also: the classes to change are found in the raw dex (GuestDexScan.suspects), the dex files of an archive are rewritten side by side, and an import prepares them ahead (Spare), which a launch takes over.
 package dev.armbat
@@ -321,6 +322,19 @@ object GuestDex {
         "Lcom/google/android/gms/common/SupportErrorDialogFragment;"
     private val UI_METHODS = setOf("showDialog", "show")
 
+    // An item's icon, asked with the guest's PackageManager ([GuestIcons]). The
+    // helper takes the common base class: a dex names the subclass it holds.
+    private const val PACKAGE_ITEM_CLASS = "Landroid/content/pm/PackageItemInfo;"
+    private const val PACKAGE_MANAGER_CLASS = "Landroid/content/pm/PackageManager;"
+    private const val GUEST_ICONS = "Ldev/armbat/GuestIcons;"
+    private val PACKAGE_ITEM_CLASSES = setOf(
+        PACKAGE_ITEM_CLASS,
+        "Landroid/content/pm/ApplicationInfo;",
+        "Landroid/content/pm/ActivityInfo;",
+        "Landroid/content/pm/ServiceInfo;",
+        "Landroid/content/pm/ProviderInfo;",
+    )
+
     /** Every framework class some call of which [redirect] moves; it looks at no other. */
     private val MOVED_CLASSES = setOf(
         VIDEO_VIEW_CLASS,
@@ -344,7 +358,7 @@ object GuestDex {
         SYSTEM_CLASS,
         APPLICATION_CLASS,
         LOG_CLASS,
-    )
+    ) + PACKAGE_ITEM_CLASSES
 
     private val CALLS = listOf(
         Opcode.INVOKE_VIRTUAL,
@@ -1214,6 +1228,10 @@ object GuestDex {
      *   container's while the guest's context names the archive's package;
      *   [GuestProcess] answers as the archive's process.
      *
+     * PackageItemInfo.loadIcon: a maker's framework may ask the PackageManager
+     *   through a hidden method of its own, which the guest's does not have;
+     *   [GuestIcons] hands the platform its own manager.
+     *
      * Process.is64Bit, System.getenv(String): the process is 64-bit, the guest
      *   a 32-bit ARM one; [GuestProcess] answers false and, for LD_LIBRARY_PATH,
      *   the guest's 32-bit system library folder, so SoLoader picks the
@@ -1397,6 +1415,14 @@ object GuestDex {
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )
+            in PACKAGE_ITEM_CLASSES -> Triple(
+                GUEST_ICONS.takeIf {
+                    reference.name == "loadIcon" &&
+                        reference.parameterTypes.map { it.toString() } == listOf(PACKAGE_MANAGER_CLASS)
+                },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
             else -> Triple(null, null, null)
         }
         if (opcode != null) {
@@ -1404,7 +1430,8 @@ object GuestDex {
             val target = ImmutableMethodReference(
                 instanceHelper,
                 reference.name,
-                listOf(reference.definingClass) + reference.parameterTypes.map { it.toString() },
+                listOf(if (instanceHelper == GUEST_ICONS) PACKAGE_ITEM_CLASS else reference.definingClass) +
+                    reference.parameterTypes.map { it.toString() },
                 reference.returnType,
             )
             return when {

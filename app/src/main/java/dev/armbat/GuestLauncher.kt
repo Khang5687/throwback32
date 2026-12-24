@@ -870,11 +870,38 @@ class GuestLauncher(private val host: Activity) {
         private fun unavailableName(service: Intent): String? =
             service.component?.packageName ?: service.`package` ?: service.action
 
+        /**
+         * Connections whose bind was refused here. A phone notes the
+         * connection before it looks for the service, so an old game may
+         * unbind it although bindService said false (Chroisen2's onStop). By
+         * equality and weakly held, as LoadedApk's own map goes with its context.
+         */
+        private val refused = java.util.Collections.synchronizedMap(java.util.WeakHashMap<ServiceConnection, Unit>())
+
+        /**
+         * [service] with the component a phone finds for it, or null when
+         * nobody has it. Below target 21 a phone takes a service named by its
+         * action alone, and the platform judges by the container's target. The
+         * archive's own services are found by their filters, which the platform
+         * does not know. What a phone refuses too stays as it is, for the
+         * platform to refuse.
+         */
+        private fun named(service: Intent): Intent? {
+            if (service.component != null) return service
+            val old = (guestArchive?.targetSdkVersion ?: android.os.Build.VERSION.SDK_INT) < android.os.Build.VERSION_CODES.LOLLIPOP
+            if (service.`package` == null && !old) return service
+            val found = guestPackageManager.resolveService(service, 0)?.serviceInfo
+            if (found != null) return Intent(service).setClassName(found.packageName, found.name)
+            if (service.`package` != null) return service
+            ArmbatLog.i(TAG, "service: nobody on this device answers ${service.action}")
+            return null
+        }
+
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean =
-            bind(service, conn, flags, null, null) { super.bindService(service, conn, flags) }
+            bind(service, conn, flags, null, null) { super.bindService(it, conn, flags) }
 
         override fun bindServiceAsUser(service: Intent, conn: ServiceConnection, flags: Int, user: android.os.UserHandle): Boolean =
-            bind(service, conn, flags, null, null) { super.bindServiceAsUser(service, conn, flags, user) }
+            bind(service, conn, flags, null, null) { super.bindServiceAsUser(it, conn, flags, user) }
 
         /**
          * The API 34 forms carry their flags in a BindServiceFlags whose only
@@ -893,7 +920,7 @@ class GuestLauncher(private val host: Activity) {
             flags: Context.BindServiceFlags,
         ): Boolean {
             val value = flagsOf(flags) ?: return super.bindService(service, conn, flags)
-            return bind(service, conn, value, null, null) { super.bindService(service, conn, flags) }
+            return bind(service, conn, value, null, null) { super.bindService(it, conn, flags) }
         }
 
         override fun bindService(
@@ -902,7 +929,7 @@ class GuestLauncher(private val host: Activity) {
             executor: java.util.concurrent.Executor,
             conn: ServiceConnection,
         ): Boolean = bind(service, conn, flags, executor, null) {
-            super.bindService(service, flags, executor, conn)
+            super.bindService(it, flags, executor, conn)
         }
 
         override fun bindService(
@@ -912,7 +939,7 @@ class GuestLauncher(private val host: Activity) {
             conn: ServiceConnection,
         ): Boolean {
             val value = flagsOf(flags) ?: return super.bindService(service, flags, executor, conn)
-            return bind(service, conn, value, executor, null) { super.bindService(service, flags, executor, conn) }
+            return bind(service, conn, value, executor, null) { super.bindService(it, flags, executor, conn) }
         }
 
         override fun bindIsolatedService(
@@ -922,7 +949,7 @@ class GuestLauncher(private val host: Activity) {
             executor: java.util.concurrent.Executor,
             conn: ServiceConnection,
         ): Boolean = bind(service, conn, flags, executor, instanceName) {
-            super.bindIsolatedService(service, flags, instanceName, executor, conn)
+            super.bindIsolatedService(it, flags, instanceName, executor, conn)
         }
 
         override fun bindIsolatedService(
@@ -935,7 +962,7 @@ class GuestLauncher(private val host: Activity) {
             val value = flagsOf(flags)
                 ?: return super.bindIsolatedService(service, flags, instanceName, executor, conn)
             return bind(service, conn, value, executor, instanceName) {
-                super.bindIsolatedService(service, flags, instanceName, executor, conn)
+                super.bindIsolatedService(it, flags, instanceName, executor, conn)
             }
         }
 
@@ -953,15 +980,23 @@ class GuestLauncher(private val host: Activity) {
             flags: Int,
             executor: java.util.concurrent.Executor?,
             instanceName: String?,
-            platform: () -> Boolean,
+            platform: (Intent) -> Boolean,
         ): Boolean {
             if (isUnavailableService(service)) {
                 ArmbatLog.i(TAG, "bindService refused: ${unavailableName(service)} is not part of this device")
+                refused[conn] = Unit
                 return false
             }
-            slots.bind(service, conn, flags, executor, instanceName)?.let { return it }
-            services.bind(service, conn, flags, executor)?.let { return it }
-            return platform()
+            val named = named(service)
+            val bound = if (named == null) {
+                false
+            } else {
+                slots.bind(named, conn, flags, executor, instanceName)
+                    ?: services.bind(named, conn, flags, executor)
+                    ?: return platform(named)
+            }
+            if (!bound) refused[conn] = Unit
+            return bound
         }
 
         override fun updateServiceGroup(conn: ServiceConnection, group: Int, importance: Int) {
@@ -973,10 +1008,14 @@ class GuestLauncher(private val host: Activity) {
         }
 
         override fun unbindService(conn: ServiceConnection) {
-            if (slots.unbind(conn) || services.unbind(conn)) {
-                return
+            // One unbind takes every bind of the connection away, whoever has it.
+            val known = listOf(refused.remove(conn) != null, slots.unbind(conn), services.unbind(conn)).any { it }
+            try {
+                super.unbindService(conn)
+            } catch (unknown: IllegalArgumentException) {
+                // The platform never saw this connection; a phone would have.
+                if (!known) throw unknown
             }
-            super.unbindService(conn)
         }
 
         override fun startService(service: Intent): ComponentName? {
@@ -984,9 +1023,10 @@ class GuestLauncher(private val host: Activity) {
                 ArmbatLog.i(TAG, "startService refused: ${unavailableName(service)} is not part of this device")
                 return null
             }
-            slots.start(service)?.let { return it }
-            services.start(service)?.let { return it }
-            return super.startService(service)
+            val named = named(service) ?: return null
+            slots.start(named)?.let { return it }
+            services.start(named)?.let { return it }
+            return super.startService(named)
         }
 
         override fun startForegroundService(service: Intent): ComponentName? {
@@ -994,15 +1034,17 @@ class GuestLauncher(private val host: Activity) {
                 ArmbatLog.i(TAG, "startForegroundService refused: ${unavailableName(service)} is not part of this device")
                 return null
             }
-            slots.start(service)?.let { return it }
-            services.start(service, promised = true)?.let { return it }
-            return super.startForegroundService(service)
+            val named = named(service) ?: return null
+            slots.start(named)?.let { return it }
+            services.start(named, promised = true)?.let { return it }
+            return super.startForegroundService(named)
         }
 
         override fun stopService(service: Intent): Boolean {
-            slots.stop(service)?.let { return it }
-            services.stop(service)?.let { return it }
-            return super.stopService(service)
+            val named = named(service) ?: return false
+            slots.stop(named)?.let { return it }
+            services.stop(named)?.let { return it }
+            return super.stopService(named)
         }
 
         /**

@@ -23,6 +23,11 @@ import android.os.Bundle;
  */
 final class GuestPackageManager extends PackageManager {
     private final PackageManager base;
+
+    /** The container's own manager, for a call the platform must answer with its own class ([GuestIcons]). */
+    PackageManager platform() {
+        return base;
+    }
     private final ApplicationInfo archive;
     private final String archivePath;
     private final String nativeLibraryDir;

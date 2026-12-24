@@ -2,6 +2,8 @@
 package dev.armbat
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /** An element of a compiled manifest a test writes; see [document]. */
 internal class Node(
@@ -36,6 +38,25 @@ internal fun document(root: Node, utf8: Boolean = false): ByteArray {
     out.writeBytes(pool)
     chunks.writeTo(out)
     return out.toByteArray()
+}
+
+/** [application] as aapt compiles it, with its attributes in Android's namespace, which [document] leaves out. */
+internal fun androidManifest(application: Node): ByteArray {
+    // The first strings of the pool are the root's: its name, then this attribute and its value.
+    val plain = document(element("manifest", mapOf("ns" to "http://schemas.android.com/apk/res/android"), application))
+    // Android reads chunks that begin at a multiple of four alone; the pool is the first one, at 8.
+    val pool = ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN).getInt(12)
+    val bytes = plain.copyOf(8 + pool) + ByteArray(-pool and 3) + plain.copyOfRange(8 + pool, plain.size)
+    val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    data.putInt(4, bytes.size).putInt(12, pool + (-pool and 3))
+    var at = 8
+    while (at < bytes.size) {
+        if (data.getShort(at).toInt() == 0x0102) {
+            for (index in 0 until data.getShort(at + 28)) data.putInt(at + 36 + 20 * index, 2)
+        }
+        at += data.getInt(at + 4)
+    }
+    return bytes
 }
 
 private fun collect(root: Node): List<String> {

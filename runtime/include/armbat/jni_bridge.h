@@ -1,6 +1,6 @@
 // Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access; GuestObject hands a platform call's Java result to the guest; BindExports binds the entry points of a library file loaded at run time; MemoryNote reports the direct-buffer mirrors for the once-a-minute memory line.
 // Also: LibraryEntryScope takes the class loader the library is loaded for.
-// Also: ShowThrough sends a guest's native show() of a Dialog or a Toast to the container.
+// Also: ShowThrough sends a guest's native show() of a Dialog or a Toast to the container; MakePendingThrough does it for the PendingIntent factories.
 #pragma once
 
 #include <jni.h>
@@ -55,6 +55,14 @@ public:
     // sends nothing. Goes for methods looked up from now on, so it comes before
     // any code of the archive.
     void ShowThrough(JNIEnv* env, jclass ui);
+
+    // Sends a guest's native PendingIntent.getActivity, getActivities,
+    // getBroadcast, getService and getForegroundService calls to the static
+    // methods of the same name and signature of `maker`, where the app also
+    // sends the calls in the archive's dex (GuestPendingIntents). A game
+    // written in C# (Mono, Xamarin) makes all its Java calls from native code.
+    // Null sends nothing. Same order as ShowThrough.
+    void MakePendingThrough(JNIEnv* env, jclass maker);
 
     // "mirrors=N mirror_kib=K": the direct buffers copied into the arena,
     // for the container's once-a-minute memory line.

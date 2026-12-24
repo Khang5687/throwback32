@@ -2,6 +2,7 @@ package android.telephony;
 
 import android.telecom.PhoneAccountHandle;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -273,6 +274,15 @@ public class TelephonyManager {
 
     public List<CellInfo> getAllCellInfo() {
         return Collections.emptyList();
+    }
+
+    /**
+     * Gone from the SDK since API 29, still in the platform's own class. A
+     * phone with no neighbour cells answers an empty list the caller may change.
+     */
+    @SuppressWarnings("deprecation")
+    public List<NeighboringCellInfo> getNeighboringCellInfo() {
+        return new ArrayList<>();
     }
 
     public SignalStrength getSignalStrength() {

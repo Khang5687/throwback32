@@ -7,7 +7,7 @@
 // Also: a guest JNI call takes no lock and allocates nothing in the bridge: reference, method and field tables whose entries never move are read without refs_mutex (a call used to index a vector another thread could be growing), a method's signature is parsed once when its id is made, and the method's name is put into words only for a log line.
 // Also: Choreographer.postFrameCallback and Display.getRefreshRate called from native code follow the guest's frame rate while the panel is faster (armbat/frame_pacing.h).
 // Also: a library's entry finds classes on the loader the library is loaded for first (LibraryEntryScope); RegisterNatives, IsInstanceOf, IsAssignableFrom, NewObjectArray and a nonvirtual call on a null class are answered here, ART ends the process for one.
-// Also: a guest's native show() of a Dialog or a Toast goes to the container's own (ShowThrough), as the app's dex rewrite sends the ones in dex.
+// Also: a guest's native show() of a Dialog or a Toast goes to the container's own (ShowThrough), and its native PendingIntent factories to the container's (MakePendingThrough), as the app's dex rewrite sends the ones in dex.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -689,9 +689,10 @@ struct JniBridge::Impl {
         std::size_t result_at = 0;      // where that descriptor starts; 0 for none
         bool is_get_file_data = false;  // named getFileDataBytes, see CallThrough
         // One of the calls the bridge may answer itself, see SpecialCall.
-        enum class Special : std::uint8_t { kNo, kPost, kPostDelayed, kRemove, kRate, kShow };
+        enum class Special : std::uint8_t { kNo, kPost, kPostDelayed, kRemove, kRate, kShow, kPending };
         Special special = Special::kNo;
-        jmethodID shown_by = nullptr;  // kShow: the static method of ui_class called instead
+        // kShow, kPending: the static method of ui_class or pending_class called instead.
+        jmethodID instead = nullptr;
 
         const char* ResultDescriptor() const {
             return result_at != 0 ? signature.c_str() + result_at : nullptr;
@@ -804,6 +805,10 @@ struct JniBridge::Impl {
     };
     Shown shown[2];
     jclass ui_class = nullptr;
+
+    // Set by MakePendingThrough: PendingIntent's factories, by their own method.
+    std::unordered_map<jmethodID, jmethodID> pending_made;
+    jclass pending_class = nullptr;
 
     std::vector<std::function<void(HleCall&)>> jni_calls;
     std::vector<std::function<void(HleCall&)>> vm_calls;
@@ -2922,8 +2927,12 @@ struct JniBridge::Impl {
             for (const Shown& each : shown) {
                 if (each.instead != nullptr && each.original == method) {
                     ref.special = MethodRef::Special::kShow;
-                    ref.shown_by = each.instead;
+                    ref.instead = each.instead;
                 }
+            }
+            if (const auto made = pending_made.find(method); made != pending_made.end()) {
+                ref.special = MethodRef::Special::kPending;
+                ref.instead = made->second;
             }
             ParseSignature(ref);
         });
@@ -2986,6 +2995,45 @@ struct JniBridge::Impl {
             }
             shown[i] = found;
         }
+    }
+
+    void MakePendingThrough(JNIEnv* env, jclass maker) {
+        const std::lock_guard lock(refs_mutex);
+        pending_made.clear();
+        if (pending_class != nullptr) {
+            env->DeleteGlobalRef(pending_class);
+        }
+        pending_class = maker != nullptr ? static_cast<jclass>(env->NewGlobalRef(maker)) : nullptr;
+        if (pending_class == nullptr) {
+            return;
+        }
+#define ONE "(Landroid/content/Context;ILandroid/content/Intent;I"
+#define SOME "(Landroid/content/Context;I[Landroid/content/Intent;I"
+#define PENDING ")Landroid/app/PendingIntent;"
+        static constexpr const char* kFactories[][2] = {
+            {"getActivity", ONE PENDING},
+            {"getActivity", ONE "Landroid/os/Bundle;" PENDING},
+            {"getActivities", SOME PENDING},
+            {"getActivities", SOME "Landroid/os/Bundle;" PENDING},
+            {"getBroadcast", ONE PENDING},
+            {"getService", ONE PENDING},
+            {"getForegroundService", ONE PENDING},
+        };
+#undef ONE
+#undef SOME
+#undef PENDING
+        jclass const type = env->FindClass("android/app/PendingIntent");
+        for (const auto& [name, signature] : kFactories) {
+            jmethodID const own = type != nullptr ? env->GetStaticMethodID(type, name, signature) : nullptr;
+            jmethodID const instead = own != nullptr ? env->GetStaticMethodID(pending_class, name, signature) : nullptr;
+            if (instead == nullptr) {
+                env->ExceptionClear();
+                ARMBAT_LOG_WARN("Armbat", "jni: a native PendingIntent.%s%s stays the platform's", name, signature);
+                continue;
+            }
+            pending_made.emplace(own, instead);
+        }
+        env->DeleteLocalRef(type);
     }
 
     // Reads the parameter letters and the result out of a method signature.
@@ -3919,10 +3967,11 @@ struct JniBridge::Impl {
                 // What it throws stays pending for the guest, as show()'s would.
                 jvalue receiver{};
                 receiver.l = object;
-                env->CallStaticVoidMethodA(ui_class, ref.shown_by, &receiver);
+                env->CallStaticVoidMethodA(ui_class, ref.instead, &receiver);
                 call.Return(0);
                 return true;
             }
+            case Special::kPending:  // a static method, see CallThrough
             case Special::kNo:
                 break;
         }
@@ -4001,9 +4050,11 @@ struct JniBridge::Impl {
             SpecialCall(call, env, ref, object, values.data())) {
             return;
         }
+        const bool pending = ref.special == MethodRef::Special::kPending;
         const MethodRef* const previous = current_call;
         current_call = &ref;
-        InvokeCall(call, ref.returns, family == 2, family == 1, object, type, ref.method,
+        InvokeCall(call, ref.returns, family == 2, family == 1, object, pending ? pending_class : type,
+                   pending ? ref.instead : ref.method,
                    values.size() == 0 ? nullptr : values.data(), result_descriptor);
         current_call = previous;
         TraceCall(env, call, ref, values, ref.returns, result_descriptor);
@@ -5004,6 +5055,8 @@ void JniBridge::DropGuestException(const char* where) {
 void JniBridge::ReleaseThreadReferences() { impl_->ReleaseThreadRefs(); }
 
 void JniBridge::ShowThrough(JNIEnv* env, jclass ui) { impl_->ShowThrough(env, ui); }
+
+void JniBridge::MakePendingThrough(JNIEnv* env, jclass maker) { impl_->MakePendingThrough(env, maker); }
 
 jobject JniBridge::ResolveGuestObject(std::uint32_t handle) const { return impl_->Resolve(handle); }
 
