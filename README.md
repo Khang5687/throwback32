@@ -135,6 +135,7 @@ buttons. It did not log in or play.
 | Telegram | Welcome screen |
 | Temple Run | Main menu |
 | Temple Run 2 | Main menu |
+| The Blockheads | In a world. Digging works, and the world is still there after a restart |
 | TikTok | Feed, with the terms box |
 | UC Browser | Terms screen |
 | Vector | Terms screen |
@@ -196,8 +197,6 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: a
   file it downloads arrives empty. Add the `.obb` data file and turn on
   **Play offline**.
-- **The Blockheads** gets to its menu in the app, but closes when you open a
-  world. With the root module it does not start. We are working on it.
 - **Netflix** says it cannot reach its service, then closes. We do not know why
   yet.
 - **Soul Knight** closes the first time you start it, also with the root module.
