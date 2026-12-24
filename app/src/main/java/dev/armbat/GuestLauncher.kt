@@ -1394,6 +1394,16 @@ class GuestLauncher(private val host: Activity) {
             child.translationX = shiftX
             child.translationY = shiftY
             ArmbatLog.i(TAG, "guest surface ${virtualWidth}x$virtualHeight at ${factor}x, shift $shiftX,$shiftY")
+            GuestWindows.moved()
+        }
+
+        /** Where the guest's screen is on the panel, for the windows the guest opens over it. */
+        fun picture(): GuestWindows.Picture? {
+            if (width == 0 || height == 0) {
+                return null
+            }
+            val at = IntArray(2).also(::getLocationOnScreen)
+            return GuestWindows.Picture(at[0] + shiftX, at[1] + shiftY, factor, virtualWidth, virtualHeight)
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -2495,6 +2505,7 @@ class GuestLauncher(private val host: Activity) {
             hideBars(frame)
         }
         this.hosted = hosted
+        GuestWindows.picture = { this.hosted?.frame?.picture() }
         ArmbatLog.i(TAG, "guest activity shown: ${hosted.info.name}")
         GuestSurfaces.watch(hosted.window.decorView, GuestNatives::windowSurfaces, GuestFrameRate.chosen)
     }
@@ -3208,7 +3219,9 @@ class GuestLauncher(private val host: Activity) {
 
     fun pause() {
         presence.hostPaused()
-        hosted?.let { settleDown(it, stop = false) }
+        hosted?.let {
+            settleDown(it, stop = false)
+        }
     }
 
     /**
@@ -3281,12 +3294,17 @@ class GuestLauncher(private val host: Activity) {
      * for the archive's return like the ones that were there before. A dialog
      * takes the focus, and the container's activity calls this then; a popup
      * without focus tells nobody, so the list is also read again while the
-     * library is in front.
+     * library is in front. With the archive in front, a dialog that a platform
+     * class showed is placed over the archive's screen here ([GuestWindows]).
      */
     fun hideLateWindows() {
         val decor = host.window.decorView
         decor.removeCallbacks(watchWindows)
-        if (session == null || !presence.covered) {
+        if (session == null) {
+            return
+        }
+        if (!presence.covered) {
+            GuestWindows.followAll(::ofGuest)
             return
         }
         hideWindows { ofGuest(it.context) }
@@ -3603,6 +3621,7 @@ class GuestLauncher(private val host: Activity) {
                 }
             }
             hosted = null
+            GuestWindows.picture = { null }
             session = null
             // What its last callbacks asked for.
             pending.clear()

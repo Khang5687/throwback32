@@ -96,6 +96,8 @@ object GuestUi {
             }
         }
         dialog.show()
+        // Before its first layout, so the game never sees another size.
+        GuestWindows.follow(dialog.window?.peekDecorView())
     }
 
     /** A failed match or handle must not swallow the game's dialog or its error. */
