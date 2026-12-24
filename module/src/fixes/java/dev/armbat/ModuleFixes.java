@@ -26,7 +26,7 @@ import java.util.Map;
  * go in through the platform's own seams. java_fixes.cpp loads this class
  * from memory, only in the processes that need it, and calls the entry points
  * below. What a fix does is the app's own code: GuestHttp, GuestWebView,
- * FrameRates, GuestSurfaces, FpsLimit.
+ * FrameRates, GuestSurfaces, FpsLimit, OfflineNetwork.
  */
 public final class ModuleFixes {
     private ModuleFixes() {
@@ -55,6 +55,27 @@ public final class ModuleFixes {
                                         || name.equals("getDataNetworkTypeForSubscriber"))) {
                             return 0; // TelephonyManager.NETWORK_TYPE_UNKNOWN
                         }
+                        throw thrown.getCause();
+                    }
+                });
+    }
+
+    /**
+     * The system's connectivity service ({@code binder}, an IBinder of
+     * {@code binderType}) for a game that plays offline. Every
+     * ConnectivityManager the game makes asks the binder for the interface
+     * {@code type} first, and gets {@code service} with OfflineNetwork's answers.
+     */
+    public static Object offline(Object binder, Class<?> binderType, Object service, Class<?> type) {
+        Object quiet = OfflineNetwork.wrap(type, service, () -> true);
+        return java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {binderType},
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals("queryLocalInterface")) {
+                        return quiet;
+                    }
+                    try {
+                        return method.invoke(binder, arguments);
+                    } catch (InvocationTargetException thrown) {
                         throw thrown.getCause();
                     }
                 });

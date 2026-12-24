@@ -3,14 +3,6 @@ package dev.armbat
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkInfo
-import android.os.Handler
-import android.os.Looper
-import android.os.Messenger
-import java.lang.reflect.InvocationHandler
-import java.lang.reflect.InvocationTargetException
-import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 
 /**
@@ -24,14 +16,15 @@ import java.lang.reflect.Proxy
  * off by default, because a first start often still downloads the game's data.
  *
  * The game hears "no network" and has none:
- *  - ConnectivityManager answers as in flight mode ([connectivity]);
+ *  - ConnectivityManager answers as in flight mode ([connectivity], [OfflineNetwork]);
  *  - its Java sockets and name lookups fail ([GuestOfflineOs], in libcore's Os);
  *  - its native ones fail in the guest kernel ([GuestNatives.setNetworkOff]);
  *  - its WebViews load nothing from the network ([refusesWebView]).
  * Loopback keeps working, as it does in flight mode.
  *
  * The root module's games are apps of their own, so there the module uses
- * Android's firewall for one app (module/ksu/offline.sh, [RootModule.setOffline]).
+ * Android's firewall for one app (module/ksu/offline.sh, [RootModule.setOffline])
+ * and the same [OfflineNetwork].
  */
 internal object GuestOffline {
     private const val TAG = "Armbat"
@@ -128,47 +121,5 @@ internal object GuestOffline {
     }
 
     /** A [type] (IConnectivityManager) proxy over [service]. */
-    internal fun wrap(type: Class<*>, service: Any): Any =
-        Proxy.newProxyInstance(type.classLoader, arrayOf(type), Connectivity(service))
-
-    // A callback the platform's service calls into nowhere: a phone without a
-    // network has nothing to report, while the request itself stays a real one
-    // that the game can take back.
-    private val nowhere by lazy { Messenger(Handler(Looper.getMainLooper()) { true }) }
-
-    private class Connectivity(private val service: Any) : InvocationHandler {
-        override fun invoke(proxy: Any, method: Method, args: Array<Any?>?): Any? {
-            if (on) {
-                when (method.name) {
-                    "getActiveNetwork", "getActiveNetworkForUid",
-                    "getActiveNetworkInfo", "getActiveNetworkInfoForUid", "getNetworkInfoForUid",
-                    "getNetworkForType", "getNetworkCapabilities",
-                    "getActiveLinkProperties", "getLinkProperties", "getLinkPropertiesForType",
-                    // The caller drops the answer; the PendingIntent is never sent.
-                    "pendingRequestForNetwork", "pendingListenForNetwork",
-                    -> return null
-                    "getAllNetworks" -> return emptyArray<Network>()
-                    "isDefaultNetworkActive" -> return false
-                    "getNetworkInfo" -> return (call(method, args) as? NetworkInfo)?.let(::disconnected)
-                    "getAllNetworkInfo" ->
-                        return (call(method, args) as? Array<*>)?.map { disconnected(it as NetworkInfo) }?.toTypedArray()
-                    "requestNetwork", "listenForNetwork" ->
-                        args?.forEachIndexed { index, value -> if (value is Messenger) args[index] = nowhere }
-                }
-            }
-            return call(method, args)
-        }
-
-        private fun call(method: Method, args: Array<Any?>?): Any? = try {
-            if (args == null) method.invoke(service) else method.invoke(service, *args)
-        } catch (error: InvocationTargetException) {
-            throw error.targetException
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun disconnected(info: NetworkInfo): NetworkInfo =
-        NetworkInfo(info.type, info.subtype, info.typeName, info.subtypeName).apply {
-            setDetailedState(NetworkInfo.DetailedState.DISCONNECTED, null, null)
-        }
+    internal fun wrap(type: Class<*>, service: Any): Any = OfflineNetwork.wrap(type, service) { on }
 }

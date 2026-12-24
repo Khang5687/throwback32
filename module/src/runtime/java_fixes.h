@@ -9,13 +9,14 @@
 
 namespace tb32 {
 
-// Installs the fixes `package` is listed for (the table in java_fixes.cpp); returns at once for any other
-// package, before anything of ours reaches its Java side. `dex` is the compiled ../fixes/java. Call it once,
+// Installs the fixes `package` is listed for (the table in java_fixes.cpp), and for a game that plays `offline`
+// (../../ksu/offline.sh) the answers of a phone without a network (OfflineNetwork.java); returns at once for any
+// other package, before anything of ours reaches its Java side. `dex` is the compiled ../fixes/java. Call it once,
 // on the thread that binds the app, before the app's code runs. A fix that cannot be installed is logged and
 // left out: the game then runs as it would without it. `fps` is the game's 60 fps switch, 0 when never touched:
 // else it is set in the game's file in `files_dir`, its external files (FpsLimit.java).
 void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, std::size_t dex_size,
-                      const std::string& files_dir, int fps);
+                      const std::string& files_dir, int fps, bool offline);
 
 // The windows of an app that draws with OpenGL or Vulkan itself, from now on. Each asks the panel for `rate`, or for
 // the default 60 when the panel does not have it or it is 0 (FrameRates.java): a 120 Hz panel runs a game that steps

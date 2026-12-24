@@ -1,4 +1,6 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
+import android.net.IConnectivityManager;
+import android.os.ServiceManager;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
@@ -57,7 +59,8 @@ public final class Game {
     }
 
     /** The checks for a package with the http fix ({@code fixed}) or without; returns how many failed. */
-    public static int play(boolean fixed, int dexLoads, String files, int fps) throws Exception {
+    public static int play(boolean fixed, int dexLoads, String files, int fps, boolean offline) throws Exception {
+        network(offline);
         check("the dex was loaded " + dexLoads + " times", InMemoryDexClassLoader.loads == dexLoads);
         try (ZipFile zip = new ZipFile(new File(files, "GameOptions.jpk"));
                 InputStream options = zip.getInputStream(zip.getEntry("GameOptions.json"))) {
@@ -118,6 +121,21 @@ public final class Game {
         check("the game can still set its own handler factory",
                 new URL("http://" + ASKED).openConnection().getClass().getName().startsWith("sun."));
         return failures;
+    }
+
+    /**
+     * The firewall took the network, and Android names it still, as blocked: getActiveNetworkInfo answers while
+     * getActiveNetwork does not. Hill Climb Racing's ads (InMobi) ask for the first and then use the second.
+     */
+    private static void network(boolean offline) {
+        // What a ConnectivityManager made from now on holds.
+        IConnectivityManager service =
+                IConnectivityManager.Stub.asInterface(ServiceManager.getService("connectivity"));
+        boolean none = service.getActiveNetworkInfo("game", null) == null;
+        check(offline ? "offline: no active network, as in flight mode" : "the platform's own network answers",
+                none == offline);
+        check("a call that is no question about the network reaches the system", service.isNetworkSupported(1));
+        check("the binder is the system's", ServiceManager.getService("connectivity").pingBinder());
     }
 
     /** What a game gets: the code, the body, and the server its connection names afterwards. */

@@ -106,8 +106,8 @@ switch off. Pick it again to give the network back. Without the app:
     su -c 'sh /data/adb/modules/throwback32/offline.sh on com.gameloft.android.ANMP.GloftA8HM'    # or off
 
 It is Android's own firewall for one app (`cmd connectivity set-package-networking-enabled`), set again after each
-boot. Android 15, or a late Android 14: an older one has no such command, and the switch says so. Apps that share
-one user id share the rule. A game installed again gets its rule at the next boot, or when you switch it off and on.
+boot. The game also hears what a phone in flight mode says, from its next start. Android 15, or a late Android 14: an
+older one has no such command, and the switch says so. Apps that share one user id share the rule. A game installed again gets its rule at the next boot, or when you switch it off and on.
 
 ## Asphalt 8 at 60 fps
 

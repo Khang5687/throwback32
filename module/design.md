@@ -226,7 +226,7 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
 `GuestSurfaces.java`), so both modes follow one source. `src/fixes/build.sh` compiles them into one dex, which
 `libtb32_runtime.so` carries.
 
-- **Who gets it.** The packages in `kFixes` (`src/runtime/java_fixes.cpp`), and apps with a library linked against
+- **Who gets it.** The packages in `kFixes` (`src/runtime/java_fixes.cpp`), games that play offline, and apps with a library linked against
   OpenGL or Vulkan (`GuestContainer::DrawsItself`), for their windows. Nothing is in the zygote.
 - **When.** The listed fixes: when ART makes the first linker namespace for the app (`createNamespace`), inside
   `handleBindApplication` and before the app's code. The windows: when the app's first library loads.
@@ -240,6 +240,11 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
   would throw. No server is named, but only listed games get it. In the container app every guest does: its dex is
   rewritten anyway. Here an app that needs no fix would load a dex at each start, one that handles such a redirect
   itself would no longer see it, and a live app may look for foreign code in its process.
+- **Play offline.** The firewall cuts the game's network, but Android then answers half and half:
+  `getActiveNetworkInfo` still names the Wi-Fi, as blocked, while `getActiveNetwork` is null. The InMobi ads in Hill
+  Climb Racing take the first as "there is one" and crash on the second. So `ServiceManager.sCache["connectivity"]` is
+  replaced by a binder whose local interface gives the app's answers (`OfflineNetwork.java`), those of flight mode.
+  `ksu/offline.sh` leaves the switch file `debug.armbat.offline` in the game's folder for it.
 - **Frame rate.** An activity callback asks the window for the rate and its display mode, 60 unless the user
   picked another. The choice is the switch file `debug.armbat.framerate` in the game's own data folder, written by
   the app through `su`: the game has to read it, and an app cannot read another app's files.

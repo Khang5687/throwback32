@@ -3,6 +3,7 @@
 // PC, then Game.java's checks. Built and run by ../java-fixes-test.sh.
 // Usage: java-fixes-test <dex> <class path> <fixes class path> <package> <has the http fix: 0|1> <dex loads>
 //                        <the game's external files> <60 fps switch> <the game's FPSLimit afterwards>
+//                        <plays offline: 0|1>
 #include <jni.h>
 
 #include <android/log.h>
@@ -28,7 +29,7 @@ extern "C" int __android_log_print(int, const char* tag, const char* format, ...
 }
 
 int main(int argc, char** argv) {
-    if (argc != 10) {
+    if (argc != 11) {
         std::fprintf(stderr, "see java-fixes-test.sh\n");
         return 2;
     }
@@ -67,15 +68,16 @@ int main(int argc, char** argv) {
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::printf("%s\n", argv[4]);
-    tb32::InstallJavaFixes(vm, argv[4], dex.data(), dex.size(), argv[7], std::atoi(argv[8]));
+    tb32::InstallJavaFixes(vm, argv[4], dex.data(), dex.size(), argv[7], std::atoi(argv[8]),
+                           argv[10][0] == '1');
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         return 1;
     }
     const jint failures = env->CallStaticIntMethod(
-        game, env->GetStaticMethodID(game, "play", "(ZILjava/lang/String;I)I"),
+        game, env->GetStaticMethodID(game, "play", "(ZILjava/lang/String;IZ)I"),
         static_cast<jboolean>(argv[5][0] == '1'), static_cast<jint>(std::atoi(argv[6])), files,
-        static_cast<jint>(std::atoi(argv[9])));
+        static_cast<jint>(std::atoi(argv[9])), static_cast<jboolean>(argv[10][0] == '1'));
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         return 1;

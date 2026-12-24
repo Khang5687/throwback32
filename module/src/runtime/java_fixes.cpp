@@ -183,6 +183,58 @@ void InstallTelephony(JNIEnv* env, jclass fixes) {
     FIX_LOG("java fixes: the phone service answers without READ_PHONE_STATE");
 }
 
+// Play offline: every ConnectivityManager finds the connectivity service in ServiceManager's cache, before it asks the
+// system for it.
+void InstallOffline(JNIEnv* env, jclass fixes) {
+    static constexpr char kService[] = "android/net/IConnectivityManager";
+    jclass services = env->FindClass("android/os/ServiceManager");
+    jclass binder_type = env->FindClass("android/os/IBinder");
+    jclass type = env->FindClass(kService);
+    jclass stub = env->FindClass("android/net/IConnectivityManager$Stub");
+    jclass map = env->FindClass("java/util/Map");
+    if (Threw(env, kService)) {
+        return;
+    }
+    const jfieldID cache = env->GetStaticFieldID(services, "sCache", "Ljava/util/Map;");
+    if (Threw(env, "ServiceManager.sCache")) {
+        return;
+    }
+    const jmethodID get = env->GetStaticMethodID(services, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;");
+    if (Threw(env, "ServiceManager.getService")) {
+        return;
+    }
+    const jmethodID as_interface = env->GetStaticMethodID(
+        stub, "asInterface", "(Landroid/os/IBinder;)Landroid/net/IConnectivityManager;");
+    if (Threw(env, "IConnectivityManager.Stub.asInterface")) {
+        return;
+    }
+    const jmethodID put =
+        env->GetMethodID(map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    const jmethodID wrap = env->GetStaticMethodID(
+        fixes, "offline",
+        "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;");
+    if (Threw(env, "ModuleFixes.offline")) {
+        return;
+    }
+    jstring name = env->NewStringUTF("connectivity");
+    jobject binder = env->CallStaticObjectMethod(services, get, name);
+    if (Threw(env, "the connectivity service") || binder == nullptr) {
+        return;
+    }
+    jobject service = env->CallStaticObjectMethod(stub, as_interface, binder);
+    if (Threw(env, "the connectivity service's interface")) {
+        return;
+    }
+    jobject quiet = env->CallStaticObjectMethod(fixes, wrap, binder, binder_type, service, type);
+    if (Threw(env, "our connectivity service")) {
+        return;
+    }
+    env->CallObjectMethod(env->GetStaticObjectField(services, cache), put, name, quiet);
+    if (!Threw(env, "the service cache")) {
+        FIX_LOG("java fixes: plays offline, Android answers as in flight mode");
+    }
+}
+
 // The 60 fps switch: ModuleFixes.fpsLimit sets it in the game's file before the game reads that.
 void InstallFpsLimit(JNIEnv* env, jclass fixes, const std::string& files_dir, int fps) {
     const jmethodID set = env->GetStaticMethodID(fixes, "fpsLimit", "(Ljava/lang/String;I)V");
@@ -241,11 +293,13 @@ void WithFixes(JavaVM* vm, const void* dex, std::size_t dex_size, Install instal
 }  // namespace
 
 void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, std::size_t dex_size,
-                      const std::string& files_dir, int fps) {
-    const Fixes* wanted = FixesFor(package);
-    if (wanted == nullptr) {
+                      const std::string& files_dir, int fps, bool offline) {
+    const Fixes* listed = FixesFor(package);
+    if (listed == nullptr && !offline) {
         return;
     }
+    constexpr Fixes kNone{};
+    const Fixes* wanted = listed != nullptr ? listed : &kNone;
     WithFixes(vm, dex, dex_size, [&](JNIEnv* env, jclass fixes) {
         if (wanted->http) {
             InstallHttp(env, fixes);
@@ -256,7 +310,10 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
         if (wanted->telephony) {
             InstallTelephony(env, fixes);
         }
-        if (fps != 0) {
+        if (offline) {
+            InstallOffline(env, fixes);
+        }
+        if (listed != nullptr && fps != 0) {
             InstallFpsLimit(env, fixes, files_dir, fps);
         }
     });

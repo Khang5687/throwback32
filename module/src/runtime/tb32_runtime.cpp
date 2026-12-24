@@ -947,7 +947,8 @@ void BeforeAppCode() {
         const std::string files =
             "/storage/emulated/" + std::to_string(getuid() / 100000) + "/Android/data/" + g_package + "/files";
         const long fps = strtol(armbat::LogSwitch("debug.armbat.fpslimit").c_str(), nullptr, 10);
-        tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize(), files, static_cast<int>(fps));
+        const bool offline = !armbat::LogSwitch("debug.armbat.offline").empty();
+        tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize(), files, static_cast<int>(fps), offline);
     }
 }
 

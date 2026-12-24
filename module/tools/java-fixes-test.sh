@@ -2,8 +2,8 @@
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Tests the root module's Java fixes on the PC: builds the dex (src/fixes/build.sh), then runs the file that
 # installs it on the phone (src/runtime/java_fixes.cpp) in a JVM and does what a game does (java-fixes/Game.java):
-# a listed game is taken from http to https when its server sends it there, and nothing else changes, for it or for
-# any other app.
+# a listed game is taken from http to https when its server sends it there, one that plays offline hears of no
+# network, and nothing else changes, for it or for any other app.
 # Needs a JDK (11 or later), g++ and the Android SDK and NDK. Usage: java-fixes-test.sh [work dir]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,8 +20,9 @@ sh "$root/module/src/fixes/build.sh" "$work/fixes.dex"
 # The same sources for the JVM, with this folder's Log in place of android.jar's, which only throws.
 javac -nowarn -d "$work/fixes" -classpath "$android" "$here/java-fixes/android/util/Log.java" \
     "$root/module/src/fixes/java/dev/armbat/"*.java "$app/FpsLimit.java" "$app/FrameRates.java" "$app/GuestHttp.java" \
-    "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/RateRetry.java"
-javac -nowarn -d "$work/game" "$here/java-fixes/Game.java" "$here/java-fixes/dalvik/system/InMemoryDexClassLoader.java"
+    "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/OfflineNetwork.java" "$app/RateRetry.java"
+javac -nowarn -d "$work/game" "$here/java-fixes/Game.java" "$here/java-fixes/dalvik/system/InMemoryDexClassLoader.java" \
+    "$here/java-fixes/android/net/"*.java "$here/java-fixes/android/os/"*.java
 # The NDK's jni.h: the calls sit at the same places in the JVM's table.
 g++ -std=c++20 -Wall -Wextra -I"$root/runtime/host/include" \
     -DARMBAT_NDK_JNI_H="\"$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h\"" \
@@ -35,17 +36,20 @@ keytool -genkeypair -alias server -keyalg EC -dname CN=localhost -ext san=dns:lo
 
 bad=0
 # run <package> <has the http fix> <dex loads> <60 fps switch, 0: never touched> <the game's FPSLimit afterwards>
+#     [1: plays offline]
 run() {
   rm -rf "$work/files"
   mkdir -p "$work/files"
   TB32_TEST_KEYS="$work/server.p12" "$work/java-fixes-test" "$work/fixes.dex" "$work/game" "$work/fixes:$android" \
-      "$1" "$2" "$3" "$work/files" "$4" "$5" || bad=1
+      "$1" "$2" "$3" "$work/files" "$4" "$5" "${6:-0}" || bad=1
 }
 run com.gameloft.android.ANMP.GloftA8HM 1 1 0 30
 run com.gameloft.android.ANMP.GloftA8HM 1 1 60 60
 run com.gameloft.android.ANMP.GloftA8HM 1 1 30 30
 run com.example.game 0 0 60 30
 run com.gameloftish.game 0 0 0 30
+run com.example.game 0 1 60 30 1
+run com.gameloft.android.ANMP.GloftA8HM 1 1 60 60 1
 # On this JVM there is no ActivityThread: a fix that cannot be installed must leave the app as it was.
 run it.greenaddress.cordova 0 1 0 30
 [ "$bad" = 0 ] && echo "java-fixes: PASS" || echo "java-fixes: FAIL"

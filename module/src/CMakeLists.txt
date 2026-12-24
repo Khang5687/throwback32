@@ -34,7 +34,7 @@ add_custom_command(OUTPUT ${TB32_FIXES_DEX}
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/fixes/build.sh ${TB32_FIXES_DEX}
     DEPENDS fixes/build.sh ${TB32_FIXES_JAVA} ${TB32_APP_JAVA}/FpsLimit.java ${TB32_APP_JAVA}/FrameRates.java ${TB32_APP_JAVA}/GuestHttp.java
         ${TB32_APP_JAVA}/GuestSurfaces.java ${TB32_APP_JAVA}/GuestWebView.java
-        ${TB32_APP_JAVA}/RateRetry.java
+        ${TB32_APP_JAVA}/OfflineNetwork.java ${TB32_APP_JAVA}/RateRetry.java
     VERBATIM)
 set_source_files_properties(runtime/fixes_dex.S PROPERTIES
     COMPILE_DEFINITIONS "TB32_FIXES_DEX=\"${TB32_FIXES_DEX}\""

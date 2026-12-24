@@ -284,19 +284,27 @@ scn_offline() {
   mkdir -p $st /data/net
   offline() { ( ash "$M/offline.sh" "$@" ) > /data/offline.out 2>&1; }
   rules() { (cd /data/net && ls | tr '\n' ' '); }
+  sw=files/throwback32/switches/debug.armbat.offline
+  mkdir -p /data/user/0/com.game.one/files /data/user/0/com.game.two /data/user/10/com.game.one
   check "on answers 0" offline on com.game.one
+  check "the game gets the switch file its next start reads, for each user" \
+    [ -f /data/user/0/com.game.one/$sw -a -f /data/user/10/com.game.one/$sw -a ! -e /data/user/0/com.game.two/$sw ]
   check "the chosen app has no network, no other rule is set" [ "$(rules)" = "chain com.game.one " ]
   offline on com.game.two
   offline on com.game.one
   check "each app is listed once" [ "$(sort $st/offline | tr '\n' ' ')" = "com.game.one com.game.two " ]
-  # A reboot: Android forgets the rules, service.sh sets them again.
-  rm -f /data/net/*
+  # A reboot: Android forgets the rules, service.sh sets them again. The list is from a module without switch files.
+  rm -f /data/net/* /data/user/0/com.game.one/$sw
   echo 1 > /data/props/sys.boot_completed
   ( ash "$M/service.sh" ) > /data/svc.out 2>&1
   i=0
   until [ -e /data/net/com.game.one ] && [ -e /data/net/com.game.two ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
   check "both apps are cut again after a reboot" [ "$(rules)" = "chain com.game.one com.game.two " ]
+  i=0
+  until [ -f /data/user/0/com.game.one/$sw ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+  check "and have their switch files" [ -f /data/user/0/com.game.one/$sw -a -f /data/user/0/com.game.two/$sw ]
   offline off com.game.one
+  check "off takes the switch file away" [ ! -e /data/user/0/com.game.one/$sw -a ! -e /data/user/10/com.game.one/$sw ]
   check "off gives the network back to that app only" [ "$(rules)" = "chain com.game.two " ]
   offline off com.game.two
   check "nothing chosen: no list" [ ! -e $st/offline ]
