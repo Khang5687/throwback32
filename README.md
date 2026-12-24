@@ -85,7 +85,7 @@ buttons. It did not log in or play.
 |---|---|
 | Adobe Acrobat Reader | Sign-in screen |
 | Angry Birds | In a level, with the "how to play" box |
-| Angry Birds Go 1.0.1 | In a race, with the data file added. May need **Play offline** |
+| Angry Birds Go 1.0.1 | In a race, with the data file added and **Play offline** on |
 | Angry Birds Rio | Main menu |
 | Angry Birds Star Wars | Main menu |
 | Asphalt 8: Airborne | In a race, with **Play offline** on |
@@ -123,7 +123,7 @@ buttons. It did not log in or play.
 | Skype | Sign-in screen |
 | Smash Hit | Main menu |
 | Sonic Dash | Age screen |
-| Soul Knight | Title screen |
+| Soul Knight | Title screen. Plays with a Google box |
 | Speedtest | Welcome screen, privacy options |
 | Stack | In the game |
 | Telegram | Welcome screen |
@@ -144,7 +144,7 @@ buttons. It did not log in or play.
 | FIFA Mobile | "No network" box on a black screen |
 | Netflix | "Can't reach the Netflix service" box, then closes |
 | WhatsApp | "Phone date is inaccurate" box |
-| YouTube | "Needs Google Play services" box, then closes |
+| YouTube | Won't run: needs Google, use the root module |
 
 ### Deeper tests
 
@@ -179,8 +179,6 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 
 ## Known issues
 
-- **Facebook** stays on its logo in 0.1.3 and older. The release after 0.1.3
-  shows its login page. We did not log in.
 - **Asphalt 8** hangs after its age question while its old server does not
   answer. Let it download its files first, then turn on **Play offline** on its
   details screen and start it again.
@@ -189,11 +187,10 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
   time and the phone may get warmer.
 - **Plants vs. Zombies 2** and **Epic Citadel** cannot download their game files
   anymore. Add the `.obb` data file together with the APK.
-- **Angry Birds Go** 1.0.1 can stop at "Download failed" when it is online: a
+- **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: a
   file it downloads arrives empty. Add the `.obb` data file and turn on
   **Play offline**.
-- **Netflix** closes at start in 0.1.3 and older. The release after 0.1.3 gets
-  further, then Netflix says it cannot reach its service. We do not know why
+- **Netflix** says it cannot reach its service, then closes. We do not know why
   yet.
 - **Soul Knight** closes the first time you start it, also with the root module.
   An add-on inside the game looks for a file it has not unpacked yet. Start it
@@ -201,9 +198,6 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - **ShootAR**: the game plays, but the camera picture behind it is black.
 - **VLC** stays black for about 2 minutes before its very first video, while it
   makes a list of the phone's fonts. Leave it open. Later videos start at once.
-- Apps that keep playing after you close their last screen (music in the
-  background) stop half a second later in 0.1.3 and older. The release after
-  0.1.3 lets them play on.
 - A crash in a game's native code closes the game, but no crash notice or
   report shows up yet. Java crashes do get one.
 - Games that can play without Google get the standard Google Play services box
@@ -216,10 +210,9 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
   phone is hot or less than 1 GB is free, and goes on the next time you open it.
   You can play at any moment.
 - Saved translations (they make a game's next start faster) can take up to
-  256 MB per game. The game's page shows the size and can clear them. The
-  release after 0.1.3 makes them about a third of the size, adds a file of up
-  to 128 MB per game that saves memory, and keeps all games together under
-  1 GB. It deletes the least recently played game's first.
+  256 MB per game, plus a file of up to 128 MB that saves memory. The game's
+  page shows the size and can clear them. All games together stay under 1 GB:
+  the least recently played game's go first.
 
 ## Install
 

@@ -4,7 +4,7 @@
 The module manager (KernelSU, Magisk, APatch) shows this file when it offers an update.
 `update.json` points at the newest zip; `tools/bump-update-json.sh` rewrites it at release time.
 
-## Unreleased
+## 0.2.3
 
 - Asphalt 8 has a **60 fps** switch in the Throwback32 app (the game's own limit is 30). It says what it costs first:
   races run about 5% slower than real time and the phone may get warmer.
@@ -24,9 +24,8 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - Older Unity games that showed their menu but ignored every tap take touch now (Stack).
 - A library that an app unpacks only after its start is opened when the app asks for it, and the app is told when
   that fails. Before, the module reported success and the library was missing (Facebook).
-- A game that starts several processes at once right after its install no longer loses the race to unpack our system
-  files and closes (Rolling Sky). When the libraries of a game do not load, the
-  game is told so, with the reason.
+- A game that starts several processes at once right after its install no longer closes at that first start
+  (Rolling Sky). When the libraries of a game do not load, the game is told so, with the reason.
 - About every second start of a game that had its translations saved still loaded thousands of them the slow way.
   Android's own libraries lie at the same place at every start now, so the saved code always fits (not yet seen on a
   phone). The first start after this update makes it anew once.
