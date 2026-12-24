@@ -187,8 +187,8 @@ Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
   the second start on it does that while Android still prepares the app.
 - **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: the file it downloads comes empty. With
   its data file in place and **Play offline** on, it reaches its menu.
-- **GreenAddress** (an old wallet app) shows raw page text in 0.2.2 and older: it needs a browser feature Chrome
-  removed. The release after 0.2.2 gives it that feature. Not yet seen on a phone.
+- **GreenAddress** (an old wallet app) showed raw page text up to 0.2.2: it needs a browser feature Chrome
+  removed. 0.2.3 gives it that feature. Not yet seen on a phone.
 - **Minetest 0.4** shows its menu but cannot save worlds to `/sdcard/Minetest`. Android 10 and newer keep an app
   like it out of that folder. "All files access" should let it in (not tried yet), once, as root:
   `appops set --uid net.minetest.minetest MANAGE_EXTERNAL_STORAGE allow`. In the Throwback32 app it saves.

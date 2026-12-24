@@ -1,0 +1,4 @@
+First and second starts are faster. Games built for 60 fps run at 60 on fast screens.
+Add game takes split sets, .apks, .xapk, .apkm and .obb files. Play offline starts one game without a network.
+Now work: Asphalt 8 (with a 60 fps switch), Create Your Frisk, Angry Birds Go 1.0.1, VLC. Facebook shows its login page.
+Google Play services boxes are closed in games that can play without Google.
