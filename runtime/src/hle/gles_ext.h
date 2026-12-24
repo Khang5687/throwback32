@@ -51,6 +51,10 @@ bool WidenAttribs(HleCall& call, std::uint32_t address, std::vector<std::intptr_
 // GL_NUM_EXTENSIONS as the filtered list counts. False for any other pname.
 bool GlesOverrideValue(const HleRegistry& registry, unsigned int pname, std::int64_t* value);
 
+// Where the game's .obb files lie. Set before the guest starts: an Unreal
+// Engine 3 game is offered the texture formats its data file holds (ue3_data.h).
+void SetGameDataFolder(const std::string& folder);
+
 // An EGLint attribute list copied pair by pair up to EGL_NONE (at most 256
 // pairs), terminator included; a null list becomes {EGL_NONE}. False when a word
 // is unmapped.

@@ -1,6 +1,7 @@
 // Modified for Throwback32: GL_VERSION answers "OpenGL ES-CM 1.1" in an ES 1.x context; the first GL error of each function is logged and kept for the guest, and an incomplete draw framebuffer is described; vertex array objects (core and OES) are served, with the element-buffer binding kept per VAO; the rest of the ES 3.0 surface an engine resolves (buffer mapping through a guest shadow, indexed buffer bindings, queries, sync objects, transform feedback, instancing) is served; ES 3.0-3.2 indexed, indirect and base-vertex draws, integer attribute pointers, glReadnPixels, glReadBuffer and sync-object labels are served, the plain rest through guest_gles3.cpp; GL_MAJOR/MINOR, the GLSL version and GL_NUM_EXTENSIONS/glGetStringi agree with the ES 3.0 version string and the filtered extension list; entry points missing from libGLESv2.so come from eglGetProcAddress; unresolved GL names get a stub that raises GL_INVALID_OPERATION; the "gles2" debug switch makes the version answers ES 2.0. With a buffer bound to GL_PIXEL_UNPACK_BUFFER or GL_PIXEL_PACK_BUFFER, the pointer of a texture upload or glReadPixels is an offset into that buffer and goes to the driver unchanged (WebRender streams its glyph cache this way). GL_EXTENSIONS offers each driver extension gl.xml knows whose entry points all resolve (per ES 1 / ES 2+ context; "glext" switch "safe" for the old nine), the generated extension and ES 1.1 calls are registered, the version/extension-count overrides cover every glGet*, multi-value glGet counts follow the driver's format counts, map records go on glBufferData/glDeleteBuffers, more buffer targets map, glShaderSource takes up to 65536 strings, GL_COMPUTE_WORK_GROUP_SIZE writes three ints, and glGetVertexAttribPointerv uses the attribute's own buffer; glMultiDrawElementsEXT resolves each index pointer like glDrawElements, and glExtGetBufferPointervQCOM answers a mapped buffer's guest shadow.
 // Also: GL_OES_mapbuffer (glMapBufferOES, glUnmapBufferOES, glGetBufferPointervOES) is served through the same guest shadow as glMapBufferRange.
 // Also: PVRTC, ATC and S3TC textures the GPU has no format for are decoded to RGBA8 (texture_decode.h) and ETC1 goes up as ETC2 where the driver dropped it; a large texture rewritten every frame (camera, video) is sampled into the log three times; glShaderSource drops uniform initialisers and moves late #extension lines up in ES 1.00 shaders (shader_repair.h).
+// Also: an Unreal Engine 3 game is offered only the kinds of compressed textures its data file holds (ue3_data.h).
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -26,6 +27,7 @@
 #include "gles_ext.h"
 #include "shader_repair.h"
 #include "texture_decode.h"
+#include "ue3_data.h"
 #include "uniform_initialisers.h"
 
 // GLES is forwarded to the host driver. The guest address space is the
@@ -620,10 +622,32 @@ unsigned int DriverTextureFamilies() {
     return families;
 }
 
+std::string& GameDataFolder() {
+    static std::string& folder = *new std::string;
+    return folder;
+}
+
+// The families an Unreal Engine 3 game's data files hold (ue3_data.h), 0 for
+// any other game. Read once, at the first question about extensions.
+unsigned int GameDataFamilies() {
+    static const unsigned int families = [] {
+        const unsigned int found = Ue3DataFolderFamilies(GameDataFolder());
+        if (found != 0) {
+            ARMBAT_LOG_INFO("Armbat", "gles: Unreal Engine 3 data with PVRTC %d, ATC %d, S3TC %d, ETC1 %d textures: "
+                            "no other kind is offered",
+                            (found & kTexturePvrtc) != 0, (found & kTextureAtc) != 0,
+                            (found & kTextureS3tc) != 0, (found & kTextureEtc1) != 0);
+        }
+        return found;
+    }();
+    return families;
+}
+
 // The families the guest is told about on top of the driver's. ETC1 whenever it
-// can go up as ETC2, which costs nothing. The decoded ones only on request (the
-// "gltex" log switch: "all", or any of "pvrtc", "atc", "s3tc"): a game that
-// picks its assets by extension would otherwise leave ETC1 or ASTC, which the
+// can go up as ETC2, which costs nothing. The decoded ones when an Unreal
+// Engine 3 game's data holds nothing the GPU has, or on request (the "gltex"
+// log switch: "all", or any of "pvrtc", "atc", "s3tc"): a game that picks its
+// assets by extension would otherwise leave ETC1 or ASTC, which the
 // GPU has, for textures that take 4 to 16 times the memory once decoded.
 unsigned int AddedTextureFamilies() {
     if (CurrentClientVersion() == 1) {
@@ -642,7 +666,13 @@ unsigned int AddedTextureFamilies() {
         }
         return families;
     }();
-    return (asked | (DriverIsEs3() ? kTextureEtc1 : 0u)) & ~DriverTextureFamilies();
+    const unsigned int driver = DriverTextureFamilies();
+    unsigned int added = asked | (DriverIsEs3() ? kTextureEtc1 : 0u);
+    // DXT1 alone does not serve a file of S3TC textures.
+    if ((GameDataFamilies() & (driver | added) & ~kTextureDxt1) == 0) {
+        added |= GameDataFamilies();
+    }
+    return added & ~driver;
 }
 
 // What glGet* adds to the driver's GL_COMPRESSED_TEXTURE_FORMATS.
@@ -1087,6 +1117,24 @@ std::string FilterExtensions(const HleRegistry& registry, bool es1, const std::s
         }
         return false;
     };
+    // The kinds an Unreal Engine 3 game would pick before the one it has.
+    static constexpr struct {
+        unsigned int family;
+        const char* name;
+    } kPicked[] = {
+        {kTexturePvrtc, "GL_IMG_texture_compression_pvrtc"},
+        {kTextureAtc, "GL_AMD_compressed_ATC_texture"},
+        {kTextureAtc, "GL_ATI_texture_compression_atitc"},
+        {kTextureS3tc, "GL_EXT_texture_compression_s3tc"},
+        {kTextureS3tc, "GL_NV_texture_compression_s3tc"},
+        {kTextureDxt1, "GL_EXT_texture_compression_dxt1"},
+    };
+    const unsigned int data = es1 ? 0 : GameDataFamilies();
+    const auto missing = [data](const std::string& name) {
+        return data != 0 && std::any_of(std::begin(kPicked), std::end(kPicked), [&](const auto& kind) {
+            return (kind.family & data) == 0 && name == kind.name;
+        });
+    };
     const ExtensionApi api = es1 ? ExtensionApi::kGles1 : ExtensionApi::kGles2;
     std::string out;
     std::string dropped;
@@ -1105,7 +1153,7 @@ std::string FilterExtensions(const HleRegistry& registry, bool es1, const std::s
         if (!keep && !GlExtensionsSafeOnly() &&
             !listed(std::begin(kDenied), std::end(kDenied), name)) {
             bool known = false;
-            keep = ExtensionServed(registry, api, name, &known) && known;
+            keep = ExtensionServed(registry, api, name, &known) && known && !missing(name);
         }
         std::string& list = keep ? out : dropped;
         if (!list.empty()) {
@@ -1273,6 +1321,8 @@ bool GlesOverrideValue(const HleRegistry& registry, unsigned int pname, std::int
             return false;
     }
 }
+
+void SetGameDataFolder(const std::string& folder) { GameDataFolder() = folder; }
 
 void RegisterGlesFunctions(HleRegistry& registry) {
     auto state = std::make_shared<GlesState>();

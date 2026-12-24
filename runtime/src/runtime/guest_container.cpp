@@ -1,3 +1,4 @@
+// Also: SetGuestStorage tells the GLES layer where the game's .obb files lie.
 // Modified for Throwback32: adds FindExport; a native-stubs/<package> directory itself maps to the guest library directory; THROWBACK32_NEON_GUEST_FPCR and
 // THROWBACK32_FASTCALLS switches; the AAudio callback runner; the Vulkan
 // loader and vendor libraries are absent to guests; a clone()d thread starts
@@ -102,6 +103,7 @@
 #include "guest_unwind.h"
 #include "guest_attach.h"
 #include "armbat/jni_bridge.h"
+#include "../hle/gles_ext.h"
 #include <linux/futex.h>
 #include <sys/syscall.h>
 
@@ -1740,6 +1742,10 @@ void GuestContainer::SetGuestStorage(const std::string& data_root, const std::st
     impl_->obb_root = obb_root;
     impl_->package_name = package_name;
     impl_->shared_root = shared_root;
+    // An app that runs as itself (the module) has the phone's own folder.
+    SetGameDataFolder(!obb_root.empty() ? obb_root
+                                        : "/storage/emulated/" + std::to_string(getuid() / 100000) +
+                                              "/Android/obb/" + package_name);
 }
 
 void GuestContainer::SetNativeLibraryDir(const std::string& dir) {

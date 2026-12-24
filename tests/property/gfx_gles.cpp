@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1649,6 +1651,126 @@ std::string CompressedTextures(prop::Random& random) {
     return "";
 }
 
+// ---- Unreal Engine 3 data files ----------------------------------------------------
+
+struct TextureKind {
+    const char* ending;
+    std::vector<std::string> names;  // any of these in GL_EXTENSIONS
+};
+
+// In the order the engine tries them (appGetAndroidTextureFormatName).
+const std::vector<TextureKind> kKinds = {
+    {"_DXT", {"GL_EXT_texture_compression_s3tc"}},
+    {"_ATITC", {"GL_ATI_texture_compression_atitc", "GL_AMD_compressed_ATC_texture"}},
+    {"_PVRTC", {"GL_IMG_texture_compression_pvrtc"}},
+    {"_ETC", {"GL_OES_compressed_ETC1_RGB8_texture"}},
+};
+
+// A data file as the engine's packer writes it, with the textures of `kinds`.
+std::string DataFile(prop::Random& random, const std::set<std::size_t>& kinds) {
+    std::vector<std::string> names;
+    for (const std::size_t kind : kinds) {
+        for (const char* const what : {"Textures", "Lighting", "CharTextures"}) {
+            if (what[0] == 'T' || random.Chance(50)) {
+                names.push_back("..\\UDKGame\\CookedAndroid\\" + std::string(what) + kKinds[kind].ending + ".tfc");
+            }
+        }
+    }
+    const std::uint32_t others = random.Below(40);
+    for (std::uint32_t i = 0; i < others; ++i) {
+        names.push_back(random.Pick<std::string>({"..\\Engine\\Stats\\Chart", "..\\UDKGame\\CookedAndroid\\Map_DXT", "a_ATITC.tfc.",
+                                                  std::string(1 + random.Below(300), 'x')}) +
+                        std::to_string(i) + ".xxx");
+    }
+    for (std::size_t i = names.size(); i > 1; --i) {
+        std::swap(names[i - 1], names[random.Below(static_cast<std::uint32_t>(i))]);
+    }
+    std::string file = "UE3AndroidOBB";
+    const auto word = [&file](std::uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            file += static_cast<char>(value >> shift);
+        }
+    };
+    word(static_cast<std::uint32_t>(names.size()));
+    for (const std::string& name : names) {
+        word(static_cast<std::uint32_t>(name.size() + 1));
+        file += name + '\0';
+        word(random.Word());
+        word(random.Word());
+        word(random.Word());
+    }
+    return file;
+}
+
+std::string Extensions() {
+    std::string text;
+    const std::uint32_t string = guest->Call("glGetString", {0x1f03});
+    return string == 0 ? text : guest->Text(string);
+}
+
+// The engine opens the first kind of textures GL_EXTENSIONS names and dies when
+// its data has another. Whatever the GPU, that is a kind the data has. No other
+// game's list changes, and a broken data file is no other game's list either.
+std::string EngineFindsItsTextures(prop::Random& random) {
+    const std::string folder = "/tmp/tb32-prop-ue3-" + std::to_string(getpid());
+    std::filesystem::create_directories(folder);
+    std::set<std::size_t> kinds;
+    const std::uint32_t files = 1 + random.Below(2);
+    const std::uint32_t spoilt = random.Below(8);  // 0: cut short, 1: another engine's file, 2: not named .obb
+    for (std::uint32_t i = 0; i < files; ++i) {
+        std::set<std::size_t> own = {random.Below(4)};
+        if (random.Chance(20)) {
+            own.insert(random.Below(4));
+        }
+        std::string data = DataFile(random, own);
+        if (spoilt == 0) {
+            data.resize(random.Below(static_cast<std::uint32_t>(data.size())));
+        } else if (spoilt == 1) {
+            data[random.Below(13)] ^= 1;
+        } else {
+            data += "the files themselves";
+        }
+        std::ofstream(folder + (i == 0 ? "/main.1.game" : "/patch.2.game") + (spoilt == 2 ? ".tmp" : ".obb"), std::ios::binary) << data;
+        if (spoilt > 2) {
+            kinds.insert(own.begin(), own.end());
+        }
+    }
+    g.version = random.Pick<int>({30, 31, 32});
+    g.client = random.Pick<int>({2, 3});
+    g.extensions = "GL_OES_texture_npot ";
+    for (const char* const family : kFamilies) {
+        // Drivers with NVIDIA's S3TC name or ATI's ATC name have the common one too.
+        if (random.Chance(50) && std::string(family) != "GL_NV_texture_compression_s3tc" &&
+            std::string(family) != "GL_ATI_texture_compression_atitc") {
+            g.extensions += std::string(family) + " ";
+        }
+    }
+    const std::string context = "a driver with " + g.extensions + "and data with";
+    if (kinds.empty()) {
+        // What the same driver gives without any data file.
+        const std::string without = InAProcess([] { return Extensions(); });
+        armbat::SetGameDataFolder(folder);
+        const std::string with = Extensions();
+        std::filesystem::remove_all(folder);
+        return with == without ? "" : context + "out a readable list: \"" + with + "\" instead of \"" + without + "\"";
+    }
+    armbat::SetGameDataFolder(folder);
+    const std::vector<std::string> offered = Split(Extensions());
+    std::filesystem::remove_all(folder);
+    std::string has;
+    for (const std::size_t kind : kinds) {
+        has += kKinds[kind].ending;
+    }
+    for (std::size_t kind = 0; kind < kKinds.size(); ++kind) {
+        for (const std::string& name : kKinds[kind].names) {
+            if (std::count(offered.begin(), offered.end(), name) != 0) {
+                return kinds.count(kind) != 0 ? "" : context + has + ": the engine opens Textures" + kKinds[kind].ending + ".tfc";
+            }
+        }
+    }
+    return context + has + ": the engine finds no kind at all";
+}
+
 }  // namespace
 
 int main() {
@@ -1672,6 +1794,9 @@ int main() {
     });
     prop::Check("compressed textures go up as they are or decoded", 200, [](prop::Random& random) {
         return InAProcess([&random] { return CompressedTextures(random); });
+    });
+    prop::Check("an Unreal Engine 3 game finds the textures its data has", 600, [](prop::Random& random) {
+        return InAProcess([&random] { return EngineFindsItsTextures(random); });
     });
     for (const char* const family : kFamilies) {
         g.extensions += std::string(family) + " ";
