@@ -542,14 +542,13 @@ void Handler(int signal, siginfo_t* info, void* context) {
     char* end = buffer;
     if (guest_bus) {
         // Every page of the arena is either anonymous memory or a guest's
-        // MAP_SHARED file; only the second can raise SIGBUS, when the guest
-        // shrank the file under its own mapping. A device kills the guest for
-        // that touch too, wherever it happens -- here it can be inside the JIT's
-        // fastmem path or an HLE memcpy, which is still the guest's access.
+        // MAP_SHARED file; only the second can raise SIGBUS, where the file
+        // ends before the mapping. The JIT's own accesses go to the guest's
+        // handler (NotePastFile); this one is the container's, for the guest:
+        // an HLE memcpy or a system call's answer.
         end = AppendText(end, "signal: guest killed by signal 7 (SIGBUS) at guest address ");
         end = AppendHex(end, address - arena_base);
-        end = AppendText(end, ": a MAP_SHARED file mapping past the end of its file (the guest "
-                              "truncated the file under it); host pc=");
+        end = AppendText(end, ": a MAP_SHARED file mapping past the end of its file; host pc=");
         end = AppendHex(end, pc);
     } else {
         end = AppendText(end, "fatal: host signal ");

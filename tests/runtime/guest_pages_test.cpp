@@ -702,6 +702,9 @@ private:
     static bool Live(const Page& page) { return page.what == kPlain || page.what == kCopy || page.what == kFile; }
     static bool Foreign(const Page& page) { return page.what == kOwn || page.what == kHeap || page.what == kGone; }
     static bool Open(const Page& page) { return page.what != kFree && page.what != kGone && page.prot != 0; }
+    // A page of a shared view that the file does not reach: open, and SIGBUS.
+    static bool PastFile(const Page& page) { return page.what == kFile && page.file_page >= kFilePages; }
+    static bool Touchable(const Page& page) { return Open(page) && !PastFile(page); }
     template <typename Test>
     bool Any(const Span& span, Test&& test) const {
         for (std::uint32_t i = span.first; i < span.End(); ++i) {
@@ -741,6 +744,14 @@ private:
     }
     bool TailFree(const Span& span) const {
         return !Beside(span, false, true, [](const Page& page) { return page.what != kFree; });
+    }
+    // Whether the host page shows a file that has ended before this guest page:
+    // one of a view, or a free one beside the view's in that host page.
+    bool NoFileHere(std::uint32_t index) const {
+        return PastFile(pages_[index]) || (pages_[index].what == kFree && Beside({index, 1}, true, true, [&](const Page& page) {
+                   const auto at = static_cast<std::uint32_t>(&page - pages_.data());
+                   return page.what == kFile && page.file_page + index >= kFilePages + at;
+               }));
     }
     bool OnHostPage(std::uint32_t index) const { return (At(index) / kPage) % host_ == 0; }
 
@@ -797,7 +808,7 @@ private:
             if ((i < span.first || i >= span.End()) && pages_[i].what == kFile && &AreaOf(i) == &AreaOf(span.first)) {
                 const std::uint32_t host = At(i) / kPage / host_;
                 if (host == At(span.first) / kPage / host_ || host == At(span.End() - 1) / kPage / host_) {
-                    pages_[i].byte = file_[pages_[i].file_page];
+                    pages_[i].byte = PastFile(pages_[i]) ? 0 : file_[pages_[i].file_page];
                     pages_[i].what = kCopy;
                 }
             }
@@ -831,7 +842,7 @@ private:
             Tell("    write " + Name(span));
             const unsigned char byte = NextByte();
             for (std::uint32_t i = span.first; i < span.End(); ++i) {
-                if (Open(pages_[i])) {
+                if (Touchable(pages_[i])) {
                     Fill(i, byte);
                 }
             }
@@ -900,8 +911,8 @@ private:
         if (file) {
             offset = (call.c >> 8) % kFilePages;
             offset = (call.c & 0x80) != 0 ? offset / 4 * 4 : offset;
-            // A private mapping may reach past the file, where it is zero.
-            span.count = shared ? std::min(span.count, kFilePages - offset) : span.count;
+            // Either kind may reach past the file: a private mapping is zero
+            // there, a shared one is SIGBUS.
         }
         if (fixed && AnyGone(span)) {
             return "";
@@ -1129,9 +1140,6 @@ private:
         const Area& area = AreaOf(from.first);
         std::uint32_t new_count = (call.c & 1) != 0 ? 1 + (call.c >> 1) % 24 : from.count;
         new_count = std::min(new_count, area.first + area.count - from.first);
-        if (head.what == kFile) {
-            new_count = std::min(new_count, kFilePages - head.file_page);
-        }
         Span to = Pick(call.c >> 6, 1);
         to.count = new_count;
         to.first = std::min(to.first, AreaOf(to.first).first + AreaOf(to.first).count - new_count);
@@ -1290,7 +1298,7 @@ private:
             if (world_.arena.IsMapped(At(i), kPage) != Open(page)) {
                 return "page " + Hex(At(i)) + (Open(page) ? " is not open, but must be" : " is open, but must not be");
             }
-            if (Open(page)) {
+            if (Touchable(page)) {
                 const unsigned char* const at = world_.At(At(i));
                 const std::uint32_t length = Length(page);
                 const unsigned char byte = Byte(page);
@@ -1344,7 +1352,7 @@ private:
             if (page.what == kGone || Beside({i, 1}, true, true, [](const Page& other) { return other.what == kGone; })) {
                 continue;
             }
-            const bool open = Open(page) || Beside({i, 1}, true, true, Open);
+            const bool open = !NoFileHere(i) && (Open(page) || Beside({i, 1}, true, true, Open));
             if (Faults(world_.At(At(i))) == open) {
                 broke = "page " + Hex(At(i)) + (open ? " faults" : " does not fault");
             } else if (listed[i] != Open(page)) {
@@ -1581,6 +1589,187 @@ void Neighbours(std::uint64_t host) {
     CHECK(Faults(w.At(base)));
 }
 
+// The signal a read or a write of the byte raises, 0 for none.
+int Touch(unsigned char* address, bool write = false) {
+    volatile int raised = 0;
+    g_replaying = 1;
+    if (const int code = sigsetjmp(g_jump, 1); code == 0) {
+        volatile unsigned char* const cell = address;
+        if (write) {
+            *cell = *cell;
+        } else {
+            (void)*cell;
+        }
+    } else {
+        raised = code;
+    }
+    g_replaying = 0;
+    return raised;
+}
+
+bool Truncated(int fd, std::uint32_t size) { return ::ftruncate(fd, static_cast<off_t>(size)) == 0; }
+
+bool Written(int fd, unsigned char byte, std::uint32_t size, std::uint32_t offset) {
+    const std::vector<unsigned char> bytes(size, byte);
+    return ::pwrite(fd, bytes.data(), size, static_cast<off_t>(offset)) == static_cast<ssize_t>(size);
+}
+
+// A shared view longer than its file is the file all the same. LMDB opens its
+// database so: 32 MB over a new file of 8 KiB, which then grows by pwrite and is
+// read back through the view (The Blockheads lost every saved world to a copy).
+void GrowingFiles(std::uint64_t host) {
+    World w(host, 0x02000000);
+    constexpr std::uint32_t kStep = 16 * 1024;  // a host page of either size
+    constexpr std::uint32_t kView = 64 * kStep;
+
+    {  // LMDB: read-only for the guest, written with pwrite.
+        const int file = TemporaryFile(2 * kPage, 0x21);
+        const std::uint32_t view = w.Map(0, kView, kShared, file, 0, 1);
+        CHECK(view != 0);
+        CHECK(AllAre(w.At(view), 2 * kPage, 0x21));
+        CHECK(Written(file, 0x22, kPage, 0) && AllAre(w.At(view), kPage, 0x22));
+        CHECK(Touch(w.At(view + kStep)) == SIGBUS);
+        CHECK(Touch(w.At(view + kView - 1)) == SIGBUS);
+        // The file grows by a write, over the end and then far away from it.
+        CHECK(Written(file, 0x23, 3 * kStep, 2 * kPage));
+        CHECK(AllAre(w.At(view + 2 * kPage), 3 * kStep, 0x23));
+        CHECK(Touch(w.At(view + 8 * kStep)) == SIGBUS);
+        CHECK(Written(file, 0x24, kPage, 20 * kStep));
+        CHECK(AllAre(w.At(view + 20 * kStep), kPage, 0x24) && AllAre(w.At(view + 8 * kStep), kStep, 0));
+        CHECK(w.memory.Unmap(view, kView));
+        CHECK(Touch(w.At(view)) == SIGSEGV);
+        ::close(file);
+    }
+
+    {  // Written through one view: the file and a second view have it.
+        const int file = TemporaryFile(kStep, 0x31);
+        const std::uint32_t a = w.Map(0, kView, kShared, file);
+        const std::uint32_t b = w.Map(0, 2 * kView, kShared, file);
+        CHECK(a != 0 && b != 0);
+        w.At(a)[100] = 0x32;
+        CHECK(FileByte(file, 100) == 0x32 && w.At(b)[100] == 0x32);
+        CHECK(Touch(w.At(a + 4 * kStep), true) == SIGBUS);
+        CHECK(FileByte(file, 4 * kStep) == -1);
+        // The file grows under both, by ftruncate: zeroes, then what is written.
+        CHECK(Truncated(file, 5 * kStep));
+        CHECK(AllAre(w.At(a + kStep), 4 * kStep, 0) && AllAre(w.At(b + kStep), 4 * kStep, 0));
+        w.At(a)[5 * kStep - 1] = 0x33;
+        CHECK(FileByte(file, 5 * kStep - 1) == 0x33 && w.At(b)[5 * kStep - 1] == 0x33);
+        CHECK(Touch(w.At(b + 5 * kStep)) == SIGBUS);
+
+        // msync takes the whole view, the part without a file too.
+        CHECK(w.memory.Sync(a, kView, 4) == 0);
+
+        // mprotect: closed, opened again, and still the file.
+        CHECK(w.memory.Protect(a, kView, 0) == 0);
+        CHECK(Touch(w.At(a)) == SIGSEGV && Touch(w.At(a + 6 * kStep)) == SIGSEGV);
+        CHECK(w.memory.Protect(a, kView, 3) == 0);
+        w.At(a)[7] = 0x34;
+        CHECK(FileByte(file, 7) == 0x34 && Touch(w.At(a + 6 * kStep)) == SIGBUS);
+
+        // munmap of a middle part, the end of the file in it; both sides stay.
+        CHECK(w.memory.Unmap(a + 4 * kStep, 2 * kStep));
+        CHECK(Touch(w.At(a + 4 * kStep)) == SIGSEGV && Touch(w.At(a + 6 * kStep - 1)) == SIGSEGV);
+        w.At(a)[4 * kStep - 1] = 0x35;
+        CHECK(FileByte(file, 4 * kStep - 1) == 0x35);
+        CHECK(Truncated(file, 8 * kStep));
+        w.At(a)[7 * kStep] = 0x36;
+        CHECK(FileByte(file, 7 * kStep) == 0x36);
+        // What is mapped there next is not the file.
+        const std::uint32_t hole = w.Map(a + 4 * kStep, 2 * kStep, kPrivate | kAnonymous | kFixed);
+        CHECK(hole == a + 4 * kStep && AllAre(w.At(hole), 2 * kStep, 0));
+        std::memset(w.At(hole), 0x37, 2 * kStep);
+        CHECK(FileByte(file, 4 * kStep) == 0 && FileByte(file, 5 * kStep) == 0);
+
+        // mremap: moved and longer than the file, then the file grows there.
+        const auto moved = w.memory.Remap(b, 2 * kView, 3 * kView, 1, 0);
+        CHECK(moved.error == 0 && moved.address != 0);
+        CHECK(w.At(moved.address)[7 * kStep] == 0x36 && Touch(w.At(moved.address + 2 * kView)) == SIGBUS);
+        CHECK(Touch(w.At(b)) == SIGSEGV || moved.address == b);
+        CHECK(Truncated(file, 2 * kView + kStep));
+        w.At(moved.address)[2 * kView] = 0x38;
+        CHECK(FileByte(file, 2 * kView) == 0x38);
+
+        // The file shrinks under the views.
+        CHECK(Truncated(file, kStep));
+        CHECK(w.At(a)[100] == 0x32 && Touch(w.At(a + 2 * kStep)) == SIGBUS);
+        ::close(file);
+        CHECK(w.At(a)[100] == 0x32);
+    }
+
+    {  // An empty file that is given its size later.
+        const int file = TemporaryFile(0, 0);
+        const std::uint32_t view = w.Map(0, 4 * kStep, kShared, file);
+        CHECK(view != 0);
+        CHECK(Touch(w.At(view)) == SIGBUS);
+        CHECK(Truncated(file, 2 * kStep));
+        CHECK(Touch(w.At(view)) == 0);
+        w.At(view)[kStep] = 0x41;
+        CHECK(FileByte(file, kStep) == 0x41);
+        CHECK(Touch(w.At(view + 2 * kStep)) == SIGBUS);
+        ::close(file);
+    }
+
+    {  // A view that starts past the end, and one of a file that ends in a page.
+        const int file = TemporaryFile(kStep + 100, 0x51);
+        const std::uint32_t far = w.Map(0, 2 * kStep, kShared, file, 6 * kStep);
+        CHECK(far != 0);
+        CHECK(Touch(w.At(far)) == SIGBUS);
+        const std::uint32_t view = w.Map(0, 4 * kStep, kShared, file);
+        CHECK(AllAre(w.At(view), kStep + 100, 0x51) && AllAre(w.At(view + kStep + 100), kPage - 100, 0));
+        CHECK(Written(file, 0x52, 200, 6 * kStep + 50));
+        CHECK(w.At(far)[49] == 0 && AllAre(w.At(far + 50), 200, 0x52) && w.At(far)[250] == 0);
+        CHECK(w.At(view)[kStep + 100] == 0);
+        ::close(file);
+    }
+
+    {  // The offset is a guest page and no 16 KiB host page.
+        const int file = TemporaryFile(3 * kPage, 0x61);
+        const std::uint32_t view = w.Map(0, kView, kShared, file, kPage);
+        CHECK(view != 0);
+        CHECK(AllAre(w.At(view), 2 * kPage, 0x61));
+        w.At(view)[5] = 0x62;
+        if (host == kPage) {
+            CHECK(FileByte(file, kPage + 5) == 0x62);
+            CHECK(Touch(w.At(view + 2 * kPage)) == SIGBUS);
+            CHECK(Truncated(file, 9 * kPage));
+            w.At(view)[7 * kPage] = 0x63;
+            CHECK(FileByte(file, 8 * kPage) == 0x63);
+        } else {
+            // Still a copy, which has no end to touch and writes nothing back.
+            CHECK(FileByte(file, kPage + 5) == 0x61);
+            CHECK(Touch(w.At(view + 2 * kPage), true) == 0);
+        }
+        ::close(file);
+    }
+
+    {  // Something new in a part of a 16 KiB host page of the view, past the end.
+        const int file = TemporaryFile(kStep, 0x71);
+        const std::uint32_t view = w.Map(0, 4 * kStep, kShared, file);
+        const std::uint32_t page = view + 2 * kStep + kPage;
+        CHECK(w.Map(page, kPage, kPrivate | kAnonymous | kFixed) == page);
+        CHECK(AllAre(w.At(page), kPage, 0));
+        w.At(page)[0] = 0x72;
+        // The rest of that host page is a copy, of nothing, where it had to be.
+        CHECK(Touch(w.At(page + kPage)) == (host == kPage ? SIGBUS : 0));
+        w.At(view)[3] = 0x73;
+        CHECK(FileByte(file, 3) == 0x73 && FileByte(file, kStep) == -1);
+        ::close(file);
+    }
+
+    {  // Pages that were a view past the end are plain memory afterwards.
+        const int file = TemporaryFile(kPage, 0x11);
+        const std::uint32_t view = w.Map(0, 8 * kStep, kShared, file);
+        CHECK(Touch(w.At(view + 4 * kStep)) == SIGBUS);
+        CHECK(w.memory.Unmap(view, 8 * kStep));
+        const std::uint32_t plain = w.Map(view, 8 * kStep);
+        CHECK(plain == view && AllAre(w.At(plain), 8 * kStep, 0));
+        std::memset(w.At(plain), 0x12, 8 * kStep);
+        CHECK(FileByte(file, 0) == 0x11 && FileByte(file, kPage) == -1);
+        ::close(file);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1605,6 +1794,7 @@ int main(int argc, char** argv) {
                     200, [&](prop::Random& random) { return TopPages(random, host); });
         SmallPages(host);
         SharedFiles(host);
+        GrowingFiles(host);
         GivenBack(host);
         Together(host, rounds / 16);
         Neighbours(host);

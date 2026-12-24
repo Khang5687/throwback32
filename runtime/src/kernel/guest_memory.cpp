@@ -1,4 +1,4 @@
-// Modified for Throwback32: MAP_SHARED file mappings map the host file into the arena (falling back to a copy, logged for a writable descriptor), so every view of one file sees the same pages; a file that reaches into the last page counts as covering it; unmapping puts the arena's anonymous reservation back first and ends the guest if that fails; ranges keep their protection, file and offset (split exactly), PROT_NONE pages fault, mprotect lives here, and MapsText() is the guest's /proc/self/maps; nothing is mapped at or above 0xfffff000; MAP_FIXED_NOREPLACE without MAP_FIXED is a fixed map too (EEXIST or ENOMEM, never moved); msync (Sync) writes shared file pieces back through the host's msync; mremap (Remap) moves, grows and shrinks the guest's own ranges; KeepOnUnmap leaves chosen pages mapped through one munmap.
+// Modified for Throwback32: MAP_SHARED file mappings map the host file into the arena (falling back to a copy, logged for a writable descriptor), so every view of one file sees the same pages; unmapping puts the arena's anonymous reservation back first and ends the guest if that fails; ranges keep their protection, file and offset (split exactly), PROT_NONE pages fault, mprotect lives here, and MapsText() is the guest's /proc/self/maps; nothing is mapped at or above 0xfffff000; MAP_FIXED_NOREPLACE without MAP_FIXED is a fixed map too (EEXIST or ENOMEM, never moved); msync (Sync) writes shared file pieces back through the host's msync; mremap (Remap) moves, grows and shrinks the guest's own ranges; KeepOnUnmap leaves chosen pages mapped through one munmap; a shared view longer than its file is the file too, and sees it grow.
 #include "armbat/guest_memory.h"
 
 #include <algorithm>
@@ -193,6 +193,7 @@ void GuestMemory::Release(const std::vector<Range>& removed) {
                 std::fflush(nullptr);
                 ::_exit(134);
             }
+            arena_.ShowFile(host_start, host_end, false);
         }
         arena_.Unmap(static_cast<std::uint32_t>(piece.start), piece.end - piece.start);
         if (!piece.shared) {
@@ -267,7 +268,13 @@ void GuestMemory::UnshareEdges(std::uint64_t start, std::uint64_t end) {
         void* const copy = ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         bool done = copy != MAP_FAILED && ::mprotect(at, length, PROT_READ | PROT_WRITE) == 0;
         if (done) {
-            std::memcpy(copy, at, length);
+            // Zeroes where the file has ended: reading there is SIGBUS.
+            for (std::uint64_t part = 0; part < host_page_; part += kPageSize) {
+                const auto from = static_cast<std::uint32_t>(page + part);
+                if (!arena_.PastFile(from, kPageSize)) {
+                    std::memcpy(static_cast<std::byte*>(copy) + part, arena_.Ptr(from), kPageSize);
+                }
+            }
             // In one step: another thread using the mapping's other guest pages
             // never finds the page missing.
             done = ::mremap(copy, length, length, MREMAP_MAYMOVE | MREMAP_FIXED, at) == at;
@@ -286,6 +293,7 @@ void GuestMemory::UnshareEdges(std::uint64_t start, std::uint64_t end) {
         for (auto it = live_.lower_bound(page); it != live_.end() && it->first < page_end; ++it) {
             it->second.shared = false;
         }
+        arena_.ShowFile(page, page_end, false);
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             ARMBAT_LOG_WARN("Armbat",
@@ -301,21 +309,25 @@ void GuestMemory::UnshareEdges(std::uint64_t start, std::uint64_t end) {
 // the same file, or a write through the descriptor, is seen in every view.
 // PPSSPP maps one ashmem region several times (RAM and its mirrors) and a JIT
 // maps one twice (RW to write code, RX to run it); copies would drift apart.
-// Only possible when the start and offset fall on host pages, nothing else is
-// in the last host page (a 16 KiB kernel maps a 4 KiB file view as a whole
-// page, of which the guest owns the first quarter) and the file
-// reaches into the range's last host page -- touching a shared page wholly
-// past the end of a file is SIGBUS on the host, while the tail of the file's
-// last page reads as zero, as on Linux (an ashmem region of 100000 bytes is
-// mapped as 102400). Otherwise the caller copies, as for a private mapping.
-// A copy never writes back, so the fallback is logged when the guest could
-// have written through the mapping (a descriptor open for reading and
-// writing).
+// Only possible when the start and offset fall on host pages and nothing else
+// is in the last host page (a 16 KiB kernel maps a 4 KiB file view as a whole
+// page, of which the guest owns the first quarter). Otherwise the caller
+// copies, as for a private mapping. A copy never writes back, so the fallback
+// is logged when the guest could have written through the mapping (a descriptor
+// open for reading and writing).
+//
+// A file may end before the view does, and grow under it: LMDB maps 32 MB over
+// a new database of 8 KiB, writes it with pwrite and reads it back through the
+// view (The Blockheads lost every saved world while that was a copy). The tail
+// of the file's last page reads as zero; a host page wholly past the end is
+// SIGBUS until the file reaches it. The JIT redoes that access in a callback,
+// which asks GuestArena::PastFile and gives the guest the signal. A device
+// other than a file has no such pages, so a view longer than it is copied.
 bool GuestMemory::MapSharedFile(std::uint64_t start, std::uint64_t size, int fd,
                                 std::uint64_t offset) {
     struct stat file {};
-    if (::fstat(fd, &file) != 0 || file.st_size <= 0) {
-        return false;  // devices, sockets, pipes, /proc files: always copied
+    if (::fstat(fd, &file) != 0 || (file.st_size <= 0 && !S_ISREG(file.st_mode))) {
+        return false;  // devices, sockets, pipes: always copied
     }
     const char* reason = nullptr;
     const std::uint64_t end = start + size;
@@ -324,17 +336,19 @@ bool GuestMemory::MapSharedFile(std::uint64_t start, std::uint64_t size, int fd,
         reason = "not on host pages";
     } else if (host_end > arena_.Size() || Overlaps(end, host_end) || AnyMapped(end, host_end)) {
         reason = "its last host page holds other memory";
-    } else if (HostUp(static_cast<std::uint64_t>(file.st_size)) < offset + size) {
-        reason = "past the end of the file";
+    } else if (!S_ISREG(file.st_mode) && HostUp(static_cast<std::uint64_t>(file.st_size)) < offset + size) {
+        reason = "past the end of the device";
     } else {
         void* const at = arena_.Base() + start;
         void* const mapped = ::mmap(at, static_cast<std::size_t>(host_end - start), PROT_READ | PROT_WRITE,
                                     MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(offset));
         if (mapped != MAP_FAILED) {
+            arena_.ShowFile(start, host_end, true);
             return true;
         }
         // A descriptor opened read-only refuses a writable shared mapping; the
-        // arena is always writable, so such a file is copied instead.
+        // arena is always writable, so such a file is copied instead. A /proc
+        // file refuses any.
         reason = std::strerror(errno);
     }
     const int access = ::fcntl(fd, F_GETFL);
@@ -1147,6 +1161,7 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
             arena_.Unmap(static_cast<std::uint32_t>(target), new_size);
             return fail(ENOMEM);
         }
+        arena_.ShowFile(target, HostUp(target + new_size), true);
     } else {
         PurgeToZero(used.first, used.second - used.first);
         if (model.prot == 0) {

@@ -1,5 +1,5 @@
 // Modified for Throwback32: kernel-style signal frames on the guest stack (siginfo, ucontext with the interrupted registers, mask and VFP state), sigreturn, per-thread masks, sigaltstack, SA_RESTART/SA_NODEFER/SA_RESETHAND, SIG_DFL actions and longjmp out of a handler; a fatal signal logs the guest's recent paths; a lost wakeup is re-sent; a fault inside a SIGSEGV handler follows the signal mask; pselect6/ppoll wait with the guest's temporary mask; a fault in a crash dumper's child ends only that child; an undefined instruction or BKPT reaches the guest's SIGILL/SIGTRAP handler; an alternate stack that is no longer mapped is logged and the handler runs on the thread stack; sigaltstack registrations are traced; a fault taken by the guest is logged, with its registers, before the handler runs; the first queued signals are traced with their target (a context lender is named), and a sigreturn that hands back an empty context is described; a signal for a context lender goes to the machine borrowing it (logged with its sender, and flagged when that is the sender itself), and a proxy thread takes the signals of a borrowed machine whose thread is out of guest code; the thread dump names where each running handler interrupted its thread; the resend thread's mutex and condition variable are never destroyed (exit used to destroy them under the waiting thread, which hangs glibc). A thread inside a library call (an HLE or JNI svc) has its signals taken by a proxy thread on a stand-in machine (StartHostCallSignalProxy), so a collector's suspend signal no longer waits for a Java call to return.
-// Also: a SIGABRT a thread sends itself (abort) is logged with the guest frames above the call.
+// Also: a SIGABRT a thread sends itself (abort) is logged with the guest frames above the call; a touch past the end of a mapped file is SIGBUS.
 // Also: rt_sigtimedwait; POSIX timers (timer_create and friends) on host timers, whose signals carry SI_TIMER siginfo and count overruns while queued (a fatal one names the timer as its sender); a process signal every thread blocks goes to a thread waiting for it in rt_sigtimedwait, or to any thread when no guest thread sent it.
 // Also: with SetGuestFatalAbort, a guest crash ends in abort() with the guest report as the abort message.
 // Also: a guest crash leaves the app's crash record (WriteGuestCrash), with the registers and address of the fault behind it even when the game's own handler ran first.
@@ -81,6 +81,7 @@ constexpr std::int32_t kSigevSignal = 0;
 constexpr std::int32_t kSigevNone = 1;
 constexpr std::int32_t kSigevThreadId = 4;
 constexpr std::int32_t kSegvMaperr = 1;  // the page is not mapped at all
+constexpr std::int32_t kBusAdrerr = 2;   // the page is mapped, the file under it has ended
 
 constexpr std::uint32_t kSsOnstack = 1;
 constexpr std::uint32_t kSsDisable = 2;
@@ -1276,6 +1277,7 @@ bool DeliverSynchronous(A32Machine& machine, int signal, std::uint32_t code,
     if ((logged & Bit(signal)) == 0) {
         logged |= Bit(signal);
         const char* const name = signal == SIGSEGV ? "sigsegv"
+                                 : signal == SIGBUS ? "sigbus"
                                  : signal == SIGILL ? "sigill"
                                                     : "sigtrap";
         ARMBAT_LOG_INFO("Armbat",
@@ -1330,13 +1332,13 @@ bool DeliverSynchronous(A32Machine& machine, int signal, std::uint32_t code,
 
 }  // namespace
 
-bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write) {
+bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write, bool past_file) {
     FaultDetail detail;
     detail.address = address;
     detail.trap_no = kTrapDataAbort;
     detail.error_code = write ? kFsrWrite : 0u;
-    return DeliverSynchronous(machine, SIGSEGV, static_cast<std::uint32_t>(kSegvMaperr), address,
-                              detail);
+    return DeliverSynchronous(machine, past_file ? SIGBUS : SIGSEGV,
+                              static_cast<std::uint32_t>(past_file ? kBusAdrerr : kSegvMaperr), address, detail);
 }
 
 bool DeliverGuestTrap(A32Machine& machine, int signal, int code, std::uint32_t pc) {

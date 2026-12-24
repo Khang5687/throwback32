@@ -90,6 +90,7 @@ path. It changes the machine it runs on; do not use it on your own.
 | `fifo` | `throwback32-run bench/tb32-fifo.apk`: a Realm-style FIFO in the guest's data tree; its node goes to `<cache dir>/../fifos` |
 | `tmpfile` | `throwback32-run bench/tb32-tmpfile.apk`: the guest's `$TMPDIR` is its cache directory, `tmpfile()` opens there, `utime`/`futimens` set a file's times |
 | `syscalls` | `throwback32-run bench/tb32-syscalls.apk`: system calls by their 32-bit ARM numbers (timerfd, eventfd, fallocate, preadv, sendmmsg, sendfile, ids, clocks), each checked by what it does |
+| `mapshared` | `throwback32-run bench/tb32-mapshared.apk`: `MAP_SHARED` files as SQLite's WAL index, MMKV and LMDB use them: one set of pages for every view and for `read()`, a file that grows under a longer view, `SIGBUS` past its end |
 | `names` | `throwback32-run bench/tb32-names.apk`: `getaddrinfo()` and `gethostbyname()` keep bionic's rules (a name is not an address, service names, null host), with no network |
 | `oldlocks` | `throwback32-run bench/tb32-oldlocks.apk`: six threads each add through the kernel helpers `__kuser_cmpxchg` and `__kuser_cmpxchg64` (carry flag only) and under `SWP`/`SWPB` spin locks with CP15 barriers; the totals must be exact |
 | `log-ring` | `tb32-log-ring <cache dir>`: eight threads flood the log until it drops records; a record written after the writer caught up must reach `current.log` |

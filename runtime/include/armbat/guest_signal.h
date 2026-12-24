@@ -1,5 +1,5 @@
 // Modified for Throwback32: kernel-style signal frames on the guest stack, sigreturn, masks, sigaltstack, SA_RESTART and SIG_DFL actions; pselect6/ppoll wait with the guest's temporary mask; DeliverGuestTrap (SIGILL/SIGTRAP from an instruction); signals for a context lender go to its borrower, and a proxy thread takes them while the borrower is out of guest code; DescribeGuestSignalFrames for the thread dump.
-// Also: rt_sigtimedwait (GuestSigtimedwait) and POSIX timers (GuestTimer*): a timer's signal carries an SI_TIMER siginfo.
+// Also: rt_sigtimedwait (GuestSigtimedwait) and POSIX timers (GuestTimer*): a timer's signal carries an SI_TIMER siginfo; DeliverGuestFault gives SIGBUS too.
 // Also: SetGuestFatalAbort (the root module ends a guest crash with abort, so the platform reports it).
 #pragma once
 
@@ -74,11 +74,12 @@ void DeliverGuestSignals(A32Machine& machine);
 // guest's own handler decides what the fault means: Mono turns a read of a
 // near-null address into a NullReferenceException and rewrites the context so
 // the thread resumes at its thrower instead of at the instruction that faulted.
+// `past_file` makes it the SIGBUS of a shared mapping past the end of its file.
 // Must be called on the faulting thread after the JIT stopped on the fault.
 // Returns true when the guest took the fault and the register file now holds
 // where to continue; false means nobody took it and the caller reports the
 // fault and ends the run.
-bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write);
+bool DeliverGuestFault(A32Machine& machine, std::uint32_t address, bool write, bool past_file);
 
 // The same for an instruction the CPU rejects: `signal` SIGILL (code
 // ILL_ILLOPC) for an undefined instruction, SIGTRAP (TRAP_BRKPT) for BKPT;

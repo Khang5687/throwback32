@@ -142,7 +142,8 @@ public:
     // Called from the JIT's memory callbacks when the arena cannot serve an
     // access. The run then stops at the faulting instruction, and the fault is
     // what the guest's own signal handler is allowed to answer first.
-    void NoteMemoryFault(std::uint32_t address, std::uint32_t size, bool write);
+    // `past_file`: the page is a shared view of a file that ends before it.
+    void NoteMemoryFault(std::uint32_t address, std::uint32_t size, bool write, bool past_file = false);
     bool HasMemoryFault() const;
     std::uint32_t MemoryFaultAddress() const;
     void ClearMemoryFault();

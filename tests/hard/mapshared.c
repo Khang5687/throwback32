@@ -5,7 +5,9 @@
 // a mapping is the file's own pages, so a store through it is seen by read(),
 // by a second mapping and by the file after a reopen, and a write() is seen
 // through the mapping. A copy instead of the file's pages would lose the
-// guest's data without any error.
+// guest's data without any error. LMDB maps far more than the file holds and
+// lets the file grow under the view; a touch the file does not reach is
+// SIGBUS, which the guest's own handler may answer.
 //
 // One "SHM <name> PASS|FAIL detail" line per check, then "SHM DONE fails=N".
 // Built as a guest library for throwback32-run (entry `main`) and as an ARMv7
@@ -17,6 +19,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -199,6 +203,139 @@ static void odd_size(void) {
     close(fd);
 }
 
+// ---- LMDB: a view longer than the file ----
+
+#define STEP 65536  // a page of any kernel, and more
+
+static sigjmp_buf out_of_fault;
+static volatile sig_atomic_t signal_seen, code_seen, grow_fd = -1;
+static void *volatile address_seen;
+
+// Leaves by siglongjmp, or with grow_fd set repairs the fault: the file grows
+// and the access is tried again.
+static void on_bus(int signal, siginfo_t *info, void *context) {
+    (void)context;
+    signal_seen = signal;
+    code_seen = info->si_code;
+    address_seen = info->si_addr;
+    if (grow_fd >= 0) {
+        const int fd = grow_fd;
+        grow_fd = -1;
+        if (ftruncate(fd, 24 * STEP) == 0) return;
+    }
+    siglongjmp(out_of_fault, 1);
+}
+
+// 1 when the access at `at` raised SIGBUS there, as the kernel reports it.
+static int bus_at(volatile uint8_t *at, int store) {
+    signal_seen = 0;
+    address_seen = NULL;
+    if (sigsetjmp(out_of_fault, 1) == 0) {
+        if (store) {
+            *at = 1;
+        } else {
+            (void)*at;
+        }
+        return 0;
+    }
+    return signal_seen == SIGBUS && code_seen == BUS_ADRERR && address_seen == (void *)at;
+}
+
+static void lmdb(void) {
+    enum { kView = 32 * 1024 * 1024, kFile = 8192 };
+    static uint8_t block[STEP];
+    unlink(kPath);
+    int fd = open(kPath, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    fill(block, sizeof(block), 5);
+    if (fd < 0 || pwrite(fd, block, kFile, 0) != kFile) {
+        R("lmdb_open", 0, "open/pwrite errno=%d", errno);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    uint8_t *view = map(fd, kView, 0, PROT_READ);
+    uint8_t *other = map(fd, kView, 0, PROT_READ | PROT_WRITE);
+    if (view == NULL || other == NULL) {
+        R("lmdb_map", 0, "mmap errno=%d", errno);
+        close(fd);
+        return;
+    }
+    R("lmdb_first_read", check(view, kFile, 5) == kFile, "first bad byte %zu", check(view, kFile, 5));
+
+    // A commit: pages by pwrite, some behind the end, then the page that names them.
+    fill(block, sizeof(block), 77);
+    int wrote = pwrite(fd, block, STEP, STEP) == STEP && pwrite(fd, block, 4096, 4096) == 4096;
+    size_t near = check(view + 4096, 4096, 77), far = wrote ? check(view + STEP, STEP, 77) : 0;
+    R("lmdb_commit_seen_by_view", wrote && near == 4096 && far == STEP, "pwrite=%d first bad byte %zu/%zu", wrote,
+      near, far);
+    other[STEP + 9] = 0xe1;
+    uint8_t byte = 0;
+    int got = pread(fd, &byte, 1, STEP + 9) == 1;
+    R("lmdb_store_seen_by_all", got && byte == 0xe1 && view[STEP + 9] == 0xe1, "read=%d 0x%02x view 0x%02x", got, byte,
+      view[STEP + 9]);
+
+    struct sigaction action, before;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = on_bus;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGBUS, &action, &before);
+    int load = bus_at(view + 8 * STEP + 12, 0);
+    R("lmdb_past_the_end_load", load, "signal %d code %d at %p, not %p", (int)signal_seen, (int)code_seen,
+      address_seen, (void *)(view + 8 * STEP + 12));
+    int store = bus_at(other + kView - 1, 1);
+    R("lmdb_past_the_end_store", store, "signal %d code %d at %p, not %p", (int)signal_seen, (int)code_seen,
+      address_seen, (void *)(other + kView - 1));
+    struct stat st;
+    int sized = fstat(fd, &st) == 0 && st.st_size == 2 * STEP;
+    R("lmdb_the_file_did_not_grow", sized, "size %lld", (long long)st.st_size);
+
+    // The handler gives the file the page: the store that faulted lands in it.
+    grow_fd = fd;
+    int raised = 0;
+    if (sigsetjmp(out_of_fault, 1) == 0) {
+        *(volatile uint8_t *)(other + 20 * STEP + 3) = 0x9c;
+    } else {
+        raised = 1;
+    }
+    byte = 0;
+    got = pread(fd, &byte, 1, 20 * STEP + 3) == 1;
+    R("lmdb_handler_grows_the_file", !raised && grow_fd < 0 && got && byte == 0x9c && view[20 * STEP + 3] == 0x9c,
+      "left by jump %d, read=%d 0x%02x", raised, got, byte);
+    // The same code again, on pages with and without a file.
+    int again = 1;
+    for (int i = 0; i < 24; i++) again &= bus_at(view + i * STEP, 0) == 0;
+    for (int i = 24; i < 48; i++) again &= bus_at(view + i * STEP, 0) == 1;
+    R("lmdb_same_code_both_ways", again, "%d", again);
+    sigaction(SIGBUS, &before, NULL);
+
+    // A part of the view goes, the rest stays the file.
+    munmap(other + 4 * STEP, STEP);
+    other[5 * STEP] = 0x71;
+    R("lmdb_part_unmapped", view[5 * STEP] == 0x71 && view[4 * STEP] == 0, "0x%02x 0x%02x", view[5 * STEP],
+      view[4 * STEP]);
+    munmap(other, 4 * STEP);
+    munmap(other + 5 * STEP, kView - 5 * STEP);
+    munmap(view, kView);
+    close(fd);
+
+    fd = open(kPath, O_RDWR | O_CLOEXEC);
+    view = fd >= 0 ? map(fd, kView, 0, PROT_READ) : NULL;
+    R("lmdb_reopen", view && view[STEP + 9] == 0xe1 && view[20 * STEP + 3] == 0x9c && check(view + 4096, 4096, 77) == 4096,
+      "map=%d", view != NULL);
+    if (view) munmap(view, kView);
+
+    // An empty file, mapped first and sized after.
+    if (fd >= 0 && ftruncate(fd, 0) == 0) {
+        uint8_t *empty = map(fd, STEP, 0, PROT_READ | PROT_WRITE);
+        int grown = empty != NULL && ftruncate(fd, STEP) == 0;
+        if (grown) empty[17] = 0x44;
+        byte = 0;
+        got = pread(fd, &byte, 1, 17) == 1;
+        R("empty_file_sized_later", grown && got && byte == 0x44, "map=%d read=%d 0x%02x", empty != NULL, got, byte);
+        if (empty) munmap(empty, STEP);
+    }
+    if (fd >= 0) close(fd);
+}
+
 // The app's cache directory when there is one, else the working directory.
 static void pick_path(void) {
     static const char *const dirs[] = {"/data/data/dev.throwback32.bench/cache", "."};
@@ -220,6 +357,7 @@ int main(int argc, char **argv) {
     wal_index();
     mmkv();
     odd_size();
+    lmdb();
     unlink(kPath);
     printf("SHM DONE fails=%d\n", fails);
     fflush(stdout);

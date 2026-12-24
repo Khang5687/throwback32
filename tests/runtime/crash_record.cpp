@@ -47,7 +47,7 @@ const Case kCases[] = {
     {"crash_fortify", SIGKILL, SIGABRT, "", 1},
     {"crash_illegal", SIGKILL, SIGILL, "fault 4 1 0x", 1},
     {"crash_divide", SIGKILL, SIGFPE, "", 1},
-    {"crash_bus", SIGBUS, SIGBUS, "fault 7 2 0x", 1},
+    {"crash_bus", SIGKILL, SIGBUS, "fault 7 2 0x", 3},
     // The same caller over and over is one frame.
     {"crash_overflow", SIGKILL, SIGSEGV, "fault 11 1 0x", 2, true},
     {"crash_reporter", SIGKILL, SIGSEGV, "fault 11 1 0x00000020", 3},

@@ -1,4 +1,4 @@
-// Modified for Throwback32: PageSize() and MappedRanges() for the guest's /proc/self/maps and PROT_NONE pages; guest pages are tracked at 4 KiB whatever the host's page is, so a 16 KiB kernel works.
+// Modified for Throwback32: PageSize() and MappedRanges() for the guest's /proc/self/maps and PROT_NONE pages; guest pages are tracked at 4 KiB whatever the host's page is, so a 16 KiB kernel works; PastFile() knows where a shared view of a file goes past the file's end.
 #pragma once
 
 #include <cstddef>
@@ -89,6 +89,30 @@ public:
         return true;
     }
 
+    // Marks the host pages of [start, end) as a shared view of a file, or not
+    // one. Such a page is mapped and can still be SIGBUS: the file may be
+    // shorter than the view, now or later (GuestMemory::MapSharedFile).
+    void ShowFile(std::uint64_t start, std::uint64_t end, bool file);
+
+    // Whether mapped memory at [addr, addr+len) is past the end of the file it
+    // shows, where a touch is SIGBUS. `at` gets the first such address. Asks
+    // the kernel, for a view of a file only; everything else is one more load.
+    bool PastFile(std::uint32_t addr, std::uint32_t len, std::uint32_t* at = nullptr) const {
+        const std::uint64_t first = addr / kGuestPageSize;
+        const std::uint64_t last = (static_cast<std::uint64_t>(addr) + len - 1) / kGuestPageSize;
+        for (std::uint64_t index = first; index <= last; ++index) {
+            if ((pages_[index].load(std::memory_order_relaxed) & kFile) != 0) [[unlikely]] {
+                return FindPastFile(addr, len, at);
+            }
+        }
+        return false;
+    }
+
+    // Mapped, and not past the end of a file: what the container may read.
+    bool CanRead(std::uint32_t addr, std::uint32_t len) const {
+        return IsMapped(addr, len) && !PastFile(addr, len);
+    }
+
     // End of the contiguous mapped range that contains `addr`, or 0 when the
     // address is not mapped. String scans use this to validate a whole run of
     // pages at once instead of asking about every byte.
@@ -98,11 +122,14 @@ public:
     const std::byte* Ptr(std::uint32_t addr) const { return base_ + addr; }
 
 private:
-    // pages_: whether the guest page is mapped, and whether it could have been
-    // written since the kernel last gave it zeroed.
+    // pages_: whether the guest page is mapped, whether it could have been
+    // written since the kernel last gave it zeroed, and whether its host page
+    // shows a file (whatever is mapped there of the guest's).
     static constexpr std::uint8_t kMapped = 1;
     static constexpr std::uint8_t kUsed = 2;
+    static constexpr std::uint8_t kFile = 4;
 
+    bool FindPastFile(std::uint32_t addr, std::uint32_t len, std::uint32_t* at) const;
     void Normalize();
     bool AnyPageMapped(std::uint64_t start, std::uint64_t end) const;
 
