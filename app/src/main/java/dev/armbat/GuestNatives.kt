@@ -1,7 +1,7 @@
 // Modified for Throwback32: windowSurfaces() counts the EGL window surfaces the guest made; loadArchive takes the split APKs of a split install; dispatchActivityResult() hands a guest activity a result through the platform's hidden dispatch, with a null who for the activity itself; setWindowFlags() and setWindowFormat() serve ANativeActivity_setWindowFlags and ANativeActivity_setWindowFormat; activityCallbacks() runs the platform's Pre/Post lifecycle-callback dispatch; loadGuestFile() loads an ARMv7 library file by path; trustedDeclaredField() looks up a platform field the non-SDK policy hides from this application (GuestReflection); setReadOnlyDexEnforced() applies the platform's read-only rule for dynamically loaded dex files by the archive's target SDK.
 // Also: create() takes the native activity's saved state and saveState() answers the next one; keyRefused() brings back a key the archive's native loop left alone.
 // Also: prepareLibrary() unpacks a library before the first start.
-// Also: libraryLoaded() and loadGuestFile() take the class loader the library is loaded for.
+// Also: libraryLoaded() and loadGuestFile() take the class loader the library is loaded for; libraryLoaded() takes a path too.
 package dev.armbat
 
 import android.app.Activity
@@ -72,6 +72,10 @@ internal object GuestNatives {
      * Answers the version the archive returned, or -1 when the library has no
      * pending entry. Throws [UnsatisfiedLinkError] when the entry refuses, the
      * way a failed load fails on the platform.
+     *
+     * [name] is as for System.loadLibrary, or the path System.load was given.
+     * A library that launch left closed is opened first; a path to an ARMv7
+     * file with other content than the archive's copy is then the one opened.
      *
      * [loader] is the class loader the library is loaded for
      * ([GuestLibraries.requester]): the entry finds its classes there first.

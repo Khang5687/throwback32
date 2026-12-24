@@ -1,4 +1,4 @@
-// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; FailedLibraryPath names an archive library that would not open at launch.
+// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; LateLibraryPath names the file of an archive library that is still closed after launch; IsArchiveCopy.
 // Also: SetNativeLibraryDir (an installed app's library folder maps to the container's copies); StartNativeActivity takes the entry point's name; NativeWindow.
 // Also: Boot starts the guest world before the archive is known; a native activity's saved state goes in with StartNativeActivity and comes out of SaveNativeState.
 #pragma once
@@ -58,7 +58,7 @@ public:
     // Whether LoadApk got as far as the archive's libraries. False when the
     // guest did not boot or the libraries could not be unpacked: the world has
     // none of them, and `error` said why. One library that would not open does
-    // not make it false (FailedLibraryPath).
+    // not make it false (LateLibraryPath).
     bool LibrariesLoaded() const;
 
     // The guest world, for the JNI bridge: it has to call into the mapped
@@ -120,13 +120,22 @@ public:
     };
     bool OpenGuestFile(const std::string& path, GuestFile* out, std::string* error);
 
-    // The extracted file of an archive library LoadApk could not open at
-    // launch, named as CallOnLoad takes it; empty when there is none. A
-    // DT_NEEDED name nothing provided yet is the usual reason: Facebook's
-    // libterminate_handler_manager.so needs libdexload.so, which its SoLoader
-    // unpacks from a superpack only later. The Java side opens the file
-    // (OpenGuestFile) when it loads the library, as the platform would.
-    std::string FailedLibraryPath(const std::string& library) const;
+    // The file to open (OpenGuestFile) when the Java side loads an archive
+    // library that is still closed, named as CallOnLoad takes it; empty when
+    // CallOnLoad does the whole load. Closed after launch are:
+    // - a library LoadApk could not open. A DT_NEEDED name nothing provided yet
+    //   is the usual reason: Facebook's libterminate_handler_manager.so needs
+    //   libdexload.so, which its SoLoader unpacks from a superpack only later.
+    // - the libraries of an Apportable game that read what the Java side sets
+    //   after it has loaded libv.so (The Blockheads).
+    // It is the archive's own copy, except when `library` is the path of an
+    // ARMv7 file with other content: a packed game puts the real library
+    // elsewhere and loads that one. Ask before CallOnLoad.
+    std::string LateLibraryPath(const std::string& library) const;
+
+    // Whether the file at `path` is one of the archive's libraries, copied: the
+    // same name and the same bytes. Loading it is loading that library.
+    bool IsArchiveCopy(const std::string& path) const;
 
     // Whether a library of the archive LoadApk opened is linked against OpenGL or Vulkan: the archive draws its
     // own frames, as a game engine does, and does not leave them to Android's views.

@@ -7,6 +7,7 @@
 // Also: GuestNatives.exiting ends the process first thing in exit(); GuestNatives.finishTranslations saves the last translations before a kill.
 // Also: GuestNatives.libraryLoaded and loadGuestFile take the class loader the library is loaded for (LibraryEntryScope).
 // Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough).
+// Also: GuestNatives.libraryLoaded takes the path a System.load gave (LateLibraryPath).
 #include <jni.h>
 
 #include <android/log.h>
@@ -506,8 +507,9 @@ void ThrowUnsatisfiedLink(JNIEnv* env, const std::string& message) {
 // Answers the version the archive returned, or -1 when the library has no
 // pending entry (no JNI_OnLoad, or it already ran).
 //
-// An archive library that would not open at launch is opened now, by its
-// path (LoadGuestFileLocked): see GuestContainer::FailedLibraryPath.
+// `library` is a name, or the path a System.load gave. An archive library that
+// is still closed is opened now, by its path (LoadGuestFileLocked): see
+// GuestContainer::LateLibraryPath.
 //
 // `loader` is the class loader the library is loaded for, or null when the
 // Java side cannot tell (GuestLibraries.requester).
@@ -523,20 +525,15 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
     // The platform's frame is the entry's caller on a device; the scope gives
     // the entry's lookups the access that frame has.
     const armbat::LibraryEntryScope entry(loader);
-    if (!container->CallOnLoad(name, &version)) {
-        // Facebook's libterminate_handler_manager.so needs libdexload.so, which
-        // only exists once its SoLoader has unpacked the superpack: at launch
-        // the open failed, so neither its Java_* entry points nor its
-        // JNI_OnLoad reached the bridge, and nativeInstallTerminateHandler had
-        // no implementation. The platform opens a library when the Java side
-        // loads it, and so does this, with whatever is loaded by then.
-        const std::string path = container->FailedLibraryPath(name);
-        if (path.empty()) {
-            return -1;
-        }
-        ARMBAT_LOG_INFO("Armbat", "startup: %s failed at launch, opening %s now", name.c_str(),
+    // Facebook's libterminate_handler_manager.so needs libdexload.so, which
+    // only exists once its SoLoader has unpacked the superpack: at launch the
+    // open failed, so neither its Java_* entry points nor its JNI_OnLoad
+    // reached the bridge, and nativeInstallTerminateHandler had no
+    // implementation. The platform opens a library when the Java side loads
+    // it, and so does this, with whatever is loaded by then.
+    if (const std::string path = container->LateLibraryPath(name); !path.empty()) {
+        ARMBAT_LOG_INFO("Armbat", "startup: %s was not open yet, opening %s now", name.c_str(),
                         path.c_str());
-        version = 0;
         const std::string failure = LoadGuestFileLocked(env, container, path, loader, &version);
         if (!failure.empty()) {
             // As a failed System.loadLibrary on the platform; a later load
@@ -545,6 +542,9 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
             return 0;
         }
         return version != 0 ? static_cast<jint>(version) : -1;
+    }
+    if (!container->CallOnLoad(name, &version)) {
+        return -1;
     }
     ARMBAT_LOG_INFO("Armbat", "JNI_OnLoad: %s=0x%08x", name.c_str(), version);
     if (version == 0) {

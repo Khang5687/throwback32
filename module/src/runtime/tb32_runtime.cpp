@@ -273,6 +273,22 @@ bool IsOwnApk(const std::string& apk) {
     return dir.compare(0, g_package.size() + 1, g_package + "-") == 0;
 }
 
+// The app's own APK, from the library paths of the class loader that asks (libnativeloader's: "<app dir>/lib/arm"
+// and "<apk>!/lib/<abi>", colon separated); empty when they name none.
+std::string OwnApkIn(const char* search_paths) {
+    std::string left = search_paths != nullptr ? search_paths : "";
+    while (!left.empty()) {
+        const std::size_t end = left.find(':');
+        const std::string apk = ApkOf(left.substr(0, end) + "/");
+        if (!apk.empty() && IsOwnApk(apk)) {
+            const std::string base = Parent(apk) + "/base.apk";
+            return access(base.c_str(), R_OK) == 0 ? base : apk;
+        }
+        left.erase(0, end == std::string::npos ? std::string::npos : end + 1);
+    }
+    return std::string();
+}
+
 // A plain file that is an AArch64 ELF (not a path inside an APK).
 bool IsAarch64Elf(const std::string& path) {
     if (path.find("!/") != std::string::npos) {
@@ -928,34 +944,39 @@ void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
         handle->from_apk = false;
         return handle;
     }
-    if (!apk.empty()) {
-        if (!SwitchedOff("debug.armbat.hardware_windows")) {
-            tb32::AccelerateStartingActivities(env);
-        }
-        if (!EnsureContainer(env, apk)) {
-            delete handle;
-            return nullptr;
-        }
-        if (apk != g_loaded_apk) {
-            SetError("a second APK in one process is not supported: " + apk);
-            delete handle;
-            return nullptr;
-        }
-        const std::string failed = g_container->FailedLibraryPath(handle->name);
-        if (failed.empty()) {
+    // A file outside the app's lib folder, one the app unpacked itself: the world has the app's own APK all the
+    // same. It may be the first library the app loads (Asphalt 8's installer: temp/<random>/libasphalt8.so).
+    const std::string own = !apk.empty() ? apk : g_container == nullptr ? OwnApkIn(search_paths) : g_loaded_apk;
+    if (own.empty()) {
+        SetError("no guest world yet for " + path + " (not an app library, and no app APK in its loader's paths)");
+        delete handle;
+        return nullptr;
+    }
+    if ((!apk.empty() || g_container == nullptr) && !SwitchedOff("debug.armbat.hardware_windows")) {
+        tb32::AccelerateStartingActivities(env);
+    }
+    if (!EnsureContainer(env, own)) {
+        delete handle;
+        return nullptr;
+    }
+    // Any APK of the install names it: LoadApk took the splits too.
+    if (Parent(own) != Parent(g_loaded_apk)) {
+        SetError("a second APK in one process is not supported: " + own);
+        delete handle;
+        return nullptr;
+    }
+    // The app's own copy of one of its libraries is that library, not a second one.
+    if (!apk.empty() || g_container->IsArchiveCopy(path)) {
+        const std::string late = g_container->LateLibraryPath(handle->name);
+        if (late.empty()) {
             handle->from_apk = true;
             return handle;
         }
-        // It would not open at launch: it needs a library the app only unpacks later (FailedLibraryPath). As the
-        // platform, it is opened now, with whatever is loaded by now, and the app is told when that fails.
-        RT_LOG("loadLibrary: %s failed at launch, opening %s now", handle->name.c_str(), failed.c_str());
-        path = failed;
-    }
-    // A file outside the app's lib folder: needs a running world (started by a library of the app itself).
-    if (g_container == nullptr) {
-        SetError("no guest world yet for " + path + " (not an app library)");
-        delete handle;
-        return nullptr;
+        // Not open since launch: it needs a library the app only unpacks later, or what the app's Java side sets
+        // first (LateLibraryPath). As the platform, it is opened now, with whatever is loaded by now, and the app
+        // is told when that fails.
+        RT_LOG("loadLibrary: %s was not open yet, opening %s now", handle->name.c_str(), late.c_str());
+        path = late;
     }
     armbat::GuestContainer::GuestFile file;
     std::string error;

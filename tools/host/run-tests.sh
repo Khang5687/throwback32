@@ -163,7 +163,7 @@ for f in "${flavours[@]}"; do
     if ! "${prefix[@]}" "$cmake" --build "$build" --target armbat-selftest throwback32-run \
         tb32-thread-churn tb32-guest-file tb32-late-library tb32-exclusive-aba tb32-log-ring tb32-crash-record tb32_bench_guests \
         tb32-texture-decode-test tb32-shader-repair-test tb32-frame-pacing-test tb32-guest-pages tb32-library-stamps tb32-linked-archive tb32-network-off tb32-crossing-bench \
-        tb32_sysload_guests tb32_icu_guest tb32_newer_guest tb32_properties -- -k 0 >"$build/host-build.log" 2>&1; then
+        tb32_sysload_guests tb32_apportable_guests tb32_icu_guest tb32_newer_guest tb32_properties -- -k 0 >"$build/host-build.log" 2>&1; then
         echo "FAIL $preset build (see $build/host-build.log)"
         failed=1
         continue

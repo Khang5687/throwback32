@@ -26,6 +26,7 @@
 # the JNI libraries, answers the Android-only calls in runtime/host, and builds
 # the guest side with the NDK's clang (ARMBAT_GUEST_CC/CXX); on aarch64, where
 # the NDK does not run, it copies the guest side from ARMBAT_GUEST_PREBUILT.
+# Also: the made-up Apportable game (tests/hard/apportable.c, bench/apportable).
 # Also: the tb32-unixsock guest test (tests/hard/unixsock.c), the guest's own
 # AF_UNIX socket names.
 # Also: the tb32-fifo guest test (tests/hard/fifo.c), the guest's own FIFOs.
@@ -1204,6 +1205,36 @@ add_custom_command(
 )
 list(APPEND _tb32_sysload_outputs "${_tb32_sysload_late_apk}")
 add_custom_target(tb32_sysload_guests ALL DEPENDS ${_tb32_sysload_outputs})
+
+# tests/property/library_order.cpp's game (tests/hard/apportable.c): libv.so, a
+# library that asks it, two that ask through another one, and one on its own.
+set(_tb32_apportable_dir "${_tb32_bench_dir}/apportable")
+set(_tb32_apportable_outputs)
+foreach(_tb32_library IN ITEMS v: one:v two:one three:two own:)
+    string(REPLACE ":" ";" _tb32_library "${_tb32_library}")
+    list(GET _tb32_library 0 _tb32_name)
+    list(GET _tb32_library 1 _tb32_asks)
+    set(_tb32_flags "-DTB32_NAME=${_tb32_name}")
+    set(_tb32_asked)
+    if(_tb32_name STREQUAL "v")
+        set(_tb32_flags "-DTB32_ROOT")
+    elseif(_tb32_asks)
+        list(APPEND _tb32_flags "-DTB32_ASKS=${_tb32_asks}_path")
+        set(_tb32_asked "${_tb32_apportable_dir}/lib${_tb32_asks}.so")
+    endif()
+    set(_tb32_library_so "${_tb32_apportable_dir}/lib${_tb32_name}.so")
+    tb32_guest_command(
+        OUTPUT "${_tb32_library_so}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_apportable_dir}"
+        COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-soname,lib${_tb32_name}.so" ${_tb32_flags}
+                "${PROJECT_SOURCE_DIR}/tests/hard/apportable.c" ${_tb32_asked} -o "${_tb32_library_so}"
+        DEPENDS "${PROJECT_SOURCE_DIR}/tests/hard/apportable.c" ${_tb32_asked}
+        COMMENT "Building apportable/lib${_tb32_name}.so"
+        VERBATIM
+    )
+    list(APPEND _tb32_apportable_outputs "${_tb32_library_so}")
+endforeach()
+add_custom_target(tb32_apportable_guests ALL DEPENDS ${_tb32_apportable_outputs})
 
 # tb32-icu (tests/hard/icu.c): the sysroot's ICU opened by path, as Viber's
 # libsqliteX.so does, headless under throwback32-run.

@@ -7,7 +7,7 @@
 // unpacks from a superpack later. LoadApk cannot open it, so its Java_* entry
 // points and JNI_OnLoad never reached the bridge and the archive's first call
 // into it had no implementation. The container remembers it
-// (FailedLibraryPath) and the Java side opens it by that path once it loads
+// (LateLibraryPath) and the Java side opens it by that path once it loads
 // it (GuestNatives.libraryLoaded).
 //
 // The archive holds libtb32_sysload.so alone; libtb32_sysload_dep.so, which it
@@ -67,13 +67,13 @@ int main(int argc, char** argv) {
           error.empty() ? "no error" : error);
     check("the_world_is_there_all_the_same", container.LibrariesLoaded(), "");
 
-    const std::string late = container.FailedLibraryPath("tb32_sysload");
+    const std::string late = container.LateLibraryPath("tb32_sysload");
     check("failed_library_remembered",
           !late.empty() && fs::path(late).filename() == "libtb32_sysload.so" &&
-              container.FailedLibraryPath("libtb32_sysload.so") == late,
+              container.LateLibraryPath("libtb32_sysload.so") == late,
           late.empty() ? "none" : late);
-    check("only_failed_libraries", container.FailedLibraryPath("tb32_sysload_dep").empty(),
-          container.FailedLibraryPath("tb32_sysload_dep"));
+    check("only_failed_libraries", container.LateLibraryPath("tb32_sysload_dep").empty(),
+          container.LateLibraryPath("tb32_sysload_dep"));
 
     std::thread java_thread([&] {
         const auto call = [&container](std::uint32_t entry) -> long long {

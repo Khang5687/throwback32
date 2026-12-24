@@ -23,7 +23,8 @@ import java.io.RandomAccessFile
  *
  * A file named like one of the archive's libraries is that library. The
  * container already mapped it, so only its JNI_OnLoad is left to run, as for
- * System.loadLibrary.
+ * System.loadLibrary. When launch could not open the archive's copy (a packed
+ * game keeps the real one elsewhere), the file at the path is opened.
  *
  * Any other ARMv7 file is a library the archive brought along some other
  * way: Facebook (katana) unpacks a superpack (assets/lib/libs.spk.xz) to its
@@ -63,8 +64,9 @@ object GuestLibraries {
     /**
      * Runs the archive's JNI_OnLoad when [path] names one of its libraries.
      * False when it does not, and the platform loads the file. The basename
-     * alone decides: [INFERENCE] a guest that extracts a library itself (SoLoader)
-     * extracts the archive's own copy, under the same name.
+     * decides: [INFERENCE] a guest that extracts a library itself (SoLoader)
+     * extracts the archive's own copy, under the same name. The container gets
+     * the whole path for a library it has not opened yet.
      */
     private fun archiveLoad(path: String): Boolean {
         val file = path.substringAfterLast('/')
@@ -72,7 +74,7 @@ object GuestLibraries {
             return false
         }
         ArmbatLog.i(TAG, "launch: guest System.load($path) is the archive's $file")
-        GuestNatives.libraryLoaded(file, requester())
+        GuestNatives.libraryLoaded(path, requester())
         return true
     }
 
