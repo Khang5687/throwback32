@@ -9,7 +9,7 @@
 #
 # all: asan and tsan. plain: no sanitizer, full speed.
 #
-# Tests: selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls names structcopy oldlocks
+# Tests: selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls mapshared names structcopy oldlocks
 # log-ring crash-record texture-decode shader-repair frame-pacing guest-pages library-stamps linked-archive network-off crossing, and prop-<name>
 # for each tests/property/<name>.cpp (default: all). A test fails when it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-<x64|arm64>-<flavour>/
@@ -50,7 +50,7 @@ case "$(uname -m)" in
 aarch64 | arm64) arch=arm64 ;;
 *) arch=x64 ;;
 esac
-all_tests=(selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls names structcopy oldlocks
+all_tests=(selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls mapshared names structcopy oldlocks
     log-ring crash-record texture-decode shader-repair frame-pacing guest-pages library-stamps linked-archive network-off crossing)
 for source in "$root"/tests/property/*.cpp; do
     all_tests+=("prop-$(basename "$source" .cpp)")
@@ -193,6 +193,7 @@ for f in "${flavours[@]}"; do
         fifo) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-fifo.apk" "$cache") ;;
         tmpfile) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-tmpfile.apk" "$cache") ;;
         syscalls) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-syscalls.apk" "$cache") ;;
+        mapshared) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-mapshared.apk" "$cache") ;;
         names) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-names.apk" "$cache") ;;
         structcopy) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-structcopy.apk" "$cache") ;;
         oldlocks) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-oldlocks.apk" "$cache") ;;

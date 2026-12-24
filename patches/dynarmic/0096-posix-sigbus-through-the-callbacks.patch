@@ -1,0 +1,59 @@
+posix: an access that raised SIGBUS is redone through the callbacks
+
+A guest may map more of a file than there is (MAP_SHARED, as LMDB does); a
+touch past the end is SIGBUS on Linux, where only SIGSEGV was taken. The access
+goes to the callbacks as one to a page that is not mapped does, and they tell
+the guest. Only BUS_ADRERR: an unaligned access or bad memory still goes to the
+handler that was there before.
+
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -112,13 +112,12 @@ SigHandler::SigHandler() {
+         supports_fast_mem = false;
+         return;
+     }
+-#ifdef __APPLE__
++    // Throwback32: on Linux too, for a guest's mapping past the end of its file.
+     if (sigaction(SIGBUS, &sa, &old_sa_bus) != 0) {
+         fmt::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGBUS handler\n");
+         supports_fast_mem = false;
+         return;
+     }
+-#endif
+ }
+ 
+ SigHandler::~SigHandler() {
+@@ -145,6 +144,14 @@ void SigHandler::RemoveCodeBlock(u64 host_pc) {
+ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
+     ASSERT(sig == SIGSEGV || sig == SIGBUS);
+ 
++    // Throwback32: a page without anything behind it, which a callback can answer
++    // for. An unaligned access (BUS_ADRALN) or bad memory is not redone.
++#ifdef __APPLE__
++    const bool redo = true;
++#else
++    const bool redo = sig == SIGSEGV || info->si_code == BUS_ADRERR;
++#endif
++
+ #ifndef MCL_ARCHITECTURE_RISCV
+     ucontext_t* ucontext = reinterpret_cast<ucontext_t*>(raw_context);
+ #    ifndef __OpenBSD__
+@@ -177,7 +184,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
+         std::lock_guard<std::mutex> guard(sig_handler->code_block_infos_mutex);
+ 
+         const auto iter = sig_handler->FindCodeBlockInfo(CTX_RIP);
+-        if (iter != sig_handler->code_block_infos.end()) {
++        if (redo && iter != sig_handler->code_block_infos.end()) {
+             FakeCall fc = iter->cb(CTX_RIP);
+ 
+             CTX_RSP -= sizeof(u64);
+@@ -238,7 +245,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
+         std::lock_guard<std::mutex> guard(sig_handler->code_block_infos_mutex);
+ 
+         const auto iter = sig_handler->FindCodeBlockInfo(CTX_PC);
+-        if (iter != sig_handler->code_block_infos.end()) {
++        if (redo && iter != sig_handler->code_block_infos.end()) {
+             FakeCall fc = iter->cb(CTX_PC);
+ 
+             CTX_PC = fc.call_pc;

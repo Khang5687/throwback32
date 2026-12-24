@@ -1,4 +1,4 @@
-﻿// Modified for Throwback32: MappedRanges(); the host page helper is HostPageSize so it does not hide the PageSize() member; guest pages are tracked at 4 KiB on every host page size; DeviceFacts logs the phone once.
+﻿// Modified for Throwback32: MappedRanges(); the host page helper is HostPageSize so it does not hide the PageSize() member; guest pages are tracked at 4 KiB on every host page size; DeviceFacts logs the phone once; ShowFile and FindPastFile for shared views longer than their file.
 #include "armbat/guest_arena.h"
 
 #include <fcntl.h>
@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -165,7 +166,8 @@ bool GuestArena::Map(std::uint32_t addr, std::uint64_t len) {
     // Announced after the protection changed: a reader that sees a page as
     // mapped must be able to touch it.
     for (std::uint64_t index = start / kGuestPageSize; index < end / kGuestPageSize; ++index) {
-        pages_[index].store(kMapped | kUsed, std::memory_order_release);
+        const std::uint8_t file = pages_[index].load(std::memory_order_relaxed) & kFile;
+        pages_[index].store(file | kMapped | kUsed, std::memory_order_release);
     }
     // The rest of the opened host pages can be written by guest code too.
     for (std::uint64_t index = open_start / kGuestPageSize; index < start / kGuestPageSize; ++index) {
@@ -214,8 +216,8 @@ bool GuestArena::Unmap(std::uint32_t addr, std::uint64_t len) {
     // Withdrawn before the protection changes, so no reader is told a page is
     // usable while it is already PROT_NONE.
     for (std::uint64_t index = start / kGuestPageSize; index < end / kGuestPageSize; ++index) {
-        if (pages_[index].load(std::memory_order_relaxed) != 0) {
-            pages_[index].store(kUsed, std::memory_order_release);
+        if (const std::uint8_t old = pages_[index].load(std::memory_order_relaxed); old != 0) {
+            pages_[index].store((old & kFile) | kUsed, std::memory_order_release);
         }
     }
     // The host pages at either end stay open while a guest page outside the
@@ -286,6 +288,41 @@ bool GuestArena::GiveBack(std::uint64_t start, std::uint64_t end, bool replaced)
         pages_[index].store(0, std::memory_order_relaxed);
     }
     return true;
+}
+
+void GuestArena::ShowFile(std::uint64_t start, std::uint64_t end, bool file) {
+    for (std::uint64_t index = start / kGuestPageSize; index < end / kGuestPageSize; ++index) {
+        if (file) {
+            pages_[index].fetch_or(kFile, std::memory_order_relaxed);
+        } else {
+            pages_[index].fetch_and(static_cast<std::uint8_t>(~kFile), std::memory_order_relaxed);
+        }
+    }
+}
+
+bool GuestArena::FindPastFile(std::uint32_t addr, std::uint32_t len, std::uint32_t* at) const {
+    const int before = errno;
+    bool past = false;
+    const std::uint64_t end = static_cast<std::uint64_t>(addr) + len;
+    for (std::uint64_t point = addr; point < end && !past;
+         point = PageDown(point, kGuestPageSize) + kGuestPageSize) {
+        if ((pages_[point / kGuestPageSize].load(std::memory_order_relaxed) & kFile) == 0) {
+            continue;
+        }
+        // The kernel's own copy of a byte: EFAULT where a load here is SIGBUS.
+        // Any other failure says nothing about the page.
+        char byte = 0;
+        const iovec here{&byte, 1};
+        const iovec there{base_ + point, 1};
+        if (::process_vm_readv(::getpid(), &here, 1, &there, 1, 0) < 0 && errno == EFAULT) {
+            past = true;
+            if (at != nullptr) {
+                *at = static_cast<std::uint32_t>(point);
+            }
+        }
+    }
+    errno = before;
+    return past;
 }
 
 std::uint64_t GuestArena::MappedEnd(std::uint32_t addr) const {

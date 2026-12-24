@@ -12,7 +12,8 @@
 // (throwback32-run apk/tb32-signals.apk cache tb32_sigbus_load): each one
 // shrinks a file under its own MAP_SHARED mapping and touches it, which kills
 // the process with SIGBUS on a device. Under the container the report must
-// name the guest ("guest killed by signal 7"), not a container crash.
+// name the guest ("guest killed by signal 7"), not a container crash. The
+// guest's own SIGBUS handler is tested in tests/hard/mapshared.c.
 //
 // The stop-the-world part copies what Mono's and IL2CPP's Boehm collector do:
 // every mutator thread holds the only pointer to its object in a register,

@@ -1,5 +1,5 @@
 // Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again. Every Jit with the same settings shares translated blocks (Dynarmic::A32::SharedCode; switch debug.armbat.sharedcode).
-// Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait).
+// Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait); an access to a shared view past the end of its file is a SIGBUS for the guest (NotePastFile).
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 // Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id; it first drops other games' files, least recently played first, to keep the folder under 1 GB.
 // Also: a code image is made of the saved translations while the game runs, and the next run runs it in place (KeepImages, switch debug.armbat.codeimage); cp15's words are named to dynarmic, so blocks that read the thread pointer are shared and saved too.
@@ -383,7 +383,7 @@ public:
         if (TakeGuestSample()) {
             ARMBAT_LOG_INFO("Armbat", "sample: block pc=0x%08x", addr);
         }
-        if (!arena_.IsMapped(addr, 4)) {
+        if (!arena_.CanRead(addr, 4)) {
             // A jump to nothing is almost always a call through a pointer the
             // guest never filled in; the frames above still hold the call chain.
             Fail("instruction fetch from unmapped guest address " + Hex(addr));
@@ -609,6 +609,9 @@ private:
             NoteUnmapped(addr, sizeof(T), false);
             return 0;
         }
+        if (NotePastFile(addr, sizeof(T), false)) {
+            return 0;
+        }
         T value;
         std::memcpy(&value, arena_.Ptr(addr), sizeof(value));
         return value;
@@ -621,6 +624,9 @@ private:
             NoteUnmapped(addr, sizeof(T), true);
             return;
         }
+        if (NotePastFile(addr, sizeof(T), true)) {
+            return;
+        }
         std::memcpy(arena_.Ptr(addr), &value, sizeof(value));
     }
 
@@ -629,6 +635,9 @@ private:
         ++writes_;
         if (!arena_.IsMapped(addr, sizeof(T))) {
             NoteUnmapped(addr, sizeof(T), true);
+            return false;
+        }
+        if (NotePastFile(addr, sizeof(T), true)) {
             return false;
         }
         // A compare and a store are one step: another guest thread's plain
@@ -694,7 +703,7 @@ private:
             // is the one fact the registers do not carry. Remove with the
             // fix.
             for (std::uint32_t base : {regs[4], regs[5]}) {
-                if (!arena_.IsMapped(base, 32)) {
+                if (!arena_.CanRead(base, 32)) {
                     continue;
                 }
                 std::uint32_t words[8];
@@ -708,7 +717,7 @@ private:
                 // and whether the position is where the format says it is.
                 for (std::uint32_t sample :
                      {words[1], words[0] >= 0x20 ? words[0] - 0x20 : 0}) {
-                    if (sample == 0 || !arena_.IsMapped(sample, 64)) {
+                    if (sample == 0 || !arena_.CanRead(sample, 64)) {
                         continue;
                     }
                     std::uint32_t peek[16];
@@ -745,12 +754,24 @@ private:
             addr += here;
             size -= here;
         }
-        NoteFault(addr, size, write);
+        NoteFault(addr, size, write, false);
     }
 
-    void NoteFault(VAddr addr, std::uint32_t size, bool write) {
+    // An access to a shared view where its file has ended: SIGBUS on a device,
+    // and here the reason the JIT asks a callback at all (dynarmic's handler
+    // redoes an access that raised it).
+    bool NotePastFile(VAddr addr, std::uint32_t size, bool write) {
+        std::uint32_t at = 0;
+        if (!arena_.PastFile(addr, size, &at)) [[likely]] {
+            return false;
+        }
+        NoteFault(at, size - (at - addr), write, true);
+        return true;
+    }
+
+    void NoteFault(VAddr addr, std::uint32_t size, bool write, bool past_file) {
         if (machine != nullptr) {
-            machine->NoteMemoryFault(addr, size, write);
+            machine->NoteMemoryFault(addr, size, write, past_file);
         }
         if (jit_ != nullptr) {
             // MemoryAbort is the only halt dynarmic reports from inside a
@@ -1365,6 +1386,7 @@ struct A32Machine::Impl {
         std::uint32_t address = 0;
         std::uint32_t size = 0;
         bool write = false;
+        bool past_file = false;  // SIGBUS, not SIGSEGV
         bool pending = false;
     };
 
@@ -1382,7 +1404,9 @@ struct A32Machine::Impl {
         std::snprintf(address, sizeof(address), "0x%08x", failed.address);
         return std::string(failed.write ? "write of " : "read of ") +
                std::to_string(failed.size) + (failed.write ? " bytes to " : " bytes from ") +
-               "unmapped guest address " + address;
+               (failed.past_file ? "a shared file mapping past the end of its file (SIGBUS), guest address "
+                                 : "unmapped guest address ") +
+               address;
     }
 
     // The JIT's run loop: CacheInvalidation is a normal exit path, not a failure.
@@ -1449,7 +1473,7 @@ struct A32Machine::Impl {
                     break;
                 }
                 if (owner != nullptr && fault.pending && delivered < 4096 &&
-                    DeliverGuestFault(*owner, fault.address, fault.write)) {
+                    DeliverGuestFault(*owner, fault.address, fault.write, fault.past_file)) {
                     fault.pending = false;
                     ++delivered;
                     continue;
@@ -1839,13 +1863,14 @@ void A32Machine::SetHleCall(const char* name) { impl_->hle_call.store(name); }
 
 const char* A32Machine::HleCallName() const { return impl_->hle_call.load(); }
 
-void A32Machine::NoteMemoryFault(std::uint32_t address, std::uint32_t size, bool write) {
+void A32Machine::NoteMemoryFault(std::uint32_t address, std::uint32_t size, bool write, bool past_file) {
     if (impl_->fault.pending) {
         return;  // the first fault of a run is the one that explains it
     }
     impl_->fault.address = address;
     impl_->fault.size = size;
     impl_->fault.write = write;
+    impl_->fault.past_file = past_file;
     impl_->fault.pending = true;
 }
 
@@ -2516,7 +2541,7 @@ std::uint32_t A32Machine::Reg(std::size_t index) const {
 
 ARMBAT_GUEST_MEMORY_ACCESS bool A32Machine::ReadGuestWord(std::uint32_t address,
                                                           std::uint32_t* value) const {
-    if (!impl_->arena.IsMapped(address, sizeof(*value))) {
+    if (!impl_->arena.CanRead(address, sizeof(*value))) {
         return false;
     }
     std::memcpy(value, impl_->arena.Ptr(address), sizeof(*value));
