@@ -68,6 +68,7 @@ std::string& g_package = *new std::string;
 armbat::GuestContainer* g_container = nullptr;
 std::string& g_loaded_apk = *new std::string;
 bool g_exports_registered = false;
+std::string& g_loader_from = *new std::string;  // the class whose loader they got
 
 // One handle per library ART opened through us. ART keeps it for the life of the process.
 struct LibraryHandle {
@@ -186,6 +187,8 @@ bool SplitJniName(const std::string& symbol, std::vector<std::string>* parts) {
 }
 
 // The loader of the class JNI FindClass answers for `name`, null when there is no such class or it is a boot class.
+// Class.getClassLoader answers null for a boot class in a JVM, and on Android a BootClassLoader, which knows no
+// class of the app: java.lang.Object's.
 jobject LoaderOfClass(JNIEnv* env, const std::string& name, jmethodID get_loader, bool* found) {
     jclass type = env->FindClass(name.c_str());
     *found = type != nullptr;
@@ -196,6 +199,15 @@ jobject LoaderOfClass(JNIEnv* env, const std::string& name, jmethodID get_loader
     jobject loader = env->CallObjectMethod(type, get_loader);
     ClearException(env);
     env->DeleteLocalRef(type);
+    jclass object = env->FindClass("java/lang/Object");
+    jobject boot = env->CallObjectMethod(object, get_loader);
+    ClearException(env);
+    if (loader != nullptr && env->IsSameObject(loader, boot)) {
+        env->DeleteLocalRef(loader);
+        loader = nullptr;
+    }
+    env->DeleteLocalRef(boot);
+    env->DeleteLocalRef(object);
     return loader;
 }
 
@@ -592,6 +604,7 @@ jint HostJniOnLoad(JavaVM* vm, void* /*reserved*/) {
         const std::string report = container.Jni().RegisterExports(env, loader);
         ARMBAT_LOG_TEXT(armbat::LogLevel::Info, "Armbat", report);
         RT_LOG("RegisterExports: loader=%p from %s", loader, from.c_str());
+        g_loader_from = from;
         if (loader != nullptr) {
             env->DeleteLocalRef(loader);
         }
@@ -1077,7 +1090,9 @@ void* GetTrampoline(void* handle, const char* name, const char* shorty, uint32_t
     }
     // Java_* methods were bound with RegisterNatives at JNI_OnLoad time; a lookup here is a method that was
     // not (class missing then). Lazy trampolines are Phase 2.
-    RT_WARN("getTrampoline: %s in %s not bound by RegisterExports", name, library->name.c_str());
+    // The loader again: Android drops an app's log lines past 300 at once, and the line above is among them.
+    RT_WARN("getTrampoline: %s in %s not bound by RegisterExports (class loader of %s)", name, library->name.c_str(),
+            g_loader_from.c_str());
     return nullptr;
 }
 

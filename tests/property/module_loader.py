@@ -5,7 +5,10 @@ the library. The Blockheads loads a library without one Java_* function first, o
 loader knows none of the game's classes (it has a sharedUserId), and all its native methods stayed unbound.
 
 LibraryClassLoader of tb32_runtime.cpp in a real Java VM, inside a library's JNI_OnLoad: FindClass looks there
-in the loader of the class that called System.load, as in ART. The game's class is in a loader of its own."""
+in the loader of the class that called System.load, as in ART. The game's class is in a loader of its own.
+
+On Android Class.getClassLoader answers a BootClassLoader for a boot class, where a JVM answers null. The function
+took that one for the game's, on the phone only; so the JVM here answers as Android does."""
 
 import os
 import shutil
@@ -41,15 +44,35 @@ armbat::GuestContainer* g_container = &g_world;
 #include "part0.inc"
 #include "part1.inc"
 
+// Android's Class.getClassLoader.
+const JNINativeInterface_* g_jvm;
+jmethodID g_get_loader;
+jobject g_boot;
+
+jobject JNICALL AndroidCall(JNIEnv* env, jobject object, jmethodID method, va_list args) {
+    jobject result = g_jvm->CallObjectMethodV(env, object, method, args);
+    return result == nullptr && method == g_get_loader && !g_jvm->ExceptionCheck(env) ? g_jvm->NewLocalRef(env, g_boot)
+                                                                                      : result;
+}
+
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     JNIEnv* env = nullptr;
     vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    g_get_loader = env->GetMethodID(env->FindClass("java/lang/Class"), "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jclass starts = env->FindClass("Main");
+    g_boot = env->NewGlobalRef(
+        env->GetStaticObjectField(starts, env->GetStaticFieldID(starts, "boot", "Ljava/lang/ClassLoader;")));
+    g_jvm = env->functions;
+    static JNINativeInterface_ android = *g_jvm;
+    android.CallObjectMethodV = AndroidCall;
+    env->functions = &android;
     std::istringstream names(getenv("EXPORTS"));
     for (std::string name; names >> name;) {
         g_world.exports.push_back({name});
     }
     std::string from;
     jobject loader = LibraryClassLoader(env, &from);
+    env->functions = g_jvm;
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         abort();
@@ -66,6 +89,7 @@ import java.net.*;
 import java.io.File;
 
 public class Main {
+    public static final ClassLoader boot = new ClassLoader(null) {};
     public static Object found;
     public static String from;
 
