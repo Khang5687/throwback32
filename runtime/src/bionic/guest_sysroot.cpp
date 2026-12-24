@@ -2,11 +2,14 @@
 // Also: serves the libnativewindow shim and ICU (libicuuc.so, libicui18n.so, built from third_party/icu).
 // Also: serves c.so (runtime/guest/newer.c), a dependency of the guest's libc.so, and the libOpenMAXAL, libamidi, libbinder_ndk, libneuralnetworks, libnativehelper, libsync and libicu shims.
 // Also: the processes of one app write the files one after another (SysrootLock).
+// Also: serves the Roboto files of Android 7 (third_party/roboto) and a font list that names them.
 #include "armbat/guest_sysroot.h"
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 #include <fcntl.h>
@@ -19,6 +22,10 @@
 #include "armbat/hle.h"
 #include "armbat/log.h"
 
+#include "font_robotobold.h"
+#include "font_robotocondensedbold.h"
+#include "font_robotoitalic.h"
+#include "font_robotoregular.h"
 #include "guest_boot.h"
 #include "guest_compat.h"
 #include "guest_fastmath.h"
@@ -141,7 +148,30 @@ const Image kImages[] = {
      shims::kNativehelperSize},
     {"libsync.so", "/system/lib/libsync.so", shims::kSyncImage, shims::kSyncSize},
     {"libicu.so", "/system/lib/libicu.so", shims::kIcuImage, shims::kIcuSize},
+    // Throwback32: Android 7's Roboto (WithRoboto in guest_sysroot.h), under names
+    // of their own: /system/fonts/Roboto-Regular.ttf stays the phone's file.
+    {"RobotoStatic-Regular.ttf", "/system/fonts/RobotoStatic-Regular.ttf",
+     font_robotoregular::kRobotoRegularImage, font_robotoregular::kRobotoRegularSize},
+    {"RobotoStatic-Bold.ttf", "/system/fonts/RobotoStatic-Bold.ttf",
+     font_robotobold::kRobotoBoldImage, font_robotobold::kRobotoBoldSize},
+    {"RobotoStatic-Italic.ttf", "/system/fonts/RobotoStatic-Italic.ttf",
+     font_robotoitalic::kRobotoItalicImage, font_robotoitalic::kRobotoItalicSize},
+    {"RobotoStatic-CondensedBold.ttf", "/system/fonts/RobotoStatic-CondensedBold.ttf",
+     font_robotocondensedbold::kRobotoCondensedBoldImage,
+     font_robotocondensedbold::kRobotoCondensedBoldSize},
 };
+
+constexpr std::string_view kFontListPath = "/system/etc/fonts.xml";
+constexpr const char* kFontListFile = "fonts.xml";  // in the sysroot directory
+constexpr std::string_view kRobotoFamily = R"(    <family name="throwback32-roboto">
+        <font weight="400" style="normal">RobotoStatic-Regular.ttf</font>
+        <font weight="400" style="italic">RobotoStatic-Italic.ttf</font>
+        <font weight="700" style="normal">RobotoStatic-Bold.ttf</font>
+    </family>
+    <family name="throwback32-roboto-condensed">
+        <font weight="700" style="normal">RobotoStatic-CondensedBold.ttf</font>
+    </family>
+)";
 
 bool FileSize(const std::string& path, std::uint32_t* size) {
     struct stat st {};
@@ -220,7 +250,8 @@ bool WriteFile(const std::string& path, const void* data, std::uint32_t size, st
 
 }  // namespace
 
-GuestSysroot::GuestSysroot(std::string directory) : directory_(std::move(directory)) {}
+GuestSysroot::GuestSysroot(std::string directory, std::string phone_fonts)
+    : directory_(std::move(directory)), phone_fonts_(std::move(phone_fonts)) {}
 
 std::string GuestSysroot::DefaultDirectory(const std::string& code_cache_dir) {
     return code_cache_dir + "/sysroot";
@@ -268,6 +299,9 @@ std::optional<std::string> GuestSysroot::HostPath(std::string_view guest_path) c
     if (!ready_) {
         return std::nullopt;
     }
+    if (guest_path == kFontListPath) {
+        return FontList();
+    }
     for (const Image& image : kImages) {
         if (image.guest_path == guest_path) {
             if (image.data == shims::kVulkanImage && !VulkanBridgeEnabled()) {
@@ -279,6 +313,34 @@ std::optional<std::string> GuestSysroot::HostPath(std::string_view guest_path) c
     // A path the sysroot does not carry: let the real filesystem answer, which
     // is what a missing library or file should look like anyway.
     return std::nullopt;
+}
+
+std::string GuestSysroot::WithRoboto(std::string phone_list) {
+    const std::size_t end = phone_list.rfind("</familyset>");
+    if (end != std::string::npos) {
+        phone_list.insert(end, kRobotoFamily);
+    }
+    return phone_list;
+}
+
+std::optional<std::string> GuestSysroot::FontList() const {
+    const std::string path = directory_ + "/" + kFontListFile;
+    std::call_once(fonts_once_, [&] {
+        std::ifstream file(phone_fonts_, std::ios::binary);
+        if (!file) {
+            return;  // the guest finds what the phone has: nothing
+        }
+        const std::string list = WithRoboto({std::istreambuf_iterator<char>(file), {}});
+        const SysrootLock lock(directory_);
+        std::string error;
+        fonts_ready_ = WriteFile(path, list.data(), static_cast<std::uint32_t>(list.size()), &error);
+        if (fonts_ready_) {
+            ARMBAT_LOG_INFO("Armbat", "sysroot: the font list is asked for, with Android 7's Roboto");
+        } else {
+            ARMBAT_LOG_WARN("Armbat", "sysroot: the phone's own font list: %s", error.c_str());
+        }
+    });
+    return fonts_ready_ ? std::optional(path) : std::nullopt;
 }
 
 std::string GuestSysroot::Inventory() const {

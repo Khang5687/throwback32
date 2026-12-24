@@ -23,6 +23,7 @@ and its notice travels with it:
 | Boost (Vita3K/ext-boost), source tree only | BSL-1.0 | `third_party/boost` | its own files |
 | AOSP bionic guest sysroot, byte-for-byte copies | Apache-2.0 | `runtime/sysroot` | `runtime/sysroot/NOTICE` |
 | ICU 76.1 (icu4c, downloaded and built from source; the guest's libicuuc.so/libicui18n.so) | Unicode-3.0 | `third_party/icu` | `third_party/icu/LICENSE`, `PROVENANCE.md` there |
+| Roboto (four font files of Android 7.1.2, unmodified) | Apache-2.0 | `third_party/roboto` | `third_party/roboto/LICENSE`, `PROVENANCE.md` there |
 | New Throwback32 files | GPL-3.0-or-later | e.g. `tests/run_tool.cpp`, `tools/phone/`, `module/` | `LICENSE` |
 
 ## Changes to Apache-2.0 and 0BSD code

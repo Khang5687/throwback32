@@ -586,6 +586,20 @@ foreach(_icu_entry IN ITEMS "libicuuc:kLibicuuc" "libicui18n:kLibicui18n")
     list(APPEND _sysroot_header_list "${_header}")
 endforeach()
 
+# Android 7's Roboto (third_party/roboto), for a guest that reads the phone's
+# font list as Android 7 wrote it.
+foreach(_font IN ITEMS RobotoRegular:Roboto-Regular RobotoBold:Roboto-Bold
+        RobotoItalic:Roboto-Italic RobotoCondensedBold:RobotoCondensed-Bold)
+    string(REPLACE ":" ";" _parts "${_font}")
+    list(GET _parts 0 _font_name)
+    list(GET _parts 1 _font_file)
+    string(TOLOWER "font_${_font_name}" _font_ns)
+    set(_header "${CMAKE_BINARY_DIR}/generated/${_font_ns}.h")
+    armbat_embed_binary("${PROJECT_SOURCE_DIR}/third_party/roboto/${_font_file}.ttf" "${_header}"
+        "${_font_ns}" "k${_font_name}")
+    list(APPEND _sysroot_header_list "${_header}")
+endforeach()
+
 set(_newer_libc_header "${CMAKE_BINARY_DIR}/generated/sysroot_libc.h")
 armbat_embed_binary("${_newer_libc}" "${_newer_libc_header}" sysroot_libc kLibc)
 list(APPEND _sysroot_header_list "${_newer_libc_header}")
