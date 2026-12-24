@@ -86,7 +86,7 @@ class GuestIntentsPropertyTest {
 
     private class Data(val scheme: String?, val host: String?, val path: Pair<String, String>?, val type: String?)
 
-    private class Filter(val actions: List<String>, val categories: List<String>, val data: Data?) {
+    private class Filter(val actions: List<String>, val categories: List<String>, val data: Data?, val priority: Int = 0) {
         fun platform() = IntentFilter().also { filter ->
             actions.forEach(filter::addAction)
             categories.forEach(filter::addCategory)
@@ -105,7 +105,7 @@ class GuestIntentsPropertyTest {
                     val attributes = mapOf("scheme" to it.scheme, "host" to it.host, "mimeType" to it.type, it.path?.first.orEmpty() to it.path?.second)
                     element("data", attributes.filter { (name, value) -> name.isNotEmpty() && value != null }.mapValues { (_, value) -> value!! })
                 })
-            return element("intent-filter", *inside.toTypedArray())
+            return element("intent-filter", mapOf("priority" to priority), *inside.toTypedArray())
         }
     }
 
@@ -241,6 +241,70 @@ class GuestIntentsPropertyTest {
             }
         }
         if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("deliveries: $reached", reached > 300)
+    }
+
+    /**
+     * A query for the receivers of an intent finds what Android finds for an
+     * installed package: each of the archive's once, by the first filter that
+     * takes it, the highest priority first; in the archive's package nobody
+     * else's; and never the container, or a second archive the phone has.
+     */
+    @Test
+    fun aQueryFindsTheReceiversOfAnInstalledPackage() {
+        val phone = shadowOf(app.packageManager)
+        for (name in listOf(OTHER, HOST, GUEST)) {
+            val component = ComponentName(name, "$name.Phones")
+            phone.addReceiverIfNotPresent(component)
+            phone.addIntentFilterForReceiver(component, IntentFilter("go"))
+        }
+        var found = 0
+        forAll(1200) { random ->
+            val made = receivers(random, OWN_ACTIONS, 3).map { receiver ->
+                Receiver(receiver.type, receiver.enabled, receiver.filters.map {
+                    val categories = if (random.nextInt(3) == 0) it.categories + Intent.CATEGORY_DEFAULT else it.categories
+                    Filter(it.actions, categories, it.data, random.nextInt(-2, 3))
+                })
+            }
+            val world = World(random, made, random.nextInt(14, 35))
+            repeat(3) {
+                world.toggle(random)
+                val intent = intent(random, OWN_ACTIONS)
+                if (random.nextInt(5) == 0) intent.action = null
+                intent.setPackage(listOf(GUEST, GUEST, null, null, OTHER).random(random))
+                var flags = 0
+                for (flag in listOf(PackageManager.MATCH_DEFAULT_ONLY, PackageManager.MATCH_DISABLED_COMPONENTS, PackageManager.GET_RESOLVED_FILTER)) {
+                    if (random.nextInt(3) == 0) flags = flags or flag
+                }
+                // Android looks an intent without a package up by its action, type or scheme.
+                val lost = intent.`package` == null && intent.action == null && intent.type == null && intent.scheme == null
+                val own = if (intent.`package` == OTHER || lost) emptyList() else made
+                    .filter { flags and PackageManager.MATCH_DISABLED_COMPONENTS != 0 || world.enabled(it) }
+                    .mapNotNull { receiver ->
+                        receiver.filters.firstOrNull {
+                            (flags and PackageManager.MATCH_DEFAULT_ONLY == 0 || Intent.CATEGORY_DEFAULT in it.categories) &&
+                                it.platform().match(intent.action, intent.type, intent.scheme, intent.data, intent.categories, "") >= 0
+                        }?.let { receiver.type.name to it.priority }
+                    }.sortedByDescending { it.second }
+                val answer = world.manager.queryBroadcastReceivers(intent, flags)
+                val ours = answer.filter { it.activityInfo.packageName == GUEST }
+                val asked = "$intent, flags $flags"
+                assertEquals(asked, own, ours.map { it.activityInfo.name to it.priority })
+                for (one in ours) {
+                    assertEquals("$asked, the filter", flags and PackageManager.GET_RESOLVED_FILTER != 0, one.filter != null)
+                    assertEquals(GUEST, one.activityInfo.applicationInfo.packageName)
+                }
+                assertTrue("$asked: the container is in the answer", answer.none { it.activityInfo.packageName == HOST })
+                assertEquals("$asked, by priority", answer.map { it.priority }.sortedDescending(), answer.map { it.priority })
+                val others = answer.count { it.activityInfo.packageName == OTHER }
+                when {
+                    intent.`package` == GUEST -> assertEquals("$asked: another app's in the archive's package", 0, others)
+                    intent.action == "go" && intent.data == null && intent.type == null && intent.categories == null &&
+                        flags and PackageManager.MATCH_DEFAULT_ONLY == 0 -> assertEquals("$asked: the phone's other apps", 1, others)
+                }
+                found += own.size
+            }
+        }
+        if (System.getenv("TB32_PROP_SEEDS") == null) assertTrue("found: $found", found > 500)
     }
 
     /** The platform's own sending: one call for each registered receiver object with a filter that matches (BroadcastQueue.allowFilterResult). */
@@ -516,6 +580,7 @@ class GuestIntentsPropertyTest {
         // The test's own package, so the receivers' class names are the archive's.
         const val GUEST = "dev.armbat"
         const val HOST = "dev.armbat.host"
+        const val OTHER = "com.example.other"
         val OWN_ACTIONS = listOf("go", "stop", "$GUEST.TICK")
 
         /** Broadcasts of the phone and the target SDK from which a manifest receiver no longer gets them (developer.android.com, "implicit broadcast exceptions"). */

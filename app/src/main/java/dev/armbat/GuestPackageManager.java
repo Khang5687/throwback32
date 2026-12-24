@@ -34,6 +34,7 @@ final class GuestPackageManager extends PackageManager {
     private volatile java.util.List<android.content.pm.ProviderInfo> archiveProviderList;
     private volatile java.util.List<android.content.pm.ActivityInfo> archiveReceiverList;
     private volatile java.util.Map<String, java.util.List<android.content.IntentFilter>> archiveServiceFilters;
+    private volatile java.util.Map<String, java.util.List<android.content.IntentFilter>> archiveReceiverFilters;
 
     GuestPackageManager(PackageManager base, ApplicationInfo archive, String archivePath,
                         String nativeLibraryDir, String hostPackage, java.io.File componentStates) {
@@ -594,6 +595,74 @@ final class GuestPackageManager extends PackageManager {
         }
         return null;
     }
+
+    /**
+     * The archive's receivers an intent without a class reaches, as the
+     * platform finds an installed package's: each once, by the first of its
+     * intent filters that takes the intent, the highest priority first and
+     * then in manifest order. Fiksu (Batman: Arkham Origins) looks for the
+     * receiver of INSTALL_REFERRER in its own package and throws unless it
+     * finds exactly its own.
+     */
+    private java.util.List<android.content.pm.ResolveInfo> archiveReceiversFor(android.content.Intent intent,
+                                                                               int flags) {
+        java.util.List<android.content.pm.ResolveInfo> answer = new java.util.ArrayList<>();
+        if (intent == null || intent.getComponent() != null || archiveReceivers().isEmpty()) {
+            return answer;
+        }
+        // Without a package the platform looks receivers up by what the intent
+        // says, so one that says nothing finds none; in a package it asks every filter.
+        if (intent.getPackage() != null ? !isArchivePackage(intent.getPackage())
+                : intent.getAction() == null && intent.getType() == null && intent.getScheme() == null) {
+            return answer;
+        }
+        java.util.Map<String, java.util.List<android.content.IntentFilter>> filters = archiveReceiverFilters;
+        if (filters == null) {
+            synchronized (this) {
+                filters = archiveReceiverFilters;
+                if (filters == null) {
+                    try {
+                        filters = GuestReceivers.receiverFilters(archivePath, guestPackage());
+                    } catch (RuntimeException error) {
+                        // An archive the platform cannot parse declares nothing.
+                        ArmbatLog.INSTANCE.w("Armbat", "receivers: manifest filters not read for a query", error);
+                        filters = java.util.Collections.emptyMap();
+                    }
+                    archiveReceiverFilters = filters;
+                }
+            }
+        }
+        for (android.content.pm.ActivityInfo declared : archiveReceivers()) {
+            for (android.content.IntentFilter filter
+                    : filters.getOrDefault(declared.name, java.util.Collections.emptyList())) {
+                int match = filter.match(intent.getAction(), intent.getType(), intent.getScheme(), intent.getData(),
+                        intent.getCategories(), "Armbat");
+                boolean isDefault = filter.hasCategory(android.content.Intent.CATEGORY_DEFAULT);
+                if (match < 0 || (flags & PackageManager.MATCH_DEFAULT_ONLY) != 0 && !isDefault) {
+                    continue;
+                }
+                android.content.pm.ActivityInfo receiver = archiveReceiver(
+                        new android.content.ComponentName(guestPackage(), declared.name), flags);
+                if (receiver != null) {
+                    android.content.pm.ResolveInfo resolved = new android.content.pm.ResolveInfo();
+                    resolved.activityInfo = receiver;
+                    resolved.priority = filter.getPriority();
+                    resolved.match = match;
+                    resolved.isDefault = isDefault;
+                    if ((flags & PackageManager.GET_RESOLVED_FILTER) != 0) {
+                        resolved.filter = filter;
+                    }
+                    answer.add(resolved);
+                }
+                break;
+            }
+        }
+        answer.sort(BY_PRIORITY);
+        return answer;
+    }
+
+    private static final java.util.Comparator<android.content.pm.ResolveInfo> BY_PRIORITY =
+            (first, second) -> Integer.compare(second.priority, first.priority);
 
     /** The archive's base APK, or null when this manager answers for no archive. */
     String archiveApkPath() {
@@ -1574,8 +1643,24 @@ final class GuestPackageManager extends PackageManager {
             answer.add(resolved);
             return answer;
         }
-        return namesArchiveComponent(arg0) ? new java.util.ArrayList<>()
-                : withoutAbsent(base.queryBroadcastReceivers(arg0, arg1));
+        java.util.List<android.content.pm.ResolveInfo> answer = archiveReceiversFor(arg0, arg1);
+        // The archive alone answers for its package, as for its services.
+        if (namesArchiveComponent(arg0) || arg0 != null && isArchivePackage(arg0.getPackage())) {
+            return answer;
+        }
+        java.util.List<android.content.pm.ResolveInfo> platform = withoutAbsent(base.queryBroadcastReceivers(arg0, arg1));
+        if (archive == null || platform == null) {
+            return platform;
+        }
+        // A phone's own install of the archive is not a second one, and the
+        // container is not a package of the archive's phone.
+        platform.removeIf(found -> isArchivePackage(packageOf(found)) || hostPackage.equals(packageOf(found)));
+        if (answer.isEmpty()) {
+            return platform;
+        }
+        answer.addAll(platform);
+        answer.sort(BY_PRIORITY);
+        return answer;
     }
 
     @Override
