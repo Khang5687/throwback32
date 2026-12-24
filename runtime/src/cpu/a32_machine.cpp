@@ -1734,13 +1734,15 @@ bool A32Machine::LoadCode(std::uint32_t addr, const void* data, std::size_t len)
 
 void A32Machine::SetSp(std::uint32_t sp) {
     impl_->sp = sp;
-    impl_->stack.front()->Regs()[13] = sp;
+    impl_->base_jit->Regs()[13] = sp;
 }
 
 std::uint32_t A32Machine::Sp() const { return impl_->sp; }
 
 std::uint32_t A32Machine::Call(std::uint32_t entry, std::initializer_list<std::uint32_t> args) {
-    return impl_->Invoke(*impl_->stack.front(), kSentinelLr, entry,
+    // base_jit, not stack.front(): the entry gate is only taken in Invoke, and
+    // a proxy that still holds it may be growing `stack` for a handler.
+    return impl_->Invoke(*impl_->base_jit, kSentinelLr, entry,
                          std::vector<std::uint32_t>(args), impl_->sp);
 }
 
@@ -1768,7 +1770,7 @@ std::uint32_t A32Machine::CallFunction(std::uint32_t entry,
         impl_->callback_set.front()->NoteError("return trap is not configured");
         return 0;
     }
-    return impl_->Invoke(*impl_->stack.front(), impl_->return_trap, entry, args, impl_->sp);
+    return impl_->Invoke(*impl_->base_jit, impl_->return_trap, entry, args, impl_->sp);  // as in Call
 }
 
 std::uint32_t A32Machine::CallFunction(std::uint32_t entry,
