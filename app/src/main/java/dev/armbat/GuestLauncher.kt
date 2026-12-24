@@ -12,6 +12,7 @@
 // Also: the flags of the API 34 bindService forms are read from their field (GuestReflection); the platform blocks the getter.
 // Also: an exception the archive's own activity callback throws ends the process as on a phone (crash dialog, then our crash report), instead of being logged as a failed launch.
 // Also: a game stays alive behind the library (cover, bringBack; GuestPresence): it gets onPause and onStop, there and when the player leaves the container, and its surfaces go as on a phone; a second start of it only resumes it. Preferences the archive still had to write are written before the process ends (flushPreferences). Its lifecycle steps hold its own requests until they are done, and the process holds one game over all copies of the activity (GuestRequests.kt).
+// Also: a guest activity has its title before its onCreate, the manifest label, as attach() gives it (giveTitle).
 package dev.armbat
 
 import android.app.Activity
@@ -2339,6 +2340,7 @@ class GuestLauncher(private val host: Activity) {
         optional(activity, "mInstrumentation", instrumentation)
 
         optional(activity, "mActivityInfo", hostedInfo(archive))
+        giveTitle(activity, archive, prepared.resources)
         // attach() publishes the application info too, and Activity.getTheme()
         // reads the archive's target SDK from it to choose the platform default
         // theme. Without it the theme starts empty and the first View the
@@ -4623,6 +4625,33 @@ class GuestLauncher(private val host: Activity) {
         internal fun optional(target: Any, name: String, value: Any?) {
             runCatching { field(target, name, value) }
         }
+
+        /**
+         * The title attach() is given: the activity's label from the manifest.
+         * On a phone it is never null, so a game may read it with no check.
+         * Apportable's window is a View whose constructor calls
+         * getTitle().toString(): with no title every such window failed, and
+         * The Blockheads handed Play games a null view and got no touches.
+         * The field is written, not setTitle(): that one calls the game's own
+         * onTitleChanged, which a phone does only after onCreate.
+         */
+        internal fun giveTitle(activity: Activity, archive: ActivityInfo, resources: Resources) {
+            runCatching { field(activity, "mTitle", activityLabel(archive, resources)) }
+                .onFailure { ArmbatLog.w(TAG, "launch: activity title not set: $it") }
+        }
+
+        /** ActivityInfo.loadLabel for an archive: its strings come from [resources]. */
+        internal fun activityLabel(archive: ActivityInfo, resources: Resources): CharSequence {
+            val own = archive.nonLocalizedLabel ?: labelText(archive.labelRes, resources)
+            val app = archive.applicationInfo
+            return own
+                ?: app?.nonLocalizedLabel
+                ?: app?.let { labelText(it.labelRes, resources) }
+                ?: archive.name
+        }
+
+        private fun labelText(id: Int, resources: Resources): CharSequence? =
+            if (id == 0) null else runCatching { resources.getText(id) }.getOrNull()
 
         /** The permissions the archive's manifest asks for, split ones included. */
         internal fun archivePermissions(context: Context, apkPath: String): Set<String> = runCatching {
