@@ -142,7 +142,7 @@ buttons. It did not log in or play.
 | Angry Birds Go 2.9.1 | Closes back to the game list |
 | Clash of Clans | "Update is available" box on a black screen |
 | FIFA Mobile | "No network" box on a black screen |
-| Netflix | Closes with an error |
+| Netflix | "Can't reach the Netflix service" box, then closes |
 | WhatsApp | "Phone date is inaccurate" box |
 | YouTube | "Needs Google Play services" box, then closes |
 
@@ -189,13 +189,18 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
   time and the phone may get warmer.
 - **Plants vs. Zombies 2** and **Epic Citadel** cannot download their game files
   anymore. Add the `.obb` data file together with the APK.
-- **Netflix** closes at start. Its database library needs a system call
-  Throwback32 does not have yet.
+- **Netflix** closes at start in 0.1.3 and older. The release after 0.1.3 gets
+  further, then Netflix says it cannot reach its service. We do not know why
+  yet.
+- **Soul Knight** closes the first time you start it, also with the root module.
+  An add-on inside the game looks for a file it has not unpacked yet. Start it
+  again and it works.
 - **ShootAR**: the game plays, but the camera picture behind it is black.
 - **VLC** stays black for about 2 minutes before its very first video, while it
   makes a list of the phone's fonts. Leave it open. Later videos start at once.
 - Apps that keep playing after you close their last screen (music in the
-  background) stop half a second later.
+  background) stop half a second later in 0.1.3 and older. The release after
+  0.1.3 lets them play on.
 - A crash in a game's native code closes the game, but no crash notice or
   report shows up yet. Java crashes do get one.
 - Games that can play without Google get the standard Google Play services box
