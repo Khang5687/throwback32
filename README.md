@@ -197,8 +197,6 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 - **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: a
   file it downloads arrives empty. Add the `.obb` data file and turn on
   **Play offline**.
-- **The Blockheads** does not start with root module 0.2.4. It works in the app.
-  The fix comes with module 0.2.5.
 - **Netflix** says it cannot reach its service, then closes. We do not know why
   yet.
 - **Soul Knight** closes the first time you start it, also with the root module.

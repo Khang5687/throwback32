@@ -4,6 +4,13 @@
 The module manager (KernelSU, Magisk, APatch) shows this file when it offers an update.
 `update.json` points at the newest zip; `tools/bump-update-json.sh` rewrites it at release time.
 
+## 0.2.5
+
+- The Blockheads starts and plays. Worlds are kept, and the picture comes back after you press home.
+- Hill Climb Racing no longer closes when **Play offline** is on. A game that plays offline is now told there is no
+  network, as in flight mode.
+- Helix Jump now asks for the internet when **Play offline** is on. Leave it off for that game.
+
 ## 0.2.4
 
 - Batman: Arkham Origins no longer closes at its start. The game is now offered only the kind of textures its data
