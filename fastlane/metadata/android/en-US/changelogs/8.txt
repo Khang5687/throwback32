@@ -1,1 +1,2 @@
-Fixed a crash: with The Blockheads open, pressing home and then tapping the Throwback32 icon closed the game.
+Fixed: with The Blockheads open, pressing home and then tapping the Throwback32 icon closed the game.
+Now you get your game list, and Resume brings you back to your world.
