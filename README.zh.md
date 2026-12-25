@@ -208,7 +208,7 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 
 - 已在 OnePlus 13（OxygenOS 16）上用 KernelSU-Next 测试。
 - Magisk 和 APatch：测试版，尚未在真机上测试。
-- 目前仅支持 OnePlus 手机。
+- 其他 Android 14 及以上的手机可以试装，但还没有人试过。安装程序会先询问；如果开机卡住，模块会自动关闭。
 
 从 [Releases](https://github.com/Khang5687/throwback32/releases) 下载模块 zip，在你的 root 管理器中安装。
 详细说明、已知问题和卸载方法见 [module/README.md](module/README.md)（英文）。

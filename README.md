@@ -239,7 +239,8 @@ an early preview.
 
 - Tested with KernelSU-Next on a OnePlus 13 (OxygenOS 16).
 - Magisk and APatch: beta, not tested on a real phone yet.
-- OnePlus phones only for now.
+- Other Android 14+ phones: you can try it, nobody has yet. The installer asks
+  first, and the module turns itself off if a boot hangs.
 
 Download the module zip from [Releases](https://github.com/Khang5687/throwback32/releases)
 and install it in your root manager. Details, known issues and how to undo it:
