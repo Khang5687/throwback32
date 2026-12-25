@@ -1630,6 +1630,30 @@ class GuestLauncher(private val host: Activity) {
     // The archive's dialogs and popups, while the library lies over it.
     private val hiddenWindows = HiddenWindows()
     private val watchWindows = Runnable(::hideLateWindows)
+    private val windowKeys = WindowKeys(host::getWindowManager)
+
+    init {
+        // The last moment before the platform tells the windows, and with them
+        // the archive's surfaces, that the activity stops.
+        host.registerActivityLifecycleCallbacks(object : LifecycleCallbacks() {
+            override fun onActivityPreStopped(activity: Activity) {
+                if (session != null) {
+                    windowKeys.settle()
+                }
+                threadWindows?.paused(host)
+            }
+        })
+    }
+
+    private open class LifecycleCallbacks : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+        override fun onActivityStarted(activity: Activity) = Unit
+        override fun onActivityResumed(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivityStopped(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+        override fun onActivityDestroyed(activity: Activity) = Unit
+    }
 
     /** Called on the UI thread for every step of the boot sequence. */
     var onStage: ((LaunchStage) -> Unit)? = null
@@ -3229,7 +3253,9 @@ class GuestLauncher(private val host: Activity) {
 
     fun pause() {
         presence.hostPaused()
-        threadWindows?.paused(host)
+        if (session != null) {
+            windowKeys.leaving()
+        }
         hosted?.let {
             settleDown(it, stop = false)
             mainCheck.left()
@@ -3279,6 +3305,19 @@ class GuestLauncher(private val host: Activity) {
     internal fun choose(apkPath: String): GuestPresence.Choice = GuestPresence.choose(alivePath, claim.taken, apkPath)
 
     /**
+     * Whether the library may come over the archive. Not while a window of the
+     * archive holds on to the keys ([WindowKeys]): Back would freeze the
+     * library, and Android would end the process.
+     */
+    fun libraryFits(): Boolean {
+        val fits = presence.covered || windowKeys.settle()
+        if (!fits) {
+            ArmbatLog.w(TAG, "windows: one on the game's own thread keeps the keys; the game comes back, not the library")
+        }
+        return fits
+    }
+
+    /**
      * The library goes over the archive, which is paused and stopped as if
      * another application had come to the front, and stays in memory.
      */
@@ -3286,6 +3325,7 @@ class GuestLauncher(private val host: Activity) {
         if (session == null || !presence.cover()) {
             return
         }
+        windowKeys.settle()
         pending.hold {
             hosted?.let {
                 settleDown(it, stop = false)
@@ -3366,6 +3406,10 @@ class GuestLauncher(private val host: Activity) {
         if (uncovered) {
             orientation?.let { host.requestedOrientation = it }
             hiddenWindows.show()
+            // Else [resume] does it, once the platform's list is whole again.
+            if (presence.front) {
+                windowKeys.back()
+            }
         }
         val hosted = hosted
         if (hosted == null) {
@@ -3484,6 +3528,9 @@ class GuestLauncher(private val host: Activity) {
     fun resume() {
         threadWindows?.restored(host)
         presence.hostResumed()
+        if (!presence.covered) {
+            windowKeys.back()
+        }
         hideLateWindows()
         hosted?.let(::lift)
         returned()
@@ -3634,6 +3681,7 @@ class GuestLauncher(private val host: Activity) {
         presence.uncover()
         presence.takeOrientation()
         hiddenWindows.forget()
+        windowKeys.forget()
         // The library is a list, and a list belongs to whatever way the user
         // holds the phone; the archive's orientation only applies while it runs.
         runCatching { host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }

@@ -260,7 +260,7 @@ class MainActivity : ComponentActivity() {
                 // The container's own icon, or a file for its library: the
                 // library, whatever runs. Recents brings no intent and goes
                 // back to what was there.
-                if (guest.isRunning()) {
+                if (guest.isRunning() && guest.libraryFits()) {
                     showLibrary()
                 }
             }
