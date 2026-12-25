@@ -1628,7 +1628,7 @@ class GuestLauncher(private val host: Activity) {
     private var over = false
 
     // The archive's dialogs and popups, while the library lies over it.
-    private var hiddenWindows: List<View> = emptyList()
+    private val hiddenWindows = HiddenWindows()
     private val watchWindows = Runnable(::hideLateWindows)
 
     /** Called on the UI thread for every step of the boot sequence. */
@@ -3292,7 +3292,7 @@ class GuestLauncher(private val host: Activity) {
                 it.frame.cover()
                 settleDown(it, stop = true)
             }
-            hideWindows { it !== host.window.decorView }
+            hiddenWindows.hide { it !== host.window.decorView }
             val orientation = host.requestedOrientation
             host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             presence.holdOrientation(orientation)
@@ -3320,20 +3320,10 @@ class GuestLauncher(private val host: Activity) {
             GuestWindows.followAll(::ofGuest)
             return
         }
-        hideWindows { ofGuest(it.context) }
+        hiddenWindows.hide { ofGuest(it.context) }
         if (presence.libraryInFront) {
             decor.postDelayed(watchWindows, LATE_WINDOW_MS)
         }
-    }
-
-    private fun hideWindows(wanted: (View) -> Boolean) {
-        val shown = android.view.inspector.WindowInspector.getGlobalWindowViews()
-            .filter { it.visibility == View.VISIBLE && wanted(it) }
-        if (shown.isEmpty()) {
-            return
-        }
-        shown.forEach { it.visibility = View.INVISIBLE }
-        hiddenWindows = (hiddenWindows + shown).distinct()
     }
 
     private fun ofGuest(context: Context?): Boolean =
@@ -3375,9 +3365,7 @@ class GuestLauncher(private val host: Activity) {
         val orientation = presence.takeOrientation()
         if (uncovered) {
             orientation?.let { host.requestedOrientation = it }
-            // One the archive closed or hid itself meanwhile stays so.
-            hiddenWindows.forEach { if (it.visibility == View.INVISIBLE) it.visibility = View.VISIBLE }
-            hiddenWindows = emptyList()
+            hiddenWindows.show()
         }
         val hosted = hosted
         if (hosted == null) {
@@ -3645,7 +3633,7 @@ class GuestLauncher(private val host: Activity) {
         runCatching { ending?.screen?.texture?.release() }
         presence.uncover()
         presence.takeOrientation()
-        hiddenWindows = emptyList()
+        hiddenWindows.forget()
         // The library is a list, and a list belongs to whatever way the user
         // holds the phone; the archive's orientation only applies while it runs.
         runCatching { host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
