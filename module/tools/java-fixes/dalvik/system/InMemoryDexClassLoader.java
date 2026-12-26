@@ -24,6 +24,10 @@ public final class InMemoryDexClassLoader extends URLClassLoader {
         loads++;
     }
 
+    @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        return name.startsWith("android.net.NetworkInfo") ? Class.forName(name) : super.loadClass(name, resolve);
+    }
+
     private static URL[] folders() {
         String[] names = System.getProperty("tb32.fixes.classes").split(":");
         URL[] urls = new URL[names.length];

@@ -60,6 +60,10 @@ public final class Game {
 
     /** The checks for a package with the http fix ({@code fixed}) or without; returns how many failed. */
     public static int play(boolean fixed, int dexLoads, String files, int fps, boolean offline) throws Exception {
+        if (offline && System.getenv("TB32_BLOCKED") != null) {
+            network(false);
+            android.net.NetworkInfo.state = android.net.NetworkInfo.DetailedState.BLOCKED;
+        }
         network(offline);
         check("the dex was loaded " + dexLoads + " times", InMemoryDexClassLoader.loads == dexLoads);
         try (ZipFile zip = new ZipFile(new File(files, "GameOptions.jpk"));

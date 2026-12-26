@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::printf("%s\n", argv[4]);
     tb32::InstallJavaFixes(vm, argv[4], dex.data(), dex.size(), argv[7], std::atoi(argv[8]),
-                           argv[10][0] == '1');
+                           argv[10][0] == '1' && std::strcmp(argv[4], "com.fingersoft.hillclimb") != 0);
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         return 1;

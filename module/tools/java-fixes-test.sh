@@ -52,6 +52,9 @@ run com.example.game 0 0 60 30
 run com.gameloftish.game 0 0 0 30
 run com.example.game 0 1 60 30 1
 run com.gameloft.android.ANMP.GloftA8HM 1 1 60 60 1
+TB32_BLOCKED=1 run com.fingersoft.hillclimb 0 1 0 30 1
+run com.fingersoft.hillclimb 0 1 0 30
+run com.fingersoft.hillclimbx 0 0 0 30
 # On this JVM there is no ActivityThread: a fix that cannot be installed must leave the app as it was.
 run it.greenaddress.cordova 0 1 0 30
 [ "$bad" = 0 ] && echo "java-fixes: PASS" || echo "java-fixes: FAIL"
