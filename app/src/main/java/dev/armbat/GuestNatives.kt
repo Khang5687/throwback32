@@ -25,9 +25,9 @@ internal object GuestNatives {
     }
 
     /**
-     * Maps every ARMv7 library of the archive and returns the loader's report.
+     * Unpacks the ARMv7 libraries of the archive and returns the loader's report.
      * Called before the guest's classes are instantiated: their static
-     * initializers expect the libraries to be there. The target SDK the archive
+     * initializers load the libraries ([libraryLoaded]). The target SDK the archive
      * was built for goes with it: bionic's linker keeps its legacy behaviour
      * (text relocations, DT_NEEDED repair) for applications targeting API 22 or
      * older, and nothing else tells it which application it is loading for.
@@ -66,18 +66,18 @@ internal object GuestNatives {
     external fun registerNatives(loader: ClassLoader): String
 
     /**
-     * Runs the archive's JNI_OnLoad for the library its Java side is loading
-     * through System.loadLibrary, the point where the platform calls it: the
-     * entry reads Java state the caller has set up by then (Unity's proxy asks
+     * Opens the archive's library its Java side is loading through
+     * System.loadLibrary and runs its JNI_OnLoad, the point where the platform
+     * does: the entry reads Java state the caller has set up by then (Unity's proxy asks
      * UnityPlayer.currentActivity for the archive's path).
      *
-     * Answers the version the archive returned, or -1 when the library has no
-     * pending entry. Throws [UnsatisfiedLinkError] when the entry refuses, the
+     * Answers the version the archive returned, or -1 when no entry
+     * ran. Throws [UnsatisfiedLinkError] when the entry refuses, the
      * way a failed load fails on the platform.
      *
      * [name] is as for System.loadLibrary, or the path System.load was given.
-     * A library that launch left closed is opened first; a path to an ARMv7
-     * file with other content than the archive's copy is then the one opened.
+     * A path to an ARMv7 file with other content than the archive's copy is
+     * the one opened.
      *
      * [loader] is the class loader the library is loaded for
      * ([GuestLibraries.requester]): the entry finds its classes there first.

@@ -17,9 +17,6 @@
 
 #ifdef TB32_ROOT
 
-// The name by which the container knows this libv.so.
-char* __wrap_strdup(const char* text) { return (char*)text; }
-
 const char* v_path(void) { return getenv("PACKAGE_CODE_PATH"); }
 
 // What the game's Java side does through a native method.

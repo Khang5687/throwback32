@@ -1223,10 +1223,12 @@ list(APPEND _tb32_sysload_outputs "${_tb32_sysload_late_apk}")
 add_custom_target(tb32_sysload_guests ALL DEPENDS ${_tb32_sysload_outputs})
 
 # tests/property/library_order.cpp's game (tests/hard/apportable.c): libv.so, a
-# library that asks it, two that ask through another one, and one on its own.
+# library that asks it, two that ask through another one, one with the name of a
+# system library, one that asks it, and one on its own. And a mod with its engine
+# (tests/hard/mod_order.c).
 set(_tb32_apportable_dir "${_tb32_bench_dir}/apportable")
 set(_tb32_apportable_outputs)
-foreach(_tb32_library IN ITEMS v: one:v two:one three:two own:)
+foreach(_tb32_library IN ITEMS v: one:v two:one three:two icuuc:v four:icuuc own:)
     string(REPLACE ":" ";" _tb32_library "${_tb32_library}")
     list(GET _tb32_library 0 _tb32_name)
     list(GET _tb32_library 1 _tb32_asks)
@@ -1255,7 +1257,7 @@ endforeach()
 set(_tb32_apportable_maker "${_tb32_bench_dir}/apportable-maker")
 set(_tb32_apportable_paths "${_tb32_bench_dir}/apportable-paths")
 set(_tb32_apportable_commands)
-foreach(_tb32_library IN ITEMS v: one:v two:one three:two own:)
+foreach(_tb32_library IN ITEMS v: one:v two:one three:two icuuc:v four:icuuc own:)
     string(REPLACE ":" ";" _tb32_library "${_tb32_library}")
     list(GET _tb32_library 0 _tb32_name)
     list(GET _tb32_library 1 _tb32_asks)
@@ -1269,7 +1271,7 @@ foreach(_tb32_library IN ITEMS v: one:v two:one three:two own:)
          "${PROJECT_SOURCE_DIR}/tests/hard/apportable.c" ${_tb32_flags} -o "${_tb32_apportable_maker}/lib${_tb32_name}.so")
 endforeach()
 set(_tb32_apportable_path_outputs)
-foreach(_tb32_name IN ITEMS v one two three own)
+foreach(_tb32_name IN ITEMS v one two three icuuc four own)
     list(APPEND _tb32_apportable_path_outputs "${_tb32_apportable_paths}/lib${_tb32_name}.so")
 endforeach()
 tb32_guest_command(
@@ -1283,6 +1285,20 @@ tb32_guest_command(
     VERBATIM
 )
 list(APPEND _tb32_apportable_outputs ${_tb32_apportable_path_outputs})
+foreach(_tb32_name IN ITEMS engine mod)
+    set(_tb32_library_so "${_tb32_apportable_dir}/libtb32_${_tb32_name}.so")
+    string(TOUPPER "TB32_${_tb32_name}" _tb32_flags)
+    tb32_guest_command(
+        OUTPUT "${_tb32_library_so}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_apportable_dir}"
+        COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-soname,libtb32_${_tb32_name}.so"
+                "-D${_tb32_flags}" "${PROJECT_SOURCE_DIR}/tests/hard/mod_order.c" -ldl -o "${_tb32_library_so}"
+        DEPENDS "${PROJECT_SOURCE_DIR}/tests/hard/mod_order.c"
+        COMMENT "Building apportable/libtb32_${_tb32_name}.so"
+        VERBATIM
+    )
+    list(APPEND _tb32_apportable_outputs "${_tb32_library_so}")
+endforeach()
 add_custom_target(tb32_apportable_guests ALL DEPENDS ${_tb32_apportable_outputs})
 
 # tb32-icu (tests/hard/icu.c): the sysroot's ICU opened by path, as Viber's

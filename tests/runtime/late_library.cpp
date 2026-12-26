@@ -4,11 +4,9 @@
 //
 // An archive library whose DT_NEEDED only appears after launch: Facebook's
 // libterminate_handler_manager.so needs libdexload.so, which its SoLoader
-// unpacks from a superpack later. LoadApk cannot open it, so its Java_* entry
-// points and JNI_OnLoad never reached the bridge and the archive's first call
-// into it had no implementation. The container remembers it
-// (LateLibraryPath) and the Java side opens it by that path once it loads
-// it (GuestNatives.libraryLoaded).
+// unpacks from a superpack later. The Java side opens it (LibraryPath) once it
+// loads it (GuestNatives.libraryLoaded); until its dependency is there that
+// fails, and says why.
 //
 // The archive holds libtb32_sysload.so alone; libtb32_sysload_dep.so, which it
 // needs, is copied from <folder> (the build's bench/sysload) into a folder
@@ -60,20 +58,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "container: %s\n", error.c_str());
         return 125;
     }
-    // The archive's only library cannot open, so LoadApk reports it; the
-    // launch goes on, as the app's does.
-    const std::string report = container.LoadApk(argv[1], argv[2], 0, &error);
-    check("launch_reports_failure", report.find("dlopen failed") != std::string::npos,
-          error.empty() ? "no error" : error);
-    check("the_world_is_there_all_the_same", container.LibrariesLoaded(), "");
+    container.LoadApk(argv[1], argv[2], 0, &error);
+    check("launch", container.LibrariesLoaded() && error.empty(), error);
 
-    const std::string late = container.LateLibraryPath("tb32_sysload");
-    check("failed_library_remembered",
+    const std::string late = container.LibraryPath("tb32_sysload");
+    check("library_has_a_path",
           !late.empty() && fs::path(late).filename() == "libtb32_sysload.so" &&
-              container.LateLibraryPath("libtb32_sysload.so") == late,
+              container.LibraryPath("libtb32_sysload.so") == late,
           late.empty() ? "none" : late);
-    check("only_failed_libraries", container.LateLibraryPath("tb32_sysload_dep").empty(),
-          container.LateLibraryPath("tb32_sysload_dep"));
+    check("only_the_archives_libraries", container.LibraryPath("tb32_sysload_dep").empty(),
+          container.LibraryPath("tb32_sysload_dep"));
 
     std::thread java_thread([&] {
         const auto call = [&container](std::uint32_t entry) -> long long {

@@ -90,9 +90,8 @@ again), as in `soak.sh`.
   (up to 256 MB a file; keyed on the runtime library's build id, so a new
   build starts the file over), and the next launch of the game loads a block
   from there instead of translating it when the guest code at its address
-  hashes the same (`saved_loaded`; `saved_stale` when it did not). The game's
-  own libraries are placed at the same guest addresses every launch for this
-  (`SetGuestLibraryZone`). The switch file `debug.armbat.savedcode` turns it
+  hashes the same (`saved_loaded`; `saved_stale` when it did not). Each library
+  file has a fixed guest address for this (`SetGuestLibraryPlaces`). The switch file `debug.armbat.savedcode` turns it
   off (`0`) or into verify mode (`verify`: nothing is loaded; each fresh
   translation the file holds is compared with the saved copy,
   `saved_verify_mismatch` must stay 0, the first 12 are logged as

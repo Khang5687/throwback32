@@ -1,8 +1,8 @@
 // Throwback32: headless runner.
 //
 // `throwback32-run <application.apk> <cache-directory> [symbol]` boots the
-// guest's bionic, opens the APK's ARMv7 libraries with the guest linker, calls
-// the exported `symbol` (default `main`) as `int symbol(0, NULL)` on the
+// guest's bionic, opens the APK's ARMv7 library that exports `symbol` (default
+// `main`) with the guest linker, calls it as `int symbol(0, NULL)` on the
 // container's main machine, flushes the guest's stdio and exits with the
 // guest's return value. Guest stdout reaches this process's stdout unchanged;
 // everything the runner says itself goes to stderr, so a caller can parse the

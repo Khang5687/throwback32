@@ -14,6 +14,9 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - A game that asks for memory at a low address now gets it, as on Android. A game that loads its own program file
   (七夜HD) stopped at start without this.
 - A rare crash when a game ends one thread while it starts another.
+- A game's libraries now open one by one, when the game loads them, as on a phone. All of them used to open at the
+  start, also those a game never asks for. A game with two builds of its engine inside (Talking Larry, Talking Santa)
+  now runs the one it picks.
 
 ## 0.2.5
 

@@ -1,12 +1,11 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
-// A library's constructor may call Java while the launch opens the archive's
-// libraries, before the archive's class loader exists: on a phone the Java VM is
-// up before any library is. The container used to learn its VM only after they
-// were open, and the first such call read a null pointer.
+// A library's constructor may call Java, long before the library's JNI_OnLoad: on
+// a phone the Java VM is up before any library is.
 //
-// The launch is the application's own entry (GuestNatives.loadArchive), over the
-// small model of Java in jni_java.h; the library is tests/hard/constructor_java.c.
+// The launch and the load are the application's own entries (GuestNatives), over
+// the small model of Java in jni_java.h; the library is
+// tests/hard/constructor_java.c.
 #include "../../runtime/src/jni/armbat_container.cpp"
 
 #include "armbat/hle.h"
@@ -49,6 +48,11 @@ std::string ConstructorCallsJava(prop::Random&) {
     if (!g_container->LibrariesLoaded()) {
         return "no libraries: " + g_last_report;
     }
+    Java_dev_armbat_GuestNatives_registerNatives(&g_env, nullptr, nullptr);
+    if (Java_dev_armbat_GuestNatives_libraryLoaded(&g_env, nullptr, text("tb32_constructor"), nullptr) !=
+        JNI_VERSION_1_6) {
+        return "the library did not load";
+    }
     const std::uint32_t steps = g_container->FindExport("steps");
     std::uint32_t low = 0;
     std::uint32_t high = 0;
@@ -71,7 +75,7 @@ int main(int argc, char** argv) {
     BuildTable();
     AddFramework();
     g_invoke.AttachCurrentThreadAsDaemon = g_invoke.AttachCurrentThread;
-    prop::Check("a library's constructor calls Java during the launch", 1, ConstructorCallsJava);
+    prop::Check("a library's constructor calls Java", 1, ConstructorCallsJava);
     const int answer = prop::Finish();
     std::fflush(stdout);
     std::_Exit(answer);  // guest threads still run

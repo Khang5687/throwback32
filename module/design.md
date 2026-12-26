@@ -51,13 +51,13 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
    only (the guest linker inside the runtime resolves everything).
 7. **Library load.** `OpenNativeLibrary` -> `ns->Load(path)` -> `loadLibraryExt(path, RTLD_NOW, ns)`
    (`native_loader_namespace.cpp:166-182`), outside nativeloader's lock. The runtime starts a `GuestContainer`
-   for the app's own APK (same code as the container app: `LoadApk` maps the ARMv7 libraries with the Android 7
-   guest bionic) and binds the `Java_*` exports with `JniBridge::RegisterExports` (class loader = the thread's
-   context class loader in Phase 1). The bridge gets the Java VM before `LoadApk` (`JniBridge::UseVm`): a
-   library's constructor may call Java.
+   for the app's own APK (same code as the container app: `LoadApk` unpacks the ARMv7 libraries) and opens the
+   library asked for with the Android 7 guest linker (`GuestContainer::OpenGuestFile`); the others stay closed
+   until the app loads them. The bridge gets the Java VM first (`JniBridge::UseVm`): a library's constructor may
+   call Java.
 8. **JNI_OnLoad and native methods.** `java_vm_ext.cc:1120` asks `getTrampolineWithJNICallType(handle,
-   "JNI_OnLoad")` and calls it with the class loader override set: we return a host function that runs the
-   guest `JNI_OnLoad` (`GuestContainer::CallOnLoad`). `RegisterNatives` from a bridged namespace
+   "JNI_OnLoad")` and calls it with the class loader override set: we return a host function that
+   binds the library's `Java_*` exports (`JniBridge::BindExports`) and runs the guest `JNI_OnLoad`. `RegisterNatives` from a bridged namespace
    (`jni_internal.cc:2710`) passes every function pointer through `getTrampolineForFunctionPointer`; ours are
    already host trampolines (JniBridge's arm64 stubs), so we return them unchanged and answer
    `isNativeBridgeFunctionPointer=false`.
@@ -67,7 +67,7 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
     `NativeBridgeGetTrampoline(handle, func_name, nullptr, 0)` for its entry point (`android_app_NativeActivity.cpp`,
     `loadNativeCode_native`); then it calls that entry itself with the platform's `ANativeActivity`. A lookup with
     no shorty that is neither `JNI_OnLoad` nor `Java_*` gets `HostNativeActivityOnCreate` (`tb32_runtime.cpp`). It
-    binds the app's `Java_*` exports on the activity's class loader if no `JNI_OnLoad` did yet, builds the guest's
+    gives the bridge the activity's class loader if no `JNI_OnLoad` did yet, builds the guest's
     own 32-bit `ANativeActivity` and runs the guest entry (`GuestContainer::StartNativeActivity`, the container's
     code), then fills the platform's callback table with host functions that forward each callback to the guest's
     table (`NotifyNative`): lifecycle, focus, window (`SetNativeWindow`, one extra window reference that it gives

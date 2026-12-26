@@ -1,13 +1,17 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 //
-// When an archive's libraries open (GuestContainer::LoadApk, LateLibraryPath):
-// not before the point where a phone opens them, if they would notice. A made-up
-// Apportable game (tests/hard/apportable.c) loads libv.so, sets what the others
-// read in their constructors, and loads those, in any order and by name or by
-// path; each must have read what was set, whether they name each other by name
-// or by a path of their maker's computer. And a library whose copy in the
-// archive is scrambled, because the game unpacks the real one somewhere else,
-// is the one at that path.
+// When an archive's libraries open (GuestContainer::LibraryPath, OpenGuestFile):
+// at the point where a phone opens them, when the game's Java side loads them,
+// and with them what they need. A made-up Apportable game (tests/hard/apportable.c,
+// as The Blockheads) loads libv.so, sets what the others read in their
+// constructors, and loads those, in any order and by name or by path; each must
+// have read what was set, whether they name each other by name or by a path of
+// their maker's computer (Slug it Out!). A library of the game that has the name
+// of a system one is the game's. A library whose copy in the archive is
+// scrambled, because the game unpacks the real one somewhere else, is the one at
+// that path. A mod's library (tests/hard/mod_order.c, as PvZ TV Touch) finds the
+// engine that was loaded before it. And each library lands at the same address
+// whatever the order.
 #include "property.h"
 
 #include <algorithm>
@@ -89,9 +93,9 @@ std::string Zip(const std::vector<Entry>& entries) {
 // One library the game's Java side loads.
 struct Load {
     std::string name;
-    std::string given;       // a name or a path
-    bool waits = false;      // stays closed until then
-    bool scrambled = false;  // in the archive
+    std::string given;               // a name or a path
+    std::vector<std::string> needs;  // whose natives come with it
+    bool scrambled = false;          // in the archive
 };
 
 struct Game {
@@ -108,26 +112,51 @@ void Shuffle(prop::Random& random, std::vector<T>& list) {
     }
 }
 
+// The game's world with nothing loaded yet. Never destroyed: guest threads still
+// run when the game has played. Null, and `why` says it, when it does not start.
+armbat::GuestContainer* Launch(const std::string& apk, std::uint32_t target_sdk, std::string* why) {
+    auto* const container = new armbat::GuestContainer;
+    if (!container->Start(why)) {
+        return nullptr;
+    }
+    container->LoadApk(apk, g_cache, target_sdk, why);
+    return container->LibrariesLoaded() ? container : nullptr;
+}
+
+// GuestNatives.libraryLoaded, without its JNI.
+bool LoadLibrary(armbat::GuestContainer& container, const std::string& given, armbat::GuestContainer::GuestFile* file,
+                 std::string* why) {
+    std::uint32_t version = 0;
+    return container.OpenGuestFile(container.LibraryPath(given), file, why) &&
+           (file->on_load == 0 || container.CallHere(file->on_load, 0, 0, &version));
+}
+
+// What the native method answers, or -1 when the library does not have it.
+long long Ask(armbat::GuestContainer& container, const armbat::GuestContainer::GuestFile& file,
+              const std::string& method) {
+    const auto native =
+        std::find_if(file.exports.begin(), file.exports.end(), [&](const auto& entry) { return entry.symbol == method; });
+    std::uint32_t low = 0;
+    std::uint32_t high = 0;
+    return native != file.exports.end() && container.RunOnGuestThread(native->address, {0, 0}, &low, &high) ? low : -1;
+}
+
+const std::string kMethods = "Java_dev_armbat_test_Apportable_";
+
 // Runs the game in this process; what broke, or "".
 std::string Play(const Game& game) {
-    // Never destroyed: guest threads still run when the game has played.
-    armbat::GuestContainer& container = *new armbat::GuestContainer;
-    std::string error;
-    if (!container.Start(&error)) {
-        return "start: " + error;
-    }
-    container.LoadApk(game.apk, g_cache, game.target_sdk, &error);
-    if (!container.LibrariesLoaded()) {
-        return "no libraries: " + error;
-    }
-    for (const Load& load : game.loads) {
-        if (!load.scrambled && container.LateLibraryPath(load.name).empty() == load.waits) {
-            return load.name + (load.waits ? " is open" : " is closed") + " after launch";
-        }
-    }
-    const std::uint32_t set = container.FindExport("v_set");
     std::string broke;
+    armbat::GuestContainer* const world = Launch(game.apk, game.target_sdk, &broke);
+    if (world == nullptr) {
+        return "launch: " + broke;
+    }
+    armbat::GuestContainer& container = *world;
     std::thread java([&] {
+        armbat::GuestContainer::GuestFile file;
+        if (!LoadLibrary(container, "v", &file, &broke)) {
+            return;
+        }
+        const std::uint32_t set = container.FindExport("v_set");
         std::uint32_t low = 0;
         std::uint32_t high = 0;
         if (set == 0 || !container.RunOnGuestThread(set, {static_cast<std::uint32_t>(game.number), 0}, &low, &high)) {
@@ -135,31 +164,22 @@ std::string Play(const Game& game) {
             return;
         }
         for (const Load& load : game.loads) {
-            // GuestNatives.libraryLoaded, without its JNI.
-            std::vector<armbat::GuestContainer::GuestExport> exports = container.BionicExports();
-            if (const std::string path = container.LateLibraryPath(load.given); !path.empty()) {
-                armbat::GuestContainer::GuestFile file;
-                std::string why;
-                if (!container.OpenGuestFile(path, &file, &why)) {
-                    broke = load.given + ": " + why;
+            if (!LoadLibrary(container, load.given, &file, &broke)) {
+                broke = load.given + ": " + broke;
+                return;
+            }
+            const long long want = (load.name == "own" ? 7 : game.number) * 10 + 1;
+            const long long got = Ask(container, file, kMethods + load.name);
+            if (got != want) {
+                broke = load.given + " answers " + std::to_string(got) + ", not " + std::to_string(want);
+                return;
+            }
+            for (const std::string& needed : load.needs) {
+                // Its JNI_OnLoad may not have run yet.
+                if (Ask(container, file, kMethods + needed) / 10 != game.number) {
+                    broke = load.given + " has no native method of lib" + needed + ".so, which it needs";
                     return;
                 }
-                container.CallHere(file.on_load, 0, 0, &low);
-                exports = file.exports;
-            } else {
-                container.CallOnLoad(load.given, &low);
-            }
-            const std::string method = "Java_dev_armbat_test_Apportable_" + load.name;
-            const auto native = std::find_if(exports.begin(), exports.end(),
-                                             [&](const auto& entry) { return entry.symbol == method; });
-            if (native == exports.end()) {
-                broke = load.given + ": " + method + " is not there";
-                return;
-            }
-            const int want = (load.waits ? game.number : 7) * 10 + 1;
-            if (!container.RunOnGuestThread(native->address, {0, 0}, &low, &high) || static_cast<int>(low) != want) {
-                broke = load.given + ": " + method + " answers " + std::to_string(low) + ", not " + std::to_string(want);
-                return;
             }
         }
     });
@@ -169,14 +189,15 @@ std::string Play(const Game& game) {
 
 // Runs it in a process of its own: a container is one per process, and a
 // constructor that reads too early ends it.
-std::string PlayApart(const Game& game) {
+template <typename Run>
+std::string Apart(const Run& run) {
     int ends[2];
     if (pipe(ends) != 0) {
         return "no pipe";
     }
     const pid_t child = fork();
     if (child == 0) {
-        const std::string broke = Play(game);
+        const std::string broke = run();
         _exit(write(ends[1], broke.data(), broke.size()) < 0 ? 3 : 0);
     }
     close(ends[1]);
@@ -197,10 +218,11 @@ std::string PlayApart(const Game& game) {
 std::string LoadsAsAPhoneDoes(prop::Random& random) {
     const std::string folder = g_cache + "/unpacked";
     mkdir(folder.c_str(), 0700);
-    // libthree.so asks libtwo.so, which asks libone.so, which asks libv.so.
+    // libthree.so asks libtwo.so, which asks libone.so, which asks libv.so. And
+    // libfour.so asks libicuuc.so, which a phone has one of, too.
     std::vector<std::string> names = {"one", "two", "three"};
     names.resize(1 + random.Below(3));
-    names.push_back("own");
+    names.insert(names.end(), {"icuuc", "four", "own"});
     Game game;
     game.apk = g_cache + "/game.apk";
     game.number = static_cast<int>(random.Range(1, 9999));
@@ -213,7 +235,12 @@ std::string LoadsAsAPhoneDoes(prop::Random& random) {
         const std::string file = "lib" + name + ".so";
         const std::string path = folder + "/" + file;
         std::string bytes = Read(guests + "/" + file);
-        Load load{name, name, name != "own"};
+        Load load{name, name, {}};
+        if (name == "two" || name == "three") {
+            load.needs = {"one"};
+        } else if (name == "four") {
+            load.needs = {"icuuc"};
+        }
         const std::uint32_t how = random.Below(4);
         if (how != 0) {
             load.given = path;
@@ -231,7 +258,7 @@ std::string LoadsAsAPhoneDoes(prop::Random& random) {
     Shuffle(random, entries);
     Shuffle(random, game.loads);
     Write(game.apk, Zip(entries));
-    std::string broke = PlayApart(game);
+    std::string broke = Apart([&] { return Play(game); });
     if (!broke.empty()) {
         broke += std::string(paths ? " (by path" : " (by name") + ", set " + std::to_string(game.number) + ", loads";
         for (const Load& load : game.loads) {
@@ -240,6 +267,88 @@ std::string LoadsAsAPhoneDoes(prop::Random& random) {
         broke += ")";
     }
     return broke;
+}
+
+// The engine is loaded, then the mod that hooks it. No launch may open the mod
+// before that, however the archive lists the two.
+std::string AModFindsItsEngine(prop::Random& random) {
+    std::vector<Entry> entries;
+    for (const char* file : {"libtb32_engine.so", "libtb32_mod.so"}) {
+        entries.push_back({std::string("lib/armeabi-v7a/") + file, Read(g_guests + "/" + file)});
+    }
+    Shuffle(random, entries);
+    const std::string apk = g_cache + "/mod.apk";
+    Write(apk, Zip(entries));
+    const bool engine_first = random.Below(4) != 0;
+    return Apart([&]() -> std::string {
+        std::string why;
+        armbat::GuestContainer* const container = Launch(apk, 0, &why);
+        armbat::GuestContainer::GuestFile engine;
+        armbat::GuestContainer::GuestFile mod;
+        if (container == nullptr || (engine_first && !LoadLibrary(*container, "tb32_engine", &engine, &why)) ||
+            !LoadLibrary(*container, "tb32_mod", &mod, &why)) {
+            return why;
+        }
+        const long long found = Ask(*container, mod, "Java_dev_armbat_test_Mod_found");
+        return found == (engine_first ? 1 : 0) ? "" : "the mod's constructor found " + std::to_string(found) + " engines";
+    });
+}
+
+// Saved translations are of use only when the next start has the same code at the
+// same address, and a game may load its libraries in another order then.
+std::string SameAddressInAnyOrder(prop::Random& random) {
+    std::vector<std::string> names = {"v", "one", "two", "three", "icuuc", "four", "own"};
+    std::vector<Entry> entries;
+    for (const std::string& name : names) {
+        entries.push_back({"lib/armeabi-v7a/lib" + name + ".so", Read(g_guests + "/lib" + name + ".so")});
+    }
+    Shuffle(random, entries);
+    const std::string apk = g_cache + "/places.apk";
+    Write(apk, Zip(entries));
+    std::string first;
+    for (int start = 0; start < 2; ++start) {
+        names.erase(names.begin());
+        Shuffle(random, names);
+        names.insert(names.begin(), "v");  // the others' constructors ask it
+        const std::string now = Apart([&]() -> std::string {
+            std::string why;
+            armbat::GuestContainer* const container = Launch(apk, 0, &why);
+            if (container == nullptr) {
+                return why;
+            }
+            std::vector<std::string> places;
+            for (const std::string& name : names) {
+                armbat::GuestContainer::GuestFile file;
+                if (!LoadLibrary(*container, name, &file, &why)) {
+                    return why;
+                }
+                if (name == "v") {
+                    const std::uint32_t set = container->FindExport("v_set");
+                    std::uint32_t ignored = 0;
+                    container->CallHere(set, 1, 0, &ignored);
+                    places.push_back("v_set " + std::to_string(set));
+                }
+                for (const auto& entry : file.exports) {
+                    places.push_back(entry.symbol + " " + std::to_string(entry.address));
+                }
+            }
+            std::sort(places.begin(), places.end());
+            places.erase(std::unique(places.begin(), places.end()), places.end());
+            std::string text;
+            for (const std::string& place : places) {
+                text += place + "\n";
+            }
+            return text;
+        });
+        if (std::count(now.begin(), now.end(), '\n') != static_cast<long>(names.size())) {
+            return "not one address for each: " + now;
+        }
+        if (start != 0 && now != first) {
+            return "first\n" + first + "then\n" + now;
+        }
+        first = now;
+    }
+    return "";
 }
 
 // A copy has the same name and the same bytes.
@@ -290,6 +399,8 @@ int main(int argc, char** argv) {
     g_cache = argv[1];
     g_guests = std::string(argv[2]) + "/apportable";
     prop::Check("order: each library reads what the game's Java side set before it loaded it", 12, LoadsAsAPhoneDoes);
+    prop::Check("order: a mod's constructor finds the engine loaded before it", 6, AModFindsItsEngine);
+    prop::Check("order: a library has the same address whatever is loaded first", 6, SameAddressInAnyOrder);
     prop::Check("order: a file is the archive's library when it has its name and its bytes", 200, KnowsACopy);
     const int answer = prop::Finish();
     std::fflush(stdout);

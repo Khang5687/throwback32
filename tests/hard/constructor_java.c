@@ -40,7 +40,6 @@ __attribute__((constructor)) static void start(void) {
     (*env)->PopLocalFrame(env, NULL);
 }
 
-// The container opens a library with an entry like this one at launch.
 JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     (void)vm;
     (void)reserved;

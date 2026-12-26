@@ -1,5 +1,5 @@
 // Modified for Throwback32: CloneStart carries the parent's signal mask; SetExitGroupHandler ends the guest process on exit_group; the path trace is locked so a fault report can read it from any thread; the guest has its own working directory; a clone() without CLONE_VM (a crash dumper's fork) carries its fake process, which PrepareThread adopts; SetGuestAuxv records the guest's auxiliary vector for /proc/self/auxv; CreateAshmemRegion gives ASharedMemory_create a guest ashmem descriptor. The boot thread's set_tid_address arms a one-time fix of bionic's cached pid (FixCachedPid): the guest's getpid() answers the process, not the boot thread. The call counter and last call number are relaxed atomics (ThreadSanitizer, host build).
-// Also: SetGuestLibraryZone places the linker's library reservations of the container's startup dlopen calls at fixed guest addresses, so saved translations match the next run.
+// Also: SetGuestLibraryPlaces gives each library file a fixed guest address for the linker's reservation, so saved translations match the next run.
 // Also: SetSocketDirectory gives the guest's filesystem-named AF_UNIX sockets a short private host directory.
 // Also: SetFifoDirectory gives the guest's FIFOs a private host directory; MapPath sends their guest paths there.
 // Also: SetGuestRefusedCreateHandler lets the root module act on a refused mkdir or O_CREAT open and try it again.
@@ -44,18 +44,16 @@ void SetGuestNetworkOff(bool off);
 using GuestRefusedCreateHandler = void (*)(const std::string& path, const std::function<bool()>& retry);
 void SetGuestRefusedCreateHandler(GuestRefusedCreateHandler handler);
 
-// From now on, a PROT_NONE anonymous mmap without an address from this host
-// thread (the guest linker reserving a library) goes into [start, end);
-// start 0 turns it off. The container gives each library it opens at startup
-// a slot of its own, so a library lands at the same address every run
-// whatever other threads and earlier libraries' constructors mapped, and
-// translations saved by an earlier run (SharedCode::SaveTo) match the code.
-// Inside a slot each ELF file the linker reads gets its range in the order it
-// is read, and a reservation goes to the unused range of its size: the
-// Android 7 linker reserves a library and its new dependencies in random
-// order. A range already taken, or one past `end`, falls back to the usual
-// placement.
-void SetGuestLibraryZone(std::uint32_t start, std::uint32_t end);
+// Gives each of `files` (host paths of 32-bit ELF files) a guest address range
+// in [start, end), one after the other: a library then lands at the same
+// address every run, whoever opens it and whatever was opened or mapped before,
+// and translations saved by an earlier run (SharedCode::SaveTo) match the code.
+// The guest linker maps a piece of every library of a dlopen, then reserves
+// their ranges, in the same order, with a PROT_NONE anonymous mmap without an
+// address: that mmap gets the range of the first file of its size the thread
+// has read. A range already taken, or a file with no room left before
+// `end`, falls back to the usual placement.
+void SetGuestLibraryPlaces(const std::vector<std::string>& files, std::uint32_t start, std::uint32_t end);
 
 // The guest address span a 32-bit ELF's PT_LOAD segments cover, read from
 // its program headers with pread; 0 when the file is not one.

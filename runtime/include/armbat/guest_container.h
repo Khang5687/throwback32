@@ -1,4 +1,4 @@
-// Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; LateLibraryPath names the file of an archive library that is still closed after launch; IsArchiveCopy.
+// Modified for Throwback32: adds FindExport; LoadApk opens none of the archive's libraries (LibraryPath names the file OpenGuestFile opens when the archive loads one) and takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; IsArchiveCopy.
 // Also: SetNativeLibraryDir (an installed app's library folder maps to the container's copies); StartNativeActivity takes the entry point's name; NativeWindow.
 // Also: Boot starts the guest world before the archive is known; a native activity's saved state goes in with StartNativeActivity and comes out of SaveNativeState.
 // Also: NotifyContentRect.
@@ -47,10 +47,11 @@ public:
     // becomes the guest's main thread. SetGuestStorage comes first.
     bool Boot(const std::string& cache_dir, std::string* error);
 
-    // Maps every ARMv7 library of the APK, runs its initializers and returns the
-    // report. `target_sdk` is the archive's targetSdkVersion, which the guest's
+    // Opens the archive, unpacks its ARMv7 libraries and returns the report. On
+    // the bionic path none of them is mapped: each opens when the archive loads
+    // it (LibraryPath). The HLE path maps them all and runs their initializers. `target_sdk` is the archive's targetSdkVersion, which the guest's
     // linker needs to enable the legacy behaviour the application was built
-    // against. `error` explains the first library that could not be completed.
+    // against. `error` says what stopped it.
     // `split_paths` are the other APKs of a split install (an ABI config
     // split, asset packs); the base is `apk_path`.
     std::string LoadApk(const std::string& apk_path, const std::string& cache_dir,
@@ -59,8 +60,7 @@ public:
 
     // Whether LoadApk got as far as the archive's libraries. False when the
     // guest did not boot or the libraries could not be unpacked: the world has
-    // none of them, and `error` said why. One library that would not open does
-    // not make it false (LateLibraryPath).
+    // none of them, and `error` said why.
     bool LibrariesLoaded() const;
 
     // The guest world, for the JNI bridge: it has to call into the mapped
@@ -71,8 +71,8 @@ public:
     GuestHeap& Heap();
     HleRegistry& Imports();
     DynamicLoader& Modules();
-    // Runs the JNI_OnLoad of the mapped library the archive's Java side is
-    // loading, named as System.loadLibrary names it ("unity") or as the file
+    // The HLE path only (LibraryPath is for the guest's own linker): runs the
+    // JNI_OnLoad of the mapped library the archive's Java side is loading, named as System.loadLibrary names it ("unity") or as the file
     // does ("libunity.so"). The platform calls the entry at that point, not at
     // map time: a library reads the Java state its own caller has set up by
     // then. Answers false when no entry is pending -- the library has none, or
@@ -86,14 +86,11 @@ public:
     // reads native method signatures from its dex when reflection cannot.
     const GuestApk* Apk() const;
 
-    // A Java_* entry point of a library the guest's own linker loaded. On the
-    // bionic path the HLE loader's module list stays empty, so the JNI bridge
-    // reads the entry points from here instead.
+    // A Java_* entry point of a library the guest's own linker loaded.
     struct GuestExport {
         std::string symbol;
         std::uint32_t address;
     };
-    const std::vector<GuestExport>& BionicExports() const;
 
     // Runs a guest function on the calling platform thread and stores r0 in
     // `value`: nested on the guest machine this thread is already running
@@ -103,16 +100,16 @@ public:
     bool CallHere(std::uint32_t function, std::uint32_t first, std::uint32_t second,
                   std::uint32_t* value);
 
-    // An ARMv7 library file the guest's Java side loads by path at run time,
-    // outside the archive's lib/ folder: Facebook's SoLoader unpacks a
+    // An ARMv7 library file the guest's Java side loads: one of the archive's
+    // (LibraryPath), or one from elsewhere, as Facebook's SoLoader unpacks a
     // superpack (assets/lib/libs.spk.xz) into its own folder and System.loads
     // each file there. The guest's linker opens the file on the calling
-    // thread. A DT_NEEDED name the linker cannot find among the libraries it
-    // already has is opened from the file's own folder first, the way
-    // SoLoader's folder works on a device. `exports` are the file's Java_*
-    // entry points with their guest addresses and `on_load` its JNI_OnLoad
-    // (zero when it has none); binding the first and running the second is
-    // the JNI side's part. Opening the same file again answers the same
+    // thread, and with it what it needs. A DT_NEEDED name the linker cannot
+    // find is opened from the file's own folder first, the way SoLoader's
+    // folder works on a device. `exports` are the Java_* entry points of the
+    // file and of what it needs, with their guest addresses, and `on_load` its
+    // JNI_OnLoad (zero when it has none); binding the first and running the
+    // second is the JNI side's part. Opening the same file again answers the same
     // handle, as dlopen does. False with `error` set when the file is not an
     // ARMv7 ELF library or the linker refuses it.
     struct GuestFile {
@@ -122,18 +119,13 @@ public:
     };
     bool OpenGuestFile(const std::string& path, GuestFile* out, std::string* error);
 
-    // The file to open (OpenGuestFile) when the Java side loads an archive
-    // library that is still closed, named as CallOnLoad takes it; empty when
-    // CallOnLoad does the whole load. Closed after launch are:
-    // - a library LoadApk could not open. A DT_NEEDED name nothing provided yet
-    //   is the usual reason: Facebook's libterminate_handler_manager.so needs
-    //   libdexload.so, which its SoLoader unpacks from a superpack only later.
-    // - the libraries of an Apportable game that read what the Java side sets
-    //   after it has loaded libv.so (The Blockheads).
-    // It is the archive's own copy, except when `library` is the path of an
-    // ARMv7 file with other content: a packed game puts the real library
-    // elsewhere and loads that one. Ask before CallOnLoad.
-    std::string LateLibraryPath(const std::string& library) const;
+    // The file to open (OpenGuestFile) when the Java side loads one of the
+    // archive's libraries, named as System.loadLibrary names it ("unity"), as
+    // the file does ("libunity.so") or by a path; empty when the archive has no
+    // such library. It is the archive's own copy, except when `library` is the
+    // path of an ARMv7 file with other content: a packed game puts the real
+    // library elsewhere and loads that one.
+    std::string LibraryPath(const std::string& library) const;
 
     // Whether the file at `path` is one of the archive's libraries, copied: the
     // same name and the same bytes. Loading it is loading that library.
@@ -143,12 +135,11 @@ public:
     // own frames, as a game engine does, and does not leave them to Android's views.
     bool DrawsItself() const;
 
-    // The address of an exported symbol of the libraries LoadApk opened on the
-    // bionic path, as the guest's own dlsym answers it for each library in load
-    // order; zero when none exports it. When none does, a library LoadApk
-    // deferred whose own symbol table has the name is opened and asked. Headless runners
-    // use it to call an entry point such as `main`; it runs the guest's dlopen
-    // on the boot machine, so only the thread that called LoadApk may call it.
+    // The address of an exported symbol, as the guest's own dlsym answers it for
+    // each library opened so far, first one first; zero when none has it. When
+    // none does, the archive's library whose own symbol table has the name is
+    // opened. For an entry point nothing loads the library of: a native
+    // activity's, or the `main` of a headless runner's program.
     std::uint32_t FindExport(const std::string& name);
 
     // Builds the guest's ANativeActivity and calls the archive's entry point,

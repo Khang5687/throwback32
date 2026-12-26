@@ -220,7 +220,10 @@ bool BionicBoot::BuildStack(std::uint32_t top, const std::string& exec_path, std
         "ANDROID_ROOT=/system",
         "ANDROID_DATA=/data",
         "ANDROID_ASSETS=/system/app",
-        "LD_LIBRARY_PATH=/system/lib:/armbat/app-libs",
+        // The archive's own folder, before the linker's default one
+        // (/system/lib), as on a phone: a library it brings along under a
+        // system name is the one it was built against.
+        "LD_LIBRARY_PATH=/armbat/app-libs",
         "PATH=/system/bin",
         // A device's environment names the i18n and tzdata modules. The
         // sysroot's ICU (/system/lib/libicuuc.so, third_party/icu) is built

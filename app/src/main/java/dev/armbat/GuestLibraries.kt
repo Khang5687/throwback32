@@ -9,11 +9,10 @@ import java.io.RandomAccessFile
 /**
  * Where a guest's System.load and Runtime.load of a file path land.
  *
- * The container maps every ARMv7 library of the archive at launch, and runs
- * a library's JNI_OnLoad when the guest's Java side loads it (see
- * GuestLauncher.GuestClassLoader.findLibrary). That hook only sees
- * System.loadLibrary(name). An archive that names the file instead never
- * reaches it, so the library's JNI_OnLoad never runs. The host runtime cannot
+ * The container opens an ARMv7 library of the archive when the guest's Java
+ * side loads it (see GuestLauncher.GuestClassLoader.findLibrary). That hook
+ * only sees System.loadLibrary(name). An archive that names the file instead
+ * never reaches it, so the library never opens. The host runtime cannot
  * load the 32-bit file either:
  * - Netflix calls System.load(nativeLibraryDir + "/libnetflixmp_jni.so") and
  *   stops with "Native libraries are missing!" when it throws.
@@ -21,10 +20,9 @@ import java.io.RandomAccessFile
  *   fills its string table in JNI_OnLoad, so Scrambler::getString answers
  *   NULL, and libstrings' getSignatureString dies in strlen(NULL).
  *
- * A file named like one of the archive's libraries is that library. The
- * container already mapped it, so only its JNI_OnLoad is left to run, as for
- * System.loadLibrary. When launch could not open the archive's copy (a packed
- * game keeps the real one elsewhere), the file at the path is opened.
+ * A file named like one of the archive's libraries is that library, loaded as
+ * System.loadLibrary does, unless its content is another ARMv7 library: a
+ * packed game keeps the real one elsewhere.
  *
  * Any other ARMv7 file is a library the archive brought along some other
  * way: Facebook (katana) unpacks a superpack (assets/lib/libs.spk.xz) to its

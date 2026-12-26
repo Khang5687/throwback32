@@ -42,15 +42,17 @@ public:
     // Java, which is up by then on a device too.
     void UseVm(JNIEnv* env);
 
-    // Registers every Java_* entry point of the mapped libraries as a native
-    // method of the class it names. `loader` is the archive's class loader.
+    // Takes the archive's class loader, which BindExports and the guest's
+    // FindClass look in, and binds the Java_* entry points of the libraries the
+    // HLE loader mapped, as BindExports does.
     // Problems with individual classes are reported, not fatal: an archive may
     // carry code for SDKs the container does not have.
     std::string RegisterExports(JNIEnv* env, jobject loader);
 
     // Binds the Java_* entry points of one library file the guest's Java side
-    // loaded at run time (GuestContainer::OpenGuestFile), the same way and
-    // through the same class loader RegisterExports used. Must follow it.
+    // loaded (GuestContainer::OpenGuestFile), each as a native method of the
+    // class it names. A method that has guest code already keeps it. Must follow
+    // RegisterExports.
     std::string BindExports(JNIEnv* env, const std::vector<GuestContainer::GuestExport>& exports);
 
     // Sends a guest's native Dialog.show() and Toast.show() calls to the static

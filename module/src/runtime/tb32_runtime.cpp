@@ -2,9 +2,9 @@
 // libtb32_runtime.so: the translator behind libtb32nb.so, dlopened only in an app child of Throwback32's zygote.
 //
 // It runs the container's guest world (GuestContainer: Android 7 guest bionic + Dynarmic) inside the real app
-// process. The app's own APK is the "archive": its ARMv7 libraries are mapped with LoadApk, its Java_* exports
-// are registered on its classes with JniBridge (host arm64 trampolines), and its JNI_OnLoad runs when ART asks
-// for it. android.app.NativeActivity gets the archive's entry point through a host shim (HostNativeActivityOnCreate)
+// process. The app's own APK is the "archive" (LoadApk): each of its ARMv7 libraries opens when the app loads
+// it, and when ART asks for its JNI_OnLoad, its Java_* exports are registered on the app's classes with JniBridge
+// (host arm64 trampolines) and the guest's entry runs. android.app.NativeActivity gets the archive's entry point through a host shim (HostNativeActivityOnCreate)
 // that wires the platform's activity callbacks and input queue to the guest's. Log tags: tb32nb (this glue) and
 // Armbat (the runtime).
 #include <jni.h>
@@ -76,9 +76,7 @@ std::string& g_loader_from = *new std::string;  // the class whose loader they g
 struct LibraryHandle {
     std::string path;
     std::string name;      // file name, "libhello.so"
-    bool from_apk = true;  // mapped by LoadApk; false: opened alone (OpenGuestFile) or natively (host)
-    std::uint32_t on_load = 0;
-    std::vector<armbat::GuestContainer::GuestExport> exports;
+    armbat::GuestContainer::GuestFile guest;
     void* host = nullptr;  // another APK's arm64 twin, loaded natively (LoadArm64Twin)
 };
 
@@ -266,10 +264,8 @@ jobject CallerClassLoader(JNIEnv* env, jmethodID get_loader, std::string* from) 
 // first class a Java_* export names that FindClass resolves to a non-boot class tells us the loader. A library may
 // have no such export (The Blockheads' first one has none): then the class that loads it does. Must run inside
 // HostJniOnLoad. `from` names the class that was used.
-jobject LibraryClassLoader(JNIEnv* env, std::string* from) {
-    if (g_container == nullptr) {
-        return nullptr;
-    }
+jobject LibraryClassLoader(JNIEnv* env, const std::vector<armbat::GuestContainer::GuestExport>& exports,
+                           std::string* from) {
     jclass class_class = env->FindClass("java/lang/Class");
     jmethodID get_loader =
         class_class != nullptr ? env->GetMethodID(class_class, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
@@ -281,7 +277,7 @@ jobject LibraryClassLoader(JNIEnv* env, std::string* from) {
         return nullptr;
     }
     int tries = 0;
-    for (const armbat::GuestContainer::GuestExport& entry : g_container->BionicExports()) {
+    for (const armbat::GuestContainer::GuestExport& entry : exports) {
         std::vector<std::string> parts;
         if (!SplitJniName(entry.symbol, &parts)) {
             continue;
@@ -605,7 +601,7 @@ jint HostJniOnLoad(JavaVM* vm, void* /*reserved*/) {
     armbat::GuestContainer& container = *g_container;
     if (!g_exports_registered) {
         std::string from;
-        jobject loader = LibraryClassLoader(env, &from);
+        jobject loader = LibraryClassLoader(env, library->guest.exports, &from);
         if (loader == nullptr) {
             loader = ContextClassLoader(env);
             from = "thread context loader";
@@ -620,18 +616,11 @@ jint HostJniOnLoad(JavaVM* vm, void* /*reserved*/) {
         g_exports_registered = true;
         container.Jni().DropGuestException("after RegisterExports");
     }
-    if (!library->from_apk) {
-        const std::string report = container.Jni().BindExports(env, library->exports);
-        ARMBAT_LOG_TEXT(armbat::LogLevel::Info, "Armbat", report);
-    }
+    ARMBAT_LOG_TEXT(armbat::LogLevel::Info, "Armbat", container.Jni().BindExports(env, library->guest.exports));
     const armbat::LibraryEntryScope entry;
     std::uint32_t version = 0;
-    bool ran = false;
-    if (library->from_apk) {
-        ran = container.CallOnLoad(library->name, &version);
-    } else if (library->on_load != 0) {
-        ran = container.CallHere(library->on_load, container.Jni().GuestVm(), 0, &version);
-    }
+    const bool ran = library->guest.on_load != 0 &&
+                     container.CallHere(library->guest.on_load, container.Jni().GuestVm(), 0, &version);
     container.Jni().DropGuestException("after JNI_OnLoad");
     if (!ran) {
         RT_LOG("JNI_OnLoad: %s has no guest entry: JNI_VERSION_1_6", library->name.c_str());
@@ -895,8 +884,8 @@ void HostNativeActivityOnCreate(ANativeActivity* activity, void* saved_state, si
     armbat::GuestContainer& container = *g_container;
     container.SetActivityObject(container.Jni().KeepObject(activity->env, activity->clazz));
     {
-        // An archive that never went through System.loadLibrary had no JNI_OnLoad from ART, so its Java_* methods
-        // (a NativeActivity subclass's natives) are bound here, on the activity's class loader.
+        // An archive that never went through System.loadLibrary had no JNI_OnLoad from ART: the bridge gets the
+        // activity's class loader.
         const std::lock_guard lock(g_mutex);
         if (!g_exports_registered) {
             jobject loader = ClassLoaderOf(activity->env, activity->clazz);
@@ -1023,7 +1012,6 @@ void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
             return nullptr;
         }
         RT_LOG("loadLibrary: %s is arm64, runs natively", path.c_str());
-        handle->from_apk = false;
         return handle;
     }
     if (!apk.empty() && !IsOwnApk(apk)) {
@@ -1032,7 +1020,6 @@ void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
             delete handle;
             return nullptr;
         }
-        handle->from_apk = false;
         return handle;
     }
     // A file outside the app's lib folder, one the app unpacked itself: the world has the app's own APK all the
@@ -1058,27 +1045,16 @@ void* LoadLibrary(const char* path_c, int /*flag*/, const char* search_paths) {
     }
     // The app's own copy of one of its libraries is that library, not a second one.
     if (!apk.empty() || g_container->IsArchiveCopy(path)) {
-        const std::string late = g_container->LateLibraryPath(handle->name);
-        if (late.empty()) {
-            handle->from_apk = true;
-            return handle;
+        if (const std::string own_copy = g_container->LibraryPath(handle->name); !own_copy.empty()) {
+            path = own_copy;
         }
-        // Not open since launch: it needs a library the app only unpacks later, or what the app's Java side sets
-        // first (LateLibraryPath). As the platform, it is opened now, with whatever is loaded by now, and the app
-        // is told when that fails.
-        RT_LOG("loadLibrary: %s was not open yet, opening %s now", handle->name.c_str(), late.c_str());
-        path = late;
     }
-    armbat::GuestContainer::GuestFile file;
     std::string error;
-    if (!g_container->OpenGuestFile(path, &file, &error)) {
+    if (!g_container->OpenGuestFile(path, &handle->guest, &error)) {
         SetError("guest dlopen failed: " + error);
         delete handle;
         return nullptr;
     }
-    handle->from_apk = false;
-    handle->on_load = file.on_load;
-    handle->exports = std::move(file.exports);
     return handle;
 }
 
@@ -1108,7 +1084,7 @@ void* GetTrampoline(void* handle, const char* name, const char* shorty, uint32_t
     // Java_* methods were bound with RegisterNatives at JNI_OnLoad time; a lookup here is a method that was
     // not (class missing then). Lazy trampolines are Phase 2.
     // The loader again: Android drops an app's log lines past 300 at once, and the line above is among them.
-    RT_WARN("getTrampoline: %s in %s not bound by RegisterExports (class loader of %s)", name, library->name.c_str(),
+    RT_WARN("getTrampoline: %s in %s not bound (class loader of %s)", name, library->name.c_str(),
             g_loader_from.c_str());
     return nullptr;
 }

@@ -4552,11 +4552,6 @@ struct JniBridge::Impl {
                 exports.push_back(GuestContainer::GuestExport{symbol, address});
             }
         }
-        // The bionic path maps libraries with the guest's own linker, so they
-        // never appear in the HLE module list. The container resolved their
-        // Java_* entry points with dlsym and hands them over here.
-        const std::vector<GuestContainer::GuestExport>& bionic = container.BionicExports();
-        exports.insert(exports.end(), bionic.begin(), bionic.end());
         return BindExports(env, exports);
     }
 

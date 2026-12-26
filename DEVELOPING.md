@@ -191,8 +191,8 @@ four digits are the JIT settings the blocks were made with. Android empties
 runtime library's GNU build id and Dynarmic's optimisation flags: another build
 or other flags start the file over.
 Each block carries a hash of the guest code it came from and is loaded only
-when the code at its address hashes the same, so the game's libraries are
-opened at the same guest address every launch (`SetGuestLibraryZone`).
+when the code at its address hashes the same, so each library
+file has a guest address of its own (`SetGuestLibraryPlaces`).
 
 File format (version 3, `common/saved_code.cpp`): a 32-byte header (magic,
 format version, key), then regions, appended. A region holds about 64 KB of

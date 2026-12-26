@@ -50,9 +50,7 @@ public:
         const std::string own = getenv("OWN");
         return Read(path) == Read(own + "/" + path.substr(path.rfind('/') + 1)) && !Read(path).empty();
     }
-    std::string LateLibraryPath(const std::string& name) const {
-        return (":" + std::string(getenv("LATE")) + ":").find(":" + name + ":") != std::string::npos ? "late/" + name : "";
-    }
+    std::string LibraryPath(const std::string& name) const { return "own/" + name; }
     bool OpenGuestFile(const std::string& path, GuestFile*, std::string*) {
         printf("open %s\n", path.c_str());
         return true;
@@ -75,9 +73,7 @@ armbat::GuestContainer* g_container = nullptr;
 
 struct LibraryHandle {
     std::string path, name;
-    bool from_apk = true;
-    std::uint32_t on_load = 0;
-    std::vector<armbat::GuestContainer::GuestExport> exports;
+    armbat::GuestContainer::GuestFile guest;
     void* host = nullptr;
 };
 
@@ -106,11 +102,8 @@ bool EnsureContainer(JNIEnv*, const std::string& apk) {
 int main(int argc, char** argv) {
     g_package = argv[1];
     for (int index = 3; index < argc; ++index) {
-        auto* library = static_cast<LibraryHandle*>(LoadLibrary(argv[index], 0, argv[2]));
-        if (library == nullptr) {
+        if (LoadLibrary(argv[index], 0, argv[2]) == nullptr) {
             printf("refused %s\n", g_error.c_str());
-        } else if (library->from_apk) {
-            printf("own %s\n", library->name.c_str());
         }
     }
     return 0;
@@ -153,7 +146,6 @@ def loads(random):
     own = app + "/lib/arm" if unpacked else root + "/own"
     for name in names:
         write(own + "/" + name, content[name])
-    late = [name for name in names if random.random() < 0.3]
     paths = [app + "/lib/arm"] + ["%s/%s!/lib/armeabi-v7a" % (app, apk) for apk in apks]
     if random.random() < 0.3:  # a class loader of another APK's code comes with that APK's folder first
         paths.insert(0, root + "/app/com.google.android.webview-z==/base.apk!/lib/armeabi-v7a")
@@ -167,13 +159,10 @@ def loads(random):
             path = "%s/data/%s/files/temp/%d/%s" % (root, package, step, name if kind != "new" else "libnew.so")
             write(path, content[name] + (b"!" if kind == "changed" else b"new" if kind == "new" else b""))
         arguments.append(path)
-        if kind in ("changed", "new"):
-            wanted.append("open " + path)
-        else:
-            wanted.append("open late/" + name if name in late else "own " + name)
+        wanted.append("open " + (path if kind in ("changed", "new") else "own/" + name))
     run = subprocess.run([program, package, ":".join(paths)] + arguments, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE,
-                         env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0", OWN=own, LATE=":".join(late)))
+                         env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0", OWN=own))
     shutil.rmtree(root)
     if run.returncode != 0:
         return "exit %d, %s" % (run.returncode, run.stderr.decode()[-400:])

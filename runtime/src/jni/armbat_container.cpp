@@ -1,5 +1,5 @@
 // Modified for Throwback32: GuestNatives.windowSurfaces; loadArchive takes the split APKs of a split install; a guest JNI_OnLoad runs inside a LibraryEntryScope; GuestNatives.dispatchActivityResult calls the hidden Activity.dispatchActivityResult, looked up from a trusted thread; GuestNatives.activity hands GuestNatives.setWindowFlags to ANativeActivity_setWindowFlags; a motion event carries MotionEvent.getButtonState; GuestNatives.activityCallbacks calls Activity's private Pre/Post lifecycle-callback dispatch the same way as dispatchActivityResult.
-// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library that would not open at launch, by its path, when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread. GuestNatives.setReadOnlyDexEnforced turns the platform's read-only rule for dynamically loaded dex files off for an archive that targets below API 34, as a device has it.
+// Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread. GuestNatives.setReadOnlyDexEnforced turns the platform's read-only rule for dynamically loaded dex files off for an archive that targets below API 34, as a device has it.
 // Also: loadArchive gives the VM the archive's target SDK (not below 26) before any of its code runs, so the platform's non-SDK interface lists answer the archive as a device answers it.
 // Also: loadArchive turns off the platform's compat changes that close the max-target-p and max-target-q lists (and meta-reflection) for an archive that targets below them, as the zygote does for an application.
 // Also: GuestNatives.create takes the native activity's saved state and saveState answers the next one; a key the archive's native loop left alone comes back through GuestNatives.keyRefused.
@@ -7,8 +7,7 @@
 // Also: GuestNatives.exiting ends the process first thing in exit(); GuestNatives.finishTranslations saves the last translations before a kill.
 // Also: GuestNatives.libraryLoaded and loadGuestFile take the class loader the library is loaded for (LibraryEntryScope).
 // Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough), and its native PendingIntent factories to GuestPendingIntents (MakePendingThrough).
-// Also: GuestNatives.libraryLoaded takes the path a System.load gave (LateLibraryPath).
-// Also: loadArchive gives the bridge the Java VM before the archive's libraries open (JniBridge::UseVm).
+// Also: GuestNatives.libraryLoaded takes the path a System.load gave (LibraryPath).
 // Also: GuestNatives.windowFocus, windowResized and contentRect tell the archive's native activity of its window's focus, size and free part.
 #include <jni.h>
 
@@ -61,8 +60,8 @@ std::unique_ptr<armbat::GuestContainer>& g_container =
 // same thread, which the platform allows. Never g_mutex: the load is reached
 // from inside a guest Java call that may already hold it.
 std::recursive_mutex& g_library_mutex = *new std::recursive_mutex;  // see g_mutex
-// The files loadGuestFile finished, by real path: the platform loads a file
-// once per process, and a second System.load of it does nothing.
+// The library files loaded, by real path: the platform loads a file once per
+// process, and a second load of it does nothing.
 std::set<std::string> g_guest_files;
 
 // Whether the archive's native world is up. A touch can only arrive once its
@@ -161,7 +160,6 @@ std::string EnsureLoaded(JNIEnv* env, const std::string& apk, const std::string&
         if (!g_container->Start(&error)) {
             text = "error: " + error + "\n";
         } else {
-            g_container->Jni().UseVm(env);
             text = g_container->LoadApk(apk, cache, target_sdk, &error, splits);
             g_loaded = error.empty() ? apk : std::string();
         }
@@ -505,21 +503,20 @@ void ThrowUnsatisfiedLink(JNIEnv* env, const std::string& message) {
 }  // namespace
 
 // The archive's Java side has just called System.loadLibrary, which is where
-// the platform runs the library's JNI_OnLoad: the entry reads Java state that
-// the caller has set up by then (Unity's proxy asks UnityPlayer.currentActivity
-// for the archive's own path). The images are already mapped by the container,
-// so only the entry is left to run.
+// the platform opens the library, with what it needs, binds its natives and runs
+// its JNI_OnLoad: constructors and entry read state that the caller has set up
+// by then (Unity's proxy asks UnityPlayer.currentActivity for the archive's own
+// path; The Blockheads reads its folder from System properties).
 //
 // This method is reached from inside a guest Java call that may already hold
 // g_mutex (an Activity constructor runs under the lifecycle entry), so it must
 // not take that mutex. A guest entry may load another library from the same
 // thread, hence the recursive one: re-entry is the platform's own behaviour.
-// Answers the version the archive returned, or -1 when the library has no
-// pending entry (no JNI_OnLoad, or it already ran).
+// Answers the version the archive returned, or -1 when no entry ran (no
+// JNI_OnLoad, or it already ran).
 //
-// `library` is a name, or the path a System.load gave. An archive library that
-// is still closed is opened now, by its path (LoadGuestFileLocked): see
-// GuestContainer::LateLibraryPath.
+// `library` is a name, or the path a System.load gave: see
+// GuestContainer::LibraryPath.
 //
 // `loader` is the class loader the library is loaded for, or null when the
 // Java side cannot tell (GuestLibraries.requester).
@@ -535,15 +532,7 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
     // The platform's frame is the entry's caller on a device; the scope gives
     // the entry's lookups the access that frame has.
     const armbat::LibraryEntryScope entry(loader);
-    // Facebook's libterminate_handler_manager.so needs libdexload.so, which
-    // only exists once its SoLoader has unpacked the superpack: at launch the
-    // open failed, so neither its Java_* entry points nor its JNI_OnLoad
-    // reached the bridge, and nativeInstallTerminateHandler had no
-    // implementation. The platform opens a library when the Java side loads
-    // it, and so does this, with whatever is loaded by then.
-    if (const std::string path = container->LateLibraryPath(name); !path.empty()) {
-        ARMBAT_LOG_INFO("Armbat", "startup: %s was not open yet, opening %s now", name.c_str(),
-                        path.c_str());
+    if (const std::string path = container->LibraryPath(name); !path.empty()) {
         const std::string failure = LoadGuestFileLocked(env, container, path, loader, &version);
         if (!failure.empty()) {
             // As a failed System.loadLibrary on the platform; a later load
@@ -553,6 +542,7 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
         }
         return version != 0 ? static_cast<jint>(version) : -1;
     }
+    // The HLE path mapped it at launch.
     if (!container->CallOnLoad(name, &version)) {
         return -1;
     }

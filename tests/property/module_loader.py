@@ -34,12 +34,8 @@ struct GuestContainer {
     struct GuestExport {
         std::string symbol;
     };
-    std::vector<GuestExport> exports;
-    const std::vector<GuestExport>& BionicExports() const { return exports; }
 };
 }  // namespace armbat
-armbat::GuestContainer g_world;
-armbat::GuestContainer* g_container = &g_world;
 
 #include "part0.inc"
 #include "part1.inc"
@@ -67,11 +63,12 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     android.CallObjectMethodV = AndroidCall;
     env->functions = &android;
     std::istringstream names(getenv("EXPORTS"));
+    std::vector<armbat::GuestContainer::GuestExport> exports;
     for (std::string name; names >> name;) {
-        g_world.exports.push_back({name});
+        exports.push_back({name});
     }
     std::string from;
-    jobject loader = LibraryClassLoader(env, &from);
+    jobject loader = LibraryClassLoader(env, exports, &from);
     env->functions = g_jvm;
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
