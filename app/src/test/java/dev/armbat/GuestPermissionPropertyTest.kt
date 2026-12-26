@@ -46,7 +46,10 @@ class GuestPermissionPropertyTest {
         val held = (PLATFORM + STORAGE).filter { random.nextBoolean() }
         val allFiles = random.nextBoolean()
         private val path = "/games/permissions.apk"
-        val archive = ApplicationInfo().apply { packageName = ARCHIVE }
+        val archive = ApplicationInfo().apply {
+            packageName = ARCHIVE
+            targetSdkVersion = listOf(10, 22, 23, 35).random(random)
+        }
         val packages: GuestPackageManager
         val context: Context
 
@@ -81,10 +84,12 @@ class GuestPermissionPropertyTest {
             in own -> own[permission] != PermissionInfo.PROTECTION_DANGEROUS
             in others -> others[permission] == PermissionInfo.PROTECTION_NORMAL
             in STORAGE -> allFiles || permission in held
+            // An app from before Android 6 is never told that it lost one; ours hears it of the phone state.
+            Manifest.permission.READ_PHONE_STATE -> archive.targetSdkVersion < 23 || permission in held
             else -> permission in held
         }
 
-        override fun toString() = "asked $asked, held $held, own $own, others $others, all files $allFiles"
+        override fun toString() = "target ${archive.targetSdkVersion}, asked $asked, held $held, own $own, others $others, all files $allFiles"
     }
 
     /** The container's own context: the platform's answers for its process. */
@@ -244,7 +249,7 @@ class GuestPermissionPropertyTest {
     private companion object {
         const val ARCHIVE = "com.example.game"
         const val HOST = "dev.armbat.host"
-        val DANGEROUS = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        val DANGEROUS = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_PHONE_STATE)
         val PLATFORM = DANGEROUS + listOf(Manifest.permission.INTERNET, Manifest.permission.VIBRATE)
         val STORAGE = listOf(
             Manifest.permission.READ_EXTERNAL_STORAGE,

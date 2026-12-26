@@ -75,7 +75,7 @@ final class GuestPackageManager extends PackageManager {
             // An archive the platform cannot parse keeps the container's answer.
         }
         this.requestedPermissions = permissions;
-        this.installGrants = installGrants(base, permissions, own);
+        this.installGrants = installGrants(base, archive, permissions, own);
     }
 
     /**
@@ -92,6 +92,12 @@ final class GuestPackageManager extends PackageManager {
      *   for those three too. The guest's own calls still go to those packages,
      *   which answer for the container.
      *
+     * - The phone state, for an archive from before Android 6: a phone tells
+     *   it "granted" even after the player took it away, and Mobclix's ads
+     *   (SAS: Zombie Assault 3) end the game over a "denied". No call of the
+     *   guest's can fail over it here: it gets our own TelephonyManager, which
+     *   answers without the platform.
+     *
      * A normal permission the platform itself defines stays the container's
      * answer: the platform enforces it against this process, so a "granted"
      * the container does not hold would turn an app's clean skip into a
@@ -99,13 +105,16 @@ final class GuestPackageManager extends PackageManager {
      * box), signature ones of other packages stay denied, as on a phone.
      */
     private static java.util.Set<String> installGrants(
-            PackageManager base, String[] requested, java.util.Set<String> own) {
+            PackageManager base, ApplicationInfo archive, String[] requested, java.util.Set<String> own) {
         java.util.Set<String> granted = new java.util.HashSet<>();
         if (requested == null) {
             return granted;
         }
         for (String permission : requested) {
-            if (own.contains(permission)) {
+            if (own.contains(permission)
+                    || archive != null
+                            && archive.targetSdkVersion < android.os.Build.VERSION_CODES.M
+                            && android.Manifest.permission.READ_PHONE_STATE.equals(permission)) {
                 granted.add(permission);
                 continue;
             }
