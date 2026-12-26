@@ -489,9 +489,15 @@ object CrashReportBuilder {
             crash = crash.first.copy(exitReason = exit?.reason ?: "unknown", process = session.process),
             // The innermost frames say the most.
             frames = tail(CrashRedaction.lines(crash.second).reversed(), FRAME_BYTES).reversed(),
-            log = tail(CrashRedaction.lines(allLines(logLines, record)).takeLast(LOG_LINES), LOG_BYTES),
+            log = log(allLines(logLines, record)),
         )
     }
+
+    /** What may leave the phone of a run's log: redacted, then cut ([cutLog]). */
+    fun log(lines: List<String>): List<String> = cutLog(CrashRedaction.lines(lines))
+
+    /** The newest of these redacted lines: [LOG_LINES] at most, in [LOG_BYTES]. */
+    fun cutLog(lines: List<String>): List<String> = tail(lines.takeLast(LOG_LINES), LOG_BYTES)
 
     /**
      * The log file's lines and the newest ones only the record has: the thread

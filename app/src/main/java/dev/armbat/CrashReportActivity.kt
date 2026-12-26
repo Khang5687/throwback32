@@ -273,6 +273,21 @@ private fun ServerNote(report: CrashReport, onOpen: (String) -> Unit) {
     }
 }
 
+/** The row that opens and closes what is under it: this review's contents, the works sheet's log. */
+@Composable
+internal fun ExpandRow(text: String, expanded: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).then(modifier).padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Icon(
+            if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            contentDescription = null,
+        )
+    }
+}
+
 @Composable
 internal fun CrashReviewScreen(
     report: CrashReport,
@@ -390,19 +405,7 @@ internal fun CrashReviewScreen(
             )
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.crash_contents), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                Icon(
-                    if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                    contentDescription = null,
-                )
-            }
+            ExpandRow(stringResource(R.string.crash_contents), expanded, { expanded = !expanded }, Modifier.padding(horizontal = 16.dp))
             AnimatedVisibility(expanded) {
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     // One row per item the report carries; the JSON that is

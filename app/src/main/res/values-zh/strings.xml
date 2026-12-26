@@ -138,6 +138,11 @@
     <string name="works_send">发送</string>
     <string name="works_sent">谢谢！你的回答会进入游戏列表。</string>
     <string name="works_failed">无法发送：%1$s</string>
+    <string name="works_log">附上日志</string>
+    <string name="works_log_privacy">日志是 Throwback32 和游戏在游戏上次运行时写下的内容，可以帮助查明游戏为什么出问题。账号名、邮箱地址、电话号码和你自己的文件名会被去掉。日志不会公开。</string>
+    <string name="works_log_read">查看日志</string>
+    <string name="works_log_none">没有保存这个游戏上次运行的日志，因此无法附上。</string>
+    <string name="works_log_refused">服务器没有接收日志，只接收了你的回答。</string>
     <string name="saved_code_clear">清除已保存的转译</string>
     <string name="saved_code_size">%1$s。游戏下次启动会较慢，因为要重新转译。</string>
     <string name="saved_code_none">尚未保存任何内容</string>

@@ -3,6 +3,7 @@
 
 package dev.armbat
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -11,12 +12,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -26,12 +34,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -39,6 +50,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -50,8 +63,9 @@ data class WorksTarget(val app: ApkInfo, val mode: WorksReport.Mode)
 
 /**
  * "Does this game work?": Works / Partly / Doesn't work, an optional private
- * note, Send. Opened from a game's page in the container and from each
- * 32-bit app row of the root mode home.
+ * note, Send. With the last two the player may add the log of the game's last
+ * run, and read it first. Opened from a game's page in the container and from
+ * each 32-bit app row of the root mode home.
  */
 @Composable
 fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
@@ -62,12 +76,25 @@ fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
     var sending by rememberSaveable { mutableStateOf(false) }
     var sent by rememberSaveable { mutableStateOf(false) }
     var error by rememberSaveable { mutableStateOf("") }
+    var addLog by rememberSaveable { mutableStateOf(false) }
+    var readLog by rememberSaveable { mutableStateOf(false) }
+    var logRefused by rememberSaveable { mutableStateOf(false) }
+    // Read once, so the lines on the sheet are the lines that are sent; null until then.
+    var log by remember { mutableStateOf<List<String>?>(null) }
     val context = LocalContext.current
+    val asksLog = WorksReport.canSend && verdict != null && verdict != WorksReport.Verdict.WORKS
+
+    LaunchedEffect(asksLog) {
+        if (asksLog && log == null) {
+            log = withContext(Dispatchers.IO) { WorksLog.read(context.applicationContext, target) }
+        }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
         Column(
             Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
         ) {
@@ -96,6 +123,14 @@ fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
                     Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.size(12.dp))
                     Text(stringResource(R.string.works_sent), style = MaterialTheme.typography.bodyLarge)
+                }
+                if (logRefused) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        stringResource(R.string.works_log_refused),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -138,6 +173,18 @@ fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            log?.takeIf { asksLog }?.let { lines ->
+                Spacer(Modifier.height(8.dp))
+                if (lines.isEmpty()) {
+                    Text(
+                        stringResource(R.string.works_log_none),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    AddLog(lines, addLog, { addLog = it }, readLog, { readLog = !readLog }, enabled = !sending)
+                }
+            }
             if (error.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
@@ -155,20 +202,69 @@ fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 GuestOffline.ourselves {
-                                    WorksReport.send(WorksReport.of(game, choice, target.mode, note, WorksReport.installId(context)))
+                                    WorksReport.send(
+                                        WorksReport.of(game, choice, target.mode, note, WorksReport.installId(context), log.orEmpty(), addLog),
+                                    )
                                 }
                             }
                             sending = false
-                            result.onSuccess { sent = true }
-                                .onFailure { error = context.getString(R.string.works_failed, it.message ?: it.javaClass.simpleName) }
+                            result.onSuccess {
+                                logRefused = asksLog && addLog && !log.isNullOrEmpty() && it.log.isEmpty()
+                                sent = true
+                            }.onFailure { error = context.getString(R.string.works_failed, it.message ?: it.javaClass.simpleName) }
                         }
                     },
-                    enabled = verdict != null && !sending && WorksReport.canSend,
+                    // A ticked log that is still being read (the screen was turned) is waited for.
+                    enabled = verdict != null && !sending && WorksReport.canSend && !(asksLog && addLog && log == null),
                 ) {
                     if (sending) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
                         Text(stringResource(R.string.works_send))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The "Add the log" box, what it sends, and the log itself to read before it goes. */
+@Composable
+internal fun AddLog(
+    lines: List<String>,
+    checked: Boolean,
+    onChecked: (Boolean) -> Unit,
+    expanded: Boolean,
+    onExpand: () -> Unit,
+    enabled: Boolean,
+) {
+    Column {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .toggleable(value = checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChecked)
+                .padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+            Spacer(Modifier.size(12.dp))
+            Text(stringResource(R.string.works_log), style = MaterialTheme.typography.bodyLarge)
+        }
+        Text(
+            stringResource(R.string.works_log_privacy),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        ExpandRow(stringResource(R.string.works_log_read), expanded, onExpand)
+        AnimatedVisibility(expanded) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                LazyColumn(Modifier.heightIn(max = 240.dp).padding(12.dp)) {
+                    items(lines) { line ->
+                        Text(line, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                     }
                 }
             }

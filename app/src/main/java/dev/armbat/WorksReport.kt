@@ -6,6 +6,7 @@ import android.os.Build
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -20,6 +21,9 @@ import org.json.JSONObject
  * made for this one answer, and the [installId] is a random UUID this app
  * made once for this install ([installId] below), so the list counts one
  * vote per install and game version, the newest answer winning.
+ *
+ * With Partly and Doesn't work the player may add the log of the game's last
+ * run ([WorksLog]). It is as private as the note.
  */
 data class WorksReport(
     val id: String,
@@ -29,6 +33,8 @@ data class WorksReport(
     val app: App,
     val note: String,
     val installId: String,
+    /** The log's lines as the player could read them on the sheet; empty when not added. */
+    val log: List<String> = emptyList(),
 ) {
     data class Game(val packageName: String, val label: String, val version: String)
     data class Phone(val maker: String, val model: String, val android: String, val sdk: Int)
@@ -62,6 +68,8 @@ data class WorksReport(
         .put("app", JSONObject().put("version", app.version.take(32)).put("mode", app.mode.wire))
         .put("note", note)
         .put("install_id", installId)
+        // Absent, not empty: a row without a log is the one a table without the column takes.
+        .apply { if (log.isNotEmpty()) put("log", JSONArray(log)) }
 
     companion object {
         /** 2: rows carry install_id (supabase/migrations/20261201011500_works_install_id.sql). */
@@ -96,8 +104,21 @@ data class WorksReport(
             return id
         }
 
-        /** An answer about [game] from this phone; the note goes through the crash report redaction. */
-        fun of(game: Game, verdict: Verdict, mode: Mode, note: String, installId: String): WorksReport = WorksReport(
+        /**
+         * An answer about [game] from this phone; the note goes through the
+         * crash report redaction. [log] is what [WorksLog.read] gave, redacted
+         * already; it goes along only when the player ticked the box ([addLog])
+         * and the answer is not Works.
+         */
+        fun of(
+            game: Game,
+            verdict: Verdict,
+            mode: Mode,
+            note: String,
+            installId: String,
+            log: List<String> = emptyList(),
+            addLog: Boolean = false,
+        ): WorksReport = WorksReport(
             id = CrashReports.newId(),
             game = game,
             verdict = verdict,
@@ -105,15 +126,33 @@ data class WorksReport(
             app = App(BuildConfig.VERSION_NAME, mode),
             note = CrashRedaction.line(note.trim()).take(NOTE_MAX),
             installId = installId,
+            log = if (addLog && verdict != Verdict.WORKS) log else emptyList(),
         )
 
         /**
-         * Posts [report] to [url]. The key may insert but not read, so the
-         * request asks for no row back (return=minimal): a 201 with an empty
-         * body is "accepted". Blocking; call it off the main thread.
+         * Posts [report] to [url] and returns what the server took. A server
+         * that refuses the row with its log (the table has no such column yet)
+         * is asked once more without it: the answer counts, and the caller sees
+         * the log is gone. Blocking; call it off the main thread.
          */
-        fun send(report: WorksReport, url: String = endpoint, key: String = BuildConfig.REPORT_KEY): Result<Unit> = runCatching {
+        fun send(report: WorksReport, url: String = endpoint, key: String = BuildConfig.REPORT_KEY): Result<WorksReport> = runCatching {
             check(url.isNotEmpty() && key.isNotEmpty()) { "no report server in this build" }
+            var taken = report
+            var code = post(taken, url, key)
+            if (code in 400..499 && report.log.isNotEmpty()) {
+                taken = report.copy(log = emptyList())
+                code = post(taken, url, key)
+            }
+            check(code in 200..299) { "server answered $code" }
+            taken
+        }
+
+        /**
+         * The server's status code. The key may insert but not read, so the
+         * request asks for no row back (return=minimal): a 201 with an empty
+         * body is "accepted".
+         */
+        private fun post(report: WorksReport, url: String, key: String): Int {
             val connection = URL(url).openConnection() as HttpURLConnection
             try {
                 connection.requestMethod = "POST"
@@ -126,8 +165,7 @@ data class WorksReport(
                     connection.setRequestProperty(name, value)
                 }
                 connection.outputStream.use { it.write(report.toJson().toString().toByteArray(Charsets.UTF_8)) }
-                val code = connection.responseCode
-                check(code in 200..299) { "server answered $code" }
+                return connection.responseCode
             } finally {
                 connection.disconnect()
             }

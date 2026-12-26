@@ -228,6 +228,10 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 这些回答（不含你的备注）会显示在公开的[游戏列表](https://throwback32.netlify.app/works/)上。
 每个安装对每个游戏版本只计一次：应用会发送一个它自己生成的随机数（绝不是设备标识），新的回答会替换你之前的回答。
 
+选择 Partly 或 Doesn't work 时，可以勾选 **Add the log**（附上日志），默认不勾选。
+它会发送 Throwback32 和游戏在上次运行时写下的最后几行（最多 500 行），并去掉账号名、邮箱地址、电话号码和你自己的文件名。
+发送前点击 **Read the log** 可以看到每一行。日志不会出现在公开列表上。
+
 你也可以自己[提交 GitHub issue](https://github.com/Khang5687/throwback32/issues/new/choose)。
 
 构建、许可和致谢见[英文 README](README.md)。

@@ -29,12 +29,16 @@ class WorksReportTest {
     private val requests = mutableListOf<Triple<Map<String, String?>, String, String>>()
     private var answer = 201
 
+    /** A server whose table has no log column (PostgREST: 400, PGRST204). */
+    private var knowsLog = true
+
     init {
         server.createContext("/rest/v1/works_reports") { exchange ->
             val headers = listOf("apikey", "Authorization", "Prefer", "Content-Type")
                 .associateWith { exchange.requestHeaders.getFirst(it) }
-            requests += Triple(headers, exchange.requestMethod, exchange.requestBody.readBytes().toString(Charsets.UTF_8))
-            exchange.sendResponseHeaders(answer, -1)
+            val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+            requests += Triple(headers, exchange.requestMethod, body)
+            exchange.sendResponseHeaders(if (!knowsLog && JSONObject(body).has("log")) 400 else answer, -1)
             exchange.close()
         }
         server.start()
@@ -125,6 +129,48 @@ class WorksReportTest {
         val result = WorksReport.send(report(), url, "sb_publishable_test")
         assertFalse(result.isSuccess)
         assertEquals("server answered 401", result.exceptionOrNull()?.message)
+    }
+
+    private val log = listOf("2026-12-26 10:00:00.001 I/Armbat     tid=100   main       launch: start com.rovio.angrybirds from /x.apk")
+
+    private fun answered(verdict: WorksReport.Verdict, log: List<String>, addLog: Boolean) = WorksReport.of(
+        WorksReport.Game("com.rovio.angrybirds", "Angry Birds", "2.9.1"),
+        verdict, WorksReport.Mode.APP, "", "3f2b8c1e-7d4a-4e5f-9a6b-0c1d2e3f4a5b", log, addLog,
+    )
+
+    @Test
+    fun logGoesOnlyWhenTickedAndTheAnswerIsNotWorks() {
+        for (verdict in WorksReport.Verdict.entries) {
+            for (ticked in listOf(false, true)) {
+                requests.clear()
+                assertTrue(WorksReport.send(answered(verdict, log, ticked), url, "sb_publishable_test").isSuccess)
+                val sent = JSONObject(requests.single().third)
+                if (ticked && verdict != WorksReport.Verdict.WORKS) {
+                    assertEquals(log, sent.getJSONArray("log").let { lines -> List(lines.length()) { lines.getString(it) } })
+                } else {
+                    assertFalse("$verdict, ticked $ticked", sent.has("log"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun answerCountsOnAServerWithoutTheLogColumn() {
+        knowsLog = false
+        val taken = WorksReport.send(answered(WorksReport.Verdict.BROKEN, log, true), url, "sb_publishable_test").getOrThrow()
+        assertEquals(emptyList<String>(), taken.log)
+        assertEquals(listOf(true, false), requests.map { JSONObject(it.third).has("log") })
+        requests.clear()
+        // Without a log there is nothing to leave out: one refusal is the answer.
+        answer = 400
+        assertFalse(WorksReport.send(answered(WorksReport.Verdict.BROKEN, log, false), url, "sb_publishable_test").isSuccess)
+        assertEquals(1, requests.size)
+        requests.clear()
+        // A server that is down says nothing about the log.
+        knowsLog = true
+        answer = 503
+        assertFalse(WorksReport.send(answered(WorksReport.Verdict.BROKEN, log, true), url, "sb_publishable_test").isSuccess)
+        assertEquals(1, requests.size)
     }
 
     @Test

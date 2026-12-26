@@ -232,6 +232,11 @@
     <string name="works_send">Send</string>
     <string name="works_sent">Thanks! Your answer goes into the works list.</string>
     <string name="works_failed">Could not send: %1$s</string>
+    <string name="works_log">Add the log</string>
+    <string name="works_log_privacy">The log is what Throwback32 and the game wrote during the game\'s last run. It can show why the game fails. Account names, e-mail addresses, phone numbers and the names of your own files are taken out. The log stays private.</string>
+    <string name="works_log_read">Read the log</string>
+    <string name="works_log_none">No log of this game\'s last run is saved, so there is none to add.</string>
+    <string name="works_log_refused">The server did not take the log, only your answer.</string>
     <string name="saved_code_clear">Clear saved translations</string>
     <string name="saved_code_size">%1$s. The game\'s next start is slower while it is translated again.</string>
     <string name="saved_code_none">Nothing saved yet</string>

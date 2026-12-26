@@ -385,6 +385,10 @@ the same code as in the app). 60, unless the user's choice names another rate fr
   guest line wins over bionic's `Fatal signal 6 (SIGABRT)` that the abort adds; for a crash in 64-bit code
   the `Fatal signal` line is the crash point and the backtrace the frames. The table `public.crash_reports`
   is unchanged.
+- **A log without a crash.** "Does this game work?" can add the log of the game's last run (`WorksLog`, app). The app
+  reads it through `su` when the player picks Partly or Doesn't work: the last `am_proc_start` of that package in the
+  events buffer gives the pid, then the same `logcat --pid` as `crashwatch.sh`. It is gone after a reboot or once the
+  buffer rolled over; the sheet then says there is no log. The module keeps nothing for it.
 - **Who can wake the app.** `RootCrashReceiver` is exported only to senders holding `DUMP` (root, shell).
   A forged broadcast could only make the app look at the root-owned folder.
 - **How the app finds the module without root.** post-fs-data sets `ro.throwback32.module=<version>` right

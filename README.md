@@ -267,6 +267,12 @@ Doesn't work. The answers (never your note) show up on the public
 per game version: the app sends a random number it made itself (never a
 device ID), and a new answer replaces your old one.
 
+With Partly and Doesn't work you can tick **Add the log**. It is off until you
+tick it. It sends the last lines Throwback32 and the game wrote during that
+game's last run (500 at most), without account names, e-mail addresses, phone
+numbers or the names of your own files. Tap **Read the log** to see every line
+first. The log is never on the public list.
+
 You can also [open an issue](https://github.com/Khang5687/throwback32/issues/new/choose)
 yourself.
 

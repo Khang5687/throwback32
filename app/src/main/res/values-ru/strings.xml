@@ -111,6 +111,11 @@
     <string name="works_send">Отправить</string>
     <string name="works_sent">Спасибо! Ваш ответ попадёт в список игр.</string>
     <string name="works_failed">Не удалось отправить: %1$s</string>
+    <string name="works_log">Добавить журнал</string>
+    <string name="works_log_privacy">Журнал — это то, что Throwback32 и игра записали при последнем запуске игры. По нему можно понять причину сбоя. Имена аккаунтов, адреса почты, номера телефонов и имена ваших файлов убираются. Журнал остаётся закрытым.</string>
+    <string name="works_log_read">Прочитать журнал</string>
+    <string name="works_log_none">Журнал последнего запуска этой игры не сохранился, добавить нечего.</string>
+    <string name="works_log_refused">Сервер не принял журнал, только ваш ответ.</string>
     <string name="saved_code_clear">Очистить сохранённую трансляцию</string>
     <string name="saved_code_size">%1$s. Следующий запуск игры будет медленнее, пока код транслируется заново.</string>
     <string name="saved_code_none">Пока ничего не сохранено</string>

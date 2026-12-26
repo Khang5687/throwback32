@@ -108,6 +108,11 @@
     <string name="works_send">भेजें</string>
     <string name="works_sent">धन्यवाद! आपका जवाब गेम सूची में जुड़ गया।</string>
     <string name="works_failed">भेजा नहीं जा सका: %1$s</string>
+    <string name="works_log">लॉग जोड़ें</string>
+    <string name="works_log_privacy">लॉग में वह है जो गेम के पिछली बार चलने पर Throwback32 और गेम ने लिखा। इससे पता चल सकता है कि गेम क्यों नहीं चलता। खातों के नाम, ईमेल पते, फ़ोन नंबर और आपकी अपनी फ़ाइलों के नाम हटा दिए जाते हैं। लॉग निजी रहता है।</string>
+    <string name="works_log_read">लॉग पढ़ें</string>
+    <string name="works_log_none">इस गेम के पिछली बार चलने का कोई लॉग सहेजा नहीं गया है, इसलिए जोड़ने के लिए कुछ नहीं है।</string>
+    <string name="works_log_refused">सर्वर ने लॉग नहीं लिया, सिर्फ़ आपका जवाब लिया।</string>
     <string name="saved_code_clear">सहेजे गए ट्रांसलेशन मिटाएँ</string>
     <string name="saved_code_size">%1$s। गेम की अगली शुरुआत धीमी होगी, क्योंकि उसे फिर से ट्रांसलेट किया जाएगा।</string>
     <string name="saved_code_none">अभी कुछ सहेजा नहीं गया</string>

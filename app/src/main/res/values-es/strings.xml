@@ -109,6 +109,11 @@
     <string name="works_send">Enviar</string>
     <string name="works_sent">¡Gracias! Tu respuesta entra en la lista de juegos.</string>
     <string name="works_failed">No se pudo enviar: %1$s</string>
+    <string name="works_log">Añadir el registro</string>
+    <string name="works_log_privacy">El registro es lo que Throwback32 y el juego escribieron la última vez que se abrió el juego. Puede mostrar por qué falla. Se quitan los nombres de cuenta, los correos electrónicos, los números de teléfono y los nombres de tus archivos. El registro es privado.</string>
+    <string name="works_log_read">Leer el registro</string>
+    <string name="works_log_none">No hay ningún registro guardado de la última vez que se abrió este juego, así que no se puede añadir.</string>
+    <string name="works_log_refused">El servidor no aceptó el registro, solo tu respuesta.</string>
     <string name="saved_code_clear">Borrar traducciones guardadas</string>
     <string name="saved_code_size">%1$s. El próximo inicio del juego será más lento mientras se traduce de nuevo.</string>
     <string name="saved_code_none">Aún no hay nada guardado</string>

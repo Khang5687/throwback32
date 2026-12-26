@@ -232,6 +232,16 @@ object CrashReports {
 
     private val LOG_OWNER = Regex("""^=+ armbat \S+ pid=(\d+) """)
 
+    /** The log files that are there, newest first: [path], then the ones it was moved to (log.cpp). */
+    fun logFiles(path: String): List<File> {
+        val stem = path.removeSuffix(".log")
+        return (listOf(path) + (1..4).map { "$stem.$it.log" }).map(::File).filter { it.isFile }
+    }
+
+    /** The process a log file names on its first line; null when it continues the next older file. */
+    fun logOwner(file: File): String? =
+        runCatching { file.bufferedReader().use { it.readLine() } }.getOrNull()?.let { LOG_OWNER.find(it)?.groupValues?.get(1) }
+
     /**
      * The newest log file process [pid] wrote to. A launch since then has moved
      * its log from <stem>.log to <stem>.1.log and so on (log.cpp), and a file
@@ -240,14 +250,11 @@ object CrashReports {
      * looked for when that file is gone).
      */
     fun logOf(path: String, pid: Int): String {
-        val stem = path.removeSuffix(".log")
-        val files = (listOf(path) + (1..4).map { "$stem.$it.log" }).filter { File(it).isFile }
-        val owners = files.map { file ->
-            runCatching { File(file).bufferedReader().use { it.readLine() } }.getOrNull()?.let { LOG_OWNER.find(it)?.groupValues?.get(1) }
-        }
+        val files = logFiles(path)
+        val owners = files.map(::logOwner)
         return files.filterIndexed { index, _ ->
             owners.drop(index).firstNotNullOfOrNull { it }.let { it == null || it == pid.toString() }
-        }.firstOrNull().orEmpty()
+        }.firstOrNull()?.path.orEmpty()
     }
 
     /** The last lines of the run's log file; a reader starts at a line break. */
