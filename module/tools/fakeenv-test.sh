@@ -12,7 +12,7 @@
 #   --ref: also run the OnePlus path of the scripts at that ref and of this tree, once per root tool, and compare
 #          every effect byte for byte (customize output, mounts, files, props, log without timings, trace of
 #          commands).
-# Needs: bwrap (bubblewrap) with user namespaces, busybox (a static one, like busybox-static), and cc with a
+# Needs: bwrap (bubblewrap) with user namespaces, busybox (a static one, like busybox-static), and cc and c++ with a
 # static libc.
 # TB32_FAKE_ONLY='own-*' runs only the scenarios whose name and arguments match (a shell pattern).
 # TB32_FAKE_FULL=1 cuts the power at every command of the boot scripts, not at every 11th (some minutes more).
@@ -31,6 +31,9 @@ mkdir "$work/applets" "$work/slot"
 ${CC:-cc} -static -O1 -DTB32_HOST_TEST "$repo/module/src/launcher/tb32_slot.c" -o "$work/slot/tb32_slot" &&
   ${CC:-cc} -static -O1 "$here/fakeenv/fake_zygote.c" -o "$work/slot/fake_zygote" ||
   { echo "need cc with a static libc (apt: gcc libc6-dev)" >&2; exit 2; }
+# The runtime's own reading of the user's choices, over the fake phone's props.
+${CXX:-c++} -static -O1 -I"$repo/runtime/host/include" "$here/fakeenv/choice.cpp" -o "$work/slot/choice" ||
+  { echo "need c++ with a static libstdc++ (apt: g++)" >&2; exit 2; }
 for a in $("$bb" --list); do ln -s /busybox "$work/applets/$a"; done
 
 extra=
@@ -97,6 +100,8 @@ run install-override
 run slow
 run savedtrim
 run offline
+for what in on changing off boot; do run offline-folder $what; done
+run choice
 run crashwatch-trim
 for what in crash exit sender number folder no-uid; do run crashwatch-record $what; done
 # /proc/uptime read with a fraction that is not valid octal, and a long uptime.

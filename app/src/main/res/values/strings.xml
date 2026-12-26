@@ -203,7 +203,7 @@
     <string name="root_tango32_on">tango32 is on. Turn it off in %1$s, then reboot.</string>
     <string name="root_switch_failed">Could not change the switch. Is root still allowed for Throwback32?</string>
     <string name="root_apps">32-bit apps</string>
-    <string name="root_frame_rate_failed">Could not keep the frame rate. Is root still allowed for Throwback32?</string>
+    <string name="root_frame_rate_failed">Could not keep the frame rate. It needs root and the newest module.</string>
     <string name="root_apps_empty">No 32-bit apps installed. Add a game here, or install it like any app.</string>
     <string name="root_install_no_game">These extra files need their game first. Add the game, then the files.</string>
     <string name="root_install_other_version">Another version of this game is installed, and Android will not put this one over it. Uninstall that one first. That deletes its saved games.</string>
@@ -245,7 +245,7 @@
     <string name="sixty_fps" translatable="false">60 fps</string>
     <string name="sixty_fps_warning" formatted="false">This game was made for 30 fps. At 60 it looks smoother, but races run about 5% slower than real time, and the phone may get warmer. You can turn it off at any time. The change counts from the game\'s next start.</string>
     <string name="turn_on">Turn on</string>
-    <string name="root_sixty_fps_failed">Could not keep the 60 fps switch. Is root still allowed for Throwback32?</string>
+    <string name="root_sixty_fps_failed">Could not keep the 60 fps switch. It needs root and the newest module.</string>
     <!-- A game that gets no network (GuestOffline), on its details screen. -->
     <string name="offline">Play offline</string>
     <string name="offline_detail">The game gets no network; the phone keeps it. For old games that hang while they wait for a server. If the game downloads files, let it finish that online first. The change counts from the game\'s next start.</string>

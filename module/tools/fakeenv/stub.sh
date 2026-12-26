@@ -12,6 +12,7 @@ case "$n" in
     if [ "$1" = --delete ]; then rm -f "/data/props/$2"; exit 0; fi
     [ "$1" = -n ] && shift
     echo "$2" > "/data/props/$1" ;;
+  setprop) case "$1" in ctl.*) ;; *) echo "$2" > "/data/props/$1" ;; esac ;;
   getevent)
     # One event per call, from the lines of /data/keys; none left: no key is pressed.
     head -n 1 /data/keys 2> /dev/null | grep . || { sleep 0.2; exit 1; }

@@ -8,7 +8,6 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.graphics.Bitmap
 import android.os.Build
-import android.os.Process
 import androidx.core.graphics.drawable.toBitmap
 import java.io.File
 import java.io.RandomAccessFile
@@ -108,7 +107,7 @@ object RootModule {
             fi
             ${RootTool.PROBE}
             echo "tb32.offline=${'$'}(cat $STATE_DIR/offline 2>/dev/null | tr '\n' ',')"
-            echo "tb32.fps=${'$'}(cat '${dataDir(FpsLimit.PACKAGE)}/$FPS_FILE' 2>/dev/null)"
+            sed 's/^/$CHOICE/' $CHOICES 2>/dev/null
             true
             """.trimIndent(),
         ) ?: return Probe.NoRoot
@@ -139,7 +138,7 @@ object RootModule {
             tango32On = values["tb32.tango32"] == "1",
             tool = RootTool.of(values["tb32.tool"]),
             offline = values["tb32.offline"].orEmpty().split(',').filterTo(mutableSetOf()) { it.isNotEmpty() },
-            sixtyFps = values["tb32.fps"] == FpsLimit.HIGH.toString(),
+            sixtyFps = values["${CHOICE}fpslimit.${FpsLimit.PACKAGE}"] == FpsLimit.HIGH.toString(),
         )
     }
 
@@ -153,46 +152,33 @@ object RootModule {
     }
 
     /** The rate the module gives [packageName]'s windows from its next start; 0 when none was picked. Blocking. */
-    fun frameRate(packageName: String): Float =
-        RootShell.run("cat '${dataDir(packageName)}/$RATE_FILE' 2>/dev/null")?.trim()?.toFloatOrNull() ?: 0f
+    fun frameRate(packageName: String): Float = RootShell.run(frameRateScript(packageName))?.trim()?.toFloatOrNull() ?: 0f
 
-    /** Keeps [rate] for [packageName]'s next start; the default needs no file. Blocking. */
-    fun setFrameRate(packageName: String, rate: Float): Boolean =
-        RootShell.run(frameRateScript(dataDir(packageName), rate)) != null
+    internal fun frameRateScript(packageName: String): String =
+        "sed -n 's/^framerate\\.${packageName.replace(".", "\\.")}=//p' $CHOICES 2>/dev/null; true"
 
     /**
-     * The choice is a file in the game's own folder, because the game itself
-     * reads it (tb32_runtime.cpp) and goes with it when it is removed. It
-     * needs the game's user id and its SELinux label, which root's own new
-     * files do not get there.
+     * Keeps [rate] for [packageName]'s next start, the default too. False when
+     * root is refused or the module is older than 0.2.6. Blocking.
      */
-    internal fun frameRateScript(data: String, rate: Float): String =
-        if (rate == FrameRates.RATE) "rm -f '$data/$RATE_FILE'" else switchScript(data, RATE_FILE, rate.toInt())
+    fun setFrameRate(packageName: String, rate: Float): Boolean =
+        RootShell.run(choiceScript("framerate", packageName, rate.toInt())) != null
 
     /**
      * Asphalt 8's 60 fps switch, from the game's next start (FpsLimit.java).
-     * Off is written too: that start puts the game's own limit back. Blocking.
+     * Off is kept too: that start puts the game's own limit back. Blocking.
      */
-    fun setSixtyFps(on: Boolean): Boolean = RootShell.run(sixtyFpsScript(dataDir(FpsLimit.PACKAGE), on)) != null
+    fun setSixtyFps(on: Boolean): Boolean =
+        RootShell.run(choiceScript("fpslimit", FpsLimit.PACKAGE, if (on) FpsLimit.HIGH else FpsLimit.OWN)) != null
 
-    internal fun sixtyFpsScript(data: String, on: Boolean): String =
-        switchScript(data, FPS_FILE, if (on) FpsLimit.HIGH else FpsLimit.OWN)
+    /** The module keeps the choice and hands it to the game (module/ksu/choice.sh). */
+    internal fun choiceScript(name: String, packageName: String, value: Int): String =
+        "sh $MODULE_DIR/choice.sh $name '$packageName' $value"
 
-    private fun switchScript(data: String, file: String, value: Int): String = """
-        cd '$data' || exit 1
-        mkdir -p '${file.substringBeforeLast('/')}' && echo $value > '$file' || exit 1
-        p='$file'
-        while [ "${'$'}p" != . ]; do
-          chown "${'$'}(stat -c %u:%g .)" "${'$'}p" && chcon "${'$'}(stat -c %C .)" "${'$'}p" || exit 1
-          p=${'$'}(dirname "${'$'}p")
-        done
-    """.trimIndent()
+    private const val CHOICES = "$STATE_DIR/choices"
 
-    private fun dataDir(packageName: String) = "/data/user/${Process.myUid() / 100_000}/$packageName"
-
-    /** Read as a switch (LogSwitch, runtime/src/runtime/log.cpp). */
-    private const val RATE_FILE = "files/throwback32/switches/debug.armbat.framerate"
-    private const val FPS_FILE = "files/throwback32/switches/debug.armbat.fpslimit"
+    /** Before each line of [CHOICES] in [probe]'s answer. */
+    private const val CHOICE = "tb32.choice."
 
     /**
      * "Play offline" for the installed app [packageName]: the module takes its
@@ -282,27 +268,31 @@ object RootCrashes {
                         report(context, record)?.let { CrashReports.deliver(context, it) }
                     }
                 }
-                RootShell.run(records.joinToString("\n") { "rm -rf '${it.dir}'" })
+                RootShell.run(records.joinToString("\n") { "rm -rf '${RootModule.CRASH_DIR}/${it.dir.substringAfterLast('/')}'" })
             }
         }
     }
 
+    /** Every line of a kept file comes after a space, so that only the lines of this script start with "@@". */
     private val DUMP = """
         for r in ${RootModule.CRASH_DIR}/*/; do
           [ -f "${'$'}r/meta" ] || continue
           echo "@@record ${'$'}{r%/}"
-          cat "${'$'}r/meta"
+          sed 's/^/ /' "${'$'}r/meta"
           echo "@@exit"
-          cat "${'$'}r/exit.txt" 2>/dev/null
+          sed 's/^/ /' "${'$'}r/exit.txt" 2>/dev/null
           # A line of its own, also after a file cut short.
           echo; echo "@@log"
-          cat "${'$'}r/log.txt" 2>/dev/null
+          sed 's/^/ /' "${'$'}r/log.txt" 2>/dev/null
           echo; echo "@@tombstone"
-          cat "${'$'}r/tombstone.txt" 2>/dev/null
+          sed 's/^/ /' "${'$'}r/tombstone.txt" 2>/dev/null
           echo
         done
         true
     """.trimIndent()
+
+    /** As the module names a record's folder: time of death and pid. */
+    private val FOLDER = Regex("""\d+-\d+""")
 
     /** The records in [DUMP]'s output, oldest first. */
     fun parseDump(text: String): List<Record> {
@@ -318,7 +308,7 @@ object RootCrashes {
             val folder = dir ?: return
             val pid = meta["pid"]?.toIntOrNull()
             val packageName = meta["package"].orEmpty()
-            if (pid != null && packageName.isNotEmpty()) {
+            if (pid != null && packageName.isNotEmpty() && FOLDER.matches(folder.substringAfterLast('/'))) {
                 records += Record(
                     dir = folder,
                     packageName = packageName,
@@ -336,16 +326,18 @@ object RootCrashes {
             tombstone.clear()
         }
 
-        for (line in text.lineSequence()) {
+        // Not lineSequence: that also ends a line at a "\r", which a kept file can hold.
+        for (raw in text.split('\n')) {
+            val line = raw.removePrefix(" ")
             when {
-                line.startsWith("@@record ") -> {
+                raw.startsWith("@@record ") -> {
                     flush()
-                    dir = line.removePrefix("@@record ").trim()
+                    dir = raw.removePrefix("@@record ").trim()
                     section = "meta"
                 }
-                line == "@@exit" -> section = "exit"
-                line == "@@log" -> section = "log"
-                line == "@@tombstone" -> section = "tombstone"
+                raw == "@@exit" -> section = "exit"
+                raw == "@@log" -> section = "log"
+                raw == "@@tombstone" -> section = "tombstone"
                 section == "meta" -> line.indexOf('=').takeIf { it > 0 }?.let { meta[line.substring(0, it)] = line.substring(it + 1) }
                 section == "exit" -> exit += line
                 section == "log" -> if (line.isNotEmpty()) log += line

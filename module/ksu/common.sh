@@ -40,6 +40,12 @@ tb32_log() {
 # tb32_put <file> <text>: the whole new content or the old one, never a file cut short by a power loss.
 tb32_put() { echo "$2" > "$1.new" && mv -f "$1.new" "$1"; }
 
+# tb32_choice <name> <package> <value>: what the user picked for one game, as the property
+# debug.armbat.<name>.<package>, which the game reads at its start (src/runtime/choice.h). Android lets every app
+# read debug.* and none set it. It ends with the boot: choice.sh sets it again. '' is no choice. setprop, which every
+# shell has; so never in post-fs-data, where init does not answer it.
+tb32_choice() { setprop "debug.armbat.$1.$2" "$3"; }
+
 # tb32_sync <file>...: what was done to these files (written, renamed or removed) outlasts a power loss from here
 # on. Only them and their folders: plain sync also waits for all that other programs wrote, seconds after a big
 # install. The folder keeps the name, and on f2fs its fsync is a checkpoint, which flushes the drive too. fsync is

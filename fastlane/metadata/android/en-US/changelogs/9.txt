@@ -1,0 +1,2 @@
+Security fix for phones with the root module. If you use the module, update this app and the module to 0.2.6.
+Without root nothing changes.

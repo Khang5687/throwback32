@@ -4,6 +4,14 @@
 The module manager (KernelSU, Magisk, APatch) shows this file when it offers an update.
 `update.json` points at the newest zip; `tools/bump-update-json.sh` rewrites it at release time.
 
+## 0.2.6
+
+- **Security fix. Please update now**, and the Throwback32 app to 0.1.8 too: the fix is in both. With the versions
+  before, a harmful app on your phone could misuse the module.
+- Your games play as before. **Play offline** stays on where you turned it on.
+- A frame rate or the 60 fps switch that you picked before still counts, but the app shows the default until you pick
+  it again. A pick now counts for every user of the phone.
+
 ## 0.2.5
 
 - The Blockheads starts and plays. Worlds are kept, and the picture comes back after you press home.

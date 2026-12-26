@@ -32,7 +32,7 @@ fake_phone() {
   : > /system_ext/etc/init/init.otranslator.zygote.rc
   cp "$MODSRC"/ksu/* "$M/"
   for f in tb32_launcher libtb32nb.so libtb32_runtime.so; do echo "$f" > "$M/bin/$f"; done
-  for c in chcon resetprop getprop reboot cmd; do cp /stubs/stub.sh /fake/bin/$c; done
+  for c in chcon resetprop getprop setprop reboot cmd; do cp /stubs/stub.sh /fake/bin/$c; done
   cp /stubs/disk.sh /fake/bin/fsync
 }
 # Commands a root tool puts on the PATH of its module scripts.
@@ -277,6 +277,17 @@ scn_service() {
   check "status.txt names the tool and source" has /data/adb/throwback32/status.txt "^root tool: $tool (mount source $(src_of "$tool"))\$"
 }
 
+# Every file and folder below $1: name, kind, links, content.
+all_of() { find "$1" -exec stat -c '%N %F %a' {} + | sort; find "$1" -type f | sort | xargs -r md5sum; }
+# What the runtime of game $2 reads as its choice $1 at its start (src/runtime/choice.h).
+choice_is() { [ "$(/slot/choice "$1" "$2")" = "$3" ]; }
+# The phone starts again: Android forgets the firewall rules and the props.
+reboots() {
+  rm -rf /data/net/* /data/props/debug.armbat.*
+  echo 1 > /data/props/sys.boot_completed
+  ( ash "$M/service.sh" ) > /data/svc.out 2>&1
+}
+
 # --- offline.sh: "Play offline" takes the network from the chosen app only, and again after a reboot.
 scn_offline() {
   fake_phone
@@ -284,35 +295,96 @@ scn_offline() {
   mkdir -p $st /data/net
   offline() { ( ash "$M/offline.sh" "$@" ) > /data/offline.out 2>&1; }
   rules() { (cd /data/net && ls | tr '\n' ' '); }
-  sw=files/throwback32/switches/debug.armbat.offline
-  mkdir -p /data/user/0/com.game.one/files /data/user/0/com.game.two /data/user/10/com.game.one
+  # The second game has the switch file of module 0.2.5.
+  mkdir -p /data/user/0/com.game.one/files /data/user/0/com.game.two/files/throwback32/switches /data/user/10/com.game.one
+  : > /data/user/0/com.game.two/files/throwback32/switches/debug.armbat.offline
+  all_of /data/user > /data/before
   check "on answers 0" offline on com.game.one
-  check "the game gets the switch file its next start reads, for each user" \
-    [ -f /data/user/0/com.game.one/$sw -a -f /data/user/10/com.game.one/$sw -a ! -e /data/user/0/com.game.two/$sw ]
+  check "the game's next start hears of no network" choice_is offline com.game.one 1
+  check "no other game does" choice_is offline com.game.two ""
   check "the chosen app has no network, no other rule is set" [ "$(rules)" = "chain com.game.one " ]
   offline on com.game.two
   offline on com.game.one
   check "each app is listed once" [ "$(sort $st/offline | tr '\n' ' ')" = "com.game.one com.game.two " ]
-  # A reboot: Android forgets the rules, service.sh sets them again. The list is from a module without switch files.
-  rm -f /data/net/* /data/user/0/com.game.one/$sw
-  echo 1 > /data/props/sys.boot_completed
-  ( ash "$M/service.sh" ) > /data/svc.out 2>&1
+  reboots
+  check "both games hear of no network from the first moment after a reboot" \
+    [ "$(/slot/choice offline com.game.one)$(/slot/choice offline com.game.two)" = 11 ]
   i=0
   until [ -e /data/net/com.game.one ] && [ -e /data/net/com.game.two ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
   check "both apps are cut again after a reboot" [ "$(rules)" = "chain com.game.one com.game.two " ]
-  i=0
-  until [ -f /data/user/0/com.game.one/$sw ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
-  check "and have their switch files" [ -f /data/user/0/com.game.one/$sw -a -f /data/user/0/com.game.two/$sw ]
   offline off com.game.one
-  check "off takes the switch file away" [ ! -e /data/user/0/com.game.one/$sw -a ! -e /data/user/10/com.game.one/$sw ]
+  check "off: the game hears the phone's own answers" choice_is offline com.game.one ""
   check "off gives the network back to that app only" [ "$(rules)" = "chain com.game.two " ]
   offline off com.game.two
+  check "an old switch file no longer counts" choice_is offline com.game.two ""
   check "nothing chosen: no list" [ ! -e $st/offline ]
+  all_of /data/user > /data/after
+  check "the games' own folders are as before" cmp -s /data/before /data/after
   check "a name that is no package is refused" [ "$(offline on 'a;b'; echo $?)" = 2 ]
   # An Android without the commands.
   rm -r /data/net
   check "without Android's switch, on answers 1" [ "$(offline on com.game.one; echo $?)" = 1 ]
   check "and stores nothing" [ ! -e $st/offline ]
+  check "and the game is told nothing" choice_is offline com.game.one ""
+}
+
+# What is in a game's folder, or changes there meanwhile, is nothing to offline.sh.
+scn_offline_folder() { # <on|changing|off|boot>
+  fake_phone
+  mkdir -p /data/net /data/adb/throwback32 /data/other/switches /data/user/0/a.game/files/throwback32 \
+    /data/user/10/a.game/files/throwback32
+  echo keep > /data/other/file
+  case $1 in
+    on | boot)
+      ln -s /data/other/switches /data/user/0/a.game/files/throwback32/switches
+      ln -s /data/other/file /data/other/switches/debug.armbat.offline ;;
+    changing)
+      ln -s /data/other/file /data/other/switches/debug.armbat.offline
+      for c in chcon setprop; do
+        cat > /fake/bin/$c << 'EOF'
+#!/busybox ash
+if [ ! -e /data/changed ]; then
+  : > /data/changed
+  rm -rf /data/user/10/a.game/files/throwback32
+  ln -s /data/other /data/user/10/a.game/files/throwback32
+fi
+EOF
+      done ;;
+    off)
+      ln -s /data/other/switches /data/user/0/a.game/files/throwback32/switches
+      echo keep > /data/other/switches/debug.armbat.offline ;;
+  esac
+  all_of /data/other > /data/before
+  case $1 in
+    on | changing) ash "$M/offline.sh" on a.game ;;
+    off) ash "$M/offline.sh" off a.game ;;
+    boot) echo a.game > /data/adb/throwback32/offline; ash "$M/offline.sh" apply; ash "$M/choice.sh" apply; sleep 1 ;;
+  esac > /dev/null 2>&1
+  all_of /data/other > /data/after
+  check "other folders are untouched" cmp -s /data/before /data/after
+}
+
+# --- choice.sh: a game's frame rate and the 60 fps switch, kept over a reboot.
+scn_choice() {
+  fake_phone
+  choice() { ( ash "$M/choice.sh" "$@" ) > /data/choice.out 2>&1; }
+  mkdir -p /data/user/0/com.game.one /data/user/10/com.game.one
+  all_of /data/user > /data/before
+  check "a rate is taken" choice framerate com.game.one 90
+  choice framerate comXgame.one 120
+  choice fpslimit com.game.one 30
+  check "the game's next start reads it" choice_is framerate com.game.one 90
+  choice framerate com.game.one 60
+  check "a new pick takes the place of the old one" \
+    [ "$(sort /data/adb/throwback32/choices | tr '\n' ' ')" = "fpslimit.com.game.one=30 framerate.com.game.one=60 framerate.comXgame.one=120 " ]
+  reboots
+  check "all are back after a reboot" \
+    [ "$(/slot/choice framerate com.game.one) $(/slot/choice framerate comXgame.one) $(/slot/choice fpslimit com.game.one)" = "60 120 30" ]
+  for bad in "framerate a;b 60" "framerate a.b 6x" "framerate a.b 6000" "offline a.b 1" "framerate a.b"; do
+    check "refused: $bad" [ "$(choice $bad; echo $?)" = 2 ]
+  done
+  all_of /data/user > /data/after
+  check "the games' own folders are as before" cmp -s /data/before /data/after
 }
 
 # --- savedtrim.sh: all games' saved translations under 1 GB, oldest first, never a running game's file.
@@ -1325,14 +1397,14 @@ scn_dump() {
   echo "== boots that do not complete, until the guard acts"
   for i in 1 2 3; do run_boot; done
   cat /data/boot.out /data/boot.rc
-  ls "$M" /data/adb/throwback32 | grep -v '^\(own\|offline\)\.sh$'
+  ls "$M" /data/adb/throwback32 | grep -v '^\(own\|offline\|choice\)\.sh$'
   state_log | grep -v 'took [0-9]* ms'
   rm -f "$M/disable"
   echo "== install and toggle (su, the tool's files)"
   unset KSU APATCH MAGISK_VER_CODE
   tool_files "$tool"
   [ "$tool" = ksu ] && cp /stubs/stub.sh /fake/bin/ksud
-  ( ash "$MODSRC/phone/install.sh" /data/x.zip ) 2>&1 | sed 's/ own\.sh / /; s/ offline\.sh / /'
+  ( ash "$MODSRC/phone/install.sh" /data/x.zip ) 2>&1 | sed 's/ own\.sh / /; s/ offline\.sh / /; s/ choice\.sh / /'
   ( ash "$MODSRC/phone/toggle.sh" off ) 2>&1
   ( ash "$MODSRC/phone/toggle.sh" on ) 2>&1
   rm -rf /data/adb/modules/tango32

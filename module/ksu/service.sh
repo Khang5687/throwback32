@@ -14,6 +14,8 @@ if [ -f "$TB32_STATE/test_reboot" ]; then
   fi
   tb32_log "guard test: boot already completed, no cut"
 fi
+# The user's choices for single games, before a game can start.
+sh "$MODDIR/choice.sh" apply
 # Without OnePlus' service we start the second zygote ourselves (own.sh). Once post-fs-data has set the props it
 # has to run or the props have to go, whatever became of the files; else only when they are there.
 own=
