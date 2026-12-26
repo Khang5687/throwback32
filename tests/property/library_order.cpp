@@ -4,7 +4,8 @@
 // not before the point where a phone opens them, if they would notice. A made-up
 // Apportable game (tests/hard/apportable.c) loads libv.so, sets what the others
 // read in their constructors, and loads those, in any order and by name or by
-// path; each must have read what was set. And a library whose copy in the
+// path; each must have read what was set, whether they name each other by name
+// or by a path of their maker's computer. And a library whose copy in the
 // archive is scrambled, because the game unpacks the real one somewhere else,
 // is the one at that path.
 #include "property.h"
@@ -97,6 +98,7 @@ struct Game {
     std::string apk;
     std::vector<Load> loads;
     int number = 0;  // what the Java side sets
+    std::uint32_t target_sdk = 0;
 };
 
 template <typename T>
@@ -114,7 +116,7 @@ std::string Play(const Game& game) {
     if (!container.Start(&error)) {
         return "start: " + error;
     }
-    container.LoadApk(game.apk, g_cache, 0, &error);
+    container.LoadApk(game.apk, g_cache, game.target_sdk, &error);
     if (!container.LibrariesLoaded()) {
         return "no libraries: " + error;
     }
@@ -202,11 +204,15 @@ std::string LoadsAsAPhoneDoes(prop::Random& random) {
     Game game;
     game.apk = g_cache + "/game.apk";
     game.number = static_cast<int>(random.Range(1, 9999));
-    std::vector<Entry> entries = {{"lib/armeabi-v7a/libv.so", Read(g_guests + "/libv.so")}};
+    // Android's linker takes a path for the name at its end for an app of that time only.
+    const bool paths = random.Below(2) == 0;
+    game.target_sdk = paths ? 14 : 0;
+    const std::string guests = g_guests + (paths ? "-paths" : "");
+    std::vector<Entry> entries = {{"lib/armeabi-v7a/libv.so", Read(guests + "/libv.so")}};
     for (const std::string& name : names) {
         const std::string file = "lib" + name + ".so";
         const std::string path = folder + "/" + file;
-        std::string bytes = Read(g_guests + "/" + file);
+        std::string bytes = Read(guests + "/" + file);
         Load load{name, name, name != "own"};
         const std::uint32_t how = random.Below(4);
         if (how != 0) {
@@ -227,7 +233,7 @@ std::string LoadsAsAPhoneDoes(prop::Random& random) {
     Write(game.apk, Zip(entries));
     std::string broke = PlayApart(game);
     if (!broke.empty()) {
-        broke += " (set " + std::to_string(game.number) + ", loads";
+        broke += std::string(paths ? " (by path" : " (by name") + ", set " + std::to_string(game.number) + ", loads";
         for (const Load& load : game.loads) {
             broke += " " + load.given + (load.scrambled ? " (scrambled)" : "");
         }

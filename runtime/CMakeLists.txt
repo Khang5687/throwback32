@@ -1249,6 +1249,39 @@ foreach(_tb32_library IN ITEMS v: one:v two:one three:two own:)
     )
     list(APPEND _tb32_apportable_outputs "${_tb32_library_so}")
 endforeach()
+# The same game as Slug it Out has it: no library has a soname, and each names
+# the others by the path they had where they were linked, which is gone.
+set(_tb32_apportable_maker "${_tb32_bench_dir}/apportable-maker")
+set(_tb32_apportable_paths "${_tb32_bench_dir}/apportable-paths")
+set(_tb32_apportable_commands)
+foreach(_tb32_library IN ITEMS v: one:v two:one three:two own:)
+    string(REPLACE ":" ";" _tb32_library "${_tb32_library}")
+    list(GET _tb32_library 0 _tb32_name)
+    list(GET _tb32_library 1 _tb32_asks)
+    set(_tb32_flags "-DTB32_NAME=${_tb32_name}")
+    if(_tb32_name STREQUAL "v")
+        set(_tb32_flags "-DTB32_ROOT")
+    elseif(_tb32_asks)
+        list(APPEND _tb32_flags "-DTB32_ASKS=${_tb32_asks}_path" "${_tb32_apportable_maker}/lib${_tb32_asks}.so")
+    endif()
+    list(APPEND _tb32_apportable_commands COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS}
+         "${PROJECT_SOURCE_DIR}/tests/hard/apportable.c" ${_tb32_flags} -o "${_tb32_apportable_maker}/lib${_tb32_name}.so")
+endforeach()
+set(_tb32_apportable_path_outputs)
+foreach(_tb32_name IN ITEMS v one two three own)
+    list(APPEND _tb32_apportable_path_outputs "${_tb32_apportable_paths}/lib${_tb32_name}.so")
+endforeach()
+tb32_guest_command(
+    OUTPUT ${_tb32_apportable_path_outputs}
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_apportable_maker}"
+    ${_tb32_apportable_commands}
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_tb32_apportable_paths}"
+    COMMAND "${CMAKE_COMMAND}" -E rename "${_tb32_apportable_maker}" "${_tb32_apportable_paths}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tests/hard/apportable.c"
+    COMMENT "Building apportable-paths"
+    VERBATIM
+)
+list(APPEND _tb32_apportable_outputs ${_tb32_apportable_path_outputs})
 add_custom_target(tb32_apportable_guests ALL DEPENDS ${_tb32_apportable_outputs})
 
 # tb32-icu (tests/hard/icu.c): the sysroot's ICU opened by path, as Viber's

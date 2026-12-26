@@ -2636,7 +2636,10 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
     // The archive-local dependencies of one library, by index.
     std::vector<std::vector<std::size_t>> dependencies(extracted.size());
     for (std::size_t index = 0; index < extracted.size(); ++index) {
-        for (const std::string& needed : extracted[index].needed) {
+        for (std::string needed : extracted[index].needed) {
+            // Slug it Out names each library by the path it had on its maker's
+            // computer; the guest's linker, too, looks only at the last part.
+            needed.erase(0, needed.rfind('/') + 1);
             if (needed.rfind("libGLESv", 0) == 0 || needed == "libvulkan.so") {
                 impl_->draws_itself = true;
             }
