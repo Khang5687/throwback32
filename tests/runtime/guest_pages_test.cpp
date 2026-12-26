@@ -345,6 +345,52 @@ void SmallPages(std::uint64_t host) {
     CHECK(w.memory.MapsText().find(line) != std::string::npos);
 }
 
+// An engine with its own loader asks for the address it was linked at, below the
+// window, without MAP_FIXED (七夜HD: 0x12000), and takes no other.
+void LowHints(std::uint64_t host) {
+    constexpr std::uint32_t kEnd = armbat::GuestMemory::kLowHintEnd;
+    constexpr std::uint32_t kLowest = armbat::GuestMemory::kLowestHint;
+    World w(host);
+
+    const std::uint32_t engine = w.Map(0x12000, 4 * kPage);
+    CHECK(engine == 0x12000);
+    CHECK(w.arena.IsMapped(0x12000, 4 * kPage));
+    CHECK(w.memory.Unmap(engine, 4 * kPage));
+    CHECK(w.Map(0x12000, kPage) == 0x12000);  // free again
+    w.At(0x12000)[0] = 7;
+
+    // Taken, or partly taken: it goes to the window, and what is there stays.
+    CHECK(w.Map(0x12000, kPage) >= kWindow);
+    CHECK(w.Map(0x11000, 2 * kPage) >= kWindow);
+    CHECK(w.At(0x12000)[0] == 7);
+
+    // Too low for any process; the first address that is not.
+    CHECK(w.Map(kLowest - kPage, kPage) >= kWindow);
+    CHECK(w.Map(kLowest, kPage) == kLowest);
+
+    // The container's own page down there (its data cell), with its bytes.
+    CHECK(w.arena.Map(0x00500000, kPage));
+    w.At(0x00500000)[0] = 0x5a;
+    CHECK(w.Map(0x004ff000, 2 * kPage) >= kWindow);
+    CHECK(w.At(0x00500000)[0] == 0x5a);
+    // The same in the window: taken is a move, not a failure.
+    CHECK(w.arena.Map(kWindow + 0x200000, kPage));
+    const std::uint32_t moved = w.Map(kWindow + 0x200000, kPage);
+    CHECK(moved >= kWindow && moved != kWindow + 0x200000);
+
+    // Nothing at or past the pages the container maps only when it needs them.
+    CHECK(w.Map(kEnd, kPage) >= kWindow);
+    CHECK(w.Map(kEnd - kPage, 2 * kPage) >= kWindow);
+    CHECK(w.Map(kEnd - 2 * kPage, kPage) == kEnd - 2 * kPage);
+    // Nor does mremap grow a low range into them: it grows up to them, and
+    // past them it moves.
+    CHECK(w.memory.Remap(kEnd - 2 * kPage, kPage, 2 * kPage, 0, 0).address == kEnd - 2 * kPage);
+    CHECK(w.memory.Remap(kEnd - 2 * kPage, 2 * kPage, 3 * kPage, 0, 0).error == -ENOMEM);
+    CHECK(!w.arena.IsMapped(kEnd));
+    CHECK(w.memory.Remap(kEnd - 2 * kPage, 2 * kPage, 3 * kPage, 1, 0).address >= kWindow);
+    CHECK(!w.arena.IsMapped(kEnd - 2 * kPage) && !w.arena.IsMapped(kEnd));
+}
+
 // MAP_SHARED: the file sees what the guest writes there, and nothing else.
 void SharedFiles(std::uint64_t host) {
     World w(host);
@@ -627,9 +673,11 @@ std::string Hex(std::uint64_t value) {
 }
 
 // The guest's pages as a device has them: what is mapped where, with which
-// protection and bytes, and whether it is the file itself. Three pieces of the
+// protection and bytes, and whether it is the file itself. Four pieces of the
 // address space: the mmap window, the container's own memory (heap, images,
-// stacks), which the guest may close and open but not take, and brk.
+// stacks), which the guest may close and open but not take, brk, and the end of
+// the low memory a wished address may take, with the pages above it that only
+// the container and MAP_FIXED do.
 class Pages {
 public:
     Pages(std::uint64_t host, const Rules& rules, int file, unsigned char* view, std::string* story)
@@ -687,11 +735,16 @@ private:
         std::uint32_t count;
         std::uint32_t End() const { return first + count; }
     };
-    static constexpr std::uint32_t kAll = 160 + 40 + 48;
-    static constexpr Area kAreas[3] = {{kWindow, 0, 160}, {0x02001000, 160, 40}, {kBrk, 200, 48}};
+    static constexpr std::uint32_t kLowEnd = armbat::GuestMemory::kLowHintEnd;
+    static constexpr std::uint32_t kAll = 160 + 40 + 48 + 32;
+    static constexpr Area kAreas[4] = {
+        {kWindow, 0, 160}, {0x02001000, 160, 40}, {kBrk, 200, 48}, {kLowEnd - 24 * kPage, 248, 32}};
 
     static const Area& AreaOf(std::uint32_t index) {
-        return index < kAreas[1].first ? kAreas[0] : index < kAreas[2].first ? kAreas[1] : kAreas[2];
+        return index < kAreas[1].first   ? kAreas[0]
+               : index < kAreas[2].first ? kAreas[1]
+               : index < kAreas[3].first ? kAreas[2]
+                                         : kAreas[3];
     }
     static std::uint32_t At(std::uint32_t index) {
         const Area& area = AreaOf(index);
@@ -783,8 +836,13 @@ private:
     }
 
     // A place for a call: mostly short, half of them on a border of four.
-    Span Pick(std::uint32_t a, std::uint32_t b, bool window = false) const {
-        const std::uint32_t area = window ? 0 : (a % 16) < 11 ? 0 : (a % 16) < 14 ? 1 : 2;
+    // `wish` picks among the places a wished address may be.
+    Span Pick(std::uint32_t a, std::uint32_t b, bool wish = false) const {
+        const std::uint32_t area = wish ? ((a % 16) < 12 ? 0 : 3)
+                                   : (a % 16) < 9  ? 0
+                                   : (a % 16) < 11 ? 3
+                                   : (a % 16) < 14 ? 1
+                                                   : 2;
         const std::uint32_t size = kAreas[area].count;
         std::uint32_t first = (a >> 5) % size;
         first = (a & 16) != 0 ? first / 4 * 4 : first;
@@ -865,7 +923,8 @@ private:
             return "";
         }
         case kContainer: {
-            Span span = Pick(call.a / 16 * 16 + 11, call.b);
+            // Its own memory, or low memory and the pages above it.
+            Span span = Pick(call.a / 16 * 16 + ((call.c & 4) != 0 ? 9 : 11), call.b);
             const auto open = [](const Page& page) { return page.what == kOwn && page.prot != 0; };
             if (AllFree(span) && !BesideFile(span)) {
                 Tell("    the container maps " + Name(span));
@@ -874,6 +933,7 @@ private:
                 }
                 for (std::uint32_t i = span.first; i < span.End(); ++i) {
                     pages_[i].what = kOwn;
+                    held_[i] = true;
                     Fill(i, NextByte());
                 }
             } else if ((call.c & 3) == 0 && !Any(span, [&](const Page& page) { return !open(page); })) {
@@ -949,7 +1009,8 @@ private:
             Free(span);
             Unshare(span);
         } else {
-            const bool wish = mode == 1 && AllFree(span) && !BesideFile(span) &&
+            const bool below = address < kWindow && address + span.count * kPage <= kLowEnd;
+            const bool wish = mode == 1 && (address >= kWindow || below) && AllFree(span) && !BesideFile(span) &&
                               (!shared || (!file && rules_.hint) || (OnHostPage(span.first) && TailFree(span)));
             if (got == 0) {
                 return world_.error == -ENOMEM && !wish && !Room(span.count) ? "" : "mmap found no room, but there is";
@@ -957,11 +1018,13 @@ private:
             if (wish && got != address) {
                 return "mmap did not take the free address it was given";
             }
-            if (got < kWindow || got + span.count * kPage > At(kAreas[0].count - 1) + kPage || got % kPage != 0 ||
-                (got % (host_ * kPage) != 0 && got != address)) {
-                return "mmap gave an address outside the window or inside a host page";
+            if (mode != 1 || !below || got != address) {
+                if (got < kWindow || got + span.count * kPage > At(kAreas[0].count - 1) + kPage || got % kPage != 0 ||
+                    (got % (host_ * kPage) != 0 && got != address)) {
+                    return "mmap gave an address outside the window or inside a host page";
+                }
+                span.first = (got - kWindow) / kPage;
             }
-            span.first = (got - kWindow) / kPage;
             if (!AllFree(span)) {
                 return "mmap gave memory that is in use";
             }
@@ -1185,7 +1248,9 @@ private:
         }
 
         const Span grown{from.first + old_count, new_count - std::min(old_count, new_count)};
-        const bool in_place = !fixed && head.what == kPlain && AllFree(grown) &&
+        const bool into_the_containers = At(from.first) + old_count * kPage <= kLowEnd &&
+                                         At(from.first) + new_count * kPage > kLowEnd;
+        const bool in_place = !fixed && head.what == kPlain && AllFree(grown) && !into_the_containers &&
                               !Beside(grown, true, true, [](const Page& page) { return page.what == kFile; });
         const Span moved{from.first, std::min(old_count, new_count)};
         if (fixed && new_count < old_count) {
@@ -1320,19 +1385,24 @@ private:
         return "";
     }
 
-    // Host pages of the window without a guest page hold no memory.
+    // Host pages the guest maps in, without a guest page, hold no memory;
+    // one the container had is its own business (the arena keeps the memory).
     std::string CheckGivenBack() {
-        std::uint32_t run = 0;
-        for (std::uint32_t first = 0; first <= kAreas[0].count; first += host_) {
-            if (first < kAreas[0].count && AllFree({first, host_})) {
-                ++run;
-                continue;
+        for (const Area& area : {kAreas[0], kAreas[3]}) {
+            std::uint32_t run = 0;
+            for (std::uint32_t first = 0; first <= area.count; first += host_) {
+                const auto held = held_.begin() + area.first + first;
+                if (first < area.count && AllFree({area.first + first, host_}) &&
+                    std::find(held, held + host_, true) == held + host_) {
+                    ++run;
+                    continue;
+                }
+                const std::uint32_t start = area.first + first - run * host_;
+                if (run != 0 && !NoneResident(world_.At(At(start)), std::size_t{run} * host_ * kPage, 10)) {
+                    return "freed memory at " + Hex(At(start)) + " did not go back to the kernel";
+                }
+                run = 0;
             }
-            const std::uint32_t start = first - run * host_;
-            if (run != 0 && !NoneResident(world_.At(At(start)), std::size_t{run} * host_ * kPage, 10)) {
-                return "freed memory at " + Hex(At(start)) + " did not go back to the kernel";
-            }
-            run = 0;
         }
         return "";
     }
@@ -1431,6 +1501,7 @@ private:
     std::vector<Page> pages_;
     std::vector<unsigned char> file_;  // the byte each page of the file is full of
     std::vector<Span> kept_;
+    std::vector<bool> held_ = std::vector<bool>(kAll);  // pages the container ever mapped
     std::uint32_t brk_ = 0;  // the break, from kBrk
     int maps_ = 0;
     unsigned char next_ = 0;
@@ -1793,6 +1864,7 @@ int main(int argc, char** argv) {
                                   : "nothing is mapped at the last page, 16 KiB host pages",
                     200, [&](prop::Random& random) { return TopPages(random, host); });
         SmallPages(host);
+        LowHints(host);
         SharedFiles(host);
         GrowingFiles(host);
         GivenBack(host);

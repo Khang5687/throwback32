@@ -517,23 +517,22 @@ std::uint32_t GuestMemory::Map(std::uint32_t address, std::uint32_t length, int 
         // has its last one for itself (MapSharedFile), or it would be a copy.
         const std::uint64_t hint = address;
         const bool shared_file = !anonymous && (flags & kMapShared) != 0;
-        if (hint != 0 && (hint & (kPageSize - 1)) == 0 &&
-            hint >= window_start_ && hint + size <= window_limit_ &&
+        const bool in_window = hint >= window_start_ && hint + size <= window_limit_;
+        const bool low = hint >= kLowestHint && hint + size <= kLowHintEnd;
+        if (hint != 0 && (hint & (kPageSize - 1)) == 0 && (in_window || low) &&
             !Overlaps(hint, hint + size) && !SharedLive(HostDown(hint), HostUp(hint + size)) &&
             (!shared_file || (HostDown(hint) == hint && !Overlaps(hint + size, HostUp(hint + size)) &&
-                              !AnyMapped(hint + size, HostUp(hint + size))))) {
+                              !AnyMapped(hint + size, HostUp(hint + size)))) &&
+            !HasForeignMapping(hint, hint + size)) {
             start = address;
         } else {
             start = FindGap(size);
-            if (start == 0) {
+            // Only this class's own ranges are in live_, so a gap it found can
+            // still be inside the heap, an image or a thread stack. Mapping there
+            // would hand the guest memory that already belongs to something else.
+            if (start == 0 || HasForeignMapping(start, start + size)) {
                 return fail(ENOMEM);
             }
-        }
-        // Only this class's own ranges are in live_, so a gap it found can still
-        // be inside the heap, an image or a thread stack. Mapping there would
-        // hand the guest memory that already belongs to something else.
-        if (HasForeignMapping(start, start + size)) {
-            return fail(ENOMEM);
         }
     }
 
@@ -1105,7 +1104,9 @@ GuestMemory::RemapResult GuestMemory::Remap(std::uint32_t old_address, std::uint
     const std::uint64_t old_end = old_start + old_size;
     const std::uint64_t grown_end = old_start + new_size;
     std::pair<std::uint64_t, std::uint64_t> used;
+    // A low range (a wished address) never grows into the container's pages.
     if (!fixed && model.anonymous && grown_end <= kTaskSize && grown_end <= arena_.Size() &&
+        (old_end > kLowHintEnd || grown_end <= kLowHintEnd) &&
         !Overlaps(old_end, grown_end) && !HasForeignMapping(old_end, grown_end) &&
         !SharedLive(old_end, HostUp(grown_end)) &&
         (used = arena_.UsedPages(old_end, grown_end),

@@ -11,6 +11,8 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - A game from the Android 10 days that keeps files in its own folder, such as Minetest, can save there: when Android
   refuses it, the module gives that one game the old-style storage it was made for, and says so once. The game can
   then reach all your shared files, as on Android 9. Turning the module off takes it back.
+- A game that asks for memory at a low address now gets it, as on Android. A game that loads its own program file
+  (七夜HD) stopped at start without this.
 
 ## 0.2.5
 

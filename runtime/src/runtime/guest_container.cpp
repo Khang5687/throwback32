@@ -183,6 +183,9 @@ constexpr std::uint32_t kKuserPageAddr = 0xffff0000;
 // mapping; the page is between the main stack and the stub region, which nothing
 // else claims.
 constexpr std::uint32_t kWorkerJobsAddr = 0x00d00000;
+// The lowest page mapped after the guest runs: below it the guest may take
+// memory by asking for the address, so nothing may be added there late.
+static_assert(kWorkerJobsAddr >= GuestMemory::kLowHintEnd);
 // One context per platform thread that is inside a guest call. Unity reaches
 // native code from a dozen Java threads (network, audio, the engine's own), so
 // the pool covers the peak of a busy engine rather than the container's

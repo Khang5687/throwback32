@@ -1,4 +1,4 @@
-// Modified for Throwback32: MAP_SHARED file mappings are the host file mapped into the arena, so two views of one file alias (ashmem/memfd mirrors, JIT RW+RX views); each range keeps its protection, file and offset; PROT_NONE is enforced (the pages fault); the guest's /proc/self/maps is written from this table; nothing is mapped at or above 0xfffff000, the 32-bit task size of an arm64 kernel; Sync is msync; Remap is mremap; KeepOnUnmap leaves chosen pages mapped through one munmap; the guest keeps 4 KiB pages on a 16 KiB kernel.
+// Modified for Throwback32: MAP_SHARED file mappings are the host file mapped into the arena, so two views of one file alias (ashmem/memfd mirrors, JIT RW+RX views); each range keeps its protection, file and offset; PROT_NONE is enforced (the pages fault); the guest's /proc/self/maps is written from this table; nothing is mapped at or above 0xfffff000, the 32-bit task size of an arm64 kernel; Sync is msync; Remap is mremap; KeepOnUnmap leaves chosen pages mapped through one munmap; the guest keeps 4 KiB pages on a 16 KiB kernel; an address that is only a wish is taken below the mmap window too (kLowestHint to kLowHintEnd), and one the container holds moves instead of failing.
 #pragma once
 
 #include <cstdint>
@@ -43,6 +43,15 @@ class GuestArena;
 // these concurrently.
 class GuestMemory {
 public:
+    // Below the mmap window a wished address (mmap without MAP_FIXED) is taken
+    // from kLowestHint, Android's vm.mmap_min_addr, up to kLowHintEnd: an engine
+    // with its own loader asks for the address it was linked at (七夜HD:
+    // 0x12000). From kLowHintEnd up to the window the container maps pages only
+    // when it needs them (guest_container.cpp: contexts, signal stubs, HLE
+    // stubs and data, heap, images), so a free page there is not the guest's.
+    static constexpr std::uint32_t kLowestHint = 0x00008000;
+    static constexpr std::uint32_t kLowHintEnd = 0x00d00000;
+
     GuestMemory(GuestArena& arena, std::uint32_t map_start, std::uint32_t map_limit,
                 std::uint32_t brk_base, std::uint32_t brk_limit);
     GuestMemory(const GuestMemory&) = delete;
