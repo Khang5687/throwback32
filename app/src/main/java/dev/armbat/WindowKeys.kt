@@ -37,9 +37,15 @@ internal class WindowKeys(private val manager: () -> WindowManager) {
         private var ours = false
         private var changes = 0
         private var heard = 0
+        private var watched = false
+        private var focused = false
 
-        /** The window takes no keys, and Android knows. */
-        val gone: Boolean get() = given && heard == changes
+        /**
+         * The window takes no keys, Android knows, and the thread has taken
+         * note that they are gone. Android sends that note a moment after the
+         * change, and ends an app that leaves it unread for 5 s.
+         */
+        val gone: Boolean get() = given && heard == changes && !focused
 
         fun ask() {
             handler.post(::apply)
@@ -50,6 +56,7 @@ internal class WindowKeys(private val manager: () -> WindowManager) {
             if (settled || given == away || root.parent == null) {
                 return@withLock
             }
+            watch()
             given = away
             val params = root.layoutParams as WindowManager.LayoutParams
             if (given) {
@@ -69,6 +76,20 @@ internal class WindowKeys(private val manager: () -> WindowManager) {
                 }
             }
         }
+
+        private fun watch() {
+            if (watched) {
+                return
+            }
+            watched = true
+            focused = root.hasWindowFocus()
+            root.viewTreeObserver.addOnWindowFocusChangeListener { now ->
+                lock.withLock {
+                    focused = now
+                    answers.signalAll()
+                }
+            }
+        }
     }
 
     private val lock = ReentrantLock()
@@ -77,7 +98,8 @@ internal class WindowKeys(private val manager: () -> WindowManager) {
 
     // Nothing changes from the stop to the return: a change puts the window's
     // own entry back into the platform's list, which ThreadWindows has replaced.
-    private var settled = false
+    var settled = false
+        private set
 
     /** The activity pauses. Its game is told after this, so the threads hear of the keys first. */
     fun leaving() = lock.withLock {
@@ -131,7 +153,7 @@ internal class WindowKeys(private val manager: () -> WindowManager) {
     /** The game has ended, and its windows with it. */
     fun forget() = lock.withLock { windows.clear() }
 
-    private companion object {
+    companion object {
         /** A thread that answers has done so long before, while the game went off the screen. */
         const val PATIENCE_MS = 300L
     }

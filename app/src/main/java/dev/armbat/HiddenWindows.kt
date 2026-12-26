@@ -5,6 +5,8 @@ import android.os.Looper
 import android.view.View
 import android.view.inspector.WindowInspector
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The game's dialogs and popups while the library lies over the game: out of
@@ -33,6 +35,21 @@ internal class HiddenWindows {
                 }
             }
         }
+    }
+
+    /**
+     * [hide], and Android has heard of it from each window's thread; false when
+     * one did not come to it in [patience] ms.
+     */
+    fun hideNow(patience: Long, wanted: (View) -> Boolean): Boolean {
+        hide(wanted)
+        val others = hidden.filter { it.parent != null && it.handler?.looper != Looper.myLooper() }
+        val told = CountDownLatch(others.size)
+        for (root in others) {
+            // Hidden first; what is posted after that waits until the window is laid out.
+            root.post { root.post(told::countDown) }
+        }
+        return told.await(patience, TimeUnit.MILLISECONDS)
     }
 
     /** Shows them again. One the game closed or hid itself meanwhile stays so. */

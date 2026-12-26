@@ -91,6 +91,46 @@ class WindowKeysTest {
         assertFalse("still to be told", root.untold)
     }
 
+    /** What Android's input service tells the window; the thread reads it like any other message. */
+    private fun View.androidSaysFocus(focus: Boolean) {
+        val root = parent
+        val tell = root.javaClass.methods.single { it.name == "windowFocusChanged" }
+        tell.invoke(root, *arrayOf<Any>(focus, false).copyOf(tell.parameterCount))
+    }
+
+    /**
+     * The app is opened with the game on the screen: the note that the keys are
+     * gone comes a moment after the change. Android ends an app whose thread
+     * leaves it unread, and a thread that waits for its surface does.
+     */
+    @Test
+    fun theSurfaceStaysUntilTheThreadKnowsThatTheKeysAreGone() {
+        val root = gameWindow()
+        root.androidSaysFocus(true)
+        onGameThread()
+        assertTrue(root.hasWindowFocus())
+        val late = Thread {
+            while (root.takesKeys) Thread.sleep(1)
+            Thread.sleep(60)
+            root.androidSaysFocus(false)
+        }
+        keys.leaving()
+        late.start()
+        assertTrue(keys.settle())
+        assertFalse(root.hasWindowFocus())
+        late.join()
+
+        // And again, with the note never coming.
+        keys.back()
+        root.androidSaysFocus(true)
+        repeat(3) { onGameThread() }
+        keys.leaving()
+        assertFalse(keys.settle())
+        keys.back()
+        repeat(3) { onGameThread() }
+        assertTrue(root.takesKeys)
+    }
+
     @Test
     fun aThreadThatDoesNotAnswerHoldsNobodyAndChangesNothingLater() {
         val root = gameWindow()

@@ -9,6 +9,7 @@ import android.os.Looper
 import android.view.View
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -80,6 +81,33 @@ class HiddenWindowsTest {
             windows.show()
             onGameThread()
         }
+    }
+
+    /** The game is still on the screen, and its surface goes next. */
+    @Test
+    fun aWindowIsGoneForAndroidBeforeTheGameLosesItsSurface() {
+        val root = gameWindow().root
+        onGameThread()
+        // Set while ViewRootImpl has yet to lay the window out, which is when Android hears of it.
+        val untold = root.parent.javaClass.getDeclaredField("mTraversalScheduled").apply { isAccessible = true }
+        assertTrue(windows.hideNow(20_000) { it !== activity.window.decorView })
+        assertEquals(View.INVISIBLE, root.visibility)
+        assertFalse(untold.getBoolean(root.parent))
+        windows.show()
+        onGameThread()
+        assertEquals(View.VISIBLE, root.visibility)
+    }
+
+    @Test
+    fun aThreadThatIsLateHoldsNobodyAndItsWindowIsBack() {
+        val root = gameWindow().root
+        val surface = CountDownLatch(1)
+        Handler(thread.looper).post { surface.await(20, TimeUnit.SECONDS) }
+        assertFalse(windows.hideNow(50) { it !== activity.window.decorView })
+        windows.show()
+        surface.countDown()
+        onGameThread()
+        assertEquals(View.VISIBLE, root.visibility)
     }
 
     @Test

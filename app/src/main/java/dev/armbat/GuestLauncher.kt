@@ -3308,14 +3308,26 @@ class GuestLauncher(private val host: Activity) {
      * Whether the library may come over the archive. Not while a window of the
      * archive holds on to the keys ([WindowKeys]): Back would freeze the
      * library, and Android would end the process.
+     *
+     * With the archive still on the screen (a notification was tapped, or the
+     * library's icon beside it in split screen) its windows are hidden here
+     * too: once [cover] has taken its surface, their thread may answer nobody,
+     * and one left in sight would take the library's touches.
      */
     fun libraryFits(): Boolean {
-        val fits = presence.covered || windowKeys.settle()
+        if (presence.covered) {
+            return true
+        }
+        val left = windowKeys.settled
+        val fits = windowKeys.settle() && (left || hiddenWindows.hideNow(WindowKeys.PATIENCE_MS, ::notOurs))
         if (!fits) {
-            ArmbatLog.w(TAG, "windows: one on the game's own thread keeps the keys; the game comes back, not the library")
+            hiddenWindows.show()
+            ArmbatLog.w(TAG, "windows: one on the game's own thread does not answer; the game stays, not the library")
         }
         return fits
     }
+
+    private fun notOurs(root: View): Boolean = root !== host.window.decorView
 
     /**
      * The library goes over the archive, which is paused and stopped as if
@@ -3332,7 +3344,7 @@ class GuestLauncher(private val host: Activity) {
                 it.frame.cover()
                 settleDown(it, stop = true)
             }
-            hiddenWindows.hide { it !== host.window.decorView }
+            hiddenWindows.hide(::notOurs)
             val orientation = host.requestedOrientation
             host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             presence.holdOrientation(orientation)
