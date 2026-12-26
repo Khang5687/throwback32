@@ -1,5 +1,6 @@
 package android.app;
 
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.Surface;
@@ -8,6 +9,8 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewGroup.LayoutParams;
+import android.view.ViewTreeObserver;
+import android.view.WindowManager;
 import java.lang.reflect.Field;
 
 /**
@@ -24,7 +27,8 @@ import java.lang.reflect.Field;
  * android.app.NativeActivity to the class it is defining, and refuses anything
  * else. The container's guest class loader answers the name with this dex.
  */
-public class NativeActivity extends Activity implements SurfaceHolder.Callback2 {
+public class NativeActivity extends Activity
+        implements SurfaceHolder.Callback2, ViewTreeObserver.OnGlobalLayoutListener {
     private static final String TAG = "Armbat";
     /** The platform class's own key, for a state that crosses between them. */
     private static final String KEY_NATIVE_SAVED_STATE = "android:native_state";
@@ -74,13 +78,21 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback2 
         }
     }
 
+    private View content;
+    private final Rect lastContent = new Rect();
+    private int windowWidth;
+    private int windowHeight;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         getWindow().takeSurface(this);
-        View content = new View(this);
+        // The soft keyboard makes the content smaller, not the window (GuestFrame.keyboard).
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        content = new View(this);
         setContentView(content);
+        content.getViewTreeObserver().addOnGlobalLayoutListener(this);
         ((ViewGroup) getWindow().getDecorView()).addView(new WindowSurface(content),
                 new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
@@ -95,11 +107,20 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback2 
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        windowWidth = 0;
+        windowHeight = 0;
         call("windowCreated", Surface.class, holder.getSurface());
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        // The first one is the size the window was made with, and the archive has that.
+        boolean resized = windowWidth != 0 && (width != windowWidth || height != windowHeight);
+        windowWidth = width;
+        windowHeight = height;
+        if (resized) {
+            call("windowResized", null, null);
+        }
     }
 
     @Override
@@ -109,6 +130,27 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback2 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         call("windowDestroyed", null, null);
+    }
+
+    /** Where the content lies in the window; content that is no longer in it says nothing, as in the platform. */
+    @Override
+    public void onGlobalLayout() {
+        if (!content.isAttachedToWindow()) {
+            return;
+        }
+        Rect now = new Rect(0, 0, content.getWidth(), content.getHeight());
+        ((ViewGroup) getWindow().getDecorView()).offsetDescendantRectToMyCoords(content, now);
+        if (now.equals(lastContent)) {
+            return;
+        }
+        lastContent.set(now);
+        try {
+            Object instance = natives();
+            instance.getClass().getMethod("contentRect", int.class, int.class, int.class, int.class)
+                    .invoke(instance, now.left, now.top, now.right, now.bottom);
+        } catch (Throwable error) {
+            Log.e(TAG, "guest contentRect failed", error);
+        }
     }
 
     @Override
@@ -158,7 +200,7 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback2 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        send(6);
+        call("windowFocus", boolean.class, hasFocus);
     }
 
     /**

@@ -5,6 +5,8 @@ touch and key reaches the game, in order, and Android hears what the game did wi
 whether the game has a native window: Unity's activity draws on a view of its own and never gets one, and
 while the module waited for that window, Stack got no touch.
 
+A game also hears how much of its window the soft keyboard leaves free; its window does not change with it.
+
 The code is the part of tb32_runtime.cpp between two of its lines, with the real queue (guest_input.cpp) and the
 real held keys, a made-up Android on one side and a made-up game on the other."""
 
@@ -27,6 +29,7 @@ HARNESS = r"""
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -43,6 +46,7 @@ struct AInputQueue { std::deque<AInputEvent*> waiting; int (*ready)(int, int, vo
 struct ALooper {};
 struct ANativeWindow {};
 struct ANativeActivity {};
+struct ARect { std::int32_t left, top, right, bottom; };
 enum { AINPUT_EVENT_TYPE_KEY = 1, AINPUT_EVENT_TYPE_MOTION = 2, ALOOPER_POLL_CALLBACK = -2, ALOOPER_EVENT_INPUT = 1 };
 std::string g_android, g_game;  // what each side heard
 
@@ -90,6 +94,10 @@ void LogText(LogLevel, const char*, std::string_view) {}
 class GuestContainer {
 public:
     std::string NotifyNative(int, std::uint32_t, bool) { return std::string(); }
+    std::string NotifyContentRect(const std::array<std::int32_t, 4>& rect) {
+        for (const std::int32_t edge : rect) g_game += " " + std::to_string(edge);
+        return std::string();
+    }
     std::vector<std::uint8_t> SaveNativeState() { return {}; }
     std::uint32_t NativeWindow() const { return window_; }
     std::string SetNativeWindow(void* window) {
@@ -110,7 +118,7 @@ armbat::GuestContainer* g_container = nullptr;
 #include "part.inc"
 
 // argv: Q/q the platform's queue comes/goes, W/w the window does, T<n> a touch at x = n, K<n> a key the game takes,
-// B<n> a key it leaves alone.
+// B<n> a key it leaves alone, C<n> the keyboard leaves the window's upper n rows free.
 int main(int argc, char** argv) {
     g_container = new armbat::GuestContainer;
     ANativeWindow window;
@@ -127,6 +135,9 @@ int main(int argc, char** argv) {
             HostOnNativeWindowCreated(nullptr, &window);
         } else if (what == 'w') {
             HostOnNativeWindowDestroyed(nullptr, &window);
+        } else if (what == 'C') {
+            const ARect rect = {1, 2, 1920, number};
+            HostOnContentRectChanged(nullptr, &rect);
         } else {
             queue->waiting.push_back(new AInputEvent{what == 'T' ? AINPUT_EVENT_TYPE_MOTION : AINPUT_EVENT_TYPE_KEY, number});
             queue->ready(0, 0, queue->data);
@@ -165,13 +176,15 @@ def build(folder):
 def life(random):
     """An activity's windows as Android opens and closes them, with input whenever it has a queue."""
     own_view = random.random() < 0.5  # Window.takeSurface(null): no native window, ever
-    steps, sent = [], []
+    steps, sent, heard = [], [], []
 
     def some_input():
         for _ in range(random.randrange(4)):
-            kind, number = random.choice("TTTKB"), random.randrange(1, 2000)
+            kind, number = random.choice("TTTKBC"), random.randrange(1, 2000)
             steps.append(kind + str(number))
-            sent.append((kind, number))
+            heard.extend(["1", "2", "1920", str(number)] if kind == "C" else [str(number)])
+            if kind != "C":
+                sent.append((kind, number))
 
     for _ in range(random.randrange(1, 4)):  # the activity's window goes and comes back
         steps.append("Q")
@@ -188,7 +201,7 @@ def life(random):
     if run.returncode != 0:
         return "%s: exit %d, %s" % (" ".join(steps), run.returncode, run.stderr.decode()[-400:])
     game, android = run.stdout.decode().split("\n")[:2]
-    if game.split() != [str(number) for _, number in sent]:
+    if game.split() != heard:
         return "%s: the game got '%s'" % (" ".join(steps), game.strip())
     if android.split() != [str(number) + ("-" if kind == "B" else "+") for kind, number in sent]:
         return "%s: Android heard '%s'" % (" ".join(steps), android.strip())
@@ -197,7 +210,7 @@ def life(random):
 folder = tempfile.mkdtemp(prefix="tb32-input-")
 try:
     program = build(folder)
-    prop.check("input: every touch and key reaches the game", 300, life)
+    prop.check("input: every touch, key and content rect reaches the game", 300, life)
 finally:
     shutil.rmtree(folder)
 prop.finish()

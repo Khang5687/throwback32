@@ -44,6 +44,63 @@ std::uint32_t Call(const char* name, const std::vector<std::uint32_t>& args) { r
 
 std::int32_t Between(Random& random, std::int64_t low, std::int64_t high) { return static_cast<std::int32_t>(random.Range(low, high)); }
 
+// ---- the soft keyboard ----------------------------------------------------------
+
+// The Java objects of a request, each named by the call that answers it, and
+// what the input method manager was asked.
+std::string g_asked;
+
+jobject JavaObject(const char* name) {
+    static std::set<std::string> names;
+    return reinterpret_cast<jobject>(const_cast<std::string*>(&*names.insert(name).first));
+}
+const std::string& JavaName(const void* object) { return *static_cast<const std::string*>(object); }
+
+JNIEnv* KeyboardEnvironment() {
+    static JNINativeInterface table = [] {
+        JNINativeInterface t{};
+        t.GetObjectClass = [](JNIEnv*, jobject object) { return static_cast<jclass>(object); };
+        t.GetMethodID = [](JNIEnv*, jclass, const char* name, const char*) { return reinterpret_cast<jmethodID>(JavaObject(name)); };
+        t.NewStringUTF = [](JNIEnv*, const char* text) { return static_cast<jstring>(JavaObject(text)); };
+        t.CallObjectMethodV = [](JNIEnv*, jobject, jmethodID method, va_list) { return JavaObject(JavaName(method).c_str()); };
+        t.CallBooleanMethodV = [](JNIEnv*, jobject object, jmethodID method, va_list args) -> jboolean {
+            const jobject target = va_arg(args, jobject);
+            g_asked += JavaName(object) + "." + JavaName(method) + "(" + JavaName(target) + ", " + std::to_string(va_arg(args, jint)) + ")";
+            return JNI_TRUE;
+        };
+        t.PushLocalFrame = [](JNIEnv*, jint) -> jint { return JNI_OK; };
+        t.PopLocalFrame = [](JNIEnv*, jobject) -> jobject { return nullptr; };
+        t.ExceptionCheck = [](JNIEnv*) -> jboolean { return JNI_FALSE; };
+        t.ExceptionClear = [](JNIEnv*) {};
+        return t;
+    }();
+    static JNIEnv environment;
+    environment.functions = &table;
+    return &environment;
+}
+
+// The guest's request names the window's decor, the one view Android serves
+// while no other has the focus. In the root module too, where the platform's
+// own function would name a view that is never served.
+std::string KeyboardProperty(Random& random) {
+    armbat::FakeJniBridge bridge;
+    bridge.environment = KeyboardEnvironment;
+    bridge.resolve = [](std::uint32_t handle) { return handle == 7 ? JavaObject("activity") : nullptr; };
+    armbat::FakeBridge() = &bridge;
+    int platform_activity = 0;
+    const bool module = random.Chance(50);
+    armbat::SetHostNativeActivity(module ? &platform_activity : nullptr);
+    g_guest->Put<std::uint32_t>(kInto + 12, 7);  // ANativeActivity.clazz
+    const bool show = random.Chance(50);
+    const std::uint32_t flags = random.Below(4);
+    g_asked.clear();
+    Call(show ? "ANativeActivity_showSoftInput" : "ANativeActivity_hideSoftInput", {kInto, flags});
+    armbat::SetHostNativeActivity(nullptr);
+    armbat::FakeBridge() = nullptr;
+    const std::string expected = std::string("getSystemService.") + (show ? "showSoftInput(getDecorView, " : "hideSoftInputFromWindow(getWindowToken, ") + std::to_string(flags) + ")";
+    return g_asked == expected ? "" : std::string(module ? "module" : "app") + ": asked '" + g_asked + "', not '" + expected + "'";
+}
+
 // ---- assets ---------------------------------------------------------------------
 
 struct File {
@@ -630,6 +687,9 @@ int main(int argc, char** argv) {
         return 0;
     });
 
+    media::Provide("ANativeActivity_showSoftInput", +[](void*, std::uint32_t) { g_asked += "the platform's own"; });
+    media::Provide("ANativeActivity_hideSoftInput", +[](void*, std::uint32_t) { g_asked += "the platform's own"; });
+
     media::Guest guest;
     g_guest = &guest;
     armbat::GuestKernel kernel(guest.Machine(), guest.Arena());
@@ -651,6 +711,7 @@ int main(int argc, char** argv) {
     prop::Check("assets: a directory lists its files", 300, DirectoryProperty);
     prop::Check("input: every getter answers the event's field, for each event still out", 40, [](Random& random) { return InputProperty(random, 8); });
     prop::Check("bitmap: the guest's pixels are the Java bitmap's", 400, BitmapProperty);
+    prop::Check("keyboard: asked for with the window's decor, in the app and in the module", 100, KeyboardProperty);
     prop::Check("window: references, size and format are the platform's", 500, [](Random& random) { return WindowProperty(random, false); });
     prop::Check("assets: seek64 reads its offset where the ABI puts it", 50, [](Random& random) { return AssetProperty(random, {.seek64 = true}); });
     prop::Check("assets: an empty file has a buffer", 50, [](Random& random) { return AssetProperty(random, {.empty = true}); });

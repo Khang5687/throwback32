@@ -2051,16 +2051,12 @@ jobject CallObject(JNIEnv* env, jobject object, const char* name, const char* si
 
 // ANativeActivity_showSoftInput and _hideSoftInput. The activity is
 // ANativeActivity.clazz (offset 12); the flags are InputMethodManager's.
+//
+// They ask with the window's decor, as games do from their own JNI. The
+// platform's functions, which the root module could call, ask with the content
+// view of NativeActivity: that one never has the focus, and InputMethodManager
+// refuses it ("is not served").
 void SetSoftInput(HleCall& call, bool show, std::uint32_t flags) {
-    using Request = void (*)(void*, std::uint32_t);
-    static const auto platform_show = HostActivityFunction<Request>("ANativeActivity_showSoftInput");
-    static const auto platform_hide = HostActivityFunction<Request>("ANativeActivity_hideSoftInput");
-    const Request request = show ? platform_show : platform_hide;
-    if (void* host = g_host_native_activity.load(std::memory_order_acquire);
-        host != nullptr && request != nullptr) {
-        request(host, flags);
-        return;
-    }
     JniBridge* bridge = CurrentJniBridge();
     JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
     std::uint32_t clazz = 0;
@@ -2747,9 +2743,7 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         ARMBAT_LOG_INFO("Armbat", "ANativeActivity_setWindowFlags(add=0x%x, remove=0x%x) posted",
                         add, remove);
     });
-    // Throwback32: the soft keyboard. The platform's activity where there is
-    // one; otherwise the input method manager on the activity's own view, which
-    // is what android.app.NativeActivity asks.
+    // Throwback32: the soft keyboard (SetSoftInput).
     registry.Add("ANativeActivity_showSoftInput",
                  [](HleCall& call) { SetSoftInput(call, true, call.Arg(1)); });
     registry.Add("ANativeActivity_hideSoftInput",

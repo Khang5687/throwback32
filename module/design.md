@@ -71,15 +71,16 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
     own 32-bit `ANativeActivity` and runs the guest entry (`GuestContainer::StartNativeActivity`, the container's
     code), then fills the platform's callback table with host functions that forward each callback to the guest's
     table (`NotifyNative`): lifecycle, focus, window (`SetNativeWindow`, one extra window reference that it gives
-    back on destroy), configuration, low memory. The guest gets its input queue when the platform hands its own
-    over, window or not: older Unity games draw on a view of their own and never get a window here. The
-    platform's `AInputQueue` is read on the UI thread's looper and
+    back on destroy), the content rect, configuration, low memory. The guest gets its input queue when the
+    platform hands its own over, window or not: older Unity games draw on a view of their own and never get a
+    window here. The platform's `AInputQueue` is read on the UI thread's looper and
     each event is copied into the guest's queue (`GuestInputQueue`). A touch is finished as handled at once; a key
     is held until the guest finishes its copy, and gets the guest's answer (`held_keys.h`), so Back that the game
     left alone reaches the activity. After 4 s without an answer it counts as handled, before Android calls the
     app stuck. Saved state is copied out of the guest (`SaveNativeState`) and back in with its `onCreate`.
     `ANativeActivity_finish`, `_setWindowFlags` and `_setWindowFormat` from the guest reach the platform's
-    activity (`armbat::SetHostNativeActivity`). Not forwarded: `onContentRectChanged`.
+    activity (`armbat::SetHostNativeActivity`). `ANativeActivity_showSoftInput` does not: the platform asks for the
+    keyboard with a view that never has the focus, and gets none. The guest's call asks with the window's decor.
 11. **The early world.** The guest's bionic, linker and lent threads need nothing of the app. A process that loaded
     an app library in its last run (`code_cache/tb32-early-<process>`) boots them from `initialize`, on a thread of
     its own (`GuestContainer::Boot`), while Android binds the app; the first library load takes the world over as

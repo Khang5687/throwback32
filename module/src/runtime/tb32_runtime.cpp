@@ -858,6 +858,13 @@ void HostOnInputQueueDestroyed(ANativeActivity*, AInputQueue* queue) {
     g_keys.Forget(queue);
 }
 
+// All a phone tells a native game of an open keyboard's size: its window stays as large as it was.
+void HostOnContentRectChanged(ANativeActivity*, const ARect* rect) {
+    if (g_container != nullptr) {
+        LogReport(g_container->NotifyContentRect({rect->left, rect->top, rect->right, rect->bottom}));
+    }
+}
+
 void HostOnConfigurationChanged(ANativeActivity*) { Notify(14, 0, false); }
 void HostOnLowMemory(ANativeActivity*) { Notify(15, 0, false); }
 
@@ -931,9 +938,9 @@ void HostNativeActivityOnCreate(ANativeActivity* activity, void* saved_state, si
     callbacks->onNativeWindowDestroyed = &HostOnNativeWindowDestroyed;
     callbacks->onInputQueueCreated = &HostOnInputQueueCreated;
     callbacks->onInputQueueDestroyed = &HostOnInputQueueDestroyed;
+    callbacks->onContentRectChanged = &HostOnContentRectChanged;
     callbacks->onConfigurationChanged = &HostOnConfigurationChanged;
     callbacks->onLowMemory = &HostOnLowMemory;
-    // onContentRectChanged stays null: its ARect would have to live in guest memory, and the glue only records it.
     RT_LOG("native activity: %s ran; platform callbacks wired", g_activity_entry.c_str());
 }
 

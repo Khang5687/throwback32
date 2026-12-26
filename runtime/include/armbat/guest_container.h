@@ -1,8 +1,10 @@
 // Modified for Throwback32: adds FindExport, which also opens libraries LoadApk deferred; LoadApk takes the split APKs of a split install; Apk() exposes the opened archive; OpenGuestFile and CallHere load an ARMv7 library file by path at run time; LateLibraryPath names the file of an archive library that is still closed after launch; IsArchiveCopy.
 // Also: SetNativeLibraryDir (an installed app's library folder maps to the container's copies); StartNativeActivity takes the entry point's name; NativeWindow.
 // Also: Boot starts the guest world before the archive is known; a native activity's saved state goes in with StartNativeActivity and comes out of SaveNativeState.
+// Also: NotifyContentRect.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -184,6 +186,10 @@ public:
     // Delivers one ANativeActivity callback. `has_argument` says whether the
     // callback takes a second parameter (a window, an input queue, a rect).
     std::string NotifyNative(int index, std::uint32_t argument, bool has_argument);
+    // onContentRectChanged: the part of the window nothing covers, in its own
+    // pixels (left, top, right, bottom). A soft keyboard makes it smaller; the
+    // window itself keeps its size.
+    std::string NotifyContentRect(const std::array<std::int32_t, 4>& rect);
 
     // The host window behind the guest's surface: registered, then announced to
     // the archive as onNativeWindowCreated. Null announces its destruction.

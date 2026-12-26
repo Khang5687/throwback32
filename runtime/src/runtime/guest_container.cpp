@@ -46,6 +46,7 @@
 // Also: SaveTranslations is called before bionic boots, so the boot's own blocks come from an earlier run too; symbol names are read from a mapped library (MappedFile) instead of a copy of the whole file; the contexts line says how long making them took and how much of it was building machines.
 // Also: a guest path on shared storage reaches its file however its capital letters are written (SharedStorageName).
 // Also: LoadApk leaves the libraries of an Apportable game (libv.so) closed until its Java side loads them; IsArchiveCopy.
+// Also: NotifyContentRect.
 #include "armbat/guest_container.h"
 
 #include <strings.h>
@@ -1895,6 +1896,21 @@ std::string GuestContainer::NotifyNative(int index, std::uint32_t argument, bool
     }
     std::string note;
     impl_->CallActivity(index, callback, args, &note);
+    return note;
+}
+
+std::string GuestContainer::NotifyContentRect(const std::array<std::int32_t, 4>& rect) {
+    constexpr int kOnContentRectChanged = 13;
+    // const ARect*, which the platform keeps for the length of the call only.
+    const std::uint32_t at = impl_->ActivityCallback(kOnContentRectChanged) != 0
+                                 ? impl_->heap->Allocate(sizeof(rect))
+                                 : 0;
+    if (at == 0) {
+        return std::string();
+    }
+    std::memcpy(impl_->arena.Ptr(at), rect.data(), sizeof(rect));
+    std::string note = NotifyNative(kOnContentRectChanged, at, true);
+    impl_->heap->Release(at);
     return note;
 }
 

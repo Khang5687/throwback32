@@ -31,6 +31,13 @@ static void on_queue(ANativeActivity* activity, AInputQueue* queue) {
     AInputQueue_attachLooper(queue, ALooper_prepare(0), 1, NULL, NULL);
 }
 
+static ARect g_content;
+
+static void on_content(ANativeActivity* activity, const ARect* rect) {
+    (void)activity;
+    g_content = *rect;
+}
+
 void ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t size) {
     g_given_size = size;
     if (saved != NULL && size <= sizeof(g_given)) {
@@ -39,6 +46,13 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t siz
     g_main_in_create = gettid() == getpid();
     activity->callbacks->onSaveInstanceState = on_save;
     activity->callbacks->onInputQueueCreated = on_queue;
+    activity->callbacks->onContentRectChanged = on_content;
+}
+
+// One edge of the last content rect: 0 left, 1 top, 2 right, 3 bottom.
+int native_state_content(int edge) {
+    const int edges[] = {g_content.left, g_content.top, g_content.right, g_content.bottom};
+    return edges[edge];
 }
 
 // The size of the state onCreate got when it is the one on_save made, 0 for

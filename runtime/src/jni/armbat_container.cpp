@@ -9,6 +9,7 @@
 // Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough), and its native PendingIntent factories to GuestPendingIntents (MakePendingThrough).
 // Also: GuestNatives.libraryLoaded takes the path a System.load gave (LateLibraryPath).
 // Also: loadArchive gives the bridge the Java VM before the archive's libraries open (JniBridge::UseVm).
+// Also: GuestNatives.windowFocus, windowResized and contentRect tell the archive's native activity of its window's focus, size and free part.
 #include <jni.h>
 
 #include <android/log.h>
@@ -694,6 +695,38 @@ Java_dev_armbat_GuestNatives_windowCreated(JNIEnv* env, jobject /*self*/, jobjec
     LogLines(g_container->SetNativeWindow(window));
 }
 
+// The surface has a new size. The platform asks for a new picture right after.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_windowResized(JNIEnv*, jobject /*self*/) {
+    const std::lock_guard lock(g_mutex);
+    if (g_container == nullptr || !g_container->Started() || g_container->NativeWindow() == 0) {
+        return;
+    }
+    LogLines(g_container->NotifyNative(8, g_container->NativeWindow(), true));  // resized
+    LogLines(g_container->NotifyNative(9, g_container->NativeWindow(), true));  // redraw needed
+}
+
+// The part of the window the soft keyboard leaves free.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_contentRect(JNIEnv*, jobject /*self*/, jint left, jint top, jint right,
+                                         jint bottom) {
+    const std::lock_guard lock(g_mutex);
+    if (g_container == nullptr || !g_container->Started()) {
+        return;
+    }
+    LogLines(g_container->NotifyContentRect({left, top, right, bottom}));
+}
+
+// The window got the focus, or a dialog or popup over it took it.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_windowFocus(JNIEnv*, jobject /*self*/, jboolean focused) {
+    const std::lock_guard lock(g_mutex);
+    if (g_container == nullptr || !g_container->Started()) {
+        return;
+    }
+    LogLines(g_container->NotifyNative(6, focused == JNI_TRUE ? 1 : 0, true));
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_dev_armbat_GuestNatives_windowDestroyed(JNIEnv*, jobject /*self*/) {
     const std::lock_guard lock(g_mutex);
@@ -963,10 +996,7 @@ Java_dev_armbat_GuestNatives_lifecycle(JNIEnv* env, jobject /*self*/, jint event
     if (g_container == nullptr || !g_container->Started()) {
         return;
     }
-    if (event == 6) {
-        // onWindowFocusChanged takes a boolean.
-        LogLines(g_container->NotifyNative(6, 1, true));
-    } else if (event >= 0 && event <= 5) {
+    if (event >= 0 && event <= 5) {
         LogLines(g_container->NotifyNative(event, 0, false));
     } else {
         ARMBAT_LOG_INFO("Armbat", "lifecycle: unknown event %d",

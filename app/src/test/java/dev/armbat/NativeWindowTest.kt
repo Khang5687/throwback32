@@ -3,9 +3,11 @@ package dev.armbat
 
 import android.app.Activity
 import android.content.ComponentName
+import android.os.Looper
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -20,10 +22,13 @@ import org.robolectric.annotation.Config
 import java.io.File
 import java.nio.file.Files
 import javax.tools.ToolProvider
+import kotlin.math.ceil
 
 /**
  * A native game's picture belongs to its window, not to a view in it. Minecraft PE sets an empty content view each time
  * it opens the keyboard; the container's NativeActivity had the surface in the content, and the screen stayed black.
+ *
+ * The window's focus, its size and the part the soft keyboard leaves free reach the game as well.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31, 35])
@@ -41,8 +46,13 @@ class NativeWindowTest {
     }
 
     /** What the native side has been told of its window. */
-    private fun Activity.told(): List<*> =
-        javaClass.classLoader!!.loadClass("dev.armbat.GuestNatives").getField("CALLS").get(null) as List<*>
+    private fun Activity.told(): List<*> = natives("CALLS")
+
+    /** What it has been told of the window's focus, size and free part. */
+    private fun Activity.heard(): List<*> = natives("HEARD")
+
+    private fun Activity.natives(list: String): List<*> =
+        javaClass.classLoader!!.loadClass("dev.armbat.GuestNatives").getField(list).get(null) as List<*>
 
     private fun surfaces(view: View): List<SurfaceView> = when (view) {
         is SurfaceView -> listOf(view)
@@ -100,6 +110,63 @@ class NativeWindowTest {
         assertEquals(listOf("windowCreated"), game.told())
     }
 
+    /** A dialog, a popup or the notification shade takes the focus; the game was told it had it, whatever came. */
+    @Test
+    fun theFocusGoesAndComes() {
+        val game = game("Keyboard")
+        val heard = game.heard().size
+        host.window.decorView.dispatchWindowFocusChanged(false)
+        host.window.decorView.dispatchWindowFocusChanged(true)
+        assertEquals(listOf("focus false", "focus true"), game.heard().drop(heard))
+    }
+
+    @Test
+    fun aNewSizeReachesTheGame() {
+        val game = game("Keyboard")
+        giveSurfaces(game)
+        val view = surfaces(game.window.decorView).single()
+        fun size(width: Int, height: Int) =
+            shadowOf(view).fakeSurfaceHolder.callbacks.toList().forEach { it.surfaceChanged(view.holder, 1, width, height) }
+        fun resizes() = game.heard().count { it == "resized" }
+        size(640, 360)
+        size(640, 360)
+        assertEquals("the size the window was made with", 0, resizes())
+        size(360, 640)
+        assertEquals(1, resizes())
+    }
+
+    /** The keyboard covers the bottom of the panel; the game's window keeps its size and only its content gets smaller. */
+    @Test
+    fun theKeyboardLeavesLessContent() {
+        val game = game("Keyboard")
+        (game.window.decorView.parent as ViewGroup).removeAllViews()
+        val frame = GuestLauncher.GuestFrame(host, 640, 360, game)
+        frame.addView(game.window.decorView, FrameLayout.LayoutParams(640, 360))
+        host.setContentView(frame)
+        fun content(): List<Int> {
+            shadowOf(Looper.getMainLooper()).idle()
+            return game.heard().map { "$it" }.last { it.startsWith("content") }.split(" ").drop(1).map { it.toInt() }
+        }
+        val whole = content()
+        assertEquals(360, whole[3])
+
+        val picture = frame.picture()!!
+        val below = frame.height - (frame.height + 360 * picture.scale) / 2
+        frame.keyboard((below + 100 * picture.scale).toInt())
+        val less = content()
+        assertEquals(whole.take(3), less.take(3))
+        assertEquals("$less", 260f, less[3].toFloat(), ceil(1 / picture.scale))
+        assertEquals("the window keeps its size", 360, game.window.decorView.height)
+
+        frame.keyboard(0)
+        assertEquals(whole, content())
+
+        // As on a phone, a full-screen window stays whole.
+        game.window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        frame.keyboard((below + 100 * picture.scale).toInt())
+        assertEquals(whole, content())
+    }
+
     /** The class carries a platform name, so it is on no class path here and is compiled from its source. */
     private object Compiled {
         private const val STAND_IN = "platform/src/android/app/NativeActivity.java"
@@ -109,11 +176,17 @@ class NativeWindowTest {
             public final class GuestNatives {
                 public static final GuestNatives INSTANCE = new GuestNatives();
                 public static final java.util.List<String> CALLS = new java.util.ArrayList<>();
+                public static final java.util.List<String> HEARD = new java.util.ArrayList<>();
                 public void activity(Object activity) {}
                 public void create(byte[] state) {}
                 public void lifecycle(int event) {}
                 public void windowCreated(android.view.Surface surface) { CALLS.add("windowCreated"); }
                 public void windowDestroyed() { CALLS.add("windowDestroyed"); }
+                public void windowFocus(boolean focused) { HEARD.add("focus " + focused); }
+                public void windowResized() { HEARD.add("resized"); }
+                public void contentRect(int left, int top, int right, int bottom) {
+                    HEARD.add("content " + left + " " + top + " " + right + " " + bottom);
+                }
             }"""
 
         private const val KEYBOARD = """

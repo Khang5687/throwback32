@@ -2,6 +2,7 @@
 // Also: create() takes the native activity's saved state and saveState() answers the next one; keyRefused() brings back a key the archive's native loop left alone.
 // Also: prepareLibrary() unpacks a library before the first start.
 // Also: threadWindows() finds the platform's list of windows.
+// Also: windowFocus(), windowResized() and contentRect() tell a native game of its window's focus, size and free part.
 // Also: libraryLoaded() and loadGuestFile() take the class loader the library is loaded for; libraryLoaded() takes a path too.
 package dev.armbat
 
@@ -108,6 +109,15 @@ internal object GuestNatives {
 
     /** The surface exists: the archive's ANativeActivity gets its window. */
     external fun windowCreated(surface: Surface?)
+
+    /** The surface has a new size; the archive gets onNativeWindowResized. */
+    external fun windowResized()
+
+    /** The part of the archive's window that the soft keyboard leaves free; the archive gets onContentRectChanged. */
+    external fun contentRect(left: Int, top: Int, right: Int, bottom: Int)
+
+    /** The archive's window has the focus, or a dialog or popup over it took it. */
+    external fun windowFocus(focused: Boolean)
 
     /** The surface is gone; the archive gets onNativeWindowDestroyed. */
     external fun windowDestroyed()

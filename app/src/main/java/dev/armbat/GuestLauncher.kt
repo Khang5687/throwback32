@@ -15,6 +15,7 @@
 // Also: a guest activity has its title before its onCreate, the manifest label, as attach() gives it (giveTitle).
 // Also: every activity of an archive gets the orientation its manifest declares, before its onCreate, and the one below gets its own back (GuestOrientation).
 // Also: a guest's popups open on Android 12 to 15 too (GuestPopups), and its windows get Back the way its own manifest asks for (takeBackRule).
+// Also: the guest's decor opens the soft keyboard while no view has the focus, keys reach the archive's input queue, and a window that asks for it makes room for the keyboard (GuestFrame).
 package dev.armbat
 
 import android.app.Activity
@@ -43,6 +44,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import android.view.Display
+import android.view.FocusFinder
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -64,6 +66,7 @@ import java.util.Enumeration
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.zip.ZipFile
+import kotlin.math.ceil
 import kotlin.math.min
 
 /**
@@ -1357,6 +1360,37 @@ class GuestLauncher(private val host: Activity) {
         private var covered = false
         private var focused: View? = null
 
+        // How much of the container's window the soft keyboard covers, from the bottom.
+        private var keyboard = 0
+        private var contentGap = 0
+
+        // The focus while no view of the guest has it. Android lets only the
+        // focused view open the keyboard, or one that view speaks for; with
+        // none focused it is the top view of the window. That is the guest's
+        // decor on a phone and the container's here, so a game that asked with
+        // its decor got no keyboard (Assassin's Creed Pirates).
+        init {
+            isFocusableInTouchMode = true
+            descendantFocusability = FOCUS_BEFORE_DESCENDANTS
+            defaultFocusHighlightEnabled = false
+        }
+
+        override fun checkInputConnectionProxy(view: View): Boolean =
+            (isFocused && view === getChildAt(0)) || super.checkInputConnectionProxy(view)
+
+        /** The arrow keys lead from here to the guest's own views, as from no focus at all. */
+        override fun focusSearch(direction: Int): View? =
+            (getChildAt(0) as? ViewGroup)?.let { FocusFinder.getInstance().findNextFocus(it, null, direction) }
+                ?: super.focusSearch(direction)
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            // Under the library a view of the library may have it.
+            if (rootView.findFocus() == null) {
+                requestFocus()
+            }
+        }
+
         /**
          * Another screen lies over this one. The guest's views are told what
          * the platform tells a window that is covered, so its surfaces go;
@@ -1377,7 +1411,7 @@ class GuestLauncher(private val host: Activity) {
             covered = false
             visibility = View.VISIBLE
             dispatchWindowVisibilityChanged(windowVisibility)
-            focused?.requestFocus()
+            (focused ?: this).requestFocus()
             focused = null
         }
 
@@ -1420,6 +1454,52 @@ class GuestLauncher(private val host: Activity) {
             child.translationY = shiftY
             ArmbatLog.i(TAG, "guest surface ${virtualWidth}x$virtualHeight at ${factor}x, shift $shiftX,$shiftY")
             GuestWindows.moved()
+            leaveRoom()
+        }
+
+        /** The soft keyboard covers the lowest [height] pixels of the container's window, 0 when it is closed. */
+        fun keyboard(height: Int) {
+            keyboard = height
+            leaveRoom()
+        }
+
+        /**
+         * A window that asks for it (adjustResize) gets a smaller content while
+         * the keyboard is open, and a full-screen one never does. A native game
+         * hears of the keyboard's size in no other way.
+         */
+        private fun leaveRoom() {
+            val window = guest.window ?: return
+            val asks = window.attributes.softInputMode and WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST ==
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            val fullScreen = window.attributes.flags and WindowManager.LayoutParams.FLAG_FULLSCREEN != 0
+            val covered = (shiftY + virtualHeight * factor - (height - keyboard)) / factor
+            val gap = if (keyboard > 0 && asks && !fullScreen) ceil(covered).toInt().coerceIn(0, virtualHeight) else 0
+            if (gap != contentGap) {
+                contentGap = gap
+                window.findViewById<View>(android.R.id.content)?.run { setPadding(paddingLeft, paddingTop, paddingRight, gap) }
+            }
+        }
+
+        /**
+         * One key the container's window got, from a keyboard, a gamepad or the
+         * soft keyboard (which types as keys when no text field is open).
+         *
+         * [queue] is the archive's input queue, and it comes first. Else the
+         * activity gets the key when no view of the guest has the focus; when
+         * one has, Android's own way leads there. Answers false for the keys
+         * nobody here took, and for the phone's own (volume, media): a game
+         * that swallows every key must not take those away.
+         */
+        fun key(event: KeyEvent, queue: (KeyEvent) -> Boolean): Boolean {
+            if (event.isSystem && event.keyCode != KeyEvent.KEYCODE_MENU) {
+                return false
+            }
+            if (queue(event)) {
+                return true
+            }
+            val decor = getChildAt(0) ?: return false
+            return !decor.hasFocus() && decor.dispatchKeyEvent(event)
         }
 
         /** Where the guest's screen is on the panel, for the windows the guest opens over it. */
@@ -2541,7 +2621,10 @@ class GuestLauncher(private val host: Activity) {
         // The guest decor is not a window of its own, so the host's system bar
         // insets must not reach it: they would shift its content down inside
         // the virtual area while the guest still hit-tests from 0.
-        frame.setOnApplyWindowInsetsListener { _, _ -> android.view.WindowInsets.CONSUMED }
+        frame.setOnApplyWindowInsetsListener { _, insets ->
+            frame.keyboard(insets.getInsets(android.view.WindowInsets.Type.ime()).bottom)
+            android.view.WindowInsets.CONSUMED
+        }
         stage(LaunchStage.READY)
         if (presence.covered) {
             // Under the library, in the place of the activity before it.
@@ -3525,8 +3608,7 @@ class GuestLauncher(private val host: Activity) {
         val time = android.os.SystemClock.uptimeMillis()
         val down = backKey(time, KeyEvent.ACTION_DOWN)
         val up = backKey(time, KeyEvent.ACTION_UP)
-        GuestNatives.onKeyRefused = { event -> host.runOnUiThread { backRefused(hosted, event) } }
-        if (GuestNatives.key(down)) {
+        if (queueKey(hosted, down)) {
             GuestNatives.key(up)
             ArmbatLog.i(TAG, "back: ${hosted.info.name} queued")
             return true
@@ -3540,14 +3622,27 @@ class GuestLauncher(private val host: Activity) {
         return true
     }
 
-    /** A queued half of a back press the archive left alone, as the platform's window hands it on. */
-    private fun backRefused(pressed: Hosted, event: KeyEvent) {
+    /** Any other key the container's window got. False when it is not the archive's (see [GuestFrame.key]). */
+    fun key(event: KeyEvent): Boolean {
+        val hosted = hosted?.takeUnless { presence.covered } ?: return false
+        return hosted.frame.key(event) { queueKey(hosted, it) }
+    }
+
+    private fun queueKey(hosted: Hosted, event: KeyEvent): Boolean {
+        GuestNatives.onKeyRefused = { left -> host.runOnUiThread { keyRefused(hosted, left) } }
+        return GuestNatives.key(event)
+    }
+
+    /** A queued key the archive left alone, as the platform's window hands it on. */
+    private fun keyRefused(pressed: Hosted, event: KeyEvent) {
         if (hosted !== pressed || presence.covered) {
             return
         }
         val handled = runCatching { pressed.activity.dispatchKeyEvent(event) }
-            .onFailure { ArmbatLog.w(TAG, "back: ${pressed.info.name}: $it") }.getOrDefault(false)
-        ArmbatLog.i(TAG, "back: ${pressed.info.name} left it alone, activity handled=$handled")
+            .onFailure { ArmbatLog.w(TAG, "key: ${pressed.info.name}: $it") }.getOrDefault(false)
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            ArmbatLog.i(TAG, "back: ${pressed.info.name} left it alone, activity handled=$handled")
+        }
     }
 
     /**

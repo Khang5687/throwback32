@@ -61,12 +61,18 @@ int main(int argc, char** argv) {
     };
 
     check("saves_nothing_before_onCreate", container.SaveNativeState().empty());
+    check("no_content_rect_before_onCreate", container.NotifyContentRect({0, 0, 1, 1}).empty());
     container.StartNativeActivity(std::string());
     check("first_start_has_no_state", call("native_state_given") == 0);
     check("loading_thread_is_the_main_thread", call("native_state_main") == 1);
     container.SetNativeInputQueue();
     container.SetNativeInputQueue();
     check("queue_is_given_once", call("native_state_queues") == 1);
+    // The soft keyboard covers the lower half.
+    container.NotifyContentRect({3, 24, 1920, 540});
+    check("content_rect_arrives", call("native_state_content", 0) == 3 && call("native_state_content", 1) == 24 &&
+                                      call("native_state_content", 2) == 1920 &&
+                                      call("native_state_content", 3) == 540);
     const std::vector<std::uint8_t> state = container.SaveNativeState();
     check("state_comes_out", std::string(state.begin(), state.end()) == "level7");
     container.StartNativeActivity(std::string(), "ANativeActivity_onCreate", state);

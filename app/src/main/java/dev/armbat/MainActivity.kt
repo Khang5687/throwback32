@@ -475,6 +475,8 @@ class MainActivity : ComponentActivity() {
                 backKeyDelivered = false
                 return true
             }
+        } else if (guest.key(event)) {
+            return true
         }
         return super.dispatchKeyEvent(event)
     }
