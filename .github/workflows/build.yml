@@ -3,9 +3,9 @@ name: build
 on:
   push:
     branches: [master, main]
-    # A release is cut by pushing a version tag; the workflow then builds exactly
-    # that commit and names the APK after the tag.
-    tags: ["v*", "module-v*"]
+    # A release is cut by pushing the tag v<app version>; the workflow then builds
+    # exactly that commit and puts the APK and the root module on one page.
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -19,13 +19,13 @@ permissions:
 
 jobs:
   apk:
-    # A module-v* tag is a module release (module-release below), not an app release.
-    if: ${{ !startsWith(github.ref, 'refs/tags/module-v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # A tag publishes a release, and a release writes to the repo.
+    # A branch push publishes the nightly, and a release writes to the repo.
     permissions:
       contents: write
+    outputs:
+      artifact: ${{ steps.stage.outputs.artifact }}
 
     steps:
       - name: Checkout
@@ -50,7 +50,9 @@ jobs:
           echo "ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
           echo "version: $version_name ($version_code)"
           if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version_name" ]; then
-            echo "::warning::tag $GITHUB_REF_NAME does not match versionName $version_name"
+            # The page and the module's update.json are both named after the app version.
+            echo "::error::tag $GITHUB_REF_NAME does not match versionName $version_name"
+            exit 1
           fi
 
       - name: Channel
@@ -164,6 +166,7 @@ jobs:
             -ParmbatBuildId="$GITHUB_SHA"
 
       - name: Stage artifact
+        id: stage
         run: |
           mkdir -p out
           apk=$(ls app/build/outputs/apk/release/app-release*.apk | head -n 1)
@@ -178,8 +181,9 @@ jobs:
           fi
           cp "$apk" "out/$name.apk"
           echo "ARM_BAT_ARTIFACT=$name" >> "$GITHUB_ENV"
+          echo "artifact=$name" >> "$GITHUB_OUTPUT"
           {
-            echo "### Armbat ${ANDROID_VERSION_NAME} (${ANDROID_VERSION_CODE})"
+            echo "### App ${ANDROID_VERSION_NAME} (${ANDROID_VERSION_CODE})"
             echo
             echo "- file: \`${name}.apk\`"
             echo "- size: $(du -h --apparent-size "out/$name.apk" | cut -f1)"
@@ -190,28 +194,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARM_BAT_ARTIFACT }}
-          path: out/*.apk
+          path: |
+            out/*.apk
+            out/release-notes.md
           # Downloading an artifact always yields a zip, and the APK is already
           # compressed: storing it is faster than deflating it twice.
           compression-level: 0
           retention-days: 90
           if-no-files-found: error
-
-      - name: Release
-        # An artifact can only be downloaded as a zip. A tag is what people
-        # install by hand, so it gets the bare APK as a release asset.
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          apk="out/${ARM_BAT_ARTIFACT}.apk"
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$apk" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "$apk" \
-              --title "Throwback32 ${ANDROID_VERSION_NAME}" \
-              --notes-file out/release-notes.md
-          fi
 
       - name: Nightly release
         # Same reason as above: a branch build keeps its history in the artifact,
@@ -256,10 +246,7 @@ jobs:
 
       - name: Release gate
         # update.json must say what module.prop says: a bad update reaches every installed copy at once.
-        # On a module-v* tag the tag name is checked too.
-        env:
-          MODULE_TAG: ${{ startsWith(github.ref, 'refs/tags/module-v') && github.ref_name || '' }}
-        run: python3 module/tools/check-update-json.py ${MODULE_TAG:+--tag "$MODULE_TAG"}
+        run: python3 module/tools/check-update-json.py
 
       - name: Fake-phone tests
         # module/tools/fakeenv-test.sh runs the module scripts in a user-namespace sandbox with real mounts.
@@ -278,39 +265,35 @@ jobs:
         run: tests/property/run-module.sh
 
       - name: Release for update.json has its zip
-        # update.json goes to main last (module/README.md, Updates), after the module-v<version> tag has made the
-        # release (module-release below). Before that tag the release does not exist yet and a main push is
-        # fine: nothing to check. When the release exists it must carry the zip and its sha256, or main would
-        # point the update button at a missing file. Tag builds are checked by module-release itself.
+        # update.json goes to main last (module/README.md, Updates), after the page it names is public. A page that
+        # exists must carry the zip and its sha256, or main would point the update button at a missing file.
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(sed -n 's/^version=//p' module/ksu/module.prop)
-          tag="module-v$version"
-          if ! assets=$(gh release view "$tag" --json assets --jq '.assets[].name' 2> /dev/null); then
-            echo "no release $tag yet (it comes with the tag, before update.json reaches main): nothing to check"
+          url=$(python3 -c 'import json; print(json.load(open("module/update.json"))["zipUrl"])')
+          page=${url#*/releases/download/}
+          page=${page%%/*}
+          if ! assets=$(gh release view "$page" --json assets --jq '.assets[].name' 2> /dev/null); then
+            echo "::warning::no release $page yet: update.json on main points at a zip that is not there"
             exit 0
           fi
           for f in "throwback32-$version.zip" "throwback32-$version.zip.sha256"; do
             if printf '%s\n' "$assets" | grep -qx "$f"; then
-              echo "release $tag has $f"
+              echo "release $page has $f"
             else
-              echo "::error::release $tag exists but has no $f"
+              echo "::error::release $page exists but has no $f"
               exit 1
             fi
           done
 
   module-release:
-    # Builds the module zip on every run, so module code that does not link shows before its release. Only a tag
-    # module-v<version> publishes it, with its sha256; other runs keep it as an artifact for a test phone.
-    # The tag is pushed before update.json reaches main, so the button never points at a missing zip.
-    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    # Builds the module zip on every run, so module code that does not link shows before its release. On a release
+    # tag an already published module is not rebuilt: the page gets the same zip again, byte for byte.
     needs: module-check
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    permissions:
-      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -318,12 +301,43 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Published zip
+        # update.json names the page that holds the zip. An older page: the module is unchanged, take its zip.
+        # This tag's page, not there yet: the module is new, build it.
+        id: published
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version=//p' module/ksu/module.prop)
+          zip="throwback32-$version.zip"
+          url=$(python3 -c 'import json; print(json.load(open("module/update.json"))["zipUrl"])')
+          page=${url#*/releases/download/}
+          page=${page%%/*}
+          if gh release download "$page" --dir module/out --pattern "$zip" --pattern "$zip.sha256"; then
+            (cd module/out && sha256sum -c "$zip.sha256")
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$page" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::update.json names release $page, which has no $zip to copy"
+            exit 1
+          fi
+          others=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.draft | not) | select(any(.assets[]; .name == \"$zip\")) | .tag_name")
+          if [ -n "$others" ]; then
+            echo "::error::$zip is already on release" $others "- point update.json at it, or bump the module version"
+            exit 1
+          fi
+
       - name: Android cmdline tools
+        if: steps.published.outputs.reuse != 'true'
         uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
 
       - name: SDK components
+        if: steps.published.outputs.reuse != 'true'
         run: |
           sdkmanager --install \
             "ndk;29.0.13113456" \
@@ -332,9 +346,11 @@ jobs:
             "build-tools;36.0.0"
 
       - name: Test the Java fixes
+        if: steps.published.outputs.reuse != 'true'
         run: sh module/tools/java-fixes-test.sh
 
       - name: Build the module
+        if: steps.published.outputs.reuse != 'true'
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.13113456"
           export ARMBAT_NINJA="$ANDROID_HOME/cmake/3.31.6/bin/ninja"
@@ -343,57 +359,86 @@ jobs:
           sh module/build-zip.sh build/arm64 module/out
 
       - name: Check the zip
-        env:
-          MODULE_TAG: ${{ startsWith(github.ref, 'refs/tags/module-v') && github.ref_name || '' }}
         run: |
           version=$(sed -n 's/^version=//p' module/ksu/module.prop)
-          python3 module/tools/check-update-json.py ${MODULE_TAG:+--tag "$MODULE_TAG"} \
-            --zip "module/out/throwback32-$version.zip"
+          python3 module/tools/check-update-json.py --zip "module/out/throwback32-$version.zip"
 
       - name: Keep the zip of a test build
-        if: ${{ !startsWith(github.ref, 'refs/tags/module-v') }}
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
           name: throwback32-module
           path: module/out/throwback32-*.zip
           if-no-files-found: error
 
-      - name: Publish
-        if: startsWith(github.ref, 'refs/tags/module-v')
-        # --latest=false: the app's updater reads releases/latest (Updates.kt), and a module release is not
-        # an app release.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=${GITHUB_REF_NAME#module-v}
-          zip="module/out/throwback32-$version.zip"
-          awk -v v="$version" '$0 == "## " v { on = 1; next } /^## / { on = 0 } on' module/CHANGELOG.md > module/out/notes.md
-          {
-            echo
-            echo "sha256: \`$(cut -d' ' -f1 "$zip.sha256")\`"
-          } >> module/out/notes.md
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$zip" "$zip.sha256" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" \
-              --title "Throwback32 root module $version" \
-              --latest=false \
-              --notes-file module/out/notes.md
-          fi
+      - name: Keep the zip for the release page
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-module
+          path: module/out/throwback32-*
+          if-no-files-found: error
 
-      - name: Check the published zip
-        if: startsWith(github.ref, 'refs/tags/module-v')
-        # What people get must be what was built: download the asset and compare it with its sha256 file.
-        # The anonymous link check only works once the repo is public.
+  release:
+    # The page of a v<app version> tag: the APK, the module zip and its sha256. It needs both builds and the gate,
+    # and stays a draft until every file is on it, so releases/latest (the app's updater) never sees half a page.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [apk, module-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          APK_ARTIFACT: ${{ needs.apk.outputs.artifact }}
         run: |
-          version=${GITHUB_REF_NAME#module-v}
-          mkdir -p module/out/published
-          gh release download "$GITHUB_REF_NAME" --dir module/out/published \
-            --pattern "throwback32-$version.zip" --pattern "throwback32-$version.zip.sha256" --clobber
-          (cd module/out/published && sha256sum -c "throwback32-$version.zip.sha256")
-          cmp "module/out/throwback32-$version.zip" "module/out/published/throwback32-$version.zip"
+          gh run download "$GITHUB_RUN_ID" --name "$APK_ARTIFACT" --dir out
+          gh run download "$GITHUB_RUN_ID" --name release-module --dir out
+          version=$(sed -n 's/^version=//p' module/ksu/module.prop)
+          zip="out/throwback32-$version.zip"
+          title="Throwback32 ${GITHUB_REF_NAME#v} + root module $version"
+          {
+            cat out/release-notes.md
+            echo
+            echo "### Root module $version"
+            echo
+            awk -v v="$version" '$0 == "## " v { on = 1; next } /^## / { on = 0 } on' module/CHANGELOG.md
+            echo
+            echo "- file: \`throwback32-$version.zip\`"
+            echo "- sha256: \`$(cut -d' ' -f1 "$zip.sha256")\`"
+            echo
+            echo "**Which file:** the \`.apk\` is the app, no root needed. The \`.zip\` is the root module, install it in your root manager. You don't need both."
+          } > out/notes.md
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2> /dev/null); then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$title" --notes-file out/notes.md
+            draft=true
+          fi
+          have=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          for f in out/*.apk "$zip" "$zip.sha256"; do
+            # A public page's module files are never replaced: update.json may point at them already.
+            case $f in
+              *.apk) ;;
+              *) [ "$draft" = false ] && printf '%s\n' "$have" | grep -qxF "${f#out/}" && continue ;;
+            esac
+            gh release upload "$GITHUB_REF_NAME" "$f" --clobber
+          done
+          # What people get must be what was built or copied.
+          gh release download "$GITHUB_REF_NAME" --dir out/published
+          for f in out/*.apk "$zip" "$zip.sha256"; do
+            cmp "$f" "out/published/${f#out/}"
+          done
+          if [ "$draft" = true ]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest --title "$title" --notes-file out/notes.md
+          fi
+          # The anonymous link check only works once the repo is public.
           if [ "${{ github.event.repository.private }}" = false ]; then
             url=$(python3 -c 'import json; print(json.load(open("module/update.json"))["zipUrl"])')
             code=$(curl -sL -o /dev/null -w '%{http_code}' "$url")

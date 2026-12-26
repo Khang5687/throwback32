@@ -2,13 +2,12 @@
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
 """Release gate for the root module's update button (CI runs it; so can you).
 
-Usage: check-update-json.py [--zip <throwback32-VERSION.zip>] [--tag module-vVERSION]
+Usage: check-update-json.py [--zip <throwback32-VERSION.zip>]
 
 Always: module/update.json says the same version and versionCode as module/ksu/module.prop, its zipUrl and
-changelog are the URLs bump-update-json.sh writes, module.prop's updateJson points at update.json on main, and
-CHANGELOG.md has a "## VERSION" entry.
+changelog are the URLs bump-update-json.sh writes (0.2.5 keeps its own module-v0.2.5 page), module.prop's
+updateJson points at update.json on main, and CHANGELOG.md has a "## VERSION" entry.
 --zip: the zip holds the same module.prop and its .sha256 file matches the zip.
---tag: the tag is module-v<version>.
 Exit 0 when every check passes; 1 and one line per failure otherwise. A bad update reaches every installed
 copy at once, and the URL is baked into each of them, so this stays strict.
 """
@@ -24,6 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODULE = os.path.dirname(HERE)
 REPO_URL = "https://github.com/Khang5687/throwback32"
 RAW = "https://raw.githubusercontent.com/Khang5687/throwback32/main/module"
+# The last module with a release page of its own; later ones are on the app's page, v<app version>.
+OWN_PAGE = "0.2.5"
 
 
 def props(text):
@@ -38,7 +39,6 @@ def props(text):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--zip")
-    ap.add_argument("--tag")
     args = ap.parse_args()
     bad = []
 
@@ -66,8 +66,12 @@ def main():
             bad.append(f"update.json: version {upd.get('version')!r} != module.prop {version!r}")
         if str(upd.get("versionCode")) != code:
             bad.append(f"update.json: versionCode {upd.get('versionCode')!r} != module.prop {code!r}")
-        want_zip = f"{REPO_URL}/releases/download/module-v{version}/throwback32-{version}.zip"
-        if upd.get("zipUrl") != want_zip:
+        page = r"v\d+(\.\d+)*"
+        if version == OWN_PAGE:
+            page = f"({page}|module-v{re.escape(version)})"
+        want_zip = f"{REPO_URL}/releases/download/v<app version>/throwback32-{version}.zip"
+        pattern = re.escape(want_zip).replace(re.escape("v<app version>"), page)
+        if not re.fullmatch(pattern, str(upd.get("zipUrl"))):
             bad.append(f"update.json: zipUrl {upd.get('zipUrl')!r}, want {want_zip}")
         if upd.get("changelog") != f"{RAW}/CHANGELOG.md":
             bad.append(f"update.json: changelog {upd.get('changelog')!r}, want {RAW}/CHANGELOG.md")
@@ -78,9 +82,6 @@ def main():
     log = open(os.path.join(MODULE, "CHANGELOG.md")).read()
     if not re.search(rf"^## {re.escape(version)}\s*$", log, re.M):
         bad.append(f"CHANGELOG.md: no '## {version}' entry")
-
-    if args.tag and args.tag != f"module-v{version}":
-        bad.append(f"tag {args.tag} != module-v{version}")
 
     if args.zip:
         try:

@@ -38,17 +38,17 @@ def write(path, text):
         f.write(text)
 
 
-def bump(random, version, code, path):
-    return subprocess.run(random.choice(SHELLS) + [os.path.join(SOURCE, "tools/bump-update-json.sh"), version, code, path],
+def bump(random, version, code, app, path):
+    return subprocess.run(random.choice(SHELLS) + [os.path.join(SOURCE, "tools/bump-update-json.sh"), version, code, app, path],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode
 
 
 def bumped_once():
-    """The update.json bump writes, with marks for the version and the code (a shell a case is slow)."""
+    """The update.json bump writes, with marks for the version, the code and the app (a shell a case is slow)."""
     folder = tempfile.mkdtemp(prefix="tb32-release-")
     try:
         path = os.path.join(folder, "update.json")
-        subprocess.run(["dash", os.path.join(SOURCE, "tools/bump-update-json.sh"), "11.22.33", "445566", path],
+        subprocess.run(["dash", os.path.join(SOURCE, "tools/bump-update-json.sh"), "11.22.33", "445566", "77.88.99", path],
                        stdout=subprocess.DEVNULL, check=True)
         return read(path)
     finally:
@@ -80,6 +80,7 @@ class Release:
         self.folder = folder
         self.version = ".".join(number(random) for _ in range(random.randint(1, 4)))
         self.code = str(random.randint(1, 99999))
+        self.app = ".".join(number(random) for _ in range(random.randint(1, 4)))
         os.mkdir(os.path.join(folder, "ksu"))
         self.prop = os.path.join(folder, "ksu/module.prop")
         self.update = os.path.join(folder, "update.json")
@@ -88,7 +89,8 @@ class Release:
         text = re.sub(r"(?m)^version=.*", "version=" + self.version, text)
         write(self.prop, re.sub(r"(?m)^versionCode=.*", "versionCode=" + self.code, text))
         write(self.log, "# changelog\n\n## Unreleased\n\n## %s\n\n- new\n\n## 0.0.0.0.1\n" % self.version)
-        write(self.update, UPDATE.replace("11.22.33", self.version).replace("445566", self.code))
+        write(self.update, UPDATE.replace("11.22.33", self.version).replace("445566", self.code)
+              .replace("77.88.99", self.app))
         self.zip = os.path.join(folder, "throwback32-%s.zip" % self.version)
         self.pack(read(self.prop))
 
@@ -100,7 +102,7 @@ class Release:
             write(self.zip + ".sha256", "%s  %s\n" % (hashlib.sha256(f.read()).hexdigest(), os.path.basename(self.zip)))
 
     def gate(self):
-        return check_gate(self.folder, "--zip", self.zip, "--tag", "module-v" + self.version)
+        return check_gate(self.folder, "--zip", self.zip)
 
 
 def release(body):
@@ -114,14 +116,14 @@ def release(body):
 
 
 def bumped_passes(random, r):
-    if bump(random, r.version, r.code, r.update) != 0:
-        return "bump refused %s (%s)" % (r.version, r.code)
+    if bump(random, r.version, r.code, r.app, r.update) != 0:
+        return "bump refused %s (%s) app %s" % (r.version, r.code, r.app)
     status, out = r.gate()
     if status != 0:
         return "%s (%s): %s" % (r.version, r.code, out)
     info = json.loads(read(r.update))
     if info["version"] != r.version or info["versionCode"] != int(r.code) or not info["zipUrl"].endswith(
-            "/module-v%s/%s" % (r.version, os.path.basename(r.zip))):
+            "/v%s/%s" % (r.app, os.path.basename(r.zip))):
         return "%s (%s) became %s" % (r.version, r.code, info)
 
 
@@ -162,7 +164,10 @@ def damage_update(random, r):
 
 
 def damage_rest(random, r):
-    how = random.randrange(5)
+    how = random.randrange(6)
+    if how == 5 and r.version != gate.OWN_PAGE:
+        write(r.update, read(r.update).replace("/download/v%s/" % r.app, "/download/module-v%s/" % r.version))
+        return "zipUrl on a module page"
     if how == 0:
         write(r.log, read(r.log).replace("## " + r.version, "## " + random.choice([r.version + "1", "9" + r.version])))
         return "no changelog entry"
@@ -207,18 +212,22 @@ def bump_refuses(random):
     # A value bump takes is one the gate takes, and a refused one leaves the old file whole.
     version = "".join(random.choice("0129..-v \n") for _ in range(random.randint(0, 5)))
     code = "".join(random.choice("00129.-x") for _ in range(random.randint(0, 4)))
+    app = "".join(random.choice("0129..-v \n") for _ in range(random.randint(0, 5)))
     if random.random() < 0.5:
         version = "0.2.%d" % random.randrange(30)
-    good = re.fullmatch(r"[0-9]+(\.[0-9]+)*", version) and re.fullmatch(r"[1-9][0-9]*", code)
+    if random.random() < 0.5:
+        app = "0.1.%d" % random.randrange(30)
+    dotted = r"[0-9]+(\.[0-9]+)*"
+    good = re.fullmatch(dotted, version) and re.fullmatch(dotted, app) and re.fullmatch(r"[1-9][0-9]*", code)
     folder = tempfile.mkdtemp(prefix="tb32-release-")
     try:
         path = os.path.join(folder, "update.json")
         write(path, "old")
-        status = bump(random, version, code, path)
+        status = bump(random, version, code, app, path)
         if (status == 0) != bool(good):
-            return "bump %r %r: exit status %d" % (version, code, status)
+            return "bump %r %r %r: exit status %d" % (version, code, app, status)
         if not good and (read(path) != "old" or len(os.listdir(folder)) != 1):
-            return "bump %r %r was refused but wrote" % (version, code)
+            return "bump %r %r %r was refused but wrote" % (version, code, app)
     finally:
         shutil.rmtree(folder)
 

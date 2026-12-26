@@ -218,21 +218,29 @@ Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
 
 KernelSU, Magisk and APatch show an update button when `module.prop` has an `updateJson=` line. It points at
 `update.json` on the `main` branch (raw GitHub URL), which holds `version`, `versionCode`, `zipUrl` (the release
-asset `module-v<version>/throwback32-<version>.zip`) and `changelog` (the raw URL of `CHANGELOG.md`). The
-manager compares `versionCode` with the installed one.
+asset `v<app version>/throwback32-<version>.zip`; 0.2.5 is still on its own `module-v0.2.5` page) and `changelog`
+(the raw URL of `CHANGELOG.md`). The manager compares `versionCode` with the installed one.
+
+The app and the module share one release page per app version, "Throwback32 <app version> + root module
+<version>": the `.apk`, the module's `.zip` and its `.sha256`. Each keeps its own version number. A module release
+therefore needs a new app version too.
 
 Release (a bad update reaches every installed copy at once, and the URL is baked into each of them):
 
-1. On a branch: `sh tools/bump-update-json.sh <version> <versionCode>`, set the same two values in
-   `ksu/module.prop`, add a `## <version>` entry to `CHANGELOG.md`. `python3 tools/check-update-json.py`
-   must say `ok`; CI runs it on every push (`module-check`) and fails when `update.json` and `module.prop`
-   disagree.
-2. Tag that commit `module-v<version>` and push the tag. CI (`module-release`) builds the zip, runs the gate
-   with `--zip` and `--tag`, publishes the release `module-v<version>` with the zip and its `.sha256` (not as
-   the "latest" release: the app's updater reads that one), downloads both again and compares them, and, once
-   the repository is public, checks that `zipUrl` answers 200.
-3. Only then merge the branch to `main`: the button reads `update.json` from `main`, so it never points at a
-   zip that is not there yet. A push to `main` whose release has no zip yet shows a CI warning.
+1. On a branch: set `versionName` and `versionCode` in `app/build.gradle.kts`.
+   - New module version: also `sh tools/bump-update-json.sh <version> <versionCode> <app version>`, set the same
+     module version and versionCode in `ksu/module.prop`, add a `## <version>` entry to `CHANGELOG.md`.
+   - Module unchanged: leave `module.prop` and `update.json` alone. The page gets the published zip again.
+
+   `python3 tools/check-update-json.py` must say `ok`; CI runs it on every push (`module-check`).
+2. Tag that commit `v<app version>` and push the tag. CI builds the APK (`apk`). `module-release` looks at the page
+   `update.json` names: an older page means it downloads that zip and checks its sha256; this tag's page means it
+   builds the module. Both ways the zip passes the gate with `--zip`. Then `release` makes a draft, puts the three
+   files on it, downloads them again and compares them, publishes it as the latest release and, once the repository
+   is public, checks that `zipUrl` answers 200. A failed build or gate leaves no public page.
+3. New module version only: merge the branch to `main` after the page is public. The button reads `update.json`
+   from `main`, so it must never point at a zip that is not there yet. A push to `main` that names a missing page
+   shows a CI warning.
 
 ## Checks (`tools/`, `testapp/`)
 
@@ -249,7 +257,7 @@ Release (a bad update reaches every installed copy at once, and the URL is baked
 - `sh tools/java-fixes-test.sh`: no phone. Runs the Java fixes and the code that installs them (`design.md`,
   "Java fixes") in a JVM against what a game does: a listed game is taken from http to https when its server
   sends it there, and nothing changes for any other answer or app.
-- `python3 tools/check-update-json.py [--zip <zip>] [--tag module-v<version>]`: the release gate (Updates).
+- `python3 tools/check-update-json.py [--zip <zip>]`: the release gate (Updates).
 - `tools/msoak.sh <package> <minutes> [tap file]`: play test of one 32-bit game (pid, fps, memory, crashes,
   screenshots, proof that it runs in our zygote), plus the 64-bit check below before and after.
 - `tools/webview64-check.sh`: the 64-bit app `testapp/webview64` must still load WebView with the module on.
