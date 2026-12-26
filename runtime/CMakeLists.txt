@@ -27,6 +27,7 @@
 # the guest side with the NDK's clang (ARMBAT_GUEST_CC/CXX); on aarch64, where
 # the NDK does not run, it copies the guest side from ARMBAT_GUEST_PREBUILT.
 # Also: the made-up Apportable game (tests/hard/apportable.c, bench/apportable).
+# Also: a library that calls Java from its constructor (tests/hard/constructor_java.c).
 # Also: the tb32-unixsock guest test (tests/hard/unixsock.c), the guest's own
 # AF_UNIX socket names.
 # Also: the tb32-fifo guest test (tests/hard/fifo.c), the guest's own FIFOs.
@@ -1301,6 +1302,24 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(tb32_icu_guest ALL DEPENDS "${_tb32_icu_apk}")
+
+# tests/property/constructor_java.cpp's game (tests/hard/constructor_java.c): a
+# library that calls Java from its constructor.
+set(_tb32_constructor_so "${_guest_lib_dir}/libtb32_constructor.so")
+set(_tb32_constructor_apk "${_tb32_bench_dir}/tb32-constructor-java.apk")
+armbat_guest_module("${_tb32_constructor_so}" "libtb32_constructor.so"
+    "${PROJECT_SOURCE_DIR}/tests/hard/constructor_java.c" "${ARMBAT_GUEST_CC}"
+    "${ARMBAT_GUEST_LINKED_FLAGS};-ldl")
+add_custom_command(
+    OUTPUT "${_tb32_constructor_apk}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_constructor_so}" --name "libtb32_constructor.so" --output "${_tb32_constructor_apk}"
+    DEPENDS "${_tb32_constructor_so}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-constructor-java.apk"
+    VERBATIM
+)
+add_custom_target(tb32_constructor_guest ALL DEPENDS "${_tb32_constructor_apk}")
 
 # tb32-newer (tests/hard/newer.c): a library built for API 35. The calls newer
 # than Android 7 work, or answer an error to a strong import and are absent for

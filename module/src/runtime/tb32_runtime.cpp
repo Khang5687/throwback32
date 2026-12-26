@@ -546,6 +546,7 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
             SetError("guest start failed: " + error);
             return false;
         }
+        container->Jni().UseVm(env);
         const std::uint32_t target_sdk = TargetSdk(env);
         const std::vector<std::string> splits = SplitsOf(apk);
         RT_LOG("LoadApk: %s target_sdk=%u splits=%zu cache=%s", apk.c_str(), target_sdk, splits.size(),

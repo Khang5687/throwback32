@@ -1,6 +1,7 @@
 // Modified for Throwback32: CallGuest runs a guest function on the calling thread (platform looper callbacks); LibraryEntryScope gives a guest JNI_OnLoad the platform's hidden-API access; GuestObject hands a platform call's Java result to the guest; BindExports binds the entry points of a library file loaded at run time; MemoryNote reports the direct-buffer mirrors for the once-a-minute memory line.
 // Also: LibraryEntryScope takes the class loader the library is loaded for.
 // Also: ShowThrough sends a guest's native show() of a Dialog or a Toast to the container; MakePendingThrough does it for the PendingIntent factories.
+// Also: UseVm gives the bridge the Java VM before the archive's libraries open.
 #pragma once
 
 #include <jni.h>
@@ -35,6 +36,11 @@ public:
 
     // Builds the guest-side JNIEnv and JavaVM tables and hooks the trap handler.
     bool Prepare(std::string* error);
+
+    // Tells the bridge the process's Java VM. Before the archive's libraries
+    // open: a constructor may ask for the VM (JNI_GetCreatedJavaVMs) and call
+    // Java, which is up by then on a device too.
+    void UseVm(JNIEnv* env);
 
     // Registers every Java_* entry point of the mapped libraries as a native
     // method of the class it names. `loader` is the archive's class loader.

@@ -8,6 +8,7 @@
 // Also: GuestNatives.libraryLoaded and loadGuestFile take the class loader the library is loaded for (LibraryEntryScope).
 // Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough), and its native PendingIntent factories to GuestPendingIntents (MakePendingThrough).
 // Also: GuestNatives.libraryLoaded takes the path a System.load gave (LateLibraryPath).
+// Also: loadArchive gives the bridge the Java VM before the archive's libraries open (JniBridge::UseVm).
 #include <jni.h>
 
 #include <android/log.h>
@@ -140,7 +141,7 @@ std::vector<std::string> StringsOf(JNIEnv* env, jobjectArray values) {
 
 // Maps every ARMv7 library of the archive once. A second visit would map a
 // second copy and run its initializers again.
-std::string EnsureLoaded(const std::string& apk, const std::string& cache,
+std::string EnsureLoaded(JNIEnv* env, const std::string& apk, const std::string& cache,
                          std::uint32_t target_sdk, const std::string& data_root,
                          const std::string& obb_root, const std::string& package_name,
                          const std::string& shared_root, const std::vector<std::string>& splits) {
@@ -159,6 +160,7 @@ std::string EnsureLoaded(const std::string& apk, const std::string& cache,
         if (!g_container->Start(&error)) {
             text = "error: " + error + "\n";
         } else {
+            g_container->Jni().UseVm(env);
             text = g_container->LoadApk(apk, cache, target_sdk, &error, splits);
             g_loaded = error.empty() ? apk : std::string();
         }
@@ -366,7 +368,7 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
     g_archive = apk;
     g_cache = cache;
     const std::string text = EnsureLoaded(
-        apk, cache, static_cast<std::uint32_t>(target_sdk < 0 ? 0 : target_sdk),
+        env, apk, cache, static_cast<std::uint32_t>(target_sdk < 0 ? 0 : target_sdk),
         StringOf(env, data_root), StringOf(env, obb_root), StringOf(env, package_name),
         StringOf(env, shared_root), splits);
     // Mapping the libraries runs their initializers, which are guest code: a

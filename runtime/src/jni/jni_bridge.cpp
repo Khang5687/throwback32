@@ -8,6 +8,7 @@
 // Also: Choreographer.postFrameCallback and Display.getRefreshRate called from native code follow the guest's frame rate while the panel is faster (armbat/frame_pacing.h).
 // Also: a library's entry finds classes on the loader the library is loaded for first (LibraryEntryScope); RegisterNatives, IsInstanceOf, IsAssignableFrom, NewObjectArray and a nonvirtual call on a null class are answered here, ART ends the process for one.
 // Also: a guest's native show() of a Dialog or a Toast goes to the container's own (ShowThrough), and its native PendingIntent factories to the container's (MakePendingThrough), as the app's dex rewrite sends the ones in dex.
+// Also: a library's constructor can call Java: the bridge has the Java VM before the first library opens (UseVm).
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -5089,6 +5090,8 @@ bool JniBridge::Prepare(std::string* error) {
     Impl::current = impl_.get();
     return true;
 }
+
+void JniBridge::UseVm(JNIEnv* env) { env->GetJavaVM(&g_vm); }
 
 std::string JniBridge::RegisterExports(JNIEnv* env, jobject loader) {
     if (env == nullptr) {

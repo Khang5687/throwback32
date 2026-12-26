@@ -53,7 +53,8 @@ metamodule), NeoZygisk + Vector + HMA-OSS, tango32 0.2.10.
    (`native_loader_namespace.cpp:166-182`), outside nativeloader's lock. The runtime starts a `GuestContainer`
    for the app's own APK (same code as the container app: `LoadApk` maps the ARMv7 libraries with the Android 7
    guest bionic) and binds the `Java_*` exports with `JniBridge::RegisterExports` (class loader = the thread's
-   context class loader in Phase 1).
+   context class loader in Phase 1). The bridge gets the Java VM before `LoadApk` (`JniBridge::UseVm`): a
+   library's constructor may call Java.
 8. **JNI_OnLoad and native methods.** `java_vm_ext.cc:1120` asks `getTrampolineWithJNICallType(handle,
    "JNI_OnLoad")` and calls it with the class loader override set: we return a host function that runs the
    guest `JNI_OnLoad` (`GuestContainer::CallOnLoad`). `RegisterNatives` from a bridged namespace
