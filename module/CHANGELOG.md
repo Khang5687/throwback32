@@ -11,6 +11,7 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - Your games play as before. **Play offline** stays on where you turned it on.
 - A frame rate or the 60 fps switch that you picked before still counts, but the app shows the default until you pick
   it again. A pick now counts for every user of the phone.
+- A rare crash when a game ends one thread while it starts another is fixed.
 
 ## 0.2.5
 

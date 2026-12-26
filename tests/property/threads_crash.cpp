@@ -9,7 +9,10 @@
 //     with its library and offset, and no other word of the stack;
 //   - a guest's touch behind the end of a shared file is the guest's death, any
 //     other fatal host signal the runtime's own (71dcdc1), and the process ends
-//     by that signal.
+//     by that signal;
+//   - reading a stack for its frames ends where the memory ends, also when
+//     another thread takes it away in the middle of the reading (thread-churn
+//     died of it once, at the exit of a detached thread).
 // A process crashes once, so each case is a process of its own.
 #include "property.h"
 
@@ -37,6 +40,7 @@
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_arena.h"
+#include "armbat/guest_modules.h"
 #include "armbat/log.h"
 
 namespace {
@@ -474,6 +478,45 @@ std::string Host(prop::Random& random) {
     return Compare(record, said);
 }
 
+// A page the arena calls mapped and the kernel has closed: what a reader meets
+// when another thread unmaps the page, or makes it a guard page, between the
+// reader's question and its read.
+std::string Closing(prop::Random& random) {
+    std::string record;
+    std::string said;
+    const int status = InChild([&](const std::string&) {
+        GuestArena arena;
+        const std::uint32_t page = static_cast<std::uint32_t>(arena.PageSize());
+        const Library library = Load(arena, random, 0x10000000, false);
+        armbat::RegisterGuestModuleMapping(library.start, library.end - library.start, "/data/libframes.so");
+        arena.Map(kStack, 4 * page);
+        for (std::uint32_t slot = kStack; slot < kStack + 4 * page; slot += 4) {
+            const std::vector<std::uint32_t>& words = random.Chance(50) ? library.returns : library.pointers;
+            const std::uint32_t value = words.empty() ? 0 : random.Pick(words);
+            std::memcpy(arena.Ptr(slot), &value, 4);
+        }
+        const A32Machine machine(arena);
+        const std::uint32_t closed = kStack + page * (1 + random.Below(3));
+        // The dying thread's own page, or one further up.
+        const std::uint32_t sp = random.Chance(20) ? closed + 4 * random.Below(page / 4)
+                                                   : closed - 4 * (1 + random.Below(page / 4));
+        const std::vector<std::uint32_t> before =
+            sp < closed ? machine.GuestReturnAddresses(sp, closed - sp) : std::vector<std::uint32_t>();
+        ::mprotect(arena.Ptr(closed), page, PROT_NONE);
+        std::uint32_t word = 0;
+        if (!arena.IsMapped(closed, 4)) {
+            Say("the arena knows of the closed page");
+        } else if (machine.GuestReturnAddresses(sp, 2 * page) != before) {
+            Say("other frames than those below the closed page");
+        } else if (machine.ReadGuestWord(closed + 4 * random.Below(page / 4), &word)) {
+            Say("read a word of the closed page");
+        } else if (!machine.ReadGuestWord(closed - 4, &word)) {
+            Say("did not read the word below the closed page");
+        }
+    }, &record, &said);
+    return status == 0 ? said : "the process ended with status " + std::to_string(status);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -500,6 +543,7 @@ int main(int argc, char** argv) {
 #endif
     prop::Check("a guest crash reads back from its record", kGuest, [](prop::Random& random) { return Guest(random, false); });
     prop::Check("a crash of the runtime reads back from its record", kHost, Host);
+    prop::Check("a stack that is taken away while it is read", kHost, Closing);
     prop::Check("a library's name at the very end of its memory", kNames, [](prop::Random& random) { return Guest(random, true); });
     std::filesystem::remove_all(g_folder);
     return prop::Finish();
