@@ -108,6 +108,7 @@ mounts carry the root tool's name, which those lists look for.
   `debug.wm.disable_deprecated_abi_dialog`; props set with `resetprop` can be told from the boot's own.
 - There is a second zygote: its socket `/dev/socket/zygote_secondary` and its service state
   (`init.svc.zygote_tango`). Apps cannot list the process itself.
+- The empty folder `/mnt/tb32` stays where the mount was; an app can probably tell that it is there.
 - 32-bit apps are installed and run.
 - A 32-bit game sees its own process: `/proc/self/maps` names `libtb32nb.so`, `libtb32_runtime.so` and
   `tb32_app_process64`, whether or not it sees the mounts.

@@ -83,6 +83,7 @@ tombstone_of() {
 
 # Background: the record of one dead process of ours.
 record() {
+  set +f
   pid=$1 proc=$2 start=$3 died=$4
   pkg=${proc%%:*}
   tmp=$CRASHES/.new-$pid
@@ -128,25 +129,34 @@ record() {
   am broadcast -a "$ACTION" -f "$FLAGS" >/dev/null 2>&1
 }
 
+number() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; }
+
+# An event line is "<time> <uid> <pid> <tid> I <tag>: [<fields>]". Only the system server's own count (uid 1000; logd
+# has it from the kernel), and only a number is taken for a pid.
 watch_events() {
   ours=' '
-  logcat -b events -v epoch -T 1 -s am_proc_start am_proc_died 2>/dev/null | while IFS= read -r line; do
-    case "$line" in
-      *am_proc_start:*)
+  set -f # a line is split into words, never matched against files
+  logcat -b events -v epoch -v uid -T 1 -s am_proc_start am_proc_died 2>/dev/null | while IFS= read -r line; do
+    set -- $line
+    case "$2 $5" in '1000 I' | 'system I') ;; *) continue ;; esac
+    case "$6" in
+      am_proc_start:)
         # [user, pid, uid, process, type, component]
         set -- $(fields "$line")
         pid=$2
+        number "$pid" || continue
         z=$(tb32_zygote_pid)
         [ -n "$z" ] || continue
         ppid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
         [ "$ppid" = "$z" ] || continue
         ours="$ours$pid:$(event_ms "$line") "
         ;;
-      *am_proc_died:*)
+      am_proc_died:)
         # [user, pid, process, oom adj, proc state]
         set -- $(fields "$line")
         pid=$2
         proc=$3
+        number "$pid" || continue
         case "$ours" in *" $pid:"*) ;; *) continue ;; esac
         start=${ours#*" $pid:"}
         start=${start%% *}
@@ -158,19 +168,20 @@ watch_events() {
   done
 }
 
-# A game asks for old-style storage with one line, tag tb32storage, in the crash buffer. Only the line's pid is used;
-# logd takes it from the sender's socket, so an app cannot name another process. A logcat of its own: the words in
-# this buffer are the apps', and must not reach the event parser.
+# A game asks for old-style storage with one line, tag tb32storage, in the crash buffer: "<time> <uid> <pid> <tid> I
+# tb32storage: ask". Only its uid and pid are used; logd takes them from the sender's socket. A game says it up to
+# three times: an app is looked at once in 5 s. Each look has a process of its own, so no game waits for another's.
 watch_storage() {
   set -f # the line is split into words, never matched against files
-  last=
-  logcat -b crash -v epoch -T 1 -s tb32storage 2>/dev/null | while IFS= read -r line; do
-    case "$line" in *" I tb32storage: ask") ;; *) continue ;; esac
+  since=0 seen=' '
+  logcat -b crash -v epoch -v uid -T 1 -s tb32storage 2>/dev/null | while IFS= read -r line; do
     set -- $line
-    # A game says it up to three times.
-    [ "$2" = "$last" ] && continue
-    last=$2
-    sh "$MODDIR/storage.sh" grant "$2" </dev/null >/dev/null 2>&1
+    [ "$# $5 $6 $7" = '7 I tb32storage: ask' ] && number "$2" && number "$3" || continue
+    read -r up _ < /proc/uptime
+    [ $((${up%.*} - since)) -lt 5 ] || since=${up%.*} seen=' '
+    case "$seen" in *" $2 "*) continue ;; esac
+    seen="$seen$2 "
+    sh "$MODDIR/storage.sh" grant "$3" "$2" </dev/null >/dev/null 2>&1 &
   done
 }
 
@@ -185,12 +196,18 @@ rm -rf "$CRASHES"/.new-*
 # A trim cut off with the last watcher (a module update, a kill) leaves its guard behind.
 rmdir "$TB32_STATE/savedtrim.run" 2>/dev/null
 tb32_log "crashwatch: started"
+logcat -b events -v epoch -v uid -d -t 1 >/dev/null 2>&1 ||
+  tb32_log "crashwatch: this phone's logcat does not name the sender of a line; no crash is kept"
 trim_saved
 # logcat ends when logd restarts; start again.
-while :; do
-  watch_storage
-  sleep 5
-done &
+{
+  # First the games of earlier boots: from here on the list only grows.
+  sh "$MODDIR/storage.sh" apply </dev/null >/dev/null 2>&1
+  while :; do
+    watch_storage
+    sleep 5
+  done
+} &
 while :; do
   watch_events
   sleep 5
