@@ -412,6 +412,78 @@ scn_crashwatch_trim() {
   check "the start trim kept the newer file" kept 0/com.b
 }
 
+# --- crashwatch.sh: which events make a record. This shell is the zygote, a sleep of its own the game.
+# /fake/events: the events as "<uid> <tag> <fields>"; like logcat, the stub shows the uid only when asked to.
+scn_crashwatch_record() { # <crash|exit|sender|number|folder|no-uid>
+  fake_phone
+  st=/data/adb/throwback32
+  own=/data/data/a.game
+  mkdir -p $st $own/one/d /data/other/d
+  echo $$ > /data/props/init.svc_debug_pid.zygote_tango
+  cp /stubs/stub.sh /fake/bin/am
+  printf 'PPid:\t%s\n' $$ | tee $own/one/d/status > /data/other/d/status
+  echo keep > /data/other/d/file
+  sleep 60 &
+  game=$!
+  cat > /fake/bin/logcat << 'EOF'
+#!/busybox ash
+[ ! -e /fake/no-uid ] || case "$*" in *"-v uid"*) exit 1 ;; esac
+case "$*" in
+  *"-b events"*"-t 1"*) ;;
+  *"-b events"*)
+    [ ! -e /fake/shown ] || { sleep 60; exit; }
+    : > /fake/shown
+    while read -r uid tag text; do
+      case "$*" in *"-v uid"*) uid=" $uid" ;; *) uid= ;; esac
+      echo "         1763540000.001 $uid   900   911 I $tag: $text"
+    done < /fake/events
+    sleep 60 ;;
+  *--pid=*) cat /fake/gamelog ;;
+esac
+EOF
+  cat > /fake/bin/dumpsys << EOF
+#!/busybox ash
+printf 'package: a.game\n  ApplicationExitInfo #0:\n    pid=$game realUid=10123\n    reason=1 (EXIT_SELF) status=0\n'
+EOF
+  chmod 755 /fake/bin/logcat /fake/bin/dumpsys
+  echo "I Armbat: signal: guest killed by signal 11" > /fake/gamelog
+  uid=1000 pid=$game
+  case $1 in
+    exit) echo "I Armbat: bye" > /fake/gamelog ;;
+    sender) uid=10123 ;;
+    number) pid=$game/../../../../../data/other/d; : > /fake/gamelog ;;
+    folder) pid=$game/../../../../../$own/l/d; ln -s $own/one $own/l; : > /fake/gamelog ;;
+    no-uid) : > /fake/no-uid ;;
+  esac
+  {
+    echo "$uid am_proc_start [0,$pid,10123,a.game,activity,{a.game/a.game.Main}]"
+    echo "$uid am_proc_died [0,$pid,a.game,900,19]"
+  } > /fake/events
+  ash "$M/crashwatch.sh" > /dev/null 2>&1 &
+  w=$!
+  if [ "$1" = crash ]; then
+    within 10 has /data/trace.log '^am broadcast -a dev.throwback32.action.ROOT_CRASH '
+    check "the app is told" has /data/trace.log '^am broadcast -a dev.throwback32.action.ROOT_CRASH '
+    check "one record" [ "$(ls $st/crashes)" = "1763540000001-$game" ]
+    check "with the game and its pid" [ "$(cat $st/crashes/*/meta)" = "package=a.game
+process=a.game
+pid=$game
+start=1763540000001
+time=1763540000001" ]
+    check "with its log and exit" [ -s $st/crashes/1763540000001-$game/log.txt -a -s $st/crashes/1763540000001-$game/exit.txt ]
+  else
+    # A record takes up to 6 s to be made or dropped.
+    sleep 0.7
+    [ "$1" != folder ] || { rm $own/l; ln -s /data/other $own/l; }
+    sleep 7
+    check "no record" [ -z "$(ls -A $st/crashes)" ]
+    check "other folders are untouched" [ "$(cat /data/other/d/file)" = keep ]
+    check "the app is not told" hasnt /data/trace.log '^am broadcast'
+    [ "$1" != no-uid ] || check "the log says why" has $st/tb32.log "does not name the sender"
+  fi
+  kill $w $game 2> /dev/null
+}
+
 # --- phones without OnePlus' zygote_tango service (own.sh, tb32_slot).
 ST=/data/adb/throwback32
 STOCK=/fake/props.stock
