@@ -13,6 +13,7 @@
 // Also: an exception the archive's own activity callback throws ends the process as on a phone (crash dialog, then our crash report), instead of being logged as a failed launch.
 // Also: a game stays alive behind the library (cover, bringBack; GuestPresence): it gets onPause and onStop, there and when the player leaves the container, and its surfaces go as on a phone; a second start of it only resumes it. Preferences the archive still had to write are written before the process ends (flushPreferences). Its lifecycle steps hold its own requests until they are done, and the process holds one game over all copies of the activity (GuestRequests.kt).
 // Also: a guest activity has its title before its onCreate, the manifest label, as attach() gives it (giveTitle).
+// Also: every activity of an archive gets the orientation its manifest declares, before its onCreate, and the one below gets its own back (GuestOrientation).
 package dev.armbat
 
 import android.app.Activity
@@ -1481,6 +1482,9 @@ class GuestLauncher(private val host: Activity) {
          */
         var finishedResult: Pair<Int, Intent?>? = null
 
+        /** What the window was asked for when another activity opened over this one. */
+        var orientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
         override fun onStart(again: Boolean) {
             if (again) {
                 lifecycle(activity, "onRestart")
@@ -2103,6 +2107,7 @@ class GuestLauncher(private val host: Activity) {
         val caller = session.stack.lastOrNull()
         if (caller != null) {
             suspendHosted(caller)
+            caller.orientation = orientation.leave()
         }
         val created = createHosted(session, start)
         if (pending.waiting()) {
@@ -2173,6 +2178,7 @@ class GuestLauncher(private val host: Activity) {
             lastFinished(session, hosted)
             return
         }
+        orientation.follow(caller.orientation)
         deliverResult(caller, hosted)
         if (!caller.raise(presence, pending)) {
             return
@@ -2337,6 +2343,7 @@ class GuestLauncher(private val host: Activity) {
                 host.getString(R.string.error_activity_not_declared, request.className),
             )
         val type = requireActivity(prepared.loader.loadClass(request.className), request.className)
+        orientation.open(archive.screenOrientation)
         val activity = type.getDeclaredConstructor().newInstance() as Activity
         val context = session.context
         val theme = archiveTheme(archive)
@@ -3442,7 +3449,7 @@ class GuestLauncher(private val host: Activity) {
             hideBars(hosted.frame)
             // Turned while the library was there; an archive that asked for a
             // shape has it already.
-            if (orientation == null || landscapeAsked(orientation) == null) {
+            if (orientation == null || GuestOrientation.landscape(orientation) == null) {
                 onConfigurationChanged(host.resources.configuration)
             }
         }
@@ -3592,16 +3599,31 @@ class GuestLauncher(private val host: Activity) {
      */
     private fun followRequestedOrientation(session: Session, fresh: Hosted) {
         val requested = runCatching { host.requestedOrientation }.getOrNull() ?: return
-        val landscape = landscapeAsked(requested) ?: return
+        val landscape = GuestOrientation.landscape(requested) ?: return
         if (landscape == session.virtualWidth > session.virtualHeight) {
             return
         }
         ArmbatLog.i(TAG, "guest ${fresh.info.name} requested orientation $requested before its window was shown")
+        shape(landscape, fresh)
+    }
+
+    /** [rotate] ahead of the platform's own configuration change. */
+    private fun shape(landscape: Boolean, fresh: Hosted? = null) {
         val config = Configuration(host.resources.configuration)
         config.orientation =
             if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
         rotate(config, fresh)
     }
+
+    private val orientation = GuestOrientation(
+        asked = { host.requestedOrientation },
+        ask = {
+            ArmbatLog.i(TAG, "guest window follows orientation $it")
+            host.requestedOrientation = it
+        },
+        windowSideways = { host.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE },
+        shape = { shape(it) },
+    )
 
     /**
      * Gives the guest the canvas of the window's new shape (see above). `fresh`
@@ -3855,24 +3877,7 @@ class GuestLauncher(private val host: Activity) {
      * behind while the platform turns it back.
      */
     private fun wantsLandscape(screenOrientation: Int): Boolean =
-        landscapeAsked(screenOrientation) ?: heldLandscape()
-
-    /** The shape an orientation names; null for one that follows the phone. */
-    private fun landscapeAsked(orientation: Int): Boolean? = when (orientation) {
-        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
-        ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
-        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-        ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE,
-        -> true
-
-        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
-        ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT,
-        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
-        ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT,
-        -> false
-
-        else -> null
-    }
+        GuestOrientation.landscape(screenOrientation) ?: heldLandscape()
 
     /** Whether the phone itself is held sideways, whatever the window still says. */
     private fun heldLandscape(): Boolean = runCatching {
