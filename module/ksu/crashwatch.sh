@@ -82,6 +82,7 @@ tombstone_of() {
 
 # Background: the record of one dead process of ours.
 record() {
+  set +f
   pid=$1 proc=$2 start=$3 died=$4
   pkg=${proc%%:*}
   tmp=$CRASHES/.new-$pid
@@ -127,25 +128,34 @@ record() {
   am broadcast -a "$ACTION" -f "$FLAGS" >/dev/null 2>&1
 }
 
+number() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; }
+
+# An event line is "<time> <uid> <pid> <tid> I <tag>: [<fields>]". Only the system server's own count (uid 1000; logd
+# has it from the kernel), and only a number is taken for a pid.
 watch_events() {
   ours=' '
-  logcat -b events -v epoch -T 1 -s am_proc_start am_proc_died 2>/dev/null | while IFS= read -r line; do
-    case "$line" in
-      *am_proc_start:*)
+  set -f # a line is split into words, never matched against files
+  logcat -b events -v epoch -v uid -T 1 -s am_proc_start am_proc_died 2>/dev/null | while IFS= read -r line; do
+    set -- $line
+    case "$2 $5" in '1000 I' | 'system I') ;; *) continue ;; esac
+    case "$6" in
+      am_proc_start:)
         # [user, pid, uid, process, type, component]
         set -- $(fields "$line")
         pid=$2
+        number "$pid" || continue
         z=$(tb32_zygote_pid)
         [ -n "$z" ] || continue
         ppid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
         [ "$ppid" = "$z" ] || continue
         ours="$ours$pid:$(event_ms "$line") "
         ;;
-      *am_proc_died:*)
+      am_proc_died:)
         # [user, pid, process, oom adj, proc state]
         set -- $(fields "$line")
         pid=$2
         proc=$3
+        number "$pid" || continue
         case "$ours" in *" $pid:"*) ;; *) continue ;; esac
         start=${ours#*" $pid:"}
         start=${start%% *}
@@ -168,6 +178,8 @@ rm -rf "$CRASHES"/.new-*
 # A trim cut off with the last watcher (a module update, a kill) leaves its guard behind.
 rmdir "$TB32_STATE/savedtrim.run" 2>/dev/null
 tb32_log "crashwatch: started"
+logcat -b events -v epoch -v uid -d -t 1 >/dev/null 2>&1 ||
+  tb32_log "crashwatch: this phone's logcat does not name the sender of a line; no crash is kept"
 trim_saved
 # logcat ends when logd restarts; start again.
 while :; do
