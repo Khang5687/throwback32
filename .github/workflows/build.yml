@@ -209,7 +209,7 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "$apk" --clobber
           else
             gh release create "$GITHUB_REF_NAME" "$apk" \
-              --title "Armbat ${ANDROID_VERSION_NAME}" \
+              --title "Throwback32 ${ANDROID_VERSION_NAME}" \
               --notes-file out/release-notes.md
           fi
 
