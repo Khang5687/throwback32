@@ -872,6 +872,12 @@ inline void BuildTable() {
         }
         return JNI_OK;
     };
+    f.UnregisterNatives = [](JNIEnv*, jclass type) -> jint {
+        J().Entering("UnregisterNatives");
+        const std::string owner = J().Get(type, "UnregisterNatives")->names->name + ".";
+        std::erase_if(J().natives, [&](const auto& native) { return native.first.rfind(owner, 0) == 0; });
+        return JNI_OK;
+    };
     f.GetJavaVM = [](JNIEnv*, JavaVM** vm) -> jint {
         *vm = &g_vm;
         return JNI_OK;

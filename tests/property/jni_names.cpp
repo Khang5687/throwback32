@@ -200,6 +200,7 @@ std::string BindsEachSymbol(prop::Random& random, bool no_parameters) {
         Class* const type = random.Pick(g_classes);
         if (std::find(chosen.begin(), chosen.end(), type) == chosen.end()) {
             chosen.push_back(type);
+            guest.Env(JNI_ENTRY(UnregisterNatives), {guest.Handle(type->object)});  // of an earlier round
             type->listing_fails = random.Chance(25);
         }
     }
@@ -243,6 +244,15 @@ std::string BindsEachSymbol(prop::Random& random, bool no_parameters) {
     }
     const int globals = java.live['G'];
     guest.jni.BindExports(&g_env, exports);
+    // Another library loaded later has some of the names, too: the method stays
+    // with the first.
+    const auto first = static_cast<std::ptrdiff_t>(exports.size());
+    for (const Expected& entry : expected) {
+        if (random.Chance(30)) {
+            add(entry.symbol);
+        }
+    }
+    guest.jni.BindExports(&g_env, {exports.begin() + first, exports.end()});
     if (java.pending != nullptr) {
         return "left " + java.pending->type + " pending";
     }

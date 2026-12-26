@@ -9,6 +9,7 @@
 // Also: a library's entry finds classes on the loader the library is loaded for first (LibraryEntryScope); RegisterNatives, IsInstanceOf, IsAssignableFrom, NewObjectArray and a nonvirtual call on a null class are answered here, ART ends the process for one.
 // Also: a guest's native show() of a Dialog or a Toast goes to the container's own (ShowThrough), and its native PendingIntent factories to the container's (MakePendingThrough), as the app's dex rewrite sends the ones in dex.
 // Also: a library's constructor can call Java: the bridge has the Java VM before the first library opens (UseVm).
+// Also: a Java_* export is bound only to a method that has no guest code yet (IsBound), as the platform looks one up.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -835,6 +836,9 @@ struct JniBridge::Impl {
     // the return convention from a dangling string and ART received 0 instead
     // of the guest's answer.
     std::deque<NativeMethod> natives;
+    // The classes a method has guest code in, by its name and signature
+    // (IsBound). Guarded by mutex.
+    std::unordered_map<std::string, std::vector<jweak>> bound_methods;
 
     // A direct buffer Java allocated lives in host memory that only the JVM can
     // address, while the guest can address nothing but the arena. The guest
@@ -2858,6 +2862,8 @@ struct JniBridge::Impl {
                 call.Return(static_cast<std::uint32_t>(JNI_ERR));
                 return;
             }
+            const std::lock_guard lock(mutex);
+            ForgetBound(HostEnv(), type);
             call.Return(static_cast<std::uint32_t>(HostEnv()->UnregisterNatives(type)));
         });
 
@@ -3501,6 +3507,36 @@ struct JniBridge::Impl {
         return static_cast<jclass>(type);
     }
 
+    // ART looks a native method up by its Java_* name once, when nothing is
+    // registered for it, in the libraries in load order. So a later library with
+    // the same name (Talking Larry ships its engine twice), or the export of a
+    // method the guest registered itself, changes nothing. The caller holds the
+    // mutex, here and in the two below.
+    bool IsBound(JNIEnv* env, jclass type, const std::string& name, const std::string& signature) const {
+        const auto known = bound_methods.find(name + signature);
+        return known != bound_methods.end() &&
+               std::any_of(known->second.begin(), known->second.end(),
+                           [&](jweak each) { return env->IsSameObject(each, type); });
+    }
+
+    void MarkBound(JNIEnv* env, jclass type, const std::string& name, const std::string& signature) {
+        if (!IsBound(env, type, name, signature)) {
+            bound_methods[name + signature].push_back(env->NewWeakGlobalRef(type));
+        }
+    }
+
+    void ForgetBound(JNIEnv* env, jclass type) {
+        for (auto& [method, types] : bound_methods) {
+            std::erase_if(types, [&](jweak each) {
+                const bool same = env->IsSameObject(each, type);
+                if (same) {
+                    env->DeleteWeakGlobalRef(each);
+                }
+                return same;
+            });
+        }
+    }
+
     // A native method registered by the library itself (JNI_OnLoad path): the
     // array is a guest JNINativeMethod triple of guest pointers.
     std::uint32_t RegisterGuestNatives(HleCall& call) {
@@ -3556,6 +3592,12 @@ struct JniBridge::Impl {
                                             trampoline});
         }
         const jint result = env->RegisterNatives(type, table.data(), static_cast<jint>(table.size()));
+        if (result == JNI_OK) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                // "!" in front is the old mark for a fast native.
+                MarkBound(env, type, names[i], signatures[i].substr(signatures[i].rfind('!', 0) == 0 ? 1 : 0));
+            }
+        }
         SealTrampolines();
         return static_cast<std::uint32_t>(result);
     }
@@ -4695,6 +4737,9 @@ struct JniBridge::Impl {
             }
 
             for (const std::string& signature : signatures) {
+                if (IsBound(env, type, native_name, signature)) {
+                    continue;
+                }
                 natives.push_back(NativeMethod{address, signature, symbol});
                 const std::uint32_t id = static_cast<std::uint32_t>(natives.size() - 1);
                 void* trampoline = MakeTrampoline(id);
@@ -4710,6 +4755,7 @@ struct JniBridge::Impl {
                     ++skipped;
                     continue;
                 }
+                MarkBound(env, type, native_name, signature);
                 ++registered;
             }
             (void)type_name;
