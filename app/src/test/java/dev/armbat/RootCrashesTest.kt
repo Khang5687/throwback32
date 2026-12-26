@@ -124,6 +124,8 @@ class RootCrashesTest {
         assertFalse(off.running)
         assertFalse(off.onNextBoot)
         assertTrue(off.tango32On)
+        assertTrue(RootModule.parseState("id=throwback32\ntb32.choice.fpslimit.${FpsLimit.PACKAGE}=60\n")!!.sixtyFps)
+        assertFalse(RootModule.parseState("id=throwback32\ntb32.choice.fpslimit.${FpsLimit.PACKAGE}=30\n")!!.sixtyFps)
         val offline = RootModule.parseState("id=throwback32\ntb32.offline=com.one,com.two,\n")!!.offline
         assertEquals(setOf("com.one", "com.two"), offline)
         assertNull(RootModule.parseState("id=tango32\nversion=0.2.10\n"))
@@ -225,11 +227,14 @@ class RootCrashesTest {
         tombstone: List<String>? = null,
     ) = buildString {
         append("@@record /data/adb/throwback32/crashes/1763560000123-23105\n")
-        append("package=dev.throwback32.nbtest\nprocess=$process\npid=23105\nstart=1763559880000\ntime=1763560000123\n")
-        append("@@exit\n").append(exit).append('\n')
-        append("@@log\n").append(log.joinToString("\n")).append('\n')
+        fun kept(text: String) = append(text.prependIndent(" ")).append('\n')
+        kept("package=dev.throwback32.nbtest\nprocess=$process\npid=23105\nstart=1763559880000\ntime=1763560000123")
+        append("@@exit\n")
+        kept(exit)
+        append("@@log\n")
+        kept(log.joinToString("\n"))
         append("@@tombstone\n")
-        tombstone?.let { append(it.joinToString("\n")).append('\n') }
+        tombstone?.let { kept(it.joinToString("\n")) }
     }
 
     // As `dumpsys activity exit-info <package>` prints one record (ApplicationExitInfo.dump).

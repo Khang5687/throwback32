@@ -83,11 +83,13 @@ class RootModePropertyTest {
             random.pick(null, *RootTool.entries.toTypedArray()),
             sixtyFps = random.nextBoolean(),
         )
+        val fps = "tb32.choice.fpslimit.${FpsLimit.PACKAGE}"
         val lines = listOfNotNull(
             "id=throwback32", "version=${state.version}", "versionCode=${state.versionCode}", "updateJson=https://x/y?a=b",
             "tb32.disable=1".takeIf { !state.onNextBoot }, "tb32.running=1".takeIf { state.running },
             "tb32.tango32=1".takeIf { state.tango32On }, "tb32.tool=${state.tool?.id.orEmpty()}",
-            if (state.sixtyFps) "tb32.fps=60" else random.pick("tb32.fps=", "tb32.fps=30", null),
+            "tb32.choice.fpslimit.com.other.game=60",
+            if (state.sixtyFps) "$fps=60" else random.pick("$fps=", "$fps=30", null),
         )
         assertEquals(state, RootModule.parseState(noisy(random, lines.shuffled(random))))
         assertNull(RootModule.parseState(noisy(random, lines.drop(1))))
@@ -138,6 +140,24 @@ class RootModePropertyTest {
     /** The same when a full disk cut a file short: the next one is not read as a part of it. */
     @Test
     fun aKeptFileCutShortSpillsNothing() = readsBack(cut = true)
+
+    /** Whatever a kept file says, it stays that record's text. */
+    @Test
+    fun aKeptFileNeverStartsARecord() {
+        val name = "throwback32/crashes/1763560000000-2000"
+        val marks = "@@record /other/1-1\npackage=com.other\npid=1\ntime=1\n@@exit\n@@log\n@@tombstone\n"
+        for (kept in listOf("exit.txt", "log.txt", "tombstone.txt")) {
+            for (text in listOf(marks, "a\r" + marks, "\n" + marks, marks.replace("\n", "\r"), marks.replace("\n", "\r\n"))) {
+                folder.deleteRecursively()
+                file("$name/meta", "package=com.game\nprocess=com.game\npid=2000\nstart=1\ntime=1763560000000\n")
+                file("$name/$kept", text)
+                val record = RootCrashes.parseDump(sh(dump)).single()
+                assertEquals("$root/$name", record.dir)
+                assertEquals("com.game", record.packageName)
+            }
+        }
+        assertEquals(emptyList<Any>(), RootCrashes.parseDump("@@record $root/throwback32/crashes/x\n package=com.game\n pid=1\n"))
+    }
 
     private fun readsBack(cut: Boolean) = forAll(cases = 60) { random ->
         folder.deleteRecursively()

@@ -281,14 +281,18 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
   `getActiveNetworkInfo` still names the Wi-Fi, as blocked, while `getActiveNetwork` is null. The InMobi ads in Hill
   Climb Racing take the first as "there is one" and crash on the second. So `ServiceManager.sCache["connectivity"]` is
   replaced by a binder whose local interface gives the app's answers (`OfflineNetwork.java`), those of flight mode.
-  `ksu/offline.sh` leaves the switch file `debug.armbat.offline` in the game's folder for it.
+  The game knows by a property that `ksu/offline.sh` sets.
 - **A blocked network.** Android gives the same half and half to a game that is online, while it is off the screen and
   its network is held back. For Hill Climb Racing `getActiveNetworkInfo` then answers null too, as with no network at
   all; every other answer and the game's requests stay Android's, so it hears when the network is back. Only that game:
   another may use the answer without a look.
 - **Frame rate.** An activity callback asks the window for the rate and its display mode, 60 unless the user
-  picked another. The choice is the switch file `debug.armbat.framerate` in the game's own data folder, written by
-  the app through `su`: the game has to read it, and an app cannot read another app's files.
+  picked another.
+- **The user's choices** (Play offline, frame rate, Asphalt 8's 60 fps). Root keeps them in its own folder
+  (`ksu/offline.sh`, `ksu/choice.sh`) and hands each to the game as a property, `debug.armbat.<name>.<package>`
+  (`src/runtime/choice.h`): every app may read `debug.*` and none may set it (`property_contexts`, `domain.te`). So
+  root needs no file in a folder the game can write to. A game cannot read `/data/adb`, and root managers hide mounts
+  from apps.
 - **Surfaces.** An engine that was not ready when Android handed it the surface is told of it again, 1.5, 4 and 10
   seconds later, while the guest has made no EGL window surface (`GuestSurfaces.java`): Spider-Man Unlimited.
 
@@ -341,7 +345,7 @@ The watcher runs after `sys.boot_completed`, and not in the trial boot of our ow
 
 The panel's rate is Android's choice: a window's request is a preference (`preferredDisplayModeId`), and OxygenOS
 ignores it at launch. So the runtime holds a game to its rate on any panel (`runtime/include/armbat/frame_pacing.h`,
-the same code as in the app). 60, unless the switch `debug.armbat.framerate` names another rate from 30 to 240.
+the same code as in the app). 60, unless the user's choice names another rate from 30 to 240.
 
 - **When.** Only while `AChoreographer_registerRefreshRateCallback` reports a panel more than 3% faster than the
   game's rate. On a panel that obeys the platform's own refreshes go through.

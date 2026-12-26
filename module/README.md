@@ -112,10 +112,12 @@ mounts carry the root tool's name, which those lists look for.
 - 32-bit apps are installed and run.
 - A 32-bit game sees its own process: `/proc/self/maps` names `libtb32nb.so`, `libtb32_runtime.so` and
   `tb32_app_process64`, whether or not it sees the mounts.
+- What you picked for single games: `debug.armbat.<name>.<package>` (below).
 - The root tool itself, by whatever else it leaves.
 
-A frame rate you pick for a game in the Throwback32 app is a small file in that game's own folder
-(`files/throwback32/switches/debug.armbat.framerate`). It goes when the game does.
+What you pick for one game in the Throwback32 app (frame rate, 60 fps, **Play offline**) is kept in
+`/data/adb/throwback32` and set at each boot as a property, `debug.armbat.<name>.<package>`, which the game reads at its
+start. It counts for every user of the phone. Any app can read these properties; none can set them.
 
 Not set on purpose: `ro.dalvik.vm.isa.arm`. It makes 64-bit processes load the 32-bit libraries of
 WebView and Play services (see `design.md`).
@@ -166,9 +168,8 @@ save now, or, if the running game cannot use it yet, close it and open it again.
 
 Asphalt 8 3.9.0 draws 30 frames a second. In the Throwback32 app, tap the three dots beside it and pick **60 fps**:
 a box says what it costs (races run about 5% slower than real time, the phone may get warmer). From its next start the
-game's own `FPSLimit` setting is 60; pick it again to put 30 back. The choice is a small file in the game's folder
-(`files/throwback32/switches/debug.armbat.fpslimit`), and at each start the module sets `GameOptions.jpk` to match,
-so a fresh download is covered.
+game's own `FPSLimit` setting is 60; pick it again to put 30 back. At each start the module sets `GameOptions.jpk` to
+match, so a fresh download is covered.
 
 ## When a 32-bit app crashes
 

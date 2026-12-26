@@ -46,6 +46,7 @@
 #include "armbat/log.h"
 
 #include "../nb/native_bridge_abi.h"
+#include "choice.h"
 #include "held_keys.h"
 #include "host_java.h"
 #include "java_fixes.h"
@@ -463,10 +464,17 @@ std::size_t FixesDexSize() {
 // A developer switch (LogSwitch) set to 0: that part stays off for this app.
 bool SwitchedOff(const char* name) { return armbat::LogSwitch(name) == "0"; }
 
+// A number the user chose for this game in the Throwback32 app (RootModule), or 0. An app before 0.1.8 leaves it as a
+// developer switch.
+float ChosenNumber(const std::string& name) {
+    const std::string choice = tb32::Choice(name, g_package);
+    return strtof((choice.empty() ? armbat::LogSwitch(("debug.armbat." + name).c_str()) : choice).c_str(), nullptr);
+}
+
 std::unique_ptr<armbat::GuestContainer> NewContainer() {
     // Whatever the panel does, the game's frames are held to its rate (frame_pacing.h): 60, unless the user chose
     // one a panel can have.
-    const float rate = strtof(armbat::LogSwitch("debug.armbat.framerate").c_str(), nullptr);
+    const float rate = ChosenNumber("framerate");
     armbat::pacing::SetGuestRate(rate >= 30 && rate <= 240 ? rate : armbat::pacing::kDefaultRate);
     armbat::SetStdioSink(armbat::LineLogSink());
     // The app runs as itself here, with no crash watcher: a guest crash must reach the platform as a crash
@@ -572,8 +580,7 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
     JavaVM* vm = nullptr;
     if (g_container->DrawsItself() && env->GetJavaVM(&vm) == JNI_OK) {
         tb32::InstallGameWindows(
-            // The rate the user chose for this game in the Throwback32 app (RootModule.setFrameRate), or 0.
-            vm, strtof(armbat::LogSwitch("debug.armbat.framerate").c_str(), nullptr),
+            vm, ChosenNumber("framerate"),
             [](JNIEnv*, jclass) { return static_cast<jint>(armbat::GuestWindowSurfaceCount()); }, tb32_fixes_dex,
             FixesDexSize());
     }
@@ -958,12 +965,12 @@ void BeforeAppCode() {
     JNIEnv* env = CurrentEnv();
     JavaVM* vm = nullptr;
     if (env != nullptr && env->GetJavaVM(&vm) == JNI_OK) {
-        // The game's external files, and its 60 fps switch in the Throwback32 app (RootModule.setSixtyFps), or 0.
+        // The game's external files; its 60 fps switch and "Play offline" in the Throwback32 app.
         const std::string files =
             "/storage/emulated/" + std::to_string(getuid() / 100000) + "/Android/data/" + g_package + "/files";
-        const long fps = strtol(armbat::LogSwitch("debug.armbat.fpslimit").c_str(), nullptr, 10);
-        const bool offline = !armbat::LogSwitch("debug.armbat.offline").empty();
-        tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize(), files, static_cast<int>(fps), offline);
+        const bool offline = !tb32::Choice("offline", g_package).empty();
+        tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize(), files,
+                               static_cast<int>(ChosenNumber("fpslimit")), offline);
         tb32::WatchRefusedCreates(vm, tb32_fixes_dex, FixesDexSize());
     }
 }

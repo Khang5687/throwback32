@@ -87,34 +87,27 @@ class RootInstallTest {
     }
 
     @Test
-    fun aGamesFrameRateIsKeptInItsOwnFolder() {
-        tool("chcon", "echo \"chcon ${'$'}2\" >> '${folder.root}/pm.log'")
+    fun theModuleKeepsAGamesChoices() {
+        module()
         val own = File(data, "user/0/$GAME").apply { mkdirs() }
+        val rate = { name: String -> runInData(RootModule.frameRateScript(name)).trim() }
 
-        run(RootModule.frameRateScript(own.path, 120f))
-
-        val file = File(own, "files/throwback32/switches/debug.armbat.framerate")
-        assertEquals("120", file.readText().trim())
-        // Each new folder gets the game's label too, or the game cannot get to the file.
+        assertEquals("", rate(GAME))
+        runInData(RootModule.choiceScript("framerate", GAME, 120))
+        runInData(RootModule.choiceScript("framerate", "com.exampleXgame", 90))
+        runInData(RootModule.choiceScript("fpslimit", GAME, 60))
+        assertEquals("120", rate(GAME))
+        assertEquals("90", rate("com.exampleXgame"))
+        // The default is kept like any other rate, once.
+        runInData(RootModule.choiceScript("framerate", GAME, 60))
+        assertEquals("60", rate(GAME))
         assertEquals(
-            listOf("files/throwback32/switches/debug.armbat.framerate", "files/throwback32/switches", "files/throwback32", "files"),
-            log.filter { it.startsWith("chcon ") }.map { it.removePrefix("chcon ") },
+            setOf("framerate.$GAME=60", "framerate.com.exampleXgame=90", "fpslimit.$GAME=60"),
+            File(data, "adb/throwback32/choices").readLines().toSet(),
         )
-        run(RootModule.frameRateScript(own.path, FrameRates.RATE))
-        assertFalse(file.exists())
-    }
-
-    @Test
-    fun theSixtyFpsSwitchIsKeptOnAndOff() {
-        tool("chcon", "true")
-        val own = File(data, "user/0/$GAME").apply { mkdirs() }
-        val file = File(own, "files/throwback32/switches/debug.armbat.fpslimit")
-
-        run(RootModule.sixtyFpsScript(own.path, true))
-        assertEquals("60", file.readText().trim())
-        // Off stays in the file: the game's next start puts its own limit back.
-        run(RootModule.sixtyFpsScript(own.path, false))
-        assertEquals("30", file.readText().trim())
+        // What the game reads at its start.
+        assertEquals("setprop debug.armbat.framerate.$GAME 60", log.last())
+        assertEquals(emptyList<String>(), own.list()!!.toList())
     }
 
     @Test
@@ -126,7 +119,19 @@ class RootInstallTest {
     }
 
     private fun install(result: ImportResult, free: Long = Long.MAX_VALUE) =
-        RootInstall.install(root, result, user = 0, free = free) { script -> run(script.replace("/data/", "$data/")) }
+        RootInstall.install(root, result, user = 0, free = free, shell = ::runInData)
+
+    private fun runInData(script: String) = run(script.replace("/data/", "$data/"))
+
+    /** The module's own scripts, where the app calls them. */
+    private fun module() {
+        val scripts = generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, "module/ksu") }.first { it.isDirectory }
+        for (name in listOf("common.sh", "choice.sh")) {
+            File(data, "adb/modules/throwback32/$name").apply { parentFile!!.mkdirs() }
+                .writeText(File(scripts, name).readText().replace("=/data/", "=$data/"))
+        }
+        tool("setprop", "echo \"setprop ${'$'}*\" >> '${folder.root}/pm.log'")
+    }
 
     private fun run(script: String): String {
         val process = ProcessBuilder("sh").redirectErrorStream(true).apply {
