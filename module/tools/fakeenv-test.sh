@@ -100,6 +100,7 @@ run savedtrim
 run offline
 run storage
 run crashwatch-trim
+for what in crash exit sender number folder no-uid; do run crashwatch-record $what; done
 # /proc/uptime read with a fraction that is not valid octal, and a long uptime.
 n=0
 for row in "12.08 55.31:1208" "100.07 1.00:10007" "0.09 0.00:9" "86400.00 5.00:8640000"; do

@@ -17,15 +17,21 @@ case "$n" in
     head -n 1 /data/keys 2> /dev/null | grep . || { sleep 0.2; exit 1; }
     sed -i 1d /data/keys ;;
   dumpsys)
-    # dumpsys package <name>: /data/pm/dumpsys-<name>.
-    [ "$1" = package ] && cat "/data/pm/dumpsys-$2" 2> /dev/null ;;
+    # dumpsys package <name>: /data/pm/dumpsys-<name>. dumpsys package check-permission <permission> <name> <user>:
+    # 0 or -1, from /data/pm/permission-<user>-<name>.
+    if [ "$2" = check-permission ]; then cat "/data/pm/permission-$5-$4" 2> /dev/null || echo -1
+    elif [ "$1" = package ]; then cat "/data/pm/dumpsys-$2" 2> /dev/null; fi ;;
   cmd)
     # cmd package list packages --uid <uid> --user <user>: /data/pm/uid-<uid>.
     [ "$1" = package ] && { cat "/data/pm/uid-$5" 2> /dev/null; exit 0; }
     # cmd appops get|set --user <user> [--uid] <package> LEGACY_STORAGE [mode]: /data/appops/<user>-<package>.
+    # While /data/appops/resync has lines, each set ends as allow and takes one: Android's own sync.
     if [ "$1" = appops ]; then
       mkdir -p /data/appops
-      if [ "$2" = set ]; then echo "$8" > "/data/appops/$4-$6"
+      if [ "$2" = set ] && [ -s /data/appops/resync ]; then
+        sed -i 1d /data/appops/resync
+        echo allow > "/data/appops/$4-$6"
+      elif [ "$2" = set ]; then echo "$8" > "/data/appops/$4-$6"
       elif [ -f "/data/appops/$4-$5" ]; then echo "Uid mode: LEGACY_STORAGE: $(cat "/data/appops/$4-$5")"
       else echo "No operations."; fi
       exit 0

@@ -434,6 +434,7 @@ fake_game() {
   mkdir -p "/fake/proc/$1" /data/pm
   printf 'Name:\tgame\nPPid:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$2" "$3" "$3" "$3" "$3" > "/fake/proc/$1/status"
   echo "package:$4 uid:$3" >> "/data/pm/uid-$3"
+  if [ "$7" = true ]; then echo 0; else echo -1; fi > "/data/pm/permission-$(($3 / 100000))-$4"
   cat > "/data/pm/dumpsys-$4" << EOF
 Packages:
   Package [$4] (1a2b3c):
@@ -466,14 +467,27 @@ scn_storage() {
   fake_game 605 500 10299 app.shared2 armeabi 29 true
   fake_game 606 500 1000 app.system armeabi 29 true
   fake_game 607 500 1010294 work.game armeabi 28 true
-  for pid in 601 602 603 604 605 606 999 '600;x' ''; do
-    ash "$M/storage.sh" grant "$pid"
+  # Other parts of a dump hold the package's own words, before and after the fields.
+  fake_game 608 500 10300 app.words30 armeabi 30 true
+  sed -i '1i\    Action: "x targetSdk=29"' /data/pm/dumpsys-app.words30
+  fake_game 609 500 10301 app.words arm64-v8a 33 false
+  sed -i '1i\    primaryCpuAbi=armeabi\n versionCode=1 targetSdk=29\n    User 0:\n android.permission.WRITE_EXTERNAL_STORAGE: granted=true' /data/pm/dumpsys-app.words
+  fake_game 610 500 10302 app.words29 armeabi 29 false
+  sed -i '1i\    User 0:\n android.permission.WRITE_EXTERNAL_STORAGE: granted=true' /data/pm/dumpsys-app.words29
+  # The first package of a shared uid, the second not installed yet.
+  fake_game 611 500 10303 app.sharedfirst armeabi 29 true
+  sed -i '3i\    sharedUser=SharedUserSetting{12ab34 app.shared/10303}' /data/pm/dumpsys-app.sharedfirst
+  for row in 601:10295 602:10296 603:10297 604:10298 605:10299 606:1000 608:10300 609:10301 610:10302 611:10303 999:10294 \
+    600:10295 600: '600;x:10294' :; do
+    ash "$M/storage.sh" grant "${row%:*}" "${row#*:}"
   done
   check "only an eligible child of our zygote" count_is /data/trace.log '^cmd appops set' 0
   check "nothing listed, no script for the refused" [ ! -e /data/adb/tb32-storage -a ! -e /data/adb/service.d/tb32-storage.sh ]
-  ash "$M/storage.sh" grant 600
-  ash "$M/storage.sh" grant 600
-  ash "$M/storage.sh" grant 607
+  for i in 1 2 3; do ash "$M/storage.sh" grant 604 10298; done
+  check "a refusal is in the log once" count_is /data/adb/throwback32/tb32.log 'app.nopermission .* not given' 1
+  ash "$M/storage.sh" grant 600 10294
+  ash "$M/storage.sh" grant 600 10294
+  ash "$M/storage.sh" grant 607 1010294
   check "the game gets old-style storage" mode_is 0 net.game allow
   check "of its own user" mode_is 10 work.game allow
   check "set once per game" count_is /data/trace.log '^cmd appops set --user 0 --uid net.game LEGACY_STORAGE allow$' 1
@@ -484,7 +498,9 @@ scn_storage() {
   # Android set it back at boot; the second game is 64-bit now.
   echo ignore > /data/appops/0-net.game
   sed -i 's/armeabi$/arm64-v8a/' /data/pm/dumpsys-work.game
+  echo "an older version" > /data/adb/service.d/tb32-storage.sh
   ash "$M/storage.sh" apply
+  check "apply: this version's way back" cmp -s "$M/storage-restore.sh" /data/adb/service.d/tb32-storage.sh
   check "apply: given again" mode_is 0 net.game allow
   check "apply: a 64-bit app gets its old mode" mode_is 10 work.game default
   check "apply: and leaves the list" [ "$(cat /data/adb/tb32-storage)" = "0 net.game ignore" ]
@@ -493,21 +509,40 @@ scn_storage() {
   sleep 1
   check "module on: nothing put back" mode_is 0 net.game allow
   : > "$M/disable"
+  # Android writes over every try of this boot.
+  printf '1\n2\n3\n' > /data/appops/resync
+  ash /data/adb/service.d/tb32-storage.sh
+  within 10 [ ! -s /data/appops/resync ]
+  sleep 2
+  check "module off: a mode that did not go back stays listed" [ "$(cat /data/adb/tb32-storage)" = "0 net.game ignore" ]
+  check "module off: and the script stays" [ -x /data/adb/service.d/tb32-storage.sh ]
+  # The next boot: over the first try only.
+  echo 1 > /data/appops/resync
   ash /data/adb/service.d/tb32-storage.sh
   within 10 [ ! -e /data/adb/service.d/tb32-storage.sh ]
   check "module off: the old mode is back" mode_is 0 net.game ignore
   check "module off: no list, no script" [ ! -e /data/adb/tb32-storage -a ! -e /data/adb/service.d/tb32-storage.sh ]
 
-  # The request's way: one line in the crash buffer, and only its pid counts.
+  # The request's way: one line in the crash buffer, and only its pid and uid count. Before that the listed games of
+  # earlier boots. One app writes 400 lines from two processes.
   rm "$M/disable"
+  echo "10 work.game default" > /data/adb/tb32-storage
+  echo allow > /data/appops/10-work.game
+  fake_game 620 500 10298 app.nopermission armeabi 29 false
+  echo "package:app.nopermission uid:10298" > /data/pm/uid-10298
+  : > /data/trace.log
   cat > /fake/bin/logcat << 'EOF'
 #!/busybox ash
 case "$*" in
   *"-b crash"*)
+    ask() { case "$logcat" in *"-v uid"*) echo "  1763540000.001 $1 $2 $2 I tb32storage: $3" ;; *) echo "  1763540000.001 $2 $2 I tb32storage: $3" ;; esac; }
+    logcat="$*"
     echo "--------- beginning of crash"
-    echo "  1763540000.001   601   601 I tb32storage: ask"
-    echo "  1763540000.002   602   602 I tb32storage: ask 600"
-    echo "  1763540000.003   600   611 I tb32storage: ask"
+    ask 10295 601 ask
+    ask 10296 602 "ask 600"
+    i=0
+    while [ $i -lt 200 ]; do ask 10298 604 ask; ask 10298 620 ask; i=$((i + 1)); done
+    ask 10294 600 ask
     sleep 5 ;;
   *) sleep 5 ;;
 esac
@@ -518,7 +553,84 @@ EOF
   within 10 mode_is 0 net.game allow
   check "crash watcher: the request is served" mode_is 0 net.game allow
   check "crash watcher: nobody else" count_is /data/trace.log '^cmd appops set .* app\.\|other' 0
+  check "crash watcher: the games of earlier boots came first" mode_is 10 work.game default
+  within 5 has /data/adb/tb32-storage net.game
+  check "crash watcher: the list has the new game only" [ "$(cat /data/adb/tb32-storage)" = "0 net.game ignore" ]
+  n=$(grep -c '^cmd package list packages --uid 10298 ' /data/trace.log)
+  check "crash watcher: one look per app in 5 s (400 lines: $n)" [ "$n" -ge 1 -a "$n" -le 2 ]
   kill $w 2> /dev/null
+}
+
+# --- crashwatch.sh: which events make a record. This shell is the zygote, a sleep of its own the game.
+# /fake/events: the events as "<uid> <tag> <fields>"; like logcat, the stub shows the uid only when asked to.
+scn_crashwatch_record() { # <crash|exit|sender|number|folder|no-uid>
+  fake_phone
+  st=/data/adb/throwback32
+  own=/data/data/a.game
+  mkdir -p $st $own/one/d /data/other/d
+  echo $$ > /data/props/init.svc_debug_pid.zygote_tango
+  cp /stubs/stub.sh /fake/bin/am
+  printf 'PPid:\t%s\n' $$ | tee $own/one/d/status > /data/other/d/status
+  echo keep > /data/other/d/file
+  sleep 60 &
+  game=$!
+  cat > /fake/bin/logcat << 'EOF'
+#!/busybox ash
+[ ! -e /fake/no-uid ] || case "$*" in *"-v uid"*) exit 1 ;; esac
+case "$*" in
+  *"-b events"*"-t 1"*) ;;
+  *"-b events"*)
+    [ ! -e /fake/shown ] || { sleep 60; exit; }
+    : > /fake/shown
+    while read -r uid tag text; do
+      case "$*" in *"-v uid"*) uid=" $uid" ;; *) uid= ;; esac
+      echo "         1763540000.001 $uid   900   911 I $tag: $text"
+    done < /fake/events
+    sleep 60 ;;
+  *--pid=*) cat /fake/gamelog ;;
+esac
+EOF
+  cat > /fake/bin/dumpsys << EOF
+#!/busybox ash
+printf 'package: a.game\n  ApplicationExitInfo #0:\n    pid=$game realUid=10123\n    reason=1 (EXIT_SELF) status=0\n'
+EOF
+  chmod 755 /fake/bin/logcat /fake/bin/dumpsys
+  echo "I Armbat: signal: guest killed by signal 11" > /fake/gamelog
+  uid=1000 pid=$game
+  case $1 in
+    exit) echo "I Armbat: bye" > /fake/gamelog ;;
+    sender) uid=10123 ;;
+    number) pid=$game/../../../../../data/other/d; : > /fake/gamelog ;;
+    folder) pid=$game/../../../../../$own/l/d; ln -s $own/one $own/l; : > /fake/gamelog ;;
+    no-uid) : > /fake/no-uid ;;
+  esac
+  {
+    echo "$uid am_proc_start [0,$pid,10123,a.game,activity,{a.game/a.game.Main}]"
+    echo "$uid am_proc_died [0,$pid,a.game,900,19]"
+  } > /fake/events
+  ash "$M/crashwatch.sh" > /dev/null 2>&1 &
+  w=$!
+  if [ "$1" = crash ]; then
+    within 10 has /data/trace.log '^am broadcast -a dev.throwback32.action.ROOT_CRASH '
+    check "the app is told" has /data/trace.log '^am broadcast -a dev.throwback32.action.ROOT_CRASH '
+    check "one record" [ "$(ls $st/crashes)" = "1763540000001-$game" ]
+    check "with the game and its pid" [ "$(cat $st/crashes/*/meta)" = "package=a.game
+process=a.game
+pid=$game
+start=1763540000001
+time=1763540000001" ]
+    check "with its log and exit" [ -s $st/crashes/1763540000001-$game/log.txt -a -s $st/crashes/1763540000001-$game/exit.txt ]
+  else
+    # A record takes up to 6 s to be made or dropped.
+    sleep 0.7
+    [ "$1" != folder ] || { rm $own/l; ln -s /data/other $own/l; }
+    sleep 7
+    check "no record" [ -z "$(ls -A $st/crashes)" ]
+    check "other folders are untouched" [ "$(cat /data/other/d/file)" = keep ]
+    check "the app is not told" hasnt /data/trace.log '^am broadcast'
+    [ "$1" != no-uid ] || check "the log says why" has $st/tb32.log "does not name the sender"
+  fi
+  kill $w $game 2> /dev/null
 }
 
 # --- phones without OnePlus' zygote_tango service (own.sh, tb32_slot).
