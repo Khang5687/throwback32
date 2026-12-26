@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.core.os.BundleCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -80,8 +81,11 @@ class MainActivity : ComponentActivity() {
      */
     private var onResumed: (() -> Unit)? = null
 
-    /** An archive handed over by another application, consumed by [Shell]. */
-    private var pendingImport by mutableStateOf<Uri?>(null)
+    /** Files the player picked, or another application handed over, consumed by [Shell]. */
+    private var pendingImport by mutableStateOf<List<Uri>>(emptyList())
+
+    /** The same, while the player is asked for the access they need. */
+    private val waitingPick = WaitingPick()
 
     /** Where the boot screen is while [GuestLauncher] prepares an archive. */
     private var launchStage by mutableStateOf(LaunchStage.PREPARE)
@@ -225,11 +229,14 @@ class MainActivity : ComponentActivity() {
                 request.action = null
             }
         }
-        // Only on a fresh start: after a recreation the view intent is still
+        // The view intent only on a fresh start: after a recreation it is still
         // attached, and importing the same archive twice is exactly what the
-        // library refuses.
-        if (savedInstanceState == null) {
-            pendingImport = viewArchive(intent)
+        // library refuses. What was not imported yet was saved; the read grants
+        // last as long as the activity's place in recents.
+        pendingImport = if (savedInstanceState == null) {
+            viewArchive(intent)
+        } else {
+            BundleCompat.getParcelableArrayList(savedInstanceState, STATE_IMPORT, Uri::class.java).orEmpty()
         }
         setContent { Shell() }
     }
@@ -256,7 +263,7 @@ class MainActivity : ComponentActivity() {
         val target = intent.getStringExtra("launch")
         when {
             target == null -> {
-                pendingImport = viewArchive(intent)
+                viewArchive(intent).takeIf { it.isNotEmpty() }?.let { pendingImport = it }
                 // The container's own icon, or a file for its library: the
                 // library, whatever runs. Recents brings no intent and goes
                 // back to what was there.
@@ -347,16 +354,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** The URI of an APK handed over by a file manager, or null for a normal start. */
-    private fun viewArchive(intent: Intent?): Uri? {
+    /** The URI of an APK handed over by a file manager; empty for a normal start. */
+    private fun viewArchive(intent: Intent?): List<Uri> {
         when (intent?.action) {
             Intent.ACTION_VIEW, Intent.ACTION_INSTALL_PACKAGE -> Unit
-            else -> return null
+            else -> return emptyList()
         }
         // Most managers put the archive in the data URI, a few older ones in the
         // stream extra of the same intent.
         @Suppress("DEPRECATION")
-        return intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        return listOfNotNull(intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM))
     }
 
     override fun onStart() {
@@ -367,6 +374,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         storageReady = GuestStorage.isAvailable()
+        waitingPick.back(storageReady).takeIf { it.isNotEmpty() }?.let { pendingImport = it }
         guest.resume()
         keepScreenOn()
         if (guest.isShown()) {
@@ -416,6 +424,7 @@ class MainActivity : ComponentActivity() {
         } else {
             guest.stop(busy = importer.running || picking)
         }
+        waitingPick.left()
         super.onStop()
     }
 
@@ -568,6 +577,10 @@ class MainActivity : ComponentActivity() {
      */
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        val files = pendingImport.ifEmpty { waitingPick.files }
+        if (files.isNotEmpty()) {
+            outState.putParcelableArrayList(STATE_IMPORT, ArrayList(files))
+        }
         if (guest.isRunning()) {
             // The window's view state is the guest's views then, and their
             // saved states are classes of the archive: a recreated process
@@ -1099,7 +1112,10 @@ class MainActivity : ComponentActivity() {
                 if (root == null) {
                     // Asked once the shell exists, so the answer comes back to a
                     // resumed activity rather than to a window still being built.
-                    GuestStorage.request(this@MainActivity)
+                    // Files that wait to be imported ask by themselves (below).
+                    if (pendingImport.isEmpty()) {
+                        GuestStorage.request(this@MainActivity)
+                    }
                 } else {
                     askForPendingReport()
                 }
@@ -1209,14 +1225,22 @@ class MainActivity : ComponentActivity() {
         fun importFiles(uris: List<Uri>) {
             if (root != null) {
                 importer.start(uris, install = true)
-            } else if (requireStorage()) {
+            } else if (GuestStorage.isAvailable()) {
+                if (notice?.title == context.getString(R.string.storage_access_title)) {
+                    notice = null
+                }
                 importer.start(uris)
+            } else {
+                waitingPick.keep(uris)
+                requireStorage()
             }
         }
 
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             picking = false
-            importFiles(uris)
+            if (uris.isNotEmpty()) {
+                pendingImport = uris
+            }
         }
 
         // Cleared last: clearing changes this effect's key and would cancel
@@ -1241,15 +1265,16 @@ class MainActivity : ComponentActivity() {
             importer.taken()
         }
 
-        // An archive opened from a file manager arrives as a VIEW intent with a
-        // read grant for its content URI; it waits for an import that still
-        // runs, and is cleared so a recreation does not import it again.
+        // The picker's files, or an archive opened from a file manager, which
+        // arrives as a VIEW intent with a read grant for its content URI. They
+        // wait for an import that still runs, and are cleared so a recreation
+        // does not import them again.
         val incoming = pendingImport
         LaunchedEffect(incoming, importer.running, rootChecked) {
             // Which home it is decides where the game goes.
-            if (incoming != null && !importer.running && rootChecked) {
-                importFiles(listOf(incoming))
-                pendingImport = null
+            if (incoming.isNotEmpty() && !importer.running && rootChecked) {
+                importFiles(incoming)
+                pendingImport = emptyList()
             }
         }
 
@@ -1524,6 +1549,9 @@ class MainActivity : ComponentActivity() {
 
         /** The archive (its path) a new process starts for the player, who tapped it in the last one. */
         private const val EXTRA_PLAY = "dev.armbat.play"
+
+        /** Saved state: files that wait to be imported. */
+        private const val STATE_IMPORT = "dev.armbat.import"
 
         /** The platform's expansion file name; group 1 is the package. */
         private val OBB_NAME = Regex("""(?:main|patch)\.\d+\.([A-Za-z0-9_.]+)\.obb""")
