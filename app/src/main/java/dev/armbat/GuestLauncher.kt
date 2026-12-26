@@ -14,6 +14,7 @@
 // Also: a game stays alive behind the library (cover, bringBack; GuestPresence): it gets onPause and onStop, there and when the player leaves the container, and its surfaces go as on a phone; a second start of it only resumes it. Preferences the archive still had to write are written before the process ends (flushPreferences). Its lifecycle steps hold its own requests until they are done, and the process holds one game over all copies of the activity (GuestRequests.kt).
 // Also: a guest activity has its title before its onCreate, the manifest label, as attach() gives it (giveTitle).
 // Also: every activity of an archive gets the orientation its manifest declares, before its onCreate, and the one below gets its own back (GuestOrientation).
+// Also: a guest's popups open on Android 12 to 15 too (GuestPopups), and its windows get Back the way its own manifest asks for (takeBackRule).
 package dev.armbat
 
 import android.app.Activity
@@ -535,6 +536,7 @@ class GuestLauncher(private val host: Activity) {
                 if (archive.targetSdkVersion > 0) {
                     info.targetSdkVersion = archive.targetSdkVersion
                 }
+                takeBackRule(info, archive)
             }
             info.sourceDir = guestApkPath
             info.publicSourceDir = guestApkPath
@@ -544,6 +546,27 @@ class GuestLauncher(private val host: Activity) {
             }
             info.dataDir = storage.root.absolutePath
             info
+        }
+
+        /**
+         * How Back reaches the guest's windows: as a key, or as the callback
+         * that took its place, which the container asks for. Android looks it up
+         * in the application info of a window's context. With the container's
+         * answer a guest's dialog or popup never sees the key an old
+         * application closes it with: Minecraft PE ends its typing on it.
+         */
+        private fun takeBackRule(info: android.content.pm.ApplicationInfo, archive: android.content.pm.ApplicationInfo) {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) {
+                return
+            }
+            runCatching {
+                val flags = GuestReflection.getDeclaredField(android.content.pm.ApplicationInfo::class.java, "privateFlagsExt")
+                    .apply { isAccessible = true }
+                flags.setInt(
+                    info,
+                    flags.getInt(info) and BACK_IS_A_CALLBACK.inv() or (flags.getInt(archive) and BACK_IS_A_CALLBACK),
+                )
+            }.onFailure { ArmbatLog.w(TAG, "guest windows get Back as the container's do: $it") }
         }
 
         override fun getApplicationInfo(): android.content.pm.ApplicationInfo = guestApplicationInfo
@@ -1306,6 +1329,7 @@ class GuestLauncher(private val host: Activity) {
             ArmbatLog.w(TAG, "guest keeps the container's window manager")
             return host.windowManager
         }
+        GuestPopups.install(host)
         return manager
     }
 
@@ -4040,6 +4064,9 @@ class GuestLauncher(private val host: Activity) {
 
         /** How long a popup the archive opens behind the library may be seen. */
         private const val LATE_WINDOW_MS = 250L
+
+        // ApplicationInfo.PRIVATE_FLAG_EXT_ENABLE_ON_BACK_INVOKED_CALLBACK
+        private const val BACK_IS_A_CALLBACK = 1 shl 3
 
         /** The process builds one guest world, however many copies of the container's activity it has. */
         private val claim = GuestClaim<GuestLauncher>()

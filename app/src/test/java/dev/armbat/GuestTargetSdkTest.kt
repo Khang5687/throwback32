@@ -39,6 +39,30 @@ class GuestTargetSdkTest {
         assertEquals(app.applicationInfo.targetSdkVersion, guest(archive).applicationInfo.targetSdkVersion)
     }
 
+    /**
+     * Android asks a window's context whether its application gets Back as a callback or as a key. The container asks for
+     * the callback; Minecraft PE's text field waits for the key (onKeyPreIme), as every old game's dialog does.
+     */
+    @Test
+    @Config(sdk = [33, 35])
+    fun backReachesTheGuestAsItsOwnManifestSays() {
+        fun rule(of: ApplicationInfo) = ApplicationInfo::class.java.getMethod("isOnBackInvokedCallbackEnabled").invoke(of) as Boolean
+        val container = app.applicationInfo
+        for (ours in listOf(true, false)) {
+            for (theirs in listOf(true, false)) {
+                setBackRule(container, ours)
+                val archive = ApplicationInfo().apply { packageName = "com.example.game" }
+                setBackRule(archive, theirs)
+                assertEquals("container $ours", theirs, rule(guest(archive).applicationInfo))
+                assertEquals("the container keeps its own", ours, rule(container))
+            }
+        }
+    }
+
+    private fun setBackRule(info: ApplicationInfo, callback: Boolean) {
+        ApplicationInfo::class.java.getMethod("setEnableOnBackInvokedCallback", Boolean::class.javaPrimitiveType).invoke(info, callback)
+    }
+
     private fun guest(archive: ApplicationInfo): GuestLauncher.GuestContext =
         GuestLauncher.GuestContext(
             app,
