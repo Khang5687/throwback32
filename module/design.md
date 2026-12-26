@@ -245,6 +245,10 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
   Climb Racing take the first as "there is one" and crash on the second. So `ServiceManager.sCache["connectivity"]` is
   replaced by a binder whose local interface gives the app's answers (`OfflineNetwork.java`), those of flight mode.
   `ksu/offline.sh` leaves the switch file `debug.armbat.offline` in the game's folder for it.
+- **A blocked network.** Android gives the same half and half to a game that is online, while it is off the screen and
+  its network is held back. For Hill Climb Racing `getActiveNetworkInfo` then answers null too, as with no network at
+  all; every other answer and the game's requests stay Android's, so it hears when the network is back. Only that game:
+  another may use the answer without a look.
 - **Frame rate.** An activity callback asks the window for the rate and its display mode, 60 unless the user
   picked another. The choice is the switch file `debug.armbat.framerate` in the game's own data folder, written by
   the app through `su`: the game has to read it, and an app cannot read another app's files.

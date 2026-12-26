@@ -205,7 +205,7 @@ class GuestOfflineTest {
         },
     )
 
-    private fun ask(name: String): Any? {
+    private fun ask(name: String, service: Any = this.service): Any? {
         val method = serviceType.methods.first { it.name == name }
         val args = method.parameterTypes.map {
             when (it) {
@@ -246,6 +246,40 @@ class GuestOfflineTest {
         assertTrue((ask("getNetworkInfo") as NetworkInfo).isConnected)
         assertEquals(1, (ask("getAllNetworks") as Array<*>).size)
         ask("listenForNetwork")
+        assertSame(game, asked!!.first { it is Messenger })
+    }
+
+    /**
+     * Hill Climb Racing in the module, off the screen: Android names the network as blocked, and has none active.
+     * InMobi's code, as in the game: a network that is named is asked for its kind.
+     */
+    @Suppress("DEPRECATION")
+    @Test
+    fun aBlockedNetworkIsNotNamed() {
+        var state = NetworkInfo.DetailedState.CONNECTED
+        val answers = OfflineNetwork.unblocked(
+            serviceType,
+            Proxy.newProxyInstance(serviceType.classLoader, arrayOf(serviceType)) { _, method, args ->
+                asked = args
+                when (method.name) {
+                    "getActiveNetworkInfo", "getNetworkInfo" -> ShadowNetworkInfo.newInstance(
+                        state, ConnectivityManager.TYPE_WIFI, 0, true, state == NetworkInfo.DetailedState.CONNECTED,
+                    )
+                    "listenForNetwork" -> throw SecurityException("the platform's own")
+                    else -> null
+                }
+            },
+        )
+        assertTrue((ask("getActiveNetworkInfo", answers) as NetworkInfo).isConnected)
+        state = NetworkInfo.DetailedState.BLOCKED
+        assertNull(ask("getActiveNetworkInfo", answers))
+        assertEquals(state, (ask("getNetworkInfo", answers) as NetworkInfo).detailedState)
+        // A network that is only on its way has always been named.
+        state = NetworkInfo.DetailedState.CONNECTING
+        assertEquals(state, (ask("getActiveNetworkInfo", answers) as NetworkInfo).detailedState)
+        // The game's requests are its own, and so are Android's errors.
+        val error = runCatching { ask("listenForNetwork", answers) }.exceptionOrNull()?.cause
+        assertEquals("the platform's own", (error as SecurityException).message)
         assertSame(game, asked!!.first { it is Messenger })
     }
 

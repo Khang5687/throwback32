@@ -44,6 +44,25 @@ final class OfflineNetwork implements InvocationHandler {
         return Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, new OfflineNetwork(service, on));
     }
 
+    /**
+     * {@code service} for a game that is online, with a flight mode answer
+     * while Android keeps the network from an app that is off the screen. The
+     * same half and half as above: getActiveNetworkInfo names the network, as
+     * "blocked", and getActiveNetwork is null. Now neither names one. A request
+     * the game makes meanwhile stays as it is, and hears when the network is
+     * back.
+     */
+    static Object unblocked(Class<?> type, Object service) {
+        return Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> {
+            Object answer = call(service, method, args);
+            return method.getName().equals("getActiveNetworkInfo") && blocked((NetworkInfo) answer) ? null : answer;
+        });
+    }
+
+    private static boolean blocked(NetworkInfo info) {
+        return info != null && info.getDetailedState() == NetworkInfo.DetailedState.BLOCKED;
+    }
+
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         if (on.getAsBoolean()) {
@@ -94,6 +113,10 @@ final class OfflineNetwork implements InvocationHandler {
     }
 
     private Object call(Method method, Object[] args) throws Throwable {
+        return call(service, method, args);
+    }
+
+    private static Object call(Object service, Method method, Object[] args) throws Throwable {
         try {
             return method.invoke(service, args);
         } catch (InvocationTargetException error) {

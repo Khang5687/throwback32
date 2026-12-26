@@ -70,11 +70,19 @@ public final class ModuleFixes {
      * {@code type} first, and gets {@code service} with OfflineNetwork's answers.
      */
     public static Object offline(Object binder, Class<?> binderType, Object service, Class<?> type) {
-        Object quiet = OfflineNetwork.wrap(type, service, () -> true);
+        return binder(binder, binderType, OfflineNetwork.wrap(type, service, () -> true), type);
+    }
+
+    /** The same for a game that is online: OfflineNetwork.unblocked. */
+    public static Object unblocked(Object binder, Class<?> binderType, Object service, Class<?> type) {
+        return binder(binder, binderType, OfflineNetwork.unblocked(type, service), type);
+    }
+
+    private static Object binder(Object binder, Class<?> binderType, Object local, Class<?> type) {
         return java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {binderType},
                 (proxy, method, arguments) -> {
                     if (method.getName().equals("queryLocalInterface")) {
-                        return quiet;
+                        return local;
                     }
                     try {
                         return method.invoke(binder, arguments);

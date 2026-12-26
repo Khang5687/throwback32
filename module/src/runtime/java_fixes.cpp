@@ -31,14 +31,17 @@ struct Fixes {
     bool http;                 // ModuleFixes.http: follows a redirect from http to https
     bool web_view;             // ModuleFixes.webView: what WebView pages had in their era
     bool telephony;            // ModuleFixes.telephony: the network type without READ_PHONE_STATE
+    bool unblocked;            // ModuleFixes.unblocked: no network is named while Android keeps it from the app
 };
 
 // Listed games only, http too: an app may show or follow such a redirect itself, a live app may look for foreign
 // code in its process, and one that needs no fix would load our dex at each start for nothing.
 constexpr Fixes kFixes[] = {
     // http: Asphalt 8's 1.4 GB of data. telephony: UtilsNetworkStateReceiver asks for the network type.
-    {"com.gameloft.", true, false, true},
-    {"it.greenaddress.cordova", false, true, false},  // its pages need applicationCache
+    {"com.gameloft.", true, false, true, false},
+    {"it.greenaddress.cordova", false, true, false, false},  // its pages need applicationCache
+    // Its InMobi ads ask for the kind of the network that is named, and stop the game when there is none after all.
+    {"com.fingersoft.hillclimb", false, false, false, true},
 };
 
 const Fixes* FixesFor(std::string_view package) {
@@ -187,9 +190,9 @@ void InstallTelephony(JNIEnv* env, jclass fixes) {
     FIX_LOG("java fixes: the phone service answers without READ_PHONE_STATE");
 }
 
-// Play offline: every ConnectivityManager finds the connectivity service in ServiceManager's cache, before it asks the
-// system for it.
-void InstallOffline(JNIEnv* env, jclass fixes) {
+// Every ConnectivityManager finds the connectivity service in ServiceManager's cache, before it asks the system for it.
+// `entry` is the ModuleFixes method that wraps it: "offline" for a game that plays offline, or "unblocked".
+void InstallConnectivity(JNIEnv* env, jclass fixes, const char* entry, const char* done) {
     static constexpr char kService[] = "android/net/IConnectivityManager";
     jclass services = env->FindClass("android/os/ServiceManager");
     jclass binder_type = env->FindClass("android/os/IBinder");
@@ -215,9 +218,9 @@ void InstallOffline(JNIEnv* env, jclass fixes) {
     const jmethodID put =
         env->GetMethodID(map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     const jmethodID wrap = env->GetStaticMethodID(
-        fixes, "offline",
+        fixes, entry,
         "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;");
-    if (Threw(env, "ModuleFixes.offline")) {
+    if (Threw(env, "ModuleFixes' connectivity service")) {
         return;
     }
     jstring name = env->NewStringUTF("connectivity");
@@ -235,7 +238,7 @@ void InstallOffline(JNIEnv* env, jclass fixes) {
     }
     env->CallObjectMethod(env->GetStaticObjectField(services, cache), put, name, quiet);
     if (!Threw(env, "the service cache")) {
-        FIX_LOG("java fixes: plays offline, Android answers as in flight mode");
+        FIX_LOG("java fixes: %s", done);
     }
 }
 
@@ -337,7 +340,9 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
             InstallTelephony(env, fixes);
         }
         if (offline) {
-            InstallOffline(env, fixes);
+            InstallConnectivity(env, fixes, "offline", "plays offline, Android answers as in flight mode");
+        } else if (wanted->unblocked) {
+            InstallConnectivity(env, fixes, "unblocked", "a network that Android keeps from the game is not named");
         }
         if (listed != nullptr && fps != 0) {
             InstallFpsLimit(env, fixes, files_dir, fps);
