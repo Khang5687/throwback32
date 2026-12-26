@@ -1,15 +1,23 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 // libtb32nb.so: the native bridge ART loads in Throwback32's own zygote (-XX:NativeBridge=libtb32nb.so).
 //
-// This file is loaded into the zygote, so it does nothing at load time: no threads, no files, no allocation.
+// This file is loaded into the zygote, so it does next to nothing at load time: no threads, no files, only the
+// registration of two fork handlers.
 // The translator (libtb32_runtime.so) is dlopened in initialize(), which ART only calls in an app child whose
-// instruction set is "arm". Without the runtime file the bridge stays a logging stub: every callback logs and
-// library loads fail cleanly (the app gets UnsatisfiedLinkError), which proves the zygote plumbing alone.
+// instruction set is "arm" (and in an app zygote for it). Without the runtime file the bridge stays a logging stub:
+// every callback logs and library loads fail cleanly (the app gets UnsatisfiedLinkError), which proves the zygote
+// plumbing alone.
+//
+// On KernelSU the module's mounts are gone from an app child before ART calls initialize() (the kernel takes them
+// at its uid switch), so the runtime cannot be opened by name there. It is handed over as a descriptor, opened
+// inside fork(): see OpenRuntimeForChild.
 //
 // Log tag: tb32nb.
+#include <android/dlext.h>
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -24,6 +32,63 @@ namespace {
 constexpr const char* kTag = "tb32nb";
 constexpr uint32_t kVersion = 8;
 constexpr const char* kRuntimeName = "libtb32_runtime.so";
+#ifndef TB32_RUNTIME_PATH  // tests/property/module_bridge.py passes its own
+#define TB32_RUNTIME_PATH "/system/lib64/libtb32_runtime.so"
+#endif
+
+pid_t g_zygote = 0;     // the process that loaded this library: our zygote
+int g_runtime_fd = -1;  // in a child of the zygote until initialize() loaded the runtime from it
+
+// The two pthread_atfork handlers. They run inside fork(), after the zygote checked its open files (a file of ours
+// is not on its list and would end it): the zygote opens the runtime, the child inherits the descriptor, and the
+// zygote closes its own before fork() returns, so it never holds one at a check. Other processes, which inherit
+// the handlers, do nothing.
+void OpenRuntimeForChild() {
+    if (getpid() == g_zygote) {
+        g_runtime_fd = open(TB32_RUNTIME_PATH, O_RDONLY | O_CLOEXEC);
+    }
+}
+
+void CloseRuntimeFd() {
+    if (g_runtime_fd >= 0) {
+        close(g_runtime_fd);
+        g_runtime_fd = -1;
+    }
+}
+
+void CloseRuntimeInZygote() {
+    if (getpid() == g_zygote) {
+        CloseRuntimeFd();
+    }
+}
+
+__attribute__((constructor)) void WatchForks() {
+    g_zygote = getpid();
+    pthread_atfork(&OpenRuntimeForChild, &CloseRuntimeInZygote, nullptr);
+}
+
+// ART unloads the bridge from a child that needs none: that child must not keep the descriptor.
+__attribute__((destructor)) void Unload() {
+    CloseRuntimeFd();
+}
+
+// The runtime, from the zygote's descriptor when this process has one, else by name (the system namespace, which
+// this library is in, has /system/lib64, where the module puts it). Null when neither works.
+void* OpenRuntime() {
+    void* handle = nullptr;
+    if (g_runtime_fd >= 0) {
+        android_dlextinfo info{};
+        info.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+        info.library_fd = g_runtime_fd;
+        handle = android_dlopen_ext(kRuntimeName, RTLD_NOW | RTLD_LOCAL, &info);
+        if (handle == nullptr) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "initialize: %s not loaded from the zygote's descriptor (%s)",
+                                kRuntimeName, dlerror());
+        }
+        CloseRuntimeFd();
+    }
+    return handle != nullptr ? handle : dlopen(kRuntimeName, RTLD_NOW | RTLD_LOCAL);
+}
 
 #define NB_LOG(...) __android_log_print(ANDROID_LOG_INFO, kTag, __VA_ARGS__)
 #define NB_WARN(...) __android_log_print(ANDROID_LOG_WARN, kTag, __VA_ARGS__)
@@ -109,8 +174,7 @@ bool Initialize(const NativeBridgeRuntimeCallbacks* runtime_cbs, const char* pri
         SetError("instruction set %s is not arm", instruction_set != nullptr ? instruction_set : "(null)");
         return false;
     }
-    // The system namespace (this library's own) has /system/lib64, where the module puts the runtime.
-    void* handle = dlopen(kRuntimeName, RTLD_NOW | RTLD_LOCAL);
+    void* handle = OpenRuntime();
     if (handle == nullptr) {
         NB_WARN("initialize: %s not loaded (%s): stub mode, every library load fails", kRuntimeName,
                 dlerror());

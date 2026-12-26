@@ -90,6 +90,7 @@ run boot-precedence
 run boot-magisk-over-leftover
 run boot-none
 run boot-tango32
+run boot-old-ksud
 run boot-sepolicy-fails
 run boot-no-magiskpolicy
 run install none

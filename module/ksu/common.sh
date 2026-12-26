@@ -103,6 +103,29 @@ tb32_log_elapsed() {
   tb32_log "$1: took $_ms ms (root tool ${TB32_TOOL:-none})$_slow"
 }
 
+# KernelSU: makes the kernel take our mounts away from every app whose "Umount modules" is on (the default), at the
+# app's uid switch, in the app's own mount namespace (post-fs-data.sh, once the mounts are there). Our zygote's
+# children lose them too; the one file they load after that reaches them as a descriptor (src/nb/tb32_nb.cpp).
+# Without this, or with a ksud that has no such commands, apps see the mounts, as before. A metamodule turns the
+# unmounting on by itself; without one notify-module-mounted does. NeoZygisk turns the kernel's unmounting off and
+# unmounts by itself: the list then does nothing, and it is left off. Magisk and APatch: nothing here.
+tb32_hide_mounts() {
+  [ "$TB32_TOOL" = ksu ] || return 0
+  _ksud=$(command -v ksud) || _ksud=/data/adb/ksud
+  _hidden=
+  for _m in "$TB32_STAGE" /system/bin /system/lib64; do
+    grep -q "^$TB32_SRC $_m " /proc/mounts || continue
+    # 2: MNT_DETACH, the mount goes even while something holds it open.
+    if "$_ksud" kernel umount add "$_m" -f 2 < /dev/null > /dev/null 2>&1; then _hidden="$_hidden $_m"; fi
+  done
+  if [ -n "$_hidden" ] && "$_ksud" kernel notify-module-mounted < /dev/null > /dev/null 2>&1; then
+    tb32_log "hide:$_hidden on KernelSU's umount list, for apps with \"Umount modules\" on (NeoZygisk, if installed, unmounts by itself instead)"
+  else
+    tb32_log "hide: this KernelSU took no umount list; apps see our mounts"
+  fi
+  return 0
+}
+
 # Applies sepolicy.rule to the running policy, for Magisk and APatch (post-fs-data.sh). Both load the file
 # themselves; saying it again before init starts zygote_tango costs little, and the log shows whether this
 # tool could. KernelSU is left alone: its own loading is what the phone tests proved.

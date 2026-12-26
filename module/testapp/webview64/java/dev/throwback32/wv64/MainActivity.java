@@ -9,9 +9,14 @@ import android.util.Log;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import java.io.BufferedReader;
+import java.io.FileReader;
+import java.io.IOException;
+
 // The module must not change 64-bit apps. This 64-bit app loads WebView (the provider is a 64/32 package,
 // the case the dropped ro.dalvik.vm.isa.arm broke) and runs one line of JavaScript.
 // Logs "tb32wv64: PASS ..." when the page ran the script, "tb32wv64: FAIL ..." otherwise.
+// It also logs which of the module's mounts it sees: "tb32wv64: mounts seen=<n> ...", 0 when they are hidden.
 public class MainActivity extends Activity {
     private static final String TAG = "tb32wv64";
     private boolean done;
@@ -19,6 +24,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        logMounts();
         try {
             WebView web = new WebView(this);
             web.getSettings().setJavaScriptEnabled(true);
@@ -32,6 +38,23 @@ public class MainActivity extends Activity {
             web.loadData("<html><body><h1>tb32 webview64</h1></body></html>", "text/html", "utf-8");
         } catch (Throwable t) {
             finish("FAIL", "webview: " + t);
+        }
+    }
+
+    // The module's three mount points, with a root tool's name as the source.
+    private void logMounts() {
+        int seen = 0;
+        StringBuilder points = new StringBuilder();
+        try (BufferedReader mounts = new BufferedReader(new FileReader("/proc/self/mountinfo"))) {
+            for (String line = mounts.readLine(); line != null; line = mounts.readLine()) {
+                if (line.matches("(\\S+ ){4}(/mnt/tb32|/system/bin|/system/lib64) .* - \\S+ (KSU|APatch|magisk) .*")) {
+                    seen++;
+                    points.append(' ').append(line.split(" ")[4]);
+                }
+            }
+            Log.i(TAG, "mounts seen=" + seen + points);
+        } catch (IOException e) {
+            Log.i(TAG, "mounts unread: " + e);
         }
     }
 

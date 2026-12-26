@@ -4,6 +4,11 @@
 The module manager (KernelSU, Magisk, APatch) shows this file when it offers an update.
 `update.json` points at the newest zip; `tools/bump-update-json.sh` rewrites it at release time.
 
+## Unreleased
+
+- KernelSU: apps no longer see the module's mounts (with "Umount modules" on, the default). With NeoZygisk, which
+  does the hiding itself, 32-bit apps still see them. 32-bit games start as before.
+
 ## 0.2.5
 
 - The Blockheads starts and plays. Worlds are kept, and the picture comes back after you press home.

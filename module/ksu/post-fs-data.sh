@@ -132,6 +132,9 @@ fi
 # --- SELinux: the rule file is loaded by the root tool; Magisk and APatch also get it applied here, live.
 [ "$TB32_TOOL" != ksu ] && tb32_sepolicy_live
 
+# --- KernelSU: apps do not see the mounts.
+tb32_hide_mounts
+
 # --- props last: only when the files are in place does init start zygote_tango.
 if [ -z "$own" ]; then
   echo "$TB32_PROPS" | while IFS='=' read -r k v; do

@@ -90,9 +90,14 @@ scn_boot() {
   check "abilist32 prop" [ "$(cat /data/props/ro.product.cpu.abilist32)" = armeabi-v7a,armeabi ]
   if [ "$tool" = ksu ]; then
     check "sepolicy not applied live (KernelSU loads the file)" count_is /data/trace.log '^magiskpolicy' 0
+    for m in /mnt/tb32 /system/bin /system/lib64; do
+      check "KernelSU unmounts $m for apps" count_is /data/trace.log "^ksud kernel umount add $m -f 2\$" 1
+    done
+    check "unmounting turned on once" count_is /data/trace.log '^ksud kernel notify-module-mounted$' 1
   else
     check "sepolicy.rule applied live once" count_is /data/trace.log "^magiskpolicy --live --apply $M/sepolicy.rule\$" 1
     check "log says it was applied" has /data/adb/throwback32/tb32.log "sepolicy: sepolicy.rule applied live"
+    check "no umount list outside KernelSU" count_is /data/trace.log 'kernel umount' 0
   fi
   check "timing line names the tool" count_is /data/adb/throwback32/tb32.log "took [0-9]* ms (root tool $tool)\$" 1
   ms=$(sed -n "s/.*took \([0-9]*\) ms.*/\1/p" /data/adb/throwback32/tb32.log)
@@ -140,6 +145,17 @@ scn_boot_tango32() {
   run_boot
   check "tango32 on: nothing mounted" [ "$(grep -cE '^(KSU|APatch|magisk) ' /proc/mounts)" = 0 ]
   check "tango32 on: only ro.throwback32.module is set" [ "$(nprops)" = 1 ]
+}
+scn_boot_old_ksud() {
+  fake_phone
+  tool_commands ksu
+  tool_env ksu
+  : > /data/ksud_old
+  run_boot
+  check "exit 0" [ "$(cat /data/boot.rc)" = 0 ]
+  check "old ksud: mounts and props as before" [ "$(nprops)" = 10 -a "$(cat /system/bin/app_process32)" = tb32_launcher ]
+  check "old ksud: unmounting not turned on" count_is /data/trace.log 'notify-module-mounted' 0
+  check "log says apps see the mounts" has /data/adb/throwback32/tb32.log "took no umount list"
 }
 scn_boot_sepolicy_fails() {
   fake_phone

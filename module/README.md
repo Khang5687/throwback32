@@ -79,6 +79,40 @@ Files, overlaid on `/system` for this boot: `bin/app_process32` (launcher), `bin
 boot-time copy of the stock app_process64), `lib64/libtb32nb.so` (native bridge), `lib64/libtb32_runtime.so`
 (translator, loaded only in 32-bit app processes).
 
+## What other apps can see
+
+The module's mounts are `/mnt/tb32` and two overlays on `/system`. Whether an app sees them depends on its "Umount
+modules" switch in KernelSU (on by default) and on NeoZygisk (from both sources' code; not yet checked on a phone):
+
+| KernelSU | "Umount modules" on | off |
+|---|---|---|
+| without NeoZygisk | not seen, by 32-bit and 64-bit apps | seen |
+| with NeoZygisk | not seen by 64-bit apps; **seen by 32-bit apps** | seen |
+
+- Without NeoZygisk, KernelSU itself takes the mounts away before the app runs any code. That needs a KernelSU
+  with the `ksud kernel umount` command; `/data/adb/throwback32/tb32.log` then has a `hide:` line. An older
+  KernelSU: every app sees them.
+- NeoZygisk turns KernelSU's unmounting off and unmounts by itself, so the module's list then does nothing. It
+  does that in apps that come from Android's own zygote, not in 32-bit apps, which come from ours. The module
+  leaves KernelSU's unmounting off.
+- 32-bit games start either way.
+
+**Magisk and APatch** (beta): the module asks for nothing here. Magisk hides them from apps on its DenyList with
+"Enforce DenyList" on, or with Zygisk Next's or NeoZygisk's denylist; APatch with NeoZygisk's denylist. The
+mounts carry the root tool's name, which those lists look for.
+
+**What an app can still notice**, mounts hidden or not:
+
+- `ro.throwback32.module` names the module and its version (the Throwback32 app reads it without root).
+- The phone says it runs 32-bit apps: `Build.SUPPORTED_ABIS`, `ro.product.cpu.abilist*`, `ro.vendor.oplus.tango*`,
+  `debug.wm.disable_deprecated_abi_dialog`; props set with `resetprop` can be told from the boot's own.
+- There is a second zygote: its socket `/dev/socket/zygote_secondary` and its service state
+  (`init.svc.zygote_tango`). Apps cannot list the process itself.
+- 32-bit apps are installed and run.
+- A 32-bit game sees its own process: `/proc/self/maps` names `libtb32nb.so`, `libtb32_runtime.so` and
+  `tb32_app_process64`, whether or not it sees the mounts.
+- The root tool itself, by whatever else it leaves.
+
 A frame rate you pick for a game in the Throwback32 app is a small file in that game's own folder
 (`files/throwback32/switches/debug.armbat.framerate`). It goes when the game does.
 
@@ -120,7 +154,8 @@ so a fresh download is covered.
 ## When a 32-bit app crashes
 
 It crashes the normal Android way: a tombstone in `/data/tombstones` (the abort message holds the 32-bit
-frames) and the system's "app keeps stopping" box. It is not restarted in a loop.
+frames) and the system's "app keeps stopping" box. It is not restarted in a loop. Where KernelSU hid the mounts,
+the tombstone names the module's own frames by offset and BuildId only (crash_dump cannot open the files).
 
 ## Crash reports
 
@@ -244,6 +279,8 @@ Release (a bad update reaches every installed copy at once, and the URL is baked
 
 ## Checks (`tools/`, `testapp/`)
 
+- `tests/property/run-module.sh`: no phone. Property tests of the module's parts, among them the bridge's handover
+  of the runtime across `fork()` (`module_bridge.py`).
 - `sh tools/fakeenv-test.sh [--ref <git ref>]`: no phone, no root. Runs `ksu/*.sh` and `phone/*.sh` under
   BusyBox ash on a fake phone (bubblewrap user namespace, real mounts and overlays, logging stubs for
   `resetprop`, `magiskpolicy`, `ksud`, `magisk`, `apd`) once per root tool: the install gate, the mount source

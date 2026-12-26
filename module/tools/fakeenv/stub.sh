@@ -27,6 +27,9 @@ case "$n" in
       get-package-networking-enabled) [ -e "/data/net/$3" ] && echo "$3:deny" || echo "$3:allow" ;;
     esac ;;
   magiskpolicy) [ -e /data/magiskpolicy_fails ] && exit 1 ;;
+  ksud)
+    # An older KernelSU: its ksud has no "kernel" commands.
+    [ "$1" = kernel ] && [ -e /data/ksud_old ] && exit 2 ;;
   magisk)
     # magisk --sqlite "SELECT value FROM settings WHERE key='zygisk'"
     [ "$1" = --sqlite ] && echo "value=$(cat /data/zygisk 2> /dev/null || echo 0)" ;;

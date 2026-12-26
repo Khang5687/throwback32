@@ -123,6 +123,42 @@ Source `KSU` (`APatch` on APatch, `magisk` on Magisk; `tb32_root_tool` in `ksu/c
 unmounts every mount whose source is the root tool's name (`unmount.cpp`, `mount_source_name`) in zygote64's
 namespace for 64-bit apps, so banking apps never see them. A mount under any other name would stay visible.
 
+## Hidden mounts (KernelSU)
+
+KernelSU unmounts, for an app, only what is on its umount list (`kernel/feature/kernel_umount.c`, `mount_list`),
+and only while `ksu_module_mounted` is set. It does so in `setresuid` of a zygote child (domain `zygote`), for app
+and isolated uids whose profile says "Umount modules". `tb32_hide_mounts` (`ksu/common.sh`) adds our three mounts
+(`ksud kernel umount add <mount> -f 2`) and calls `ksud kernel notify-module-mounted`, which a metamodule normally
+does. An app child has a mount namespace of its own by then: `SpecializeCommon` makes one before the uid switch
+(`MountEmulatedStorage` is forced for a process that needs a native bridge), so the zygote keeps its mounts.
+
+Our second zygote is in domain `zygote` too, so its children lose the mounts before
+`ZygoteHooks.postForkChild` calls the bridge's `initialize`. What a child opens from the mounts after its fork:
+
+| File | How it gets it |
+|---|---|
+| `libtb32nb.so`, `tb32_app_process64` | mapped by the zygote; nothing opens them again |
+| `libtb32_runtime.so` | a descriptor, `android_dlopen_ext` with `ANDROID_DLEXT_USE_LIBRARY_FD` |
+
+The zygote cannot just keep that descriptor: at each fork it ends itself when it holds a file that is not on its
+list (`fd_utils.cpp`). So `libtb32nb.so` registers `pthread_atfork` handlers: they run inside `fork()`, after that
+check; the zygote opens the file, the child inherits it and closes it after the load, the zygote closes its own
+before `fork()` returns. Nothing of the runtime is in the zygote, so it costs no memory there. An app zygote
+inherits the descriptor the same way (`app_zygote` may use `zygote` descriptors); its isolated children inherit
+the loaded library. SELinux: `allow appdomain zygote:fd use` (`app.te`). Where the descriptor fails, `initialize`
+opens by name as before.
+
+`/proc/<pid>/maps` keeps the file names. crash_dump runs in the app's namespace and cannot open the files there, so
+it reads our ELF images from memory: tombstones hold offsets and BuildIds of our frames, no names.
+
+NeoZygisk turns KernelSU's `kernel_umount` feature off when its daemon starts (`zygiskd/src/main.rs`,
+`root_impl/mod.rs`, v2.4) and unmounts by itself, so with it our list does nothing. We do not turn the feature on
+again. It takes mounts by source name (`KSU`) from apps with "Umount modules" on, but only in zygotes it injects:
+those exec'd as `/system/bin/app_process64` or `app_process32`. Ours runs as `tb32_app_process64`, so 32-bit apps
+keep the mounts there. An app with the switch off is put in the root mount namespace and sees every mount.
+The descriptor handover is the same in all of these cases. `testapp/webview64` logs which of the three mounts it
+sees (`tb32wv64: mounts seen=<n>`).
+
 ## Safety
 
 - Bootloop guard from the first install: post-fs-data marks the boot pending, boot-completed clears it; two
