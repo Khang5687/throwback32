@@ -390,7 +390,8 @@ public:
                                                     std::uint32_t scan_bytes) const;
     void SetReg(std::size_t index, std::uint32_t value);
 
-    // Reads one guest word, for diagnostics that run when the machine is stopped.
+    // Reads one guest word, for diagnostics. False where the guest has no
+    // memory, also when another thread takes it away right now.
     bool ReadGuestWord(std::uint32_t address, std::uint32_t* value) const;
 
     // Guest thread pointer. ARMv7 code reads it with `mrc p15, 0, rX, c13, c0, 3`
@@ -435,6 +436,8 @@ public:
     void SetTickBudget(std::uint64_t ticks);
 
 private:
+    bool ReadGuestBytes(std::uint32_t address, void* bytes, std::size_t size) const;
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

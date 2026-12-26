@@ -1,5 +1,6 @@
 // Modified for Throwback32: neon_guest_fpcr maps to Unsafe_IgnoreStandardFPCRValue; signals are delivered between JIT runs (SVC entry rewinds to the svc, SVC exit records the call for SA_RESTART), masks, origins and sigaltstack per thread, RunGuestContext replaces CallNestedPreservingRegisters, RequestSignal halts every Jit level; a fatal fault logs the guest's recent paths; ptrace-style trace stops park a thread at a safe point or when its host call returns; a fault off a handler's stack ends that handler's level as abandoned (longjmp), so the level below takes it; an undefined instruction or BKPT is the guest's SIGILL or SIGTRAP, hint exceptions are no-ops; an entry gate holds a borrowed machine's owner out while a proxy thread takes its signals; debug.armbat.probe code probes are patched into code fetches and logged, then resumed, on their BKPT; an error noted outside a run does not halt the idle Jit, so the next call on it runs; the guest-memory callbacks are left out of ThreadSanitizer (host build). The top of the Jit stack is published in an atomic (top_jit) for the threads that read another machine (watchdog sample, Reg, Stop). A library call (an HLE or JNI svc) lends the thread's signals to a proxy's stand-in machine, and the owner waits for it before it runs guest code again. Every Jit with the same settings shares translated blocks (Dynarmic::A32::SharedCode; switch debug.armbat.sharedcode).
 // Also: TakePendingSignalIn and WaitForSignalFor (rt_sigtimedwait); an access to a shared view past the end of its file is a SIGBUS for the guest (NotePastFile).
+// Also: ReadGuestWord and GuestReturnAddresses read through the kernel, so memory another thread takes away meanwhile is no crash.
 // Also: Executing() is true while this thread is anywhere inside a run of the machine (between slices, in a signal handler's level), not only while the outermost Jit runs; a call's stack arguments go below its sp instead of over the caller's frame.
 // Also: SaveTranslations attaches a saved-translations file per game and Jit settings to the shared block stores (switch debug.armbat.savedcode), keyed on this library's build id; it first drops other games' files, least recently played first, to keep the folder under 1 GB.
 // Also: a code image is made of the saved translations while the game runs, and the next run runs it in place (KeepImages, switch debug.armbat.codeimage); cp15's words are named to dynarmic, so blocks that read the thread pointer are shared and saved too.
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -56,9 +58,8 @@
 #include <tuple>
 #include "armbat/bench.h"
 
-// The memory callbacks' guest-memory accessors, and ReadGuestWord (a thread's
-// exit log scans its stack, which other guest threads may be storing to),
-// stay uninstrumented under ThreadSanitizer (see Callbacks::Read).
+// The memory callbacks' guest-memory accessors stay uninstrumented under
+// ThreadSanitizer (see Callbacks::Read).
 #if defined(__SANITIZE_THREAD__)
 #define ARMBAT_GUEST_MEMORY_ACCESS __attribute__((no_sanitize("thread")))
 #else
@@ -2539,23 +2540,43 @@ std::uint32_t A32Machine::Reg(std::size_t index) const {
     return impl_->top_jit.load(std::memory_order_acquire)->Regs().at(index);
 }
 
-ARMBAT_GUEST_MEMORY_ACCESS bool A32Machine::ReadGuestWord(std::uint32_t address,
-                                                          std::uint32_t* value) const {
-    if (!impl_->arena.CanRead(address, sizeof(*value))) {
+// Through the kernel, which answers EFAULT where a load would fault: another
+// guest thread may close the page after IsMapped said yes. The stack of a
+// detached thread is gone when its exit reads it, and may be a new thread's.
+bool A32Machine::ReadGuestBytes(std::uint32_t address, void* bytes, std::size_t size) const {
+    if (!impl_->arena.IsMapped(address, size)) {
         return false;
     }
-    std::memcpy(value, impl_->arena.Ptr(address), sizeof(*value));
+    const int before = errno;
+    const iovec here{bytes, size};
+    const iovec there{impl_->arena.Ptr(address), size};
+    const bool read = ::process_vm_readv(::getpid(), &here, 1, &there, 1, 0) == static_cast<ssize_t>(size);
+    errno = before;
+    return read;
+}
+
+bool A32Machine::ReadGuestWord(std::uint32_t address, std::uint32_t* value) const {
+    std::uint32_t word = 0;
+    if (!ReadGuestBytes(address, &word, sizeof(word))) {
+        return false;
+    }
+    *value = word;
     return true;
 }
 
 std::vector<std::uint32_t> A32Machine::GuestReturnAddresses(std::uint32_t sp,
                                                             std::uint32_t scan_bytes) const {
     std::vector<std::uint32_t> addresses;
+    std::uint32_t words[256];
+    sp &= ~3u;
     for (std::uint32_t offset = 0; offset < scan_bytes; offset += 4) {
-        std::uint32_t word = 0;
-        if (!ReadGuestWord(sp + offset, &word)) {
+        // A piece at a time, none across a page.
+        const std::uint32_t slot = (sp + offset) % sizeof(words) / 4;
+        if ((offset == 0 || slot == 0) &&
+            !ReadGuestBytes(sp + offset, &words[slot], sizeof(words) - slot * 4)) {
             break;
         }
+        const std::uint32_t word = words[slot];
         const std::uint32_t target = word & ~1u;
         if (!armbat::IsGuestModuleAddress(target)) {
             continue;
