@@ -143,6 +143,24 @@ It is Android's own firewall for one app (`cmd connectivity set-package-networki
 boot. The game also hears what a phone in flight mode says, from its next start. Android 15, or a late Android 14: an
 older one has no such command, and the switch says so. Apps that share one user id share the rule. A game installed again gets its rule at the next boot, or when you switch it off and on.
 
+## Games that keep files in their own folder
+
+On a newer Android, a game made for Android 10 (targetSdk 29) may only make files in Android's own folders, such as
+Download. Minetest 5.2.0 cannot make a world in `/sdcard/Minetest`. When Android refuses a 32-bit game such a file
+or folder, the module gives that one game the old-style storage it was written for
+(`appops set --uid <package> LEGACY_STORAGE allow`), and the game tries again. A note appears once: the game can
+save now, or, if the running game cannot use it yet, close it and open it again.
+
+- Only for a 32-bit game, targetSdk 29 or older, that already holds the storage permission. Never for a 64-bit app.
+  Root checks this from the process itself, not from anything the game says.
+- That game can then read, change and delete every file on shared storage, as any app with the storage permission
+  could on Android 9. A game can ask for this on purpose, by making such a file or by writing the request line
+  itself. It cannot get it for another app, or without the permission you gave it.
+- Turning the module off or removing it puts each game's setting back at the next boot. `/data/adb/tb32-storage`
+  lists the games.
+- Only files and folders the game's native code makes are seen. What its Java code failed to make before is not
+  tried again; open the game again.
+
 ## Asphalt 8 at 60 fps
 
 Asphalt 8 3.9.0 draws 30 frames a second. In the Throwback32 app, tap the three dots beside it and pick **60 fps**:
@@ -224,9 +242,9 @@ Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
   its data file in place and **Play offline** on, it reaches its menu.
 - **GreenAddress** (an old wallet app) showed raw page text up to 0.2.2: it needs a browser feature Chrome
   removed. 0.2.3 gives it that feature. Not yet seen on a phone.
-- **Minetest 0.4** shows its menu but cannot save worlds to `/sdcard/Minetest`. Android 10 and newer keep an app
-  like it out of that folder. "All files access" should let it in (not tried yet), once, as root:
-  `appops set --uid net.minetest.minetest MANAGE_EXTERNAL_STORAGE allow`. In the Throwback32 app it saves.
+- **Minetest 5.2.0** could not make worlds in `/sdcard/Minetest`; "All files access" did not help. The module now
+  gives it old-style storage ([Games that keep files in their own folder](#games-that-keep-files-in-their-own-folder)).
+  Not yet seen on a phone.
 - **RetroArch's N64 core** quits at start with homebrew ROMs built since early 2024: the emulator does not know
   their boot code ([its bug 1185](https://github.com/mupen64plus/mupen64plus-core/issues/1185)). Others run at
   full speed.
@@ -240,7 +258,8 @@ Tested on a OnePlus 13 (OxygenOS 16, KernelSU-Next), December 2026.
 
 - Stock: switch the module off (or `ksud module uninstall throwback32`; Magisk: remove it in the manager;
   APatch: `/data/adb/apd module uninstall throwback32`), reboot. Props and mounts end with the boot;
-  uninstall also removes the state folder `/data/adb/throwback32`.
+  uninstall also removes the state folder `/data/adb/throwback32`. Games given old-style storage get their old
+  setting back at that boot.
 - Back to tango32: as root `touch /data/adb/modules/throwback32/disable` and
   `rm -f /data/adb/modules/tango32/disable`, reboot.
 - Phone does not finish booting: the guard turns the module off by the third boot. Or the root tool's own

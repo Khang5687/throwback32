@@ -2,6 +2,7 @@
 // Also: SetGuestLibraryZone places the linker's library reservations of the container's startup dlopen calls at fixed guest addresses, so saved translations match the next run.
 // Also: SetSocketDirectory gives the guest's filesystem-named AF_UNIX sockets a short private host directory.
 // Also: SetFifoDirectory gives the guest's FIFOs a private host directory; MapPath sends their guest paths there.
+// Also: SetGuestRefusedCreateHandler lets the root module act on a refused mkdir or O_CREAT open and try it again.
 #pragma once
 
 #include <array>
@@ -35,6 +36,13 @@ void SetGuestAuxv(const void* bytes, std::size_t size);
 // outside this phone answers ENETUNREACH, as in flight mode. Loopback, local
 // sockets and netlink keep working. Off unless the user picked it for the game.
 void SetGuestNetworkOff(bool off);
+
+// Looks at a mkdir or an open with O_CREAT that the host refused with EPERM or EACCES. `path` is the host path of
+// what was to be made. `retry` makes the call again and returns true once it worked; the guest then gets that
+// answer, else the last refusal. Runs on the guest's thread, in the middle of its call. Null (the start): nothing
+// looks.
+using GuestRefusedCreateHandler = void (*)(const std::string& path, const std::function<bool()>& retry);
+void SetGuestRefusedCreateHandler(GuestRefusedCreateHandler handler);
 
 // From now on, a PROT_NONE anonymous mmap without an address from this host
 // thread (the guest linker reserving a library) goes into [start, end);

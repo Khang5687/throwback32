@@ -428,6 +428,99 @@ scn_crashwatch_trim() {
   check "the start trim kept the newer file" kept 0/com.b
 }
 
+# --- storage.sh, crashwatch.sh and storage-restore.sh: old-style storage for one 32-bit game.
+# fake_game <pid> <parent> <uid> <package> <abi> <targetSdk> <permission granted>
+fake_game() {
+  mkdir -p "/fake/proc/$1" /data/pm
+  printf 'Name:\tgame\nPPid:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$2" "$3" "$3" "$3" "$3" > "/fake/proc/$1/status"
+  echo "package:$4 uid:$3" >> "/data/pm/uid-$3"
+  cat > "/data/pm/dumpsys-$4" << EOF
+Packages:
+  Package [$4] (1a2b3c):
+    primaryCpuAbi=$5
+    versionCode=41 minSdk=14 targetSdk=$6
+    install permissions:
+      android.permission.INTERNET: granted=true
+    User $(($3 / 100000)): ceDataInode=1 installed=true
+      runtime permissions:
+        android.permission.WRITE_EXTERNAL_STORAGE: granted=$7, flags=[ USER_SET ]
+EOF
+}
+mode_is() { [ "$(cat "/data/appops/$1-$2" 2> /dev/null)" = "$3" ]; } # mode_is <user> <package> <mode>
+scn_storage() {
+  fake_phone
+  tool_commands ksu
+  tool_env ksu
+  cp /stubs/stub.sh /fake/bin/dumpsys
+  export TB32_PROC=/fake/proc
+  echo 500 > /data/props/init.svc_debug_pid.zygote_tango
+  echo 1 > /data/props/sys.boot_completed
+  mkdir -p /data/appops
+  echo ignore > /data/appops/0-net.game
+  fake_game 600 500 10294 net.game armeabi-v7a 29 true
+  fake_game 601 1 10295 other.parent armeabi-v7a 29 true
+  fake_game 602 500 10296 app.arm64 arm64-v8a 29 true
+  fake_game 603 500 10297 app.sdk30 armeabi-v7a 30 true
+  fake_game 604 500 10298 app.nopermission armeabi 29 false
+  fake_game 605 500 10299 app.shared1 armeabi 29 true
+  fake_game 605 500 10299 app.shared2 armeabi 29 true
+  fake_game 606 500 1000 app.system armeabi 29 true
+  fake_game 607 500 1010294 work.game armeabi 28 true
+  for pid in 601 602 603 604 605 606 999 '600;x' ''; do
+    ash "$M/storage.sh" grant "$pid"
+  done
+  check "only an eligible child of our zygote" count_is /data/trace.log '^cmd appops set' 0
+  check "nothing listed, no script for the refused" [ ! -e /data/adb/tb32-storage -a ! -e /data/adb/service.d/tb32-storage.sh ]
+  ash "$M/storage.sh" grant 600
+  ash "$M/storage.sh" grant 600
+  ash "$M/storage.sh" grant 607
+  check "the game gets old-style storage" mode_is 0 net.game allow
+  check "of its own user" mode_is 10 work.game allow
+  check "set once per game" count_is /data/trace.log '^cmd appops set --user 0 --uid net.game LEGACY_STORAGE allow$' 1
+  check "listed with the mode from before" [ "$(cat /data/adb/tb32-storage)" = "0 net.game ignore
+10 work.game default" ]
+  check "the way back is installed" [ -x /data/adb/service.d/tb32-storage.sh ]
+
+  # Android set it back at boot; the second game is 64-bit now.
+  echo ignore > /data/appops/0-net.game
+  sed -i 's/armeabi$/arm64-v8a/' /data/pm/dumpsys-work.game
+  ash "$M/storage.sh" apply
+  check "apply: given again" mode_is 0 net.game allow
+  check "apply: a 64-bit app gets its old mode" mode_is 10 work.game default
+  check "apply: and leaves the list" [ "$(cat /data/adb/tb32-storage)" = "0 net.game ignore" ]
+
+  ash /data/adb/service.d/tb32-storage.sh
+  sleep 1
+  check "module on: nothing put back" mode_is 0 net.game allow
+  : > "$M/disable"
+  ash /data/adb/service.d/tb32-storage.sh
+  within 10 [ ! -e /data/adb/service.d/tb32-storage.sh ]
+  check "module off: the old mode is back" mode_is 0 net.game ignore
+  check "module off: no list, no script" [ ! -e /data/adb/tb32-storage -a ! -e /data/adb/service.d/tb32-storage.sh ]
+
+  # The request's way: one line in the crash buffer, and only its pid counts.
+  rm "$M/disable"
+  cat > /fake/bin/logcat << 'EOF'
+#!/busybox ash
+case "$*" in
+  *"-b crash"*)
+    echo "--------- beginning of crash"
+    echo "  1763540000.001   601   601 I tb32storage: ask"
+    echo "  1763540000.002   602   602 I tb32storage: ask 600"
+    echo "  1763540000.003   600   611 I tb32storage: ask"
+    sleep 5 ;;
+  *) sleep 5 ;;
+esac
+EOF
+  chmod 755 /fake/bin/logcat
+  ash "$M/crashwatch.sh" /fake/state > /dev/null 2>&1 &
+  w=$!
+  within 10 mode_is 0 net.game allow
+  check "crash watcher: the request is served" mode_is 0 net.game allow
+  check "crash watcher: nobody else" count_is /data/trace.log '^cmd appops set .* app\.\|other' 0
+  kill $w 2> /dev/null
+}
+
 # --- phones without OnePlus' zygote_tango service (own.sh, tb32_slot).
 ST=/data/adb/throwback32
 STOCK=/fake/props.stock

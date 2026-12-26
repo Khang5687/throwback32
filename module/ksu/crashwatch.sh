@@ -12,7 +12,8 @@
 # A swipe from recents, a low-memory kill or a normal exit leaves no record.
 #
 # It also keeps all games' saved translations together under 1 GB (savedtrim.sh): once at its start, and in
-# the background after each exit of one of our processes, once that exit's record has been started.
+# the background after each exit of one of our processes, once that exit's record has been started. And it takes
+# the games' requests for old-style storage (storage.sh).
 #
 # Usage: crashwatch.sh [state dir]   (default /data/adb/throwback32; tests pass another)
 MODDIR=${0%/*}
@@ -157,6 +158,22 @@ watch_events() {
   done
 }
 
+# A game asks for old-style storage with one line, tag tb32storage, in the crash buffer. Only the line's pid is used;
+# logd takes it from the sender's socket, so an app cannot name another process. A logcat of its own: the words in
+# this buffer are the apps', and must not reach the event parser.
+watch_storage() {
+  set -f # the line is split into words, never matched against files
+  last=
+  logcat -b crash -v epoch -T 1 -s tb32storage 2>/dev/null | while IFS= read -r line; do
+    case "$line" in *" I tb32storage: ask") ;; *) continue ;; esac
+    set -- $line
+    # A game says it up to three times.
+    [ "$2" = "$last" ] && continue
+    last=$2
+    sh "$MODDIR/storage.sh" grant "$2" </dev/null >/dev/null 2>&1
+  done
+}
+
 # Background: all games' saved translations under 1 GB. savedtrim.sh runs one at a time and returns at once
 # while another runs.
 trim_saved() {
@@ -170,6 +187,10 @@ rmdir "$TB32_STATE/savedtrim.run" 2>/dev/null
 tb32_log "crashwatch: started"
 trim_saved
 # logcat ends when logd restarts; start again.
+while :; do
+  watch_storage
+  sleep 5
+done &
 while :; do
   watch_events
   sleep 5

@@ -1,8 +1,8 @@
 #!/busybox ash
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # One stub for every phone-only command the module scripts call (chcon, resetprop, getprop, magiskpolicy,
-# ksud, magisk, apd, reboot, setprop, getevent, cmd). inner.sh copies it under each command's name. It logs "name args" to
-# /data/trace.log and fakes the few answers the scripts read.
+# ksud, magisk, apd, reboot, setprop, getevent, cmd, dumpsys). inner.sh copies it under each command's name. It logs
+# "name args" to /data/trace.log and fakes the few answers the scripts read.
 n=${0##*/}
 mkdir -p /data/props
 echo "$n $*" >> /data/trace.log
@@ -16,7 +16,20 @@ case "$n" in
     # One event per call, from the lines of /data/keys; none left: no key is pressed.
     head -n 1 /data/keys 2> /dev/null | grep . || { sleep 0.2; exit 1; }
     sed -i 1d /data/keys ;;
+  dumpsys)
+    # dumpsys package <name>: /data/pm/dumpsys-<name>.
+    [ "$1" = package ] && cat "/data/pm/dumpsys-$2" 2> /dev/null ;;
   cmd)
+    # cmd package list packages --uid <uid> --user <user>: /data/pm/uid-<uid>.
+    [ "$1" = package ] && { cat "/data/pm/uid-$5" 2> /dev/null; exit 0; }
+    # cmd appops get|set --user <user> [--uid] <package> LEGACY_STORAGE [mode]: /data/appops/<user>-<package>.
+    if [ "$1" = appops ]; then
+      mkdir -p /data/appops
+      if [ "$2" = set ]; then echo "$8" > "/data/appops/$4-$6"
+      elif [ -f "/data/appops/$4-$5" ]; then echo "Uid mode: LEGACY_STORAGE: $(cat "/data/appops/$4-$5")"
+      else echo "No operations."; fi
+      exit 0
+    fi
     # cmd connectivity: the per-app firewall. /data/net/<package> is one app's rule, /data/net/chain the chain;
     # without /data/net this Android has no such command.
     [ -d /data/net ] || { echo "Unknown command: $2"; exit 255; }

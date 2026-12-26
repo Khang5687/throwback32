@@ -26,4 +26,9 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
 void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass), const void* dex,
                         std::size_t dex_size);
 
+// StorageNote.java, for storage_access.cpp: whether to ask root for old-style storage, and the note afterwards,
+// with `saved` when the refused file or folder could be made after all. False, or nothing, when Java fails.
+bool MayAskForStorage(JavaVM* vm, const void* dex, std::size_t dex_size);
+void ShowStorageNote(JavaVM* vm, bool saved, const void* dex, std::size_t dex_size);
+
 }  // namespace tb32

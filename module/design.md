@@ -300,6 +300,38 @@ in `tools/java-fixes-test.sh`.
   the same `setWindowStopped`, with 500 ms for the answer. `runtime/src/jni/platform_windows.cpp` finds the list for
   the app and the module.
 
+## Old-style storage for a game's own folder
+
+A targetSdk 29 app on Android 11 or later is "legacy" for MediaProvider only when its `LEGACY_STORAGE` app op is
+allowed and it holds `WRITE_EXTERNAL_STORAGE` (`MediaProvider.isLegacyWrite`). Without it, a file outside the
+default folders fails with EPERM (`insertFileIfNecessaryForFuse`), a new top-level folder with EACCES. targetSdk 28
+and older are legacy by themselves; from 30 on the op is ignored. MediaProvider watches the op and drops its cached
+identity of the uid on a change, so a running game can use it at once.
+
+- **Seeing the refusal.** `SetGuestRefusedCreateHandler` in the guest kernel: a `mkdir` or an `open` with `O_CREAT`
+  that the host refused with EPERM or EACCES. A file that is not there does not count. `storage_access.cpp` acts
+  only on shared storage outside `Android/` and MediaProvider's default folders, only when `StorageNote.mayAsk`
+  says the op can help (looked at again at later refusals, so a permission granted meanwhile counts), and asks once
+  per process. Files made by the app's Java code are not seen.
+- **Asking.** One line with the tag `tb32storage` in the crash buffer (`__android_log_buf_write`), repeated for 3 s
+  while the game's call waits and is tried again. `crashwatch.sh` follows that tag with its own `logcat`. No new
+  daemon and no new door: any app can write that line, and root takes only the pid logd put on it.
+- **Root's checks** (`storage.sh`): the pid's parent is our zygote, its uid is an app's, the uid has exactly one
+  package, that package is 32-bit (`primaryCpuAbi`), targetSdk 29 or older, and holds the permission for that user.
+- **Abuse.** A 32-bit game in our zygote with the storage permission can ask without a refusal, and gets read and
+  write of all shared storage. That is the whole gain: the grant goes to the package of the asking pid, so it
+  cannot reach another app, a 64-bit app, another op, or an app without the permission. The pid could be reused
+  between the line and the check, then by another child of our zygote that passes the same checks.
+- **Keeping it.** `StorageManagerService` remembers which uids have the op, and the permission sync then keeps it
+  (`SoftRestrictedPermissionPolicy.mayAllowExtraAppOp`). At boot that sync may run before the service has read the
+  ops and set it to ignore, so `service.sh` runs `storage.sh apply`: the listed packages that still pass the checks
+  get it again, the others their old mode. The first set races the same sync, hence the check a second later.
+- **Taking it back.** Android keeps the op when the module goes, so before the first grant `storage.sh` installs
+  `storage-restore.sh` as `/data/adb/service.d/tb32-storage.sh`. With the module off or removed it restores the
+  listed modes and deletes itself. It covers the manager's switch, uninstall and the bootloop guard.
+
+The watcher runs after `sys.boot_completed`, and not in the trial boot of our own second zygote.
+
 ## Frame pacing
 
 The panel's rate is Android's choice: a window's request is a preference (`preferredDisplayModeId`), and OxygenOS

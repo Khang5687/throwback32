@@ -65,9 +65,9 @@ bool Threw(JNIEnv* env, const char* step) {
     return true;
 }
 
-// dev.armbat.ModuleFixes out of the dex, under a class loader of its own. Its parent is the boot class loader,
-// so the game's classes and ours never see each other. Null when a step failed.
-jclass LoadFixes(JNIEnv* env, const void* dex, std::size_t dex_size) {
+// The class `name` (dev.armbat) out of the dex, under a class loader of its own. Its parent is the boot class
+// loader, so the game's classes and ours never see each other. Null when a step failed.
+jclass LoadFixes(JNIEnv* env, const void* dex, std::size_t dex_size, const char* name) {
     static constexpr char kStep[] = "loading the dex";
     jclass class_class = env->FindClass("java/lang/Class");
     jclass loader_class = env->FindClass("dalvik/system/InMemoryDexClassLoader");
@@ -91,7 +91,7 @@ jclass LoadFixes(JNIEnv* env, const void* dex, std::size_t dex_size) {
     if (Threw(env, kStep)) {
         return nullptr;
     }
-    jobject fixes = env->CallObjectMethod(loader, load, env->NewStringUTF("dev.armbat.ModuleFixes"));
+    jobject fixes = env->CallObjectMethod(loader, load, env->NewStringUTF(name));
     return Threw(env, kStep) ? nullptr : static_cast<jclass>(fixes);
 }
 
@@ -289,14 +289,15 @@ void InstallThreadWindows(JNIEnv* env, jclass fixes) {
     }
 }
 
-// Runs `install` with ModuleFixes on a thread of its own and waits for it.
+// Runs `install` with ModuleFixes, or with the class `name`, on a thread of its own and waits for it.
 //
 // A thread without a Java frame: ART takes the caller of a JNI lookup from the first Java frame on the stack and
 // trusts a thread that has none, so its hidden API rules let URL.handlers and the rest through on every release
 // (GetJniAccessContext, art/runtime/jni/jni_internal.cc). On the calling thread the frame is the framework's or
 // the app's, which those rules may refuse.
 template <typename Install>
-void WithFixes(JavaVM* vm, const void* dex, std::size_t dex_size, Install install) {
+void WithFixes(JavaVM* vm, const void* dex, std::size_t dex_size, Install install,
+               const char* name = "dev.armbat.ModuleFixes") {
     std::thread worker([&] {
         const auto started = std::chrono::steady_clock::now();
         JNIEnv* env = nullptr;
@@ -306,7 +307,7 @@ void WithFixes(JavaVM* vm, const void* dex, std::size_t dex_size, Install instal
         }
         // One frame for every local reference made here.
         if (env->PushLocalFrame(32) == JNI_OK) {
-            jclass fixes = LoadFixes(env, dex, dex_size);
+            jclass fixes = LoadFixes(env, dex, dex_size, name);
             if (fixes != nullptr) {
                 install(env, fixes);
             }
@@ -348,6 +349,44 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
             InstallFpsLimit(env, fixes, files_dir, fps);
         }
     });
+}
+
+bool MayAskForStorage(JavaVM* vm, const void* dex, std::size_t dex_size) {
+    bool may = false;
+    WithFixes(
+        vm, dex, dex_size,
+        [&](JNIEnv* env, jclass note) {
+            jobject current = CurrentApplication(env);
+            if (current == nullptr) {
+                return;
+            }
+            const jmethodID ask = env->GetStaticMethodID(note, "mayAsk", "(Ljava/lang/reflect/Method;)Z");
+            if (Threw(env, "StorageNote.mayAsk")) {
+                return;
+            }
+            const bool answer = env->CallStaticBooleanMethod(note, ask, current) == JNI_TRUE;
+            may = !Threw(env, "asking about storage") && answer;
+        },
+        "dev.armbat.StorageNote");
+    return may;
+}
+
+void ShowStorageNote(JavaVM* vm, bool saved, const void* dex, std::size_t dex_size) {
+    WithFixes(
+        vm, dex, dex_size,
+        [&](JNIEnv* env, jclass note) {
+            jobject current = CurrentApplication(env);
+            if (current == nullptr) {
+                return;
+            }
+            const jmethodID show = env->GetStaticMethodID(note, "note", "(Ljava/lang/reflect/Method;Z)V");
+            if (Threw(env, "StorageNote.note")) {
+                return;
+            }
+            env->CallStaticVoidMethod(note, show, current, static_cast<jboolean>(saved));
+            Threw(env, "the storage note");
+        },
+        "dev.armbat.StorageNote");
 }
 
 void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass), const void* dex,

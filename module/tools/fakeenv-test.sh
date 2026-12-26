@@ -98,6 +98,7 @@ run install-override
 run slow
 run savedtrim
 run offline
+run storage
 run crashwatch-trim
 # /proc/uptime read with a fraction that is not valid octal, and a long uptime.
 n=0

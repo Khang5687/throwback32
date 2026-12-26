@@ -8,6 +8,9 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 
 - KernelSU: apps no longer see the module's mounts (with "Umount modules" on, the default). With NeoZygisk, which
   does the hiding itself, 32-bit apps still see them. 32-bit games start as before.
+- A game from the Android 10 days that keeps files in its own folder, such as Minetest, can save there: when Android
+  refuses it, the module gives that one game the old-style storage it was made for, and says so once. The game can
+  then reach all your shared files, as on Android 9. Turning the module off takes it back.
 
 ## 0.2.5
 

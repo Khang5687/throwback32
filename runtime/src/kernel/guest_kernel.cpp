@@ -2121,6 +2121,37 @@ bool OutOfReach(const sockaddr_storage& address) {
     return false;
 }
 
+std::atomic<GuestRefusedCreateHandler> g_refused_create{nullptr};
+
+// The answer of a call that makes a file or folder (`result`: -1 and errno when the host refused), after the handler
+// of SetGuestRefusedCreateHandler had its look. `create` makes the call again. Returns with errno as the last try
+// left it.
+template <typename Create>
+int Creating(int directory, const std::string& host_path, int result, Create create) {
+    int error = errno;
+    const GuestRefusedCreateHandler handler = g_refused_create.load(std::memory_order_acquire);
+    if (result < 0 && handler != nullptr && (error == EPERM || error == EACCES)) {
+        std::string path = host_path;
+        if (directory != AT_FDCWD && !host_path.empty() && host_path[0] != '/') {
+            char folder[PATH_MAX];
+            const std::string link = "/proc/self/fd/" + std::to_string(directory);
+            const ssize_t length = ::readlink(link.c_str(), folder, sizeof(folder));
+            if (length > 0) {
+                path = std::string(folder, static_cast<std::size_t>(length)) + "/" + host_path;
+            }
+        }
+        handler(path, [&] {
+            if (result < 0) {
+                result = create();
+                error = result < 0 ? errno : 0;
+            }
+            return result >= 0;
+        });
+    }
+    errno = error;
+    return result;
+}
+
 std::string NodeNameHash(const std::string& name) {
     std::uint64_t hash = 0xcbf29ce484222325ull;  // FNV-1a
     for (const unsigned char c : name) {
@@ -2146,6 +2177,10 @@ int NameTaken(const std::string& raw) {
 
 void SetGuestNetworkOff(bool off) {
     g_network_off.store(off, std::memory_order_relaxed);
+}
+
+void SetGuestRefusedCreateHandler(GuestRefusedCreateHandler handler) {
+    g_refused_create.store(handler, std::memory_order_release);
 }
 
 void GuestKernel::SetFifoDirectory(std::string directory) {
@@ -2766,9 +2801,15 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return fd;
         }
 
-        const int fd = IsAbsolute(host_path)
-                           ? linked_files::Open(host_path.c_str(), flags, static_cast<mode_t>(mode))
-                           : ::openat(directory, host_path.c_str(), flags, mode);
+        const auto open = [&] {
+            return IsAbsolute(host_path)
+                       ? linked_files::Open(host_path.c_str(), flags, static_cast<mode_t>(mode))
+                       : ::openat(directory, host_path.c_str(), flags, mode);
+        };
+        int fd = open();
+        if ((flags & O_CREAT) != 0) {
+            fd = Creating(directory, host_path, fd, open);
+        }
         const int error = errno;
         TracePath(path, host_path, fd < 0 ? -error : 0);
         if (fd < 0) {
@@ -2957,10 +2998,13 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         const int mode = static_cast<int>(args[at ? 2 : 1]) & 07777;
         const std::string host_path = MapPath(GuestPathAt(directory, path));
-        const int result = at ? ::mkdirat(directory, host_path.c_str(), mode)
-                              : ::mkdir(host_path.c_str(), mode);
-        TracePath(path, host_path, result == 0 ? 0 : -errno);
-        return result == 0 ? 0 : -errno;
+        const auto make = [&] {
+            return at ? ::mkdirat(directory, host_path.c_str(), mode) : ::mkdir(host_path.c_str(), mode);
+        };
+        const int result = Creating(directory, host_path, make(), make);
+        const int error = errno;
+        TracePath(path, host_path, result == 0 ? 0 : -error);
+        return result == 0 ? 0 : -error;
     }
 
     // mkfifo, and Realm's notification pipe next to its database. Device nodes

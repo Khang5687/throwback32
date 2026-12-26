@@ -124,6 +124,12 @@ add_executable(tb32-network-off runtime/network_off_test.cpp)
 target_link_libraries(tb32-network-off PRIVATE armbat_core armbat_warnings)
 target_compile_features(tb32-network-off PRIVATE cxx_std_20)
 
+# Throwback32: `tb32-refused-create`: SetGuestRefusedCreateHandler: the guest's
+# refused mkdir and O_CREAT open reach it, and its retry is the guest's answer.
+add_executable(tb32-refused-create runtime/refused_create_test.cpp)
+target_link_libraries(tb32-refused-create PRIVATE armbat_core armbat_warnings)
+target_compile_features(tb32-refused-create PRIVATE cxx_std_20)
+
 # Throwback32: the software texture decoders (runtime/src/hle/texture_decode.h)
 # and the ES 1.00 shader repairs (shader_repair.h) on known inputs, and the frame
 # pacing (frame_pacing_rules.h) on simulated panels of 48 to 165 Hz. Header-only,

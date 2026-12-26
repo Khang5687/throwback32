@@ -49,6 +49,7 @@
 #include "held_keys.h"
 #include "host_java.h"
 #include "java_fixes.h"
+#include "storage_access.h"
 
 // The compiled ../fixes/java (fixes_dex.S).
 extern "C" const unsigned char tb32_fixes_dex[];
@@ -962,6 +963,7 @@ void BeforeAppCode() {
         const long fps = strtol(armbat::LogSwitch("debug.armbat.fpslimit").c_str(), nullptr, 10);
         const bool offline = !armbat::LogSwitch("debug.armbat.offline").empty();
         tb32::InstallJavaFixes(vm, g_package, tb32_fixes_dex, FixesDexSize(), files, static_cast<int>(fps), offline);
+        tb32::WatchRefusedCreates(vm, tb32_fixes_dex, FixesDexSize());
     }
 }
 

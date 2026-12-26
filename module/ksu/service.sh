@@ -56,6 +56,7 @@ fi
   [ "$own" = trial ] && exit 0
   # Only our zygote: with tango32 on (gate in post-fs-data) the same service runs tango32's files.
   if [ -n "$ztango" ] && grep -q libtb32nb.so "/proc/$ztango/maps"; then
+    sh "$MODDIR/storage.sh" apply </dev/null >/dev/null 2>&1 &
     sh "$MODDIR/crashwatch.sh" </dev/null >/dev/null 2>&1 &
   else
     tb32_log "service: zygote_tango does not run our bridge; no crash watcher"
