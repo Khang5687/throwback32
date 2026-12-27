@@ -28,15 +28,15 @@ dima-xd 的 [armbat](https://github.com/dima-xd/armbat) 和
 
 <img src="assets/clips/pixel-9-pro-xl-angry-birds.webp" width="640" alt="Pixel 9 Pro XL 上以 60 fps 在 Throwback32 中运行的 Angry Birds">
 
-Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）。由脚本在租用的手机上操作。
+Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）
 
 <img src="assets/clips/oneplus-13-subway-surfers.webp" width="270" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Subway Surfers，带帧时间图">
 
-OnePlus 13 上的 Subway Surfers（地铁跑酷），真人操作。图表显示帧时间。
+OnePlus 13 上的 Subway Surfers（地铁跑酷）
 
-<img src="assets/clips/oneplus-13-hill-climb-racing.webp" width="640" alt="OnePlus 13 上在 Throwback32 中运行的 Hill Climb Racing，由 AI 模型驾驶">
+<img src="assets/clips/oneplus-13-hill-climb-racing.webp" width="640" alt="OnePlus 13 上在 Throwback32 中运行的 Hill Climb Racing">
 
-OnePlus 13 上的 Hill Climb Racing（使用 root 模块）。驾驶的是一个 AI 模型（Jev）：它每秒看大约 4 次屏幕，选择油门或刹车。
+OnePlus 13 上的 Hill Climb Racing（使用 root 模块）
 
 </div>
 

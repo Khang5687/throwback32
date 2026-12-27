@@ -29,16 +29,15 @@ This is an early preview. Many games work, many do not yet. Reports help.
 
 <img src="assets/clips/pixel-9-pro-xl-angry-birds.webp" width="640" alt="Angry Birds playing in Throwback32 on a Pixel 9 Pro XL at 60 fps">
 
-Angry Birds on a Pixel 9 Pro XL. A script played it on a rented phone.
+Angry Birds on a Pixel 9 Pro XL
 
 <img src="assets/clips/oneplus-13-subway-surfers.webp" width="270" alt="Subway Surfers playing in Throwback32 on a OnePlus 13 at 60 fps, with a frame time graph">
 
-Subway Surfers on a OnePlus 13, played by hand. The graph shows frame times.
+Subway Surfers on a OnePlus 13
 
-<img src="assets/clips/oneplus-13-hill-climb-racing.webp" width="640" alt="Hill Climb Racing playing in Throwback32 on a OnePlus 13, driven by an AI model">
+<img src="assets/clips/oneplus-13-hill-climb-racing.webp" width="640" alt="Hill Climb Racing playing in Throwback32 on a OnePlus 13">
 
-Hill Climb Racing on a OnePlus 13, with the root module. An AI model (Jev) is
-driving: it looks at the screen about 4 times a second and picks gas or brake.
+Hill Climb Racing on a OnePlus 13, with the root module
 
 </div>
 
