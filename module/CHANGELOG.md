@@ -4,7 +4,7 @@
 The module manager (KernelSU, Magisk, APatch) shows this file when it offers an update.
 `update.json` points at the newest zip; `tools/bump-update-json.sh` rewrites it at release time.
 
-## Unreleased
+## 0.2.7
 
 - KernelSU: apps no longer see the module's mounts (with "Umount modules" on, the default). With NeoZygisk, which
   does the hiding itself, 32-bit apps still see them. 32-bit games start as before.
@@ -13,7 +13,15 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
   then reach all your shared files, as on Android 9. Turning the module off takes it back.
 - A game that asks for memory at a low address now gets it, as on Android. A game that loads its own program file
   (七夜HD) stopped at start without this.
-- A rare crash when a game ends one thread while it starts another.
+
+## 0.2.6
+
+- **Security fix. Please update now**, and the Throwback32 app to 0.1.8 too: the fix is in both. With the versions
+  before, a harmful app on your phone could misuse the module.
+- Your games play as before. **Play offline** stays on where you turned it on.
+- A frame rate or the 60 fps switch that you picked before still counts, but the app shows the default until you pick
+  it again. A pick now counts for every user of the phone.
+- A rare crash when a game ends one thread while it starts another is fixed.
 
 ## 0.2.5
 
