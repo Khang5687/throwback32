@@ -35,15 +35,15 @@ Angry Birds on a Pixel 9 Pro XL. A script played it on a rented phone.
 
 Subway Surfers on a OnePlus 13, played by hand. The graph shows frame times.
 
-<img src="assets/clips/oneplus-13-helix-jump.webp" width="270" alt="Helix Jump playing in Throwback32 on a OnePlus 13 at 60 fps, with a frame time graph">
+<img src="assets/clips/oneplus-13-hill-climb-racing.webp" width="640" alt="Hill Climb Racing playing in Throwback32 on a OnePlus 13, driven by an AI model">
 
-Helix Jump on a OnePlus 13: the first and second start side by side at 2.5x
-speed, then play at real speed. A script on a PC played it.
+Hill Climb Racing on a OnePlus 13, with the root module. An AI model (Jev) is
+driving: it looks at the screen about 4 times a second and picks gas or brake.
 
 </div>
 
-The clips here run at 20 to 24 fps to keep the files small. The fps number in
-each clip is the game's own speed on the phone.
+The clips here run at 20 to 24 fps to keep the files small. Where a clip shows
+an fps number, it is the game's own speed on the phone.
 
 ## Works today
 

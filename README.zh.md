@@ -34,13 +34,13 @@ Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）。由脚本在租用的�
 
 OnePlus 13 上的 Subway Surfers（地铁跑酷），真人操作。图表显示帧时间。
 
-<img src="assets/clips/oneplus-13-helix-jump.webp" width="270" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Helix Jump，带帧时间图">
+<img src="assets/clips/oneplus-13-hill-climb-racing.webp" width="640" alt="OnePlus 13 上在 Throwback32 中运行的 Hill Climb Racing，由 AI 模型驾驶">
 
-OnePlus 13 上的 Helix Jump：先是首次启动和第二次启动的并排对比（2.5 倍速），然后是实际速度的游戏画面。由电脑上的脚本操作。
+OnePlus 13 上的 Hill Climb Racing（使用 root 模块）。驾驶的是一个 AI 模型（Jev）：它每秒看大约 4 次屏幕，选择油门或刹车。
 
 </div>
 
-为了减小文件，这里的动图只有 20 到 24 fps。画面里的 fps 数字是游戏在手机上的实际速度。
+为了减小文件，这里的动图只有 20 到 24 fps。画面里如有 fps 数字，就是游戏在手机上的实际速度。
 
 ## 目前可运行
 
