@@ -26,15 +26,15 @@ dima-xd 的 [armbat](https://github.com/dima-xd/armbat) 和
 
 <div align="center">
 
-<img src="assets/clips/pixel-9-pro-xl-angry-birds.webp" width="640" alt="Pixel 9 Pro XL 上以 60 fps 在 Throwback32 中运行的 Angry Birds，带帧时间图">
+<img src="assets/clips/angry-birds-pixel-9-pro-xl.webp" width="640" alt="Pixel 9 Pro XL 上以 60 fps 在 Throwback32 中运行的 Angry Birds，带帧时间图">
 
 Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）
 
-<img src="assets/clips/oneplus-13-subway-surfers.webp" width="320" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Subway Surfers，带帧时间图">
+<img src="assets/clips/subway-surfers-oneplus-13.webp" width="320" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Subway Surfers，带帧时间图">
 
 OnePlus 13 上的 Subway Surfers（地铁跑酷）
 
-<img src="assets/clips/oneplus-13-hill-climb-racing.webp" width="640" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Hill Climb Racing，带帧时间图">
+<img src="assets/clips/hill-climb-racing-oneplus-13.webp" width="640" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Hill Climb Racing，带帧时间图">
 
 OnePlus 13 上的 Hill Climb Racing（使用 root 模块）
 
