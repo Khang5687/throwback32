@@ -1,0 +1,165 @@
+# Games and apps we tested
+
+These are our own tests. What players report is in the
+[game list](https://throwback32.netlify.app/works/) on the website.
+
+The tables below come from a OnePlus 13 (Android 16) with old 32-bit APKs,
+November 2026.
+
+## On a Pixel 9 Pro XL
+
+This phone has a Tensor G4 chip and Android 15, and lists no 32-bit support.
+We tested one game on it in December 2026, with a build newer than 0.1.3.
+
+| Game | What the test did | FPS | First frame |
+|---|---|---|---|
+| Angry Birds 8.0.3 | Cleared levels 1-1 and 1-2, 6 minutes, no crash | 58 on average | 5.5 s after launch |
+
+## Second start
+
+Throwback32 saves the code it translates, so the next start has less to do.
+Helix Jump on the OnePlus 13:
+
+| | First start | Second start |
+|---|---|---|
+| First frame | 16.1 s | 11.5 s |
+| Time spent translating | 15.6 s | 0.1 s |
+
+## Plays for an hour
+
+A test tapped through each game for 60 minutes. None crashed.
+
+| Game/app | Gets to | FPS |
+|---|---|---|
+| Helix Jump | In the game | 56 |
+| Hill Climb Racing | In the game | 60 |
+| PPSSPP (PSP emulator) | Runs a PSP demo | 60 |
+| Stack Ball | In the game | 60 |
+| Subway Surfers | In the game | 60 |
+
+## Opens to its menu or login
+
+A test opened each one for 90 seconds. It only tapped safe first-run
+buttons. It did not log in or play.
+
+| Game/app | Gets to |
+|---|---|
+| Adobe Acrobat Reader | Sign-in screen |
+| Angry Birds | In a level, with the "how to play" box |
+| Angry Birds Go 1.0.1 | In a race, with the data file added and **Play offline** on |
+| Angry Birds Rio | Main menu |
+| Angry Birds Star Wars | Main menu |
+| Asphalt 8: Airborne | In a race, with **Play offline** on |
+| Batman: Arkham Origins | In the tutorial, with the data file added and **Play offline** on |
+| Candy Crush Saga | Main menu |
+| Candy Crush Soda Saga | Main menu |
+| Chrome | Welcome screen |
+| Create Your Frisk | In a fight, with a mod |
+| Dropbox | Sign-up screen |
+| Epic Citadel | In the town, with the data file added |
+| ES File Explorer | File list |
+| Facebook | Login |
+| Facebook Lite | Login |
+| Firefox | Welcome screen |
+| Flappy Bird | Main menu |
+| Fruit Ninja | Main menu, with an "update" box |
+| Geometry Dash Lite | Main menu |
+| Good Pizza, Great Pizza | Title screen |
+| Granny | Main menu |
+| Hungry Shark Evolution | Title screen |
+| Instagram | Login |
+| Jetpack Joyride | Title screen, with an "update" box |
+| Messenger | Login |
+| Minion Rush | In the game (a cutscene) |
+| MX Player | File list |
+| My Talking Tom | Age screen |
+| Opera Mini | Setup screen |
+| PicsArt | Explore tab |
+| Pixel Gun 3D | Loading screen, still loading at 90 s |
+| Plants vs. Zombies 2 | Welcome screen, with the data file added |
+| Pokémon GO | Sign-in screen |
+| Roblox | Login |
+| Rolling Sky | Main menu, with the Google Play services box closed |
+| Shadow Fight 2 | Intro, still playing at 90 s |
+| Shazam | Welcome screen, with a "no connection" box |
+| Skype | Sign-in screen |
+| Smash Hit | Main menu |
+| Sonic Dash | Age screen |
+| Soul Knight | Title screen. Plays with a Google box |
+| Speedtest | Welcome screen, privacy options |
+| Stack | In the game |
+| Telegram | Welcome screen |
+| Temple Run | Main menu |
+| Temple Run 2 | Main menu |
+| The Blockheads | In a world. Digging works, and the world is still there after a restart |
+| TikTok | Feed, with the terms box |
+| UC Browser | Terms screen |
+| Vector | Terms screen |
+| Viber | Phone number screen |
+| VLC | Plays a video |
+
+## Not yet
+
+| Game/app | Gets to |
+|---|---|
+| Angry Birds Go 2.9.1 | Closes back to the game list |
+| Clash of Clans | "Update is available" box on a black screen |
+| FIFA Mobile | "No network" box on a black screen |
+| Netflix | "Can't reach the Netflix service" box, then closes |
+| WhatsApp | "Phone date is inaccurate" box |
+| YouTube | Won't run: needs Google, use the root module |
+
+## Deeper tests
+
+A second list of 43 checks does one real thing in each app: plays a level,
+plays a file, runs a JIT. 38 of 43 pass. The app rows:
+
+| Game/app | What the test did | Result |
+|---|---|---|
+| Apple Flinger | Flings and scores points | Pass |
+| Cops N Robbers (Unity, Mono) | Plays a 3D level | Pass |
+| Firefox 144 | Runs a JIT and WebAssembly test page | Pass |
+| Firefox 144 | Crashes one tab on purpose | Partial: the browser lives on, the page stays grey |
+| Flick It | Flicks a puck across the table | Pass |
+| GreenAddress | Loads its web pages (WebView) | Pass |
+| Minetest | Walks in a 3D world | Pass |
+| OGRE sample browser | Runs a 3D sample at 60 FPS | Pass |
+| PPSSPP 1.1.1 and 1.19.3 | Runs a PSP demo (GLES and Vulkan) | Pass |
+| PrBoom | Plays a Doom level | Pass |
+| RetroArch | Runs PS1 and N64 demos with their JIT | Pass |
+| ShootAR (Unity) | Plays to Game Over with the camera on | Partial: the camera picture is black |
+| Spider-Man Unlimited | Runs a 3D level with swipes and sound | Pass |
+| SuperTuxKart | Races for 40 minutes, screen off and on mid-race | Pass |
+| Tiny Wings remake | Hills scroll, the bird flies | Pass |
+| VLC | Plays a test video | Pass |
+| Xmp | Plays music, also in the background with its notification | Pass |
+
+The other rows are self-tests: JNI, threads, GLES, audio, network, WebView,
+storage, touch, sensors, crash handling and JIT probes. Two fail by design: the
+game runs in a 64-bit process, and Google Play billing is not there.
+
+Tried a game that is not here? [Tell us how it went](https://github.com/Khang5687/throwback32/issues/new/choose).
+
+## Issues with one game
+
+- **Asphalt 8** hangs after its age question while its old server does not
+  answer. Let it download its files first, then turn on **Play offline** on its
+  details screen and start it again.
+- **Asphalt 8** draws 30 frames a second. Its details screen has a **60 fps**
+  switch, off by default: smoother, but races run about 5% slower than real
+  time and the phone may get warmer.
+- **Plants vs. Zombies 2** and **Epic Citadel** cannot download their game files
+  anymore. Add the `.obb` data file together with the APK.
+- **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: a
+  file it downloads arrives empty. Add the `.obb` data file and turn on
+  **Play offline**.
+- **Netflix** says it cannot reach its service, then closes. We do not know why
+  yet.
+- **Soul Knight** closes the first time you start it, also with the root module.
+  An add-on inside the game looks for a file it has not unpacked yet. Start it
+  again and it works.
+- **ShootAR**: the game plays, but the camera picture behind it is black.
+- **VLC** stays black for about 2 minutes before its very first video, while it
+  makes a list of the phone's fonts. Leave it open. Later videos start at once.
+
+[English](GAMES.md) · [中文](GAMES.zh.md)

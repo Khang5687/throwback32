@@ -61,8 +61,8 @@ request.
    APK plus any splits) and run
    `tools/phone/app-sweep.sh --apks <dir> <package>`; attach the CSV row and
    screenshots to the issue.
-3. Once it plays, a pull request may add it to the "Works today" table in
-   `README.md` with its status and FPS.
+3. Once it plays, a pull request may add it to the right table in
+   `GAMES.md` with its status and FPS.
 
 Never attach paid APKs or APKs you may not share. Give the store name and
 version instead.
