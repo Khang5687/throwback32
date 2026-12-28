@@ -27,6 +27,10 @@ This is an early preview. Many games work, many do not yet. Reports help.
 
 <div align="center">
 
+<img src="assets/clips/asphalt-8-oneplus-13.webp" width="640" alt="Asphalt 8 playing in Throwback32 on a OnePlus 13 at 60 fps, with a frame time graph">
+
+Asphalt 8 on a OnePlus 13, with its 60 fps switch on
+
 <img src="assets/clips/angry-birds-pixel-9-pro-xl.webp" width="640" alt="Angry Birds playing in Throwback32 on a Pixel 9 Pro XL at 60 fps, with a frame time graph">
 
 Angry Birds on a Pixel 9 Pro XL

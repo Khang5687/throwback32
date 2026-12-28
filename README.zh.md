@@ -26,6 +26,10 @@ dima-xd 的 [armbat](https://github.com/dima-xd/armbat) 和
 
 <div align="center">
 
+<img src="assets/clips/asphalt-8-oneplus-13.webp" width="640" alt="OnePlus 13 上以 60 fps 在 Throwback32 中运行的 Asphalt 8，带帧时间图">
+
+OnePlus 13 上的 Asphalt 8（狂野飙车 8），已打开 60 fps 开关
+
 <img src="assets/clips/angry-birds-pixel-9-pro-xl.webp" width="640" alt="Pixel 9 Pro XL 上以 60 fps 在 Throwback32 中运行的 Angry Birds，带帧时间图">
 
 Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）
