@@ -360,10 +360,11 @@ std::string HandlesNameTheirObjects(prop::Random& random, bool nested_answers, b
         g_guest->jni.ReleaseThreadReferences();
     }
     g_guest->InNative([] {});
+    const int weaks = static_cast<int>(java.natives.size());  // the bridge keeps one for each (IsBound)
     if (script.wrong.empty() &&
-        (java.live['G'] != globals || java.live['L'] != locals || java.live['W'] != 0)) {
+        (java.live['G'] != globals || java.live['L'] != locals || java.live['W'] != weaks)) {
         return "all handles are gone and Java still has " + std::to_string(java.live['G'] - globals) + " global, " +
-               std::to_string(java.live['L'] - locals) + " local and " + std::to_string(java.live['W']) +
+               std::to_string(java.live['L'] - locals) + " local and " + std::to_string(java.live['W'] - weaks) +
                " weak references";
     }
     return script.wrong;

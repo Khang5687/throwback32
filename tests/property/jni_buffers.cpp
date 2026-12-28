@@ -290,7 +290,8 @@ std::string Buffers(World world) {
     if (!world.wrong.empty()) {
         return world.wrong;
     }
-    if (Mirrors() != 0 || J().live['W'] != 0) {
+    // The bridge keeps one weak reference for each native method (IsBound).
+    if (Mirrors() != 0 || J().live['W'] != static_cast<int>(J().natives.size())) {
         return std::to_string(Mirrors()) + " copies are kept for collected buffers";
     }
     return J().misuse;
