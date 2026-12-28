@@ -32,6 +32,9 @@
 # image ARMBAT_HOST_IMAGE, default ubuntu:24.04). ARMBAT_HOST_PIDNS=docker
 # forces that, =none runs on the host anyway.
 set -u
+# A crashing test must not leave a core dump: guests reserve gigabytes, one dump is about 15 GB. The container
+# below needs its own limit.
+ulimit -c 0
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 flavour=${1:-all}
@@ -116,7 +119,7 @@ run_test() {
     if [[ $pidns == docker ]]; then
         local icu_data=$build/runtime/icu4c_source-prefix/src/icu4c_source/source/data/in
         docker run --rm --user "$(id -u):$(id -g)" \
-            --security-opt seccomp=unconfined \
+            --security-opt seccomp=unconfined --ulimit core=0 \
             -v /usr:/usr:ro -v "$root:$root" -w "$root" \
             -v "$icu_data:/apex/com.android.i18n/etc/icu:ro" \
             -e ASAN_OPTIONS -e UBSAN_OPTIONS -e TSAN_OPTIONS -e TMPDIR -e ARMBAT_HOST_LOGCAT \
