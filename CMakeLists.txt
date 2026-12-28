@@ -55,9 +55,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(
         add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
         add_link_options(-fsanitize=thread)
     elseif(ARMBAT_HOST_SANITIZE STREQUAL "none")
-        # Debug data stays in .dwo files beside the objects; else each of about 75
-        # test programs links its own 110 MB copy of it.
-        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-gsplit-dwarf>")
+        # Function names and line numbers only: each of about 75 test programs links
+        # its own copy of the debug data, 110 MB with -g. The sanitizer builds keep it.
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-g1>")
     else()
         message(FATAL_ERROR "ARMBAT_HOST_SANITIZE must be address, thread or none")
     endif()

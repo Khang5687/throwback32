@@ -44,9 +44,9 @@ forces the choice. A test run by hand outside the script needs the same.
 | `host-x64-plain` | none | `build/host-x64-plain` |
 | `host-arm64-asan`, `-tsan`, `-plain` | the same three, for an aarch64 machine | `build/host-arm64-*` |
 
-Both sanitizers instrument Dynarmic too. The plain build keeps its debug data
-in `.dwo` files beside the objects, which gdb finds by itself, so a test
-program is small. By hand:
+Both sanitizers instrument Dynarmic too. The plain build has function names and
+line numbers only (`-g1`), so a test program is small; for variables in gdb use
+a sanitizer build. By hand:
 
 ```bash
 export ANDROID_NDK_ROOT=~/Android/Sdk/ndk/29.0.13113456
