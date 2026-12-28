@@ -10,13 +10,16 @@
 // of a system one is the game's. A library whose copy in the archive is
 // scrambled, because the game unpacks the real one somewhere else, is the one at
 // that path. A mod's library (tests/hard/mod_order.c, as PvZ TV Touch) finds the
-// engine that was loaded before it. And each library lands at the same address
-// whatever the order.
+// engine that was loaded before it. Each library lands at the same address
+// whatever the order. And <data folder>/lib is the folder the game's libraries
+// are in, as on a phone.
 #include "property.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -28,7 +31,9 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "armbat/guest_arena.h"
 #include "armbat/guest_container.h"
+#include "armbat/guest_heap.h"
 
 namespace {
 
@@ -112,14 +117,32 @@ void Shuffle(prop::Random& random, std::vector<T>& list) {
     }
 }
 
+// Where the app keeps the game. Without a data folder the container picks one.
+struct Home {
+    std::string data;
+    std::string package;
+    std::string cache;
+    std::string installed;    // the installer's library folder: the root module, not the container
+    bool boots_first = false;  // the module may boot the guest before it knows that folder
+};
+
 // The game's world with nothing loaded yet. Never destroyed: guest threads still
 // run when the game has played. Null, and `why` says it, when it does not start.
-armbat::GuestContainer* Launch(const std::string& apk, std::uint32_t target_sdk, std::string* why) {
+armbat::GuestContainer* Launch(const std::string& apk, std::uint32_t target_sdk, std::string* why,
+                               const Home& home = {}) {
     auto* const container = new armbat::GuestContainer;
+    const std::string cache = home.cache.empty() ? g_cache : home.cache;
+    if (!home.data.empty()) {
+        container->SetGuestStorage(home.data, "", home.package, "");
+    }
+    if (home.boots_first && !container->Boot(cache, why)) {
+        return nullptr;
+    }
+    container->SetNativeLibraryDir(home.installed);
     if (!container->Start(why)) {
         return nullptr;
     }
-    container->LoadApk(apk, g_cache, target_sdk, why);
+    container->LoadApk(apk, cache, target_sdk, why);
     return container->LibrariesLoaded() ? container : nullptr;
 }
 
@@ -351,6 +374,83 @@ std::string SameAddressInAnyOrder(prop::Random& random) {
     return "";
 }
 
+// Unity 4's libmain.so opens the engine as <data folder>/lib/libunity.so. By any
+// name of that folder, and by its own name, a library is one library: Glu's
+// stand-in for libmono.so loads the real one when its JNI_OnLoad runs, and a
+// second copy of it never learns where that is. A file of the game's own in the
+// folder stays its own, and a library nobody has is missing.
+std::string DataFolderHasTheLibraries(prop::Random& random) {
+    const std::string apk = g_cache + "/link.apk";
+    Write(apk, Zip({{"lib/armeabi-v7a/libtb32_link.so", Read(g_guests + "/libtb32_link.so")},
+                    {"lib/armeabi-v7a/libtb32_engine.so", Read(g_guests + "/libtb32_engine.so")}}));
+    const std::string engine = Read(g_guests + "/libtb32_engine.so");
+    Home home;
+    home.package = "com.old.game";
+    std::vector<std::string> names = {"libtb32_engine.so", "/data/data/com.old.game/lib/libtb32_engine.so",
+                                      "/data/user/0/com.old.game/lib/libtb32_engine.so"};
+    const bool module = random.Below(3) == 0;
+    bool made = false;
+    if (module) {
+        // The root module: an installed app, whose data folder has the installer's link.
+        const std::string app = g_cache + "/installed";
+        home.data = app + "/com.old.game";
+        home.cache = home.data + "/code_cache";
+        home.installed = app + "/lib/arm";
+        home.boots_first = random.Below(2) == 0;
+        std::filesystem::create_directories(home.cache);
+        std::filesystem::create_directories(home.installed);
+        Write(home.installed + "/libtb32_engine.so", engine);
+        std::filesystem::remove(home.data + "/lib");
+        std::filesystem::create_directory_symlink(home.installed, home.data + "/lib");
+        names.push_back(home.installed + "/libtb32_engine.so");
+    } else {
+        // The container: on shared storage, or inside its own folder. No link there.
+        home.data = g_cache + (random.Below(2) == 0 ? "/shared/com.old.game" : "/files/guest");
+        std::filesystem::remove_all(home.data);
+        made = random.Below(2) == 0;
+        if (made) {
+            std::filesystem::create_directories(home.data + "/lib");
+            Write(home.data + "/lib/libmade.so", Read(g_guests + "/libtb32_mod.so"));
+            if (random.Below(2) == 0) {
+                Write(home.data + "/lib/libtb32_engine.so", engine);
+            }
+        }
+    }
+    const std::string folder = home.data + "/lib";
+    names.push_back(folder + "/libtb32_engine.so");
+    const std::uint32_t target = random.Below(2) == 0 ? 16 : 28;
+    Shuffle(random, names);
+    return Apart([&]() -> std::string {
+        std::string why;
+        armbat::GuestContainer* const container = Launch(apk, target, &why, home);
+        if (container == nullptr) {
+            return "launch: " + why;
+        }
+        const std::uint32_t open = container->FindExport("link_open");
+        const std::uint32_t text = container->Heap().Allocate(4096);
+        if (open == 0 || text == 0) {
+            return "no link_open";
+        }
+        const auto handle = [&](const std::string& path) {
+            std::memcpy(container->Arena().Ptr(text), path.c_str(), path.size() + 1);
+            std::uint32_t low = 0;
+            std::uint32_t high = 0;
+            return container->RunOnGuestThread(open, {text, 0}, &low, &high) ? low : 0;
+        };
+        const std::uint32_t first = handle(names[0]);
+        for (const std::string& name : names) {
+            const std::uint32_t now = handle(name);
+            if (now == 0 || now != first) {
+                return name + (now == 0 ? " is missing" : " is another library than " + names[0]);
+            }
+        }
+        if ((handle(folder + "/libmade.so") != 0) != made) {
+            return made ? "the game's own file is missing" : "a file nobody made opens";
+        }
+        return handle(folder + "/libnobody.so") != 0 ? "a missing library opens" : "";
+    });
+}
+
 // A copy has the same name and the same bytes.
 std::string KnowsACopy(prop::Random& random) {
     static armbat::GuestContainer& container = *new armbat::GuestContainer;
@@ -401,6 +501,7 @@ int main(int argc, char** argv) {
     prop::Check("order: each library reads what the game's Java side set before it loaded it", 12, LoadsAsAPhoneDoes);
     prop::Check("order: a mod's constructor finds the engine loaded before it", 6, AModFindsItsEngine);
     prop::Check("order: a library has the same address whatever is loaded first", 6, SameAddressInAnyOrder);
+    prop::Check("order: the data folder's lib has the archive's libraries", 24, DataFolderHasTheLibraries);
     prop::Check("order: a file is the archive's library when it has its name and its bytes", 200, KnowsACopy);
     const int answer = prop::Finish();
     std::fflush(stdout);

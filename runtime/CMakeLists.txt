@@ -1299,6 +1299,19 @@ foreach(_tb32_name IN ITEMS engine mod)
     )
     list(APPEND _tb32_apportable_outputs "${_tb32_library_so}")
 endforeach()
+# A library that opens another one by path, as Unity 4's libmain.so does
+# (tests/hard/library_link.c).
+set(_tb32_library_so "${_tb32_apportable_dir}/libtb32_link.so")
+tb32_guest_command(
+    OUTPUT "${_tb32_library_so}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_apportable_dir}"
+    COMMAND "${ARMBAT_GUEST_CC}" ${ARMBAT_GUEST_LINKED_FLAGS} "-Wl,-soname,libtb32_link.so"
+            "${PROJECT_SOURCE_DIR}/tests/hard/library_link.c" -ldl -o "${_tb32_library_so}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/tests/hard/library_link.c"
+    COMMENT "Building apportable/libtb32_link.so"
+    VERBATIM
+)
+list(APPEND _tb32_apportable_outputs "${_tb32_library_so}")
 add_custom_target(tb32_apportable_guests ALL DEPENDS ${_tb32_apportable_outputs})
 
 # tb32-icu (tests/hard/icu.c): the sysroot's ICU opened by path, as Viber's

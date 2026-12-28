@@ -44,6 +44,7 @@
 // Also: SaveTranslations is called before bionic boots, so the boot's own blocks come from an earlier run too; symbol names are read from a mapped library (MappedFile) instead of a copy of the whole file; the contexts line says how long making them took and how much of it was building machines.
 // Also: a guest path on shared storage reaches its file however its capital letters are written (SharedStorageName).
 // Also: LibraryPath, IsArchiveCopy, NotifyContentRect.
+// Also: <data folder>/lib is the archive's library folder, as the installer's link makes it on a phone.
 #include "armbat/guest_container.h"
 
 #include <strings.h>
@@ -1295,11 +1296,19 @@ struct GuestContainer::Impl {
         // The folder the guest's own /sdcard names, and the same path with the
         // separator the prefix tests need.
         const std::string guest_shared_root = shared_root;
+        // An installed app's data folder has a link `lib` to the folder with its
+        // libraries, and an old engine opens them through it: Unity 4 dlopens
+        // <dataDir>/lib/libmono.so. Shared storage takes no links.
+        std::vector<std::string> library_links = {data_root + "/lib"};
+        if (!guest_package.empty()) {
+            library_links.push_back("/data/data/" + guest_package + "/lib");
+            library_links.push_back("/data/user/0/" + guest_package + "/lib");
+        }
         const std::string host_shared_dir =
             guest_shared_root.empty() ? std::string() : guest_shared_root + "/";
         kernel->SetPathMapper([this, host_data_dir, data_alias, cache_dir, cpu_info_path,
                                cpu_topology_path, guest_package, guest_obb_root,
-                               guest_shared_root,
+                               guest_shared_root, library_links,
                                host_shared_dir](const std::string& given) -> std::string {
             const std::string path = SharedStorageName(given, guest_shared_root, guest_package);
             // A library name resolved through the guest's class loader lands in
@@ -1316,19 +1325,29 @@ struct GuestContainer::Impl {
                 return slash == std::string::npos ? app_lib_dir
                                                   : app_lib_dir + "/" + rest.substr(slash + 1);
             }
-            // An installed app's own library folder: the copies the container loaded, so a full-path
-            // dlopen finds the instance that is already there. Only files the container has.
-            if (!native_library_dir.empty() &&
-                path.compare(0, native_library_dir.size(), native_library_dir) == 0) {
-                if (path.size() == native_library_dir.size()) {
+            // An installed app's own library folder, by its name or through the data folder's link:
+            // the copies the container loaded, so a full-path dlopen finds the instance that is
+            // already there. Only files the container has.
+            const auto library_file = [this, &path](const std::string& folder) -> std::string {
+                if (folder.empty() || path.compare(0, folder.size(), folder) != 0) {
+                    return std::string();
+                }
+                if (path.size() == folder.size()) {
                     return app_lib_dir;
                 }
-                if (path[native_library_dir.size()] == '/') {
-                    std::string mapped = app_lib_dir + path.substr(native_library_dir.size());
-                    std::error_code missing;
-                    if (std::filesystem::exists(mapped, missing)) {
-                        return mapped;
-                    }
+                if (path[folder.size()] != '/') {
+                    return std::string();
+                }
+                std::string mapped = app_lib_dir + path.substr(folder.size());
+                std::error_code missing;
+                return std::filesystem::exists(mapped, missing) ? mapped : std::string();
+            };
+            if (std::string mapped = library_file(native_library_dir); !mapped.empty()) {
+                return mapped;
+            }
+            for (const std::string& link : library_links) {
+                if (std::string mapped = library_file(link); !mapped.empty()) {
+                    return mapped;
                 }
             }
             if (path.compare(0, host_data_dir.size(), host_data_dir) == 0) {
