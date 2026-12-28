@@ -28,19 +28,19 @@ dima-xd 的 [armbat](https://github.com/dima-xd/armbat) 和
 
 OnePlus 13 上的 Asphalt 8（狂野飙车 8），已打开 60 fps 开关
 
-https://github.com/user-attachments/assets/714fb3d7-b507-4fa4-9ade-69379a638c56
+https://github.com/user-attachments/assets/b366bf9f-f04e-47c2-9392-8d4f6819bd7a
 
 Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）
 
-https://github.com/user-attachments/assets/67429fcf-f080-4d80-92d5-53dbf71a76ce
+https://github.com/user-attachments/assets/4766eaf5-df13-47a8-8020-3dc916bfe6e0
 
-OnePlus 13 上的 Subway Surfers（地铁跑酷）
+OnePlus 13 上的 Subway Surfers（地铁跑酷，使用 root 模块）
 
-https://github.com/user-attachments/assets/01591dcc-d48f-416a-be38-f7706403cdf1
+https://github.com/user-attachments/assets/1484eb4a-a03c-4aa4-b536-ef2829b05adb
 
 OnePlus 13 上的 Hill Climb Racing（使用 root 模块）
 
-https://github.com/user-attachments/assets/996810bc-64ad-4fd8-850a-2c643f3a4c5c
+https://github.com/user-attachments/assets/50d07e85-3ef6-47bc-8203-0c158fccd21b
 
 </div>
 
