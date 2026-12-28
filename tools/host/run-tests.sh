@@ -11,7 +11,8 @@
 #
 # Tests: selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls mapshared names structcopy oldlocks
 # log-ring crash-record texture-decode shader-repair frame-pacing guest-pages library-stamps linked-archive network-off refused-create crossing, and prop-<name>
-# for each tests/property/<name>.cpp (default: all). A test fails when it exits non-zero or when its sanitizer reports
+# for each tests/property/<name>.cpp (default: all). Only the programs of the named tests are built. A test fails when
+# it exits non-zero or when its sanitizer reports
 # anything; the full output of each run is in build/host-<x64|arm64>-<flavour>/
 # host-tests/<test>.log. Exit status: 0 when every run passed.
 #
@@ -68,6 +69,20 @@ for test in "${tests[@]}"; do
         echo "unknown test: $test (one of: ${all_tests[*]})" >&2
         exit 2
     fi
+done
+
+# The programs the chosen tests run, and nothing else: every program holds its own copy of the core, so
+# building all of them after a small change in the core writes gigabytes.
+programs=()
+for test in "${tests[@]}"; do
+    case "$test" in
+    selftest) programs+=(armbat-selftest) ;;
+    t32hard | icu | newer | unix-socket | fifo | tmpfile | syscalls | mapshared | names | structcopy | oldlocks)
+        programs+=(throwback32-run) ;;
+    texture-decode | shader-repair | frame-pacing) programs+=("tb32-$test-test") ;;
+    crossing) programs+=(tb32-crossing-bench) ;;
+    *) programs+=("tb32-$test") ;;
+    esac
 done
 
 export ARMBAT_GUEST_PREBUILT=${ARMBAT_GUEST_PREBUILT:-}
@@ -163,10 +178,9 @@ for f in "${flavours[@]}"; do
         failed=1
         continue
     fi
-    if ! "${prefix[@]}" "$cmake" --build "$build" --target armbat-selftest throwback32-run \
-        tb32-thread-churn tb32-guest-file tb32-late-library tb32-exclusive-aba tb32-log-ring tb32-crash-record tb32_bench_guests \
-        tb32-texture-decode-test tb32-shader-repair-test tb32-frame-pacing-test tb32-guest-pages tb32-library-stamps tb32-linked-archive tb32-network-off tb32-refused-create tb32-crossing-bench \
-        tb32_sysload_guests tb32_apportable_guests tb32_icu_guest tb32_constructor_guest tb32_newer_guest tb32_properties -- -k 0 >"$build/host-build.log" 2>&1; then
+    if ! "${prefix[@]}" "$cmake" --build "$build" --target "${programs[@]}" tb32_bench_guests \
+        tb32_sysload_guests tb32_apportable_guests tb32_icu_guest tb32_constructor_guest tb32_newer_guest \
+        -- -k 0 >"$build/host-build.log" 2>&1; then
         echo "FAIL $preset build (see $build/host-build.log)"
         failed=1
         continue

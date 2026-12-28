@@ -9,7 +9,11 @@ Dynarmic's arm64 backend, the one the phone runs.
 tools/host/run-tests.sh            # asan and tsan, every test
 tools/host/run-tests.sh tsan icu   # one flavour, one test
 tools/host/run-tests.sh plain      # no sanitizer, full speed
+tools/host/run-tests.sh plain guest-file prop-library_order   # builds and runs only these
 ```
+
+It builds only the programs the named tests need. While you change the core,
+name the tests that cover the change; run the whole set once, at the end.
 
 It prints one `PASS` or `FAIL` line per test and flavour and exits non-zero
 when any failed. A run fails when the test exits non-zero or its sanitizer
@@ -40,7 +44,9 @@ forces the choice. A test run by hand outside the script needs the same.
 | `host-x64-plain` | none | `build/host-x64-plain` |
 | `host-arm64-asan`, `-tsan`, `-plain` | the same three, for an aarch64 machine | `build/host-arm64-*` |
 
-Both instrument Dynarmic too. By hand:
+Both sanitizers instrument Dynarmic too. The plain build keeps its debug data
+in `.dwo` files beside the objects, which gdb finds by itself, so a test
+program is small. By hand:
 
 ```bash
 export ANDROID_NDK_ROOT=~/Android/Sdk/ndk/29.0.13113456
