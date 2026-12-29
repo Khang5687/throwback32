@@ -109,7 +109,7 @@ if [[ -z $ARMBAT_NINJA ]]; then
 fi
 read -r -a prefix <<<"${ARMBAT_HOST_BUILD_PREFIX:-}"
 threads=${ARMBAT_HOST_THREADS:-2000}
-seconds=${ARMBAT_HOST_SECONDS:-1800}
+limit=${ARMBAT_HOST_SECONDS:-1800}
 
 pidns=${ARMBAT_HOST_PIDNS:-auto}
 if [[ $pidns == auto ]]; then
@@ -143,9 +143,9 @@ run_test() {
             -v "$icu_data:/apex/com.android.i18n/etc/icu:ro" \
             -e ASAN_OPTIONS -e UBSAN_OPTIONS -e TSAN_OPTIONS -e TMPDIR -e ARMBAT_HOST_LOGCAT \
             -e TB32_PROP_SEEDS \
-            "$image" timeout -k 10 "$seconds" "${norandom[@]}" "$@"
+            "$image" timeout -k 10 "$limit" "${norandom[@]}" "$@"
     else
-        timeout -k 10 "$seconds" "${norandom[@]}" "$@"
+        timeout -k 10 "$limit" "${norandom[@]}" "$@"
     fi
 }
 
