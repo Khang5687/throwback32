@@ -408,7 +408,7 @@ class GameLinksTest {
             val header = zip.getInputStream(zip.getEntry(ApkManifest.FILE)).use { ApkManifest.header(it.readBytes()) }
                 ?: return null
             val size = ApkSplits.all(path).sumOf { File(it).length() }
-            ApkInfo(path, "Game", header.packageName, header.versionName.orEmpty(), size, emptyList(), emptyList(), null)
+            ApkInfo(path, "Game", header.packageName, header.versionName.orEmpty(), size, emptyList(), emptyList(), null, targetSdk = 19)
         }
 
         override fun installed(packageName: String): List<ApkInfo> = placed().filter { it.packageName == packageName }

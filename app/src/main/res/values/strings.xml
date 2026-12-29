@@ -251,6 +251,9 @@
     <string name="sixty_fps_warning" formatted="false">This game was made for 30 fps. At 60 it looks smoother, but races run about 5% slower than real time, and the phone may get warmer. You can turn it off at any time. The change counts from the game\'s next start.</string>
     <string name="turn_on">Turn on</string>
     <string name="root_sixty_fps_failed">Could not keep the 60 fps switch. It needs root and the newest module.</string>
+    <!-- An old game drawn at 1080 (GuestScreen), on its details screen. -->
+    <string name="sharp_picture">Sharp picture</string>
+    <string name="sharp_picture_detail">On: sharper, but a slow phone may get slower. Off: the size the game was made for. The change counts from the game\'s next start.</string>
     <!-- A game that gets no network (GuestOffline), on its details screen. -->
     <string name="offline">Play offline</string>
     <string name="offline_detail">The game gets no network; the phone keeps it. For old games that hang while they wait for a server. If the game downloads files, let it finish that online first. The change counts from the game\'s next start.</string>

@@ -409,6 +409,7 @@ internal class GameLinks(
             .put("arm32", JSONArray(app.arm32))
             .put("arm64", JSONArray(app.arm64))
             .putOpt("icon", app.iconPath)
+            .putOpt("targetSdk", app.targetSdk)
             .put(
                 "sources",
                 JSONArray(
@@ -454,6 +455,7 @@ internal class GameLinks(
             arm64 = strings(json.getJSONArray("arm64")),
             iconPath = if (json.has("icon")) json.getString("icon") else null,
             note = note,
+            targetSdk = if (json.has("targetSdk")) json.getInt("targetSdk") else null,
         )
         Link(json.getLong("id"), app, sources, note, json.getBoolean("copied"))
     } catch (_: IOException) {

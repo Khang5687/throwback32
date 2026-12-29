@@ -32,6 +32,8 @@ data class ApkInfo(
     val iconPath: String?,
     /** Set while the library has no copy of the game yet, or when an update of it failed. */
     val note: GameNote? = null,
+    /** The Android version the game was made for, or null when nobody read it. */
+    val targetSdk: Int? = null,
 )
 
 /**
@@ -390,6 +392,7 @@ class Library(private val context: Context) {
             arm32 = arm32,
             arm64 = arm64,
             iconPath = icon?.absolutePath,
+            targetSdk = app.targetSdkVersion,
         )
     }
 

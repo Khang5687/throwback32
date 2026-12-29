@@ -16,6 +16,7 @@
 // Also: every activity of an archive gets the orientation its manifest declares, before its onCreate, and the one below gets its own back (GuestOrientation).
 // Also: a guest's popups open on Android 12 to 15 too (GuestPopups), and its windows get Back the way its own manifest asks for (takeBackRule).
 // Also: the guest's decor opens the soft keyboard while no view has the focus, keys reach the archive's input queue, and a window that asks for it makes room for the keyboard (GuestFrame).
+// Also: the size of the virtual screen is GuestScreen's, and "Sharp picture" is read once per launch, so a rotation keeps the size the game started with.
 package dev.armbat
 
 import android.app.Activity
@@ -84,7 +85,7 @@ import kotlin.math.min
  * container has to set anyway.
  *
  * The guest sees a virtual display sized after the application's own era (see
- * [virtualSize]), not the physical one. Old games read the display size to lay
+ * [GuestScreen.size]), not the physical one. Old games read the display size to lay
  * out their interface and then compare raw touch coordinates against it, so both
  * have to agree, and the physical screen of a current phone is far too tall for
  * them. The guest's picture is scaled to fit and the leftover space is left
@@ -1854,6 +1855,8 @@ class GuestLauncher(private val host: Activity) {
         val apkPath: String,
         val screenOrientation: Int,
         val packageName: String,
+        /** "Sharp picture" as it was when the game started. */
+        val sharp: Boolean,
         val virtualWidth: Int,
         val virtualHeight: Int,
         val densityDpi: Int,
@@ -1980,7 +1983,8 @@ class GuestLauncher(private val host: Activity) {
         // resources describe, and those have to be the pixels of the surface it
         // renders into, not the panel's.
         val landscape = wantsLandscape(activity.screenOrientation)
-        val (virtualWidth, virtualHeight) = virtualSize(targetSdk, landscape)
+        val sharp = GuestScreen.sharp(host, archivePackage)
+        val (virtualWidth, virtualHeight) = GuestScreen.size(host, targetSdk, sharp, landscape)
         val densityDpi = virtualDensity(minOf(virtualWidth, virtualHeight))
         val screen = ApkResources.Screen(virtualWidth, virtualHeight, densityDpi)
         stage(LaunchStage.RESOURCES)
@@ -1998,6 +2002,7 @@ class GuestLauncher(private val host: Activity) {
             apkPath = apkPath,
             screenOrientation = activity.screenOrientation,
             packageName = archivePackage,
+            sharp = sharp,
             virtualWidth = virtualWidth,
             virtualHeight = virtualHeight,
             densityDpi = densityDpi,
@@ -2066,7 +2071,7 @@ class GuestLauncher(private val host: Activity) {
         ArmbatLog.i(
             TAG,
             "guest screen ${virtualWidth}x$virtualHeight at ${prepared.densityDpi}dpi " +
-                "for targetSdk $targetSdk",
+                "for targetSdk $targetSdk" + if (prepared.sharp) ", sharp picture" else "",
         )
         installProcessAssets(prepared.apkPath)
         val screen = createVirtualDisplay(virtualWidth, virtualHeight, prepared.densityDpi)
@@ -3755,7 +3760,8 @@ class GuestLauncher(private val host: Activity) {
         if (landscape == session.virtualWidth > session.virtualHeight) {
             return
         }
-        val (width, height) = virtualSize(session.prepared.targetSdk, landscape)
+        val (width, height) =
+            GuestScreen.size(host, session.prepared.targetSdk, session.prepared.sharp, landscape)
         ArmbatLog.i(TAG, "guest screen rotated: ${width}x$height")
         val densityDpi = session.prepared.densityDpi
         val metrics = android.util.DisplayMetrics()
@@ -3937,37 +3943,6 @@ class GuestLauncher(private val host: Activity) {
         } catch (error: Throwable) {
             ArmbatLog.i(TAG, "window focus: $hasFocus failed: ${error.cause ?: error}")
         }
-    }
-
-    /**
-     * The screen the application was written for.
-     *
-     * Games of the Android 2.x/4.x era were laid out for a 480x800 "normal"
-     * phone or a 720p panel, and draw their interface in display pixels; later
-     * ones expect a modern 1080p screen. The guest is given that size and the
-     * picture is then scaled to the real display.
-     *
-     * In widescreen the short side keeps that size and the long one follows the
-     * panel: these games scale their width and their height independently and
-     * only lay out along the short side, so on a 19.5:9 phone the same
-     * interface simply has more room, and the picture fills the display the way
-     * it does when the application is installed on the device.
-     */
-    private fun virtualSize(targetSdk: Int, landscape: Boolean): Pair<Int, Int> {
-        val (width, height) = when {
-            targetSdk <= android.os.Build.VERSION_CODES.KITKAT -> 480 to 800
-            targetSdk <= android.os.Build.VERSION_CODES.LOLLIPOP_MR1 -> 720 to 1280
-            else -> 1080 to 1920
-        }
-        if (!GuestScreen.widescreen(host)) {
-            return if (landscape) height to width else width to height
-        }
-        val panel = host.resources.displayMetrics
-        val ratio = maxOf(panel.widthPixels, panel.heightPixels).toFloat() /
-            minOf(panel.widthPixels, panel.heightPixels)
-        val short = minOf(width, height)
-        val long = (short * ratio).toInt()
-        return if (landscape) long to short else short to long
     }
 
     /**

@@ -1,6 +1,7 @@
 // Modified for Throwback32: the launch error text carries the test tag armbat-launch-error, so a view dump (tools/phone/app-sweep.sh) can read it; the details screen offers the game's frame rate; a game whose copy is not in the library yet says so (GameNote).
 // Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet) and a "Clear saved translations" row with their size (SavedTranslations), greyed out while the game starts or when nothing is saved.
 // Also: a game that is alive is marked in the list with Resume and Close, a tap on its row resumes it (a long press opens its details), and its details offer Close instead of Delete.
+// Also: the details screen of a game made for a small screen has a "Sharp picture" switch (GuestScreen).
 @file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package dev.armbat
@@ -548,6 +549,23 @@ internal fun SixtyFpsWarning(onTurnOn: () -> Unit, onDismiss: () -> Unit) {
     )
 }
 
+/** Whether an old game is drawn at 1080 ([GuestScreen.sharp]); from its next start. */
+@Composable
+private fun SharpPictureRow(app: ApkInfo) {
+    val context = LocalContext.current
+    var sharp by remember(app.packageName) { mutableStateOf(GuestScreen.sharp(context, app.packageName)) }
+    fun pick(on: Boolean) {
+        GuestScreen.setSharp(context, app.packageName, on)
+        sharp = on
+    }
+    ListItem(
+        modifier = Modifier.clickable(role = Role.Switch) { pick(!sharp) },
+        headlineContent = { Text(stringResource(R.string.sharp_picture)) },
+        supportingContent = { Text(stringResource(R.string.sharp_picture_detail)) },
+        trailingContent = { Switch(checked = sharp, onCheckedChange = { pick(it) }) },
+    )
+}
+
 /** Whether the game plays without a network ([GuestOffline]); from its next start. */
 @Composable
 private fun OfflineRow(app: ApkInfo) {
@@ -611,6 +629,9 @@ fun DetailsScreen(
                 FrameRateRow(app)
                 if (app.packageName == FpsLimit.PACKAGE) {
                     SixtyFpsRow(app)
+                }
+                if (app.targetSdk != null && GuestScreen.canSharpen(app.targetSdk)) {
+                    SharpPictureRow(app)
                 }
                 OfflineRow(app)
                 SectionTitle(stringResource(R.string.libraries))
