@@ -76,6 +76,18 @@ limit, cores and memory tagging.
   hidden, and a tap on its tile resumes it (`GuestPresence`, log line
   `launch: resumed <package> in N ms`). Another game ends the first one and
   starts in a new process through `RestartActivity`.
+- **Unity 4 and a removed picture.** Unity 4 takes its view out of the window on
+  a pause and does not tell Android's `SurfaceView`, so that its render thread
+  lives on. A "first picture is drawn" still on its way then crashed the game
+  (Eyes 2.0, when an advert opened). `GuestSurfaces` tells `SurfaceView`, in the
+  app and the root module; log line `surface: <view> left the window without
+  telling SurfaceView, told it`. The render thread is not touched.
+- **No Google services.** The push library inside some games crashes without
+  them, where it promises an `IOException` (Kendall & Kylie). `GuestDex` sends
+  `GoogleCloudMessaging.register` to `GuestPush`, which gives that answer; log
+  line `push: no Google services here`. App only: with the root module the phone
+  has its own Google services. A game that renames the library's classes is not
+  covered.
 - **Background.** An app whose last screen closes ends after half a second,
   unless one of its services is in the foreground. Then the library shows and
   the app runs on, until 60 seconds after its last foreground service stops.

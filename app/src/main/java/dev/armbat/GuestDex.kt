@@ -304,6 +304,10 @@ object GuestDex {
     private const val URL_CLASS = "Ljava/net/URL;"
     private const val GUEST_HTTP = "Ldev/armbat/GuestHttp;"
 
+    // Google's push library inside an archive, which crashes where no Google services are ([GuestPush]).
+    private const val CLOUD_MESSAGING_CLASS = "Lcom/google/android/gms/gcm/GoogleCloudMessaging;"
+    private const val GUEST_PUSH = "Ldev/armbat/GuestPush;"
+
     // UI a guest shows from a thread whose Looper never loops ([GuestUi]).
     // Instance calls on whatever subclass the call site names, so the class
     // lineage decides; the helper takes the framework type first.
@@ -335,7 +339,7 @@ object GuestDex {
         "Landroid/content/pm/ProviderInfo;",
     )
 
-    /** Every framework class some call of which [redirect] moves; it looks at no other. */
+    /** Every class some call of which [redirect] moves; it looks at no other. */
     private val MOVED_CLASSES = setOf(
         VIDEO_VIEW_CLASS,
         RUNTIME_CLASS,
@@ -351,6 +355,7 @@ object GuestDex {
         USER_MANAGER_CLASS,
         RESTRICTIONS_MANAGER_CLASS,
         URL_CLASS,
+        CLOUD_MESSAGING_CLASS,
         DEX_FILE_CLASS,
         PENDING_INTENT_CLASS,
         ENVIRONMENT_CLASS,
@@ -1295,6 +1300,12 @@ object GuestDex {
      *   https, which is all some game servers still answer (Asphalt 8's data);
      *   [GuestHttp] follows that one too.
      *
+     * GoogleCloudMessaging.register(String...): the archive's own copy of
+     *   Google's push library throws a NullPointerException where no Google
+     *   services are installed (Kendall & Kylie); [GuestPush] gives the
+     *   IOException the library promises. It takes the receiver as Object,
+     *   because the class is the archive's.
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
      * AlarmManager, ActivityManager, NotificationManager, AccountManager,
@@ -1408,6 +1419,14 @@ object GuestDex {
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
             )
+            CLOUD_MESSAGING_CLASS -> Triple(
+                GUEST_PUSH.takeIf {
+                    reference.name == "register" &&
+                        reference.parameterTypes.map { it.toString() } == listOf("[$STRING_CLASS")
+                },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
             DEX_FILE_CLASS -> Triple(
                 GUEST_DEX_FILES.takeIf {
                     (reference.name to reference.parameterTypes.map { it.toString() }) in DEX_FILE_METHODS
@@ -1427,11 +1446,15 @@ object GuestDex {
         }
         if (opcode != null) {
             instanceHelper ?: return null
+            val receiver = when (instanceHelper) {
+                GUEST_ICONS -> PACKAGE_ITEM_CLASS
+                GUEST_PUSH -> ANY_CLASS
+                else -> reference.definingClass
+            }
             val target = ImmutableMethodReference(
                 instanceHelper,
                 reference.name,
-                listOf(if (instanceHelper == GUEST_ICONS) PACKAGE_ITEM_CLASS else reference.definingClass) +
-                    reference.parameterTypes.map { it.toString() },
+                listOf(receiver) + reference.parameterTypes.map { it.toString() },
                 reference.returnType,
             )
             return when {

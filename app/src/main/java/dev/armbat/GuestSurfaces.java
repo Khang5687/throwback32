@@ -34,6 +34,9 @@ import java.util.function.IntSupplier;
  * again, with the same values. The framework itself repeats surfaceChanged
  * whenever a surface is redrawn or resized, so an engine has to take the repeat
  * as a no-op once it has the window.
+ *
+ * <p>A view that leaves the window without telling SurfaceView is put right too
+ * ({@link Leaver}): Unity 4's.
  */
 final class GuestSurfaces {
     private static final String TAG = "Armbat";
@@ -84,6 +87,7 @@ final class GuestSurfaces {
         }
         boolean engine = isEngine(view.getClass());
         view.getHolder().addCallback(new Watcher(view, engine, windowSurfaces, rate));
+        view.addOnAttachStateChangeListener(new Leaver());
         Surface surface = view.getHolder().getSurface();
         ArmbatLog.INSTANCE.i(TAG, "surface: watching " + view.getClass().getName() + (engine ? "" : " (log only)")
             + (surface != null && surface.isValid() ? ", surface already valid" : ""));
@@ -96,6 +100,36 @@ final class GuestSurfaces {
             }
         }
         return true;
+    }
+
+    /**
+     * Tells SurfaceView that its view left the window when the view kept that to itself. Unity 4's view does not pass
+     * onDetachedFromWindow on, so that its render thread survives a pause. SurfaceView then still counts itself as in
+     * the window, and a "first picture is drawn" that was on its way asks the parent, which is gone: Eyes 2.0 crashed
+     * when an advert opened over it. Android sets the field again when the view comes back.
+     *
+     * <p>Only SurfaceView's own field: the rest of the call would end the render thread. Android lets a game made for
+     * Android 8 or older reach the field, as every Unity 4 game is; for a newer one nothing changes.
+     */
+    private static final class Leaver implements View.OnAttachStateChangeListener {
+        @Override
+        public void onViewAttachedToWindow(View view) {
+        }
+
+        @Override
+        public void onViewDetachedFromWindow(View view) {
+            try {
+                Field attached = SurfaceView.class.getDeclaredField("mAttachedToWindow");
+                attached.setAccessible(true);
+                if (attached.getBoolean(view)) {
+                    attached.setBoolean(view, false);
+                    ArmbatLog.INSTANCE.i(TAG, "surface: " + view.getClass().getName()
+                        + " left the window without telling SurfaceView, told it");
+                }
+            } catch (ReflectiveOperationException | RuntimeException hidden) {
+                // The game's target is newer than the field's list.
+            }
+        }
     }
 
     private static final class Watcher implements SurfaceHolder.Callback {

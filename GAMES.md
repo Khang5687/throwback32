@@ -161,6 +161,13 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
   An add-on inside the game looks for a file it has not unpacked yet. Start it
   again and it works.
 - **ShootAR**: the game plays, but the camera picture behind it is black.
+- **N.O.V.A. 3** 1.0.1d needs both of its `.obb` data files, `main` and `patch`.
+  Without `patch` it closes at its start.
+- **Larva Heroes** 2.7.6 closes when you tap its button for the maker's other
+  games on the map and the list has not come from the maker's server. The fault
+  is in the game. Do not tap that button.
+- **Tekken** 1.5 closes at its start. Its copy protection does not run here, and
+  its servers were switched off on 15 February 2019.
 - **VLC** stays black for about 2 minutes before its very first video, while it
   makes a list of the phone's fonts. Leave it open. Later videos start at once.
 

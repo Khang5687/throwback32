@@ -295,7 +295,9 @@ rules themselves are the app's own files (`GuestHttp.java`, `GuestWebView.java`,
   root needs no file in a folder the game can write to. A game cannot read `/data/adb`, and root managers hide mounts
   from apps.
 - **Surfaces.** An engine that was not ready when Android handed it the surface is told of it again, 1.5, 4 and 10
-  seconds later, while the guest has made no EGL window surface (`GuestSurfaces.java`): Spider-Man Unlimited.
+  seconds later, while the guest has made no EGL window surface (`GuestSurfaces.java`): Spider-Man Unlimited. A view
+  that leaves the window without telling `SurfaceView` (Unity 4) is reported to it, or a picture still on its way
+  crashes the game: Eyes 2.0.
 
 A new per-game fix: a rule in the app's code, an entry point in `ModuleFixes.java`, a line in `kFixes`, and a case
 in `tools/java-fixes-test.sh`.
