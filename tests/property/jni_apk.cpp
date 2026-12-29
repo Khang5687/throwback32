@@ -483,9 +483,9 @@ std::string SplitInstall(prop::Random& random) {
         broke = "extracted " + std::to_string(extracted.size()) + " libraries, not " + std::to_string(want.size());
     }
     for (std::size_t i = 0; i < want.size() && broke.empty(); ++i) {
-        // A stub under lib/ stands for the image under assets/libs/.
+        // A stub under lib/ stands for the image under assets/libs/; an empty file there is none.
         const File* const image = source->Find("assets/libs/" + folder.substr(4) + want[i]);
-        const File& file = image != nullptr ? *image : *source->Find(folder + want[i]);
+        const File& file = image != nullptr && !image->content.empty() ? *image : *source->Find(folder + want[i]);
         if (extracted[i].file != want[i] || extracted[i].soname != want[i]) {
             broke = "library " + std::to_string(i) + " is " + extracted[i].file + ", not " + want[i];
         } else if (ReadWhole(libraries + "/" + want[i]) != file.content) {

@@ -79,11 +79,15 @@ bool IsLibraryIn(const std::string& directory, const std::string& entry) {
 // device with the application running can do. The container maps the libraries
 // before that Java half exists, so it takes the image and leaves the loader
 // stub to System.loadLibrary, where the platform would have found it too.
+//
+// An empty asset is no image: Frontline Commando 2 has empty files of its
+// libraries' names there and the libraries themselves under lib/<abi>/.
 std::string LibraryEntryName(const GuestApk& apk, const std::string& library) {
     const std::string& abi = apk.AbiDirectory();
     // "lib/armeabi-v7a/" and "assets/libs/armeabi-v7a/" share the tail.
     const std::string asset = "assets/libs/" + abi.substr(4) + library;
-    return apk.Find(asset) != nullptr ? asset : abi + library;
+    const GuestApk::Entry* image = apk.Find(asset);
+    return image != nullptr && image->size != 0 ? asset : abi + library;
 }
 
 }  // namespace
