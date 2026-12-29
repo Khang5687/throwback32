@@ -222,14 +222,24 @@ own `/sdcard`.
   logs/                            runtime and guest log files
   <package>-<version>.apk          imported archives
   Android/data/<package>/
+    files/                         Context.getExternalFilesDir()
+    cache/                         Context.getExternalCacheDir()
+  Android/obb/<package>/           expansion files, main.*.obb and patch.*.obb
+  Android/private/<package>/       what a device keeps in /data/data/<package>
     files/                         Context.getFilesDir()
     cache/                         Context.getCacheDir()
     databases/                     SQLite databases
     shared_prefs/                  SharedPreferences
-    external/files/                Context.getExternalFilesDir()
-    external/cache/                Context.getExternalCacheDir()
-  Android/obb/<package>/           expansion files, main.*.obb and patch.*.obb
 ```
+
+Up to version 0.1.8 a game's private folders were in `Android/data/<package>/`
+itself, and its external ones in `external/files/` and `external/cache/` below
+it. A game that builds the path of its external folder by hand, as many old ones
+do, got its private one, and some delete that folder. A game that has a file
+below `Android/data/<package>/` when the app first looks for it keeps that layout
+for good, so no save moves. `GuestStorage.isApart` decides it once and writes the
+answer beside the private folders, as an empty file `<package>-apart` or
+`<package>-together`. A backup needs all of `Android/`, that file too.
 
 An imported archive is stored as `<packageName>-<versionName>.apk`, for example
 `com.mojang.minecraftpe-1.2.0.81.apk`, and the splits of a split install next to
@@ -257,7 +267,8 @@ row, and nothing of it stays in the folder. The log has the time of each step
 Data can be put in place before the first launch: these directories are created
 when the archive is imported, and again whenever the guest asks for one. An obb
 only has to be copied into `Android/obb/<package>/` or picked with Add game, a
-save into `files/` or `external/files/`.
+save into the game's `files/` folder. Do it after the import: files that are in
+`Android/data/<package>/` before it give the game the old layout.
 
 Without "all files access" the folder cannot be read and the library stays empty
 until the grant is given.

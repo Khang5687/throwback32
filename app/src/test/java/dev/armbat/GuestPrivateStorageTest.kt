@@ -1,6 +1,7 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.app.AppOpsManager
 import android.app.Application
 import android.content.Context
 import android.hardware.display.DisplayManager
@@ -16,6 +17,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowEnvironment
 import org.robolectric.shadows.ShadowDisplayManager
@@ -89,6 +91,27 @@ class GuestPrivateStorageTest {
         assertEquals(root.absolutePath, a.applicationInfo.dataDir)
         assertTrue(a.deleteDatabase("scores.db"))
         assertFalse(File(root, "databases/scores.db").exists())
+    }
+
+    /** A game added new: its Java half's two folders are apart, and the external one is where a path built by hand leads. */
+    @Test
+    fun aNewGuestMayDeleteItsExternalFolder() {
+        val uid = android.os.Process.myUid()
+        ShadowEnvironment.addExternalDir(File(app.cacheDir, "external").path)
+        shadowOf(app.packageManager).setPackagesForUid(uid, app.packageName)
+        shadowOf(app.getSystemService(AppOpsManager::class.java))
+            .setMode("android:manage_external_storage", uid, app.packageName, AppOpsManager.MODE_ALLOWED)
+        val a = guest(first)
+        a.openFileOutput("save.dat", Context.MODE_PRIVATE).use { it.write(1) }
+        val built = File(GuestEnvironment.getExternalStorageDirectory(), "Android/data/$first")
+        assertEquals(File(built, "files"), a.getExternalFilesDir(null))
+        assertEquals(File(built, "cache"), a.externalCacheDir)
+        assertEquals(a.dataDir.absolutePath, a.applicationInfo.dataDir)
+
+        assertTrue(built.deleteRecursively())
+        assertEquals(listOf("save.dat"), a.filesDir.list()!!.toList())
+        assertTrue(a.getExternalFilesDir(null)!!.isDirectory)
+        assertEquals(File(GuestStorage.root(), "Android/private/$first"), a.dataDir)
     }
 
     @Test

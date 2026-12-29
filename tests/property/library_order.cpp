@@ -12,7 +12,7 @@
 // that path. A mod's library (tests/hard/mod_order.c, as PvZ TV Touch) finds the
 // engine that was loaded before it. Each library lands at the same address
 // whatever the order. And <data folder>/lib is the folder the game's libraries
-// are in, as on a phone.
+// are in, as on a phone. A native activity is given the folders its Java side is.
 #include "property.h"
 
 #include <algorithm>
@@ -120,6 +120,7 @@ void Shuffle(prop::Random& random, std::vector<T>& list) {
 // Where the app keeps the game. Without a data folder the container picks one.
 struct Home {
     std::string data;
+    std::string shared;  // what the game sees as /sdcard
     std::string package;
     std::string cache;
     std::string installed;    // the installer's library folder: the root module, not the container
@@ -133,7 +134,7 @@ armbat::GuestContainer* Launch(const std::string& apk, std::uint32_t target_sdk,
     auto* const container = new armbat::GuestContainer;
     const std::string cache = home.cache.empty() ? g_cache : home.cache;
     if (!home.data.empty()) {
-        container->SetGuestStorage(home.data, "", home.package, "");
+        container->SetGuestStorage(home.data, "", home.package, home.shared);
     }
     if (home.boots_first && !container->Boot(cache, why)) {
         return nullptr;
@@ -451,6 +452,41 @@ std::string DataFolderHasTheLibraries(prop::Random& random) {
     });
 }
 
+// A native activity's external folder is Android/data/<package>/files, as
+// getExternalFilesDir() answers it, whether the private one is apart from it
+// (a game added new) or the same (GuestStorage.kt). The root module names no
+// shared storage; its two folders stay one.
+std::string AnActivityGetsItsFolders(prop::Random& random) {
+    const std::string apk = g_cache + "/link.apk";
+    Write(apk, Zip({{"lib/armeabi-v7a/libtb32_link.so", Read(g_guests + "/libtb32_link.so")}}));
+    Home home;
+    home.package = "com.old.game";
+    const std::string tree = g_cache + "/tree";
+    const std::uint32_t kind = random.Below(3);
+    home.data = tree + (kind == 0 ? "/Android/private/" : "/Android/data/") + home.package;
+    home.shared = kind == 2 ? "" : tree;
+    const std::string external = (kind == 0 ? tree + "/Android/data/" + home.package : home.data) + "/files";
+    return Apart([&]() -> std::string {
+        std::string why;
+        armbat::GuestContainer* const container = Launch(apk, 16, &why, home);
+        if (container == nullptr) {
+            return "launch: " + why;
+        }
+        container->StartNativeActivity(std::string(), "link_activity");
+        for (const std::uint32_t which : {0u, 1u}) {
+            std::uint32_t text = 0;
+            if (!container->CallHere(container->FindExport("link_folder"), which, 0, &text) || text == 0) {
+                return "no folder";
+            }
+            const std::string got = reinterpret_cast<const char*>(container->Arena().Ptr(text));
+            if (got != (which == 0 ? home.data + "/files" : external)) {
+                return (which == 0 ? "internal " : "external ") + got;
+            }
+        }
+        return "";
+    });
+}
+
 // A copy has the same name and the same bytes.
 std::string KnowsACopy(prop::Random& random) {
     static armbat::GuestContainer& container = *new armbat::GuestContainer;
@@ -502,6 +538,7 @@ int main(int argc, char** argv) {
     prop::Check("order: a mod's constructor finds the engine loaded before it", 6, AModFindsItsEngine);
     prop::Check("order: a library has the same address whatever is loaded first", 6, SameAddressInAnyOrder);
     prop::Check("order: the data folder's lib has the archive's libraries", 24, DataFolderHasTheLibraries);
+    prop::Check("order: a native activity gets its private and its external folder", 9, AnActivityGetsItsFolders);
     prop::Check("order: a file is the archive's library when it has its name and its bytes", 200, KnowsACopy);
     const int answer = prop::Finish();
     std::fflush(stdout);

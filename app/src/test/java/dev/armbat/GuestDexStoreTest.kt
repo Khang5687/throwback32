@@ -108,13 +108,14 @@ class GuestDexStoreTest {
     @Test
     fun secondInstallFillsItsOwnPathsIntoTheStoredRewrite() {
         val external = GuestStorage.root().absolutePath
+        val shared = listOf("$external/Android/data/$GUEST/files/save", "$external/Download/x")
         val first = installPaths("first")
         GuestDex.attachDynamic(context, GUEST, first.data, first.obb)
         val firstPatch = GuestDex.rewriteDynamic(writeDex(first.staging))
 
         assertNotNull(firstPatch)
         assertEquals(
-            listOf("${first.data.absolutePath}/files/save", "$external/Download/x"),
+            listOf("${first.data.absolutePath}/files/save") + shared,
             strings(firstPatch!!),
         )
 
@@ -124,7 +125,7 @@ class GuestDexStoreTest {
 
         assertNotNull(secondPatch)
         assertEquals(
-            listOf("${second.data.absolutePath}/files/save", "$external/Download/x"),
+            listOf("${second.data.absolutePath}/files/save") + shared,
             strings(secondPatch!!),
         )
         assertEquals(1, storeEntries(GuestDexStore.root(context)).size)
@@ -229,7 +230,7 @@ class GuestDexStoreTest {
     private fun storeEntries(root: File): List<File> =
         root.listFiles { file -> file.isDirectory && !file.name.startsWith(".") }.orEmpty().toList()
 
-    /** One class whose one method loads a guest data path and a shared-storage path. */
+    /** One class whose one method loads a private path, one of its external folder and one of the shared storage. */
     private fun writeDex(directory: File): File {
         val method = ImmutableMethod(
             "Lcom/example/Saves;",
@@ -242,6 +243,9 @@ class GuestDexStoreTest {
             ImmutableMethodImplementation(
                 1,
                 listOf(
+                    ImmutableInstruction21c(
+                        Opcode.CONST_STRING, 0, ImmutableStringReference("/data/data/$GUEST/files/save"),
+                    ),
                     ImmutableInstruction21c(
                         Opcode.CONST_STRING, 0, ImmutableStringReference("/sdcard/Android/data/$GUEST/files/save"),
                     ),

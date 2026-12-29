@@ -1,4 +1,4 @@
-// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over); the debug tree is checked before the all-files grant; a tagged build (BuildConfig.BUILD_TAG) keeps its shared tree in its own armbat-<tag> folder; clear() empties one guest's data, as "clear data" does.
+// Modified for Throwback32: debug builds keep the tree in the app's own external files dir while all files access is missing; the data and obb folders use the platform's `Android/` spelling (an older lower-case `android/` folder moves over); the debug tree is checked before the all-files grant; a tagged build (BuildConfig.BUILD_TAG) keeps its shared tree in its own armbat-<tag> folder; clear() empties one guest's data, as "clear data" does; a guest added new has its private folders apart from Android/data/<package>, which is its external folder then, as on a device.
 package dev.armbat
 
 import android.content.Context
@@ -26,8 +26,14 @@ import androidx.core.net.toUri
  * level below the container's own folder:
  *
  *     armbat/<name>.apk
- *     armbat/Android/data/<package>/{files,cache,databases,shared_prefs}
+ *     armbat/Android/data/<package>/{files,cache}
  *     armbat/Android/obb/<package>
+ *     armbat/Android/private/<package>/{files,cache,databases,shared_prefs}
+ *
+ * The last one stands for /data/data/<package>. Earlier builds had it at
+ * Android/data/<package> and the external folders in `external` below it. A
+ * guest with files from then keeps that layout for good: they are its saves
+ * ([isApart]).
  *
  * `Android` is spelled as on a device because guests compose these paths
  * themselves: the APK expansion library, Halfbrick's Mortar, PopCap's and
@@ -104,8 +110,76 @@ object GuestStorage {
 
     fun isAvailable(): Boolean = Environment.isExternalStorageManager() || privateRoot() != null
 
-    /** The guest's external tree, the stand-in for Android/data on the shared storage. */
-    fun dataDir(packageName: String): File = File(root(), "Android/data/$packageName")
+    /** The guest's private folder, the stand-in for /data/data/<package>. */
+    fun dataDir(packageName: String): File =
+        if (isApart(packageName)) privateDir(packageName) else sharedDir(packageName)
+
+    /**
+     * What a guest reaches that builds its external folder's path itself, from
+     * the root of the shared storage or from "/sdcard", in Java or in native
+     * code. In the earlier layout that is its private folder: Zombiewood
+     * deletes it when it is empty, and lost getFilesDir().
+     */
+    private fun sharedDir(packageName: String): File = File(root(), "Android/data/$packageName")
+
+    private fun privateDir(packageName: String): File = File(root(), "$PRIVATE/$packageName")
+
+    /**
+     * Whether the guest's private and external folders lie apart, as on a
+     * device, or in the earlier layout, one inside the other. This is the one
+     * place that decides it, once for each guest: a folder with files in it at
+     * Android/data/<package> before the first answer is from an earlier build
+     * (or a save put there for one), and stays the private one. The answer is
+     * an empty file beside the private folders, made before any folder is, so
+     * nothing a guest or "clear data" deletes can change it, and neither can a
+     * process that ends in between.
+     *
+     * Without access to the storage nothing there can be known, and nothing is
+     * decided.
+     */
+    private fun isApart(packageName: String): Boolean {
+        if (packageName.isEmpty()) {
+            return false
+        }
+        decided(packageName)?.let { return it }
+        if (!isAvailable()) {
+            return false
+        }
+        val hasPrivate = privateDir(packageName).exists()
+        val apart = hasPrivate ||
+            !holdsFiles(sharedDir(packageName)) && !holdsFiles(File(root(), "android/data/$packageName"))
+        // The folder just seen may be from another process of the container that
+        // decided in between.
+        decided(packageName)?.let { return it }
+        val answer = File(root(), "$PRIVATE/$packageName${if (apart) APART else TOGETHER}")
+        answer.parentFile?.mkdirs()
+        if (runCatching { answer.createNewFile() }.isFailure) {
+            ArmbatLog.w("Armbat", "storage: could not write ${answer.path}")
+            // The earlier layout needs no answer: the guest's files tell it.
+            return hasPrivate
+        }
+        ArmbatLog.i("Armbat", "storage: $packageName keeps its private files in ${if (apart) PRIVATE else "Android/data"}")
+        return apart
+    }
+
+    /** Whether anything but empty folders is there. A folder that cannot be read may hold a save. */
+    private fun holdsFiles(file: File): Boolean = when {
+        Files.isSymbolicLink(file.toPath()) -> true
+        !file.isDirectory -> file.exists()
+        else -> file.listFiles()?.any(::holdsFiles) ?: true
+    }
+
+    private fun decided(packageName: String): Boolean? = when {
+        File(root(), "$PRIVATE/$packageName$APART").exists() -> true
+        File(root(), "$PRIVATE/$packageName$TOGETHER").exists() -> false
+        else -> null
+    }
+
+    private const val PRIVATE = "Android/private"
+
+    // No package name has a dash in it.
+    private const val APART = "-apart"
+    private const val TOGETHER = "-together"
 
     /**
      * The external files directory of a guest. It is deliberately not the same
@@ -117,7 +191,8 @@ object GuestStorage {
 
     fun externalCacheDir(packageName: String): File = File(externalDir(packageName), "cache")
 
-    private fun externalDir(packageName: String): File = File(dataDir(packageName), "external")
+    private fun externalDir(packageName: String): File =
+        if (isApart(packageName)) sharedDir(packageName) else File(sharedDir(packageName), "external")
 
     /** The guest's expansion files, the stand-in for Android/obb. */
     fun obbDir(packageName: String): File = File(root(), "Android/obb/$packageName")
@@ -133,7 +208,9 @@ object GuestStorage {
         if (packageName.isEmpty()) {
             return
         }
-        moveLowerCase("data", packageName)
+        if (!isApart(packageName)) {
+            moveLowerCase("data", packageName)
+        }
         moveLowerCase("obb", packageName)
         val data = dataDir(packageName)
         for (name in DATA_FOLDERS) {
@@ -150,28 +227,26 @@ object GuestStorage {
      * followed. False when something could not be deleted.
      */
     fun clear(packageName: String): Boolean {
-        val data = dataDir(packageName)
-        if (packageName.isEmpty() || !data.isDirectory) {
+        if (packageName.isEmpty()) {
             return false
         }
-        var complete = true
-        Files.walkFileTree(
-            data.toPath(),
-            object : SimpleFileVisitor<Path>() {
-                override fun visitFile(file: Path, attributes: BasicFileAttributes) = delete(file)
+        val folders = setOf(dataDir(packageName), sharedDir(packageName)).filter { it.isDirectory }
+        var complete = folders.isNotEmpty()
+        val deletion = object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attributes: BasicFileAttributes) = delete(file)
 
-                override fun visitFileFailed(file: Path, error: IOException) = delete(file)
+            override fun visitFileFailed(file: Path, error: IOException) = delete(file)
 
-                override fun postVisitDirectory(folder: Path, error: IOException?) = delete(folder)
+            override fun postVisitDirectory(folder: Path, error: IOException?) = delete(folder)
 
-                private fun delete(path: Path): FileVisitResult {
-                    if (runCatching { Files.delete(path) }.isFailure) {
-                        complete = false
-                    }
-                    return FileVisitResult.CONTINUE
+            private fun delete(path: Path): FileVisitResult {
+                if (runCatching { Files.delete(path) }.isFailure) {
+                    complete = false
                 }
-            },
-        )
+                return FileVisitResult.CONTINUE
+            }
+        }
+        folders.forEach { Files.walkFileTree(it.toPath(), deletion) }
         return complete
     }
 
