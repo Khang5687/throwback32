@@ -285,7 +285,8 @@ internal fun <T> inFolder(context: Context, name: String, body: (File) -> T): T 
 internal class MadeGuest(base: Context, val home: File, random: Random) : ContextWrapper(base) {
     // The shared tree as a phone has it, or a debug build's private one.
     val root: String = if (random.nextBoolean()) "/storage/emulated/0/armbat" else "/storage/emulated/0/Android/data/dev.armbat.debug/files/armbat"
-    val data = File(root, "Android/data/${MadeDex.GUEST}")
+    // The private folder of a game added new, or of one from an earlier build (GuestStorage).
+    val data = File(root, listOf("Android/private", "Android/data").random(random) + "/${MadeDex.GUEST}")
     val obb = File(root, "Android/obb/${MadeDex.GUEST}")
     val cpuInfo: String get() = File(codeCacheDir, "cpuinfo").absolutePath
 

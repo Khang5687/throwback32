@@ -1695,10 +1695,9 @@ object GuestDex {
             // the JIT emulates for native readers, and this is the same file, so
             // both halves of a guest describe one CPU.
             "/proc/cpuinfo" to cpuInfo,
+            // Android/data/<package> needs no rule of its own: it is a folder
+            // of the tree in either layout (GuestStorage.isApart).
             root to external,
-            "/storage/emulated/0/Android/data/$packageName" to data,
-            "/mnt/sdcard/Android/data/$packageName" to data,
-            "/sdcard/Android/data/$packageName" to data,
             "/data/user/0/$packageName" to data,
             "/data/data/$packageName" to data,
             "/storage/emulated/0/Android/obb/$packageName" to obb,

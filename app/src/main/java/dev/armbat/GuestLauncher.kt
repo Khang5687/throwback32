@@ -687,7 +687,7 @@ class GuestLauncher(private val host: Activity) {
          * than the container's private one: the guest's Java code runs in this
          * process and touches the host filesystem directly, so a path the
          * native side maps would never be reached from here. Both sides answer
-         * the same tree instead -- armbat/Android/data/<package>.
+         * the same tree instead, [GuestStorage.dataDir].
          */
         override fun getFilesDir(): File {
             val dir = File(GuestStorage.dataDir(guestPackage), "files")
@@ -1935,8 +1935,8 @@ class GuestLauncher(private val host: Activity) {
         // initializers run: they call System.loadLibrary and then straight
         // into native code. The two data roots are the guest's folders on the
         // shared storage; the runtime answers /data/data/<package> and
-        // /sdcard/Android/{data,obb}/<package> from them, and /sdcard in general
-        // from the container's own folder, which is the root its Java half sees.
+        // /sdcard/Android/obb/<package> from them, and /sdcard in general from
+        // the container's own folder, which is the root its Java half sees.
         GuestNatives.loadArchive(
             apkPath,
             ApkSplits.paths(apkPath).toTypedArray(),

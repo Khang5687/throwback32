@@ -88,6 +88,12 @@ class GuestProcessPropertyTest {
         var links = 0
         forAll(100) { random ->
             val games = listOf("com.game", "com.game.two", "org.x")
+            // Some from an earlier build, with their private folder at Android/data.
+            for (game in games) {
+                if (random.nextBoolean()) {
+                    File(GuestStorage.root(), "Android/data/$game/files/save").apply { parentFile!!.mkdirs() }.writeText("x")
+                }
+            }
             games.forEach(GuestStorage::ensure)
             val outside = folder.newFolder()
             File(outside, "photo.jpg").writeText("mine")
@@ -96,7 +102,11 @@ class GuestProcessPropertyTest {
             val target = games.random(random)
             for (game in games) {
                 repeat(random.nextInt(1, 6)) { number ->
-                    val top = if (random.nextInt(4) == 0) GuestStorage.obbDir(game) else GuestStorage.dataDir(game)
+                    val top = when (random.nextInt(4)) {
+                        0 -> GuestStorage.obbDir(game)
+                        1 -> GuestStorage.externalFilesDir(game)
+                        else -> GuestStorage.dataDir(game)
+                    }
                     val place = File(top, listOf("files", "files/a/b", "external/files", "cache", "own").random(random)).apply { mkdirs() }
                     val file = File(place, "f$number")
                     if (random.nextInt(3) == 0) {
@@ -111,6 +121,7 @@ class GuestProcessPropertyTest {
             }
             assertTrue(GuestStorage.clear(target))
             assertTrue("$target is gone", !GuestStorage.dataDir(target).exists())
+            assertTrue("$target's external files are gone", !GuestStorage.externalFilesDir(target).exists())
             for (file in kept) assertTrue("$file stays when $target is cleared", file.isFile)
             assertTrue("nothing left to clear", !GuestStorage.clear(target))
             assertTrue("no name, no files", !GuestStorage.clear(""))

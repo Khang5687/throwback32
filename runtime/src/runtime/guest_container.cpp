@@ -1424,8 +1424,8 @@ struct GuestContainer::Impl {
             // device's: that is the root its Java half is told it has (see
             // GuestEnvironment), and its native half names the same files
             // through /sdcard, so both spellings have to end up in one tree. The
-            // two Android/<kind>/<package> trees belong to the one application
-            // that is running, so they land in its own folders there.
+            // expansion files' folder is the one the shell named; the external
+            // files' folder, Android/data/<package>, is that tree's own.
             //
             // A path that already points inside the tree is left alone: the
             // framework hands its Java half absolute host paths, and mapping
@@ -1449,16 +1449,11 @@ struct GuestContainer::Impl {
                         continue;
                     }
                     const std::string rest = path.substr(shared.size());
-                    if (!guest_package.empty()) {
-                        for (const auto& [prefix, root] :
-                             {std::pair{"Android/data/" + guest_package, data_root},
-                              std::pair{"Android/obb/" + guest_package, guest_obb_root}}) {
-                            if (root.empty() || rest.compare(0, prefix.size(), prefix) != 0) {
-                                continue;
-                            }
-                            if (rest.size() == prefix.size() || rest[prefix.size()] == '/') {
-                                return root + rest.substr(prefix.size());
-                            }
+                    if (!guest_package.empty() && !guest_obb_root.empty()) {
+                        const std::string prefix = "Android/obb/" + guest_package;
+                        if (rest.compare(0, prefix.size(), prefix) == 0 &&
+                            (rest.size() == prefix.size() || rest[prefix.size()] == '/')) {
+                            return guest_obb_root + rest.substr(prefix.size());
                         }
                     }
                     return guest_shared_root + "/" + rest;
@@ -2099,7 +2094,12 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path, co
             : std::string("/data/data/") +
                   (impl_->package_name.empty() ? "dev.armbat" : impl_->package_name);
     const std::uint32_t internal_path = write_string(root + "/files");
-    const std::uint32_t external_path = write_string(root + "/files");
+    // The external files folder: the same one as the internal for a guest of the
+    // shell's earlier layout, whose data_root is that folder of the shared tree.
+    const std::uint32_t external_path = write_string(
+        impl_->shared_root.empty() || impl_->package_name.empty()
+            ? root + "/files"
+            : impl_->shared_root + "/Android/data/" + impl_->package_name + "/files");
     // The platform never leaves obbPath null: it points at the app's expansion
     // directory, empty or not. A guest that wraps every one of these fields in a
     // std::string throws on a null.

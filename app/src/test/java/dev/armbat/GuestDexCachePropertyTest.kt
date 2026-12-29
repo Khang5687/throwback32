@@ -89,7 +89,7 @@ class GuestDexCachePropertyTest {
                 val apk = version.install(guest)
                 val loaded = GuestDex.prepare(guest, apk.path, MadeDex.GUEST, guest.data, guest.obb)
                 checkServed(guest, loaded, version.dexes)
-                val inputs = listOf(system, guest.root, version.number)
+                val inputs = listOf(system, guest.data, version.number)
                 val folder = loaded.first().parentFile!!.name
                 assertEquals("$inputs", folder, folders.getOrPut(inputs) { folder })
                 assertEquals("one folder for each of $folders", folders.size, folders.values.toSet().size)
