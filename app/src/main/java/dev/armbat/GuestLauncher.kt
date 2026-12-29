@@ -630,6 +630,9 @@ class GuestLauncher(private val host: Activity) {
             android.content.Context.JOB_SCHEDULER_SERVICE -> guestJobScheduler
             WINDOW_SERVICE -> guestWindows ?: super.getSystemService(name)
             DISPLAY_SERVICE -> guestDisplays ?: super.getSystemService(name)
+            INPUT_METHOD_SERVICE,
+            VIBRATOR_SERVICE,
+            VIBRATOR_MANAGER_SERVICE -> container.getSystemService(name)
             APPWIDGET_SERVICE -> (super.getSystemService(name) as? android.appwidget.AppWidgetManager)
                 ?.let { GuestAppWidgets.install(it, guestPackage) }
             APP_OPS_SERVICE -> (super.getSystemService(name) as? android.app.AppOpsManager)
