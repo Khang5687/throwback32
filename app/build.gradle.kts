@@ -168,6 +168,7 @@ android {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
             buildConfigField("String", "BUILD_TAG", "\"\"")
+            buildConfigField("String", "UPDATES_PAGE", "\"\"")
         }
         // A debug build installs beside the release one instead of replacing it:
         // its own package means its own data directory and its own library, so a
@@ -179,6 +180,11 @@ android {
                 versionNameSuffix = "-$buildTag"
             }
             buildConfigField("String", "BUILD_TAG", "\"$buildTag\"")
+            // -Ptb32.updatesPage=http://<host>:<port>: a debug build asks a
+            // test page for updates instead of GitHub (DEVELOPING.md, "App
+            // updates"). A release build has no such switch.
+            val updatesPage = (findProperty("tb32.updatesPage") as String?).orEmpty()
+            buildConfigField("String", "UPDATES_PAGE", "\"$updatesPage\"")
         }
     }
 

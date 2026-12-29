@@ -412,6 +412,23 @@ fun UpdateNotice(text: String, onClick: () -> Unit) {
     }
 }
 
+/** Home says once, in one quiet line, that a new version installed itself; [onNotes] shows what is new. */
+@Composable
+fun UpdatedLine(version: String, onNotes: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            stringResource(R.string.update_done, version),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onNotes) { Text(stringResource(R.string.update_notes)) }
+    }
+}
+
 private fun relativeTime(time: Long): String =
     DateUtils.getRelativeTimeSpanString(
         time,

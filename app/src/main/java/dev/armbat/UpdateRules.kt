@@ -1,4 +1,4 @@
-// Modified for Throwback32: the once-a-day rule of the launch checks (due), shared by the app's updater and the root module's update notice.
+// Modified for Throwback32: the once-a-day rule of the launch checks (due), shared by the app's updater and the root module's update notice; when a release may install without a tap (holds, refuses, overdue).
 package dev.armbat
 
 /**
@@ -58,6 +58,64 @@ internal object UpdateRules {
      * check for good.
      */
     fun due(last: Long, now: Long, period: Long): Boolean = last <= 0L || now - last >= period || now < last
+
+    const val DAY_MS = 24 * 60 * 60 * 1000L
+
+    /** How often one version is tried without a tap before only a tap is left. */
+    private const val TRIES = 3
+
+    /** From this age on home offers a version that should have installed itself. */
+    private const val OVERDUE_MS = 3 * DAY_MS
+
+    /** The last version whose file was tried without a tap: its version code, when, and how many times so far. */
+    data class Try(val code: Int, val at: Long, val count: Int) {
+        fun write(): String = "$code $at $count"
+
+        companion object {
+            fun read(text: String): Try? {
+                val numbers = text.trim().split(' ').mapNotNull { it.toLongOrNull() }
+                return if (numbers.size == 3) Try(numbers[0].toInt(), numbers[1], numbers[2].toInt()) else null
+            }
+        }
+    }
+
+    /**
+     * Why [update] is not installed without a tap over [installed], or null.
+     * [now] is GitHub's own time, so a phone with a wrong date neither skips
+     * the day a bad release can be pulled in nor waits for ever.
+     */
+    fun holds(update: Updates.Update, installed: Long, last: Try?, now: Long): String? = when {
+        update.code == null -> "${update.assetName} names no version code"
+        update.code <= installed -> "${update.code} is not newer than $installed"
+        update.digest == null -> "GitHub gives no sha256"
+        !Updates.ours(update.url) -> "not from our page: ${update.url}"
+        update.published <= 0L || now <= 0L -> "its age is not known"
+        now - update.published < DAY_MS -> "out for less than a day"
+        last?.code == update.code && last.count >= TRIES -> "tried $TRIES times"
+        last?.code == update.code && !due(last.at, now, DAY_MS) -> "tried less than a day ago"
+        else -> null
+    }
+
+    /** Who an APK is: only the same package and key may replace this app. */
+    data class Apk(val name: String?, val code: Long, val signers: Set<String>)
+
+    /** Why [file], published as version [code], may not replace [own], or null. */
+    fun refuses(file: Apk, own: Apk, code: Int?): String? = when {
+        file.name != own.name -> "it is ${file.name}"
+        file.code != code?.toLong() -> "it is version ${file.code}, not $code"
+        file.code <= own.code -> "it is not newer"
+        file.signers.isEmpty() || file.signers != own.signers -> "it is signed with another key"
+        else -> null
+    }
+
+    /**
+     * Whether a version that installs itself is offered by a tap all the same:
+     * a try did not bring it, or it is out for [OVERDUE_MS] (a phone that is
+     * never idle on Wi-Fi). [now] is the phone's time; one before the release
+     * is wrong, and hides nothing.
+     */
+    fun overdue(update: Updates.Update, last: Try?, now: Long): Boolean =
+        last?.code == update.code || now - update.published !in 0L until OVERDUE_MS
 
     private fun parts(version: String): List<Long> =
         version.trim()

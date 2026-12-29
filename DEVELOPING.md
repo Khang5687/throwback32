@@ -114,6 +114,101 @@ anyway, because the library, a game's data and its expansion files live on share
 storage, so the guest is answered from that grant and the two legacy names are
 not requested at all.
 
+## App updates
+
+A release build asks GitHub for the newest release once a day when it opens and
+offers it on a card (`Updates`). `SelfUpdate` also installs it without a tap: a
+daily job, on from the start, with its own switch in Settings. "Check for
+updates" off turns both off. A nightly and a build under another package name
+never install themselves.
+
+All of this must hold, in this order, and from "newer" on it is asked again
+right before the file is handed to Android (`UpdateRules`, `UpdateRun`):
+
+1. The phone is idle, on Wi-Fi that is not metered, and not low on battery.
+   Android starts the job only then.
+2. The release on the page is newer than the installed app, GitHub gives a
+   sha256 for its `.apk`, and the file is on our own release page.
+3. It has been out for 24 hours, by GitHub's clock. A file put in the place of
+   another one starts its own 24 hours.
+4. The same version was not tried within the last day, and not three times.
+5. Both switches are on, and the player allowed the app to install apps.
+6. No game starts, runs or waits, nothing is being imported and the app is not
+   on screen. The main process is asked (`GuestProviderBroker.busy`).
+7. The file has the published size and sha256, and is this package, with the
+   version code in its name and the installed app's signing key. Asked once.
+
+When something is missing, the next try is a day later. When Android asks the
+player or refuses, the session is dropped and home offers the version by a tap,
+as it does three days after a release that has not installed itself. Xiaomi's
+HyperOS has refused such installs to another app (sofianeelhor/PKForge#25).
+
+The job runs in the `:report` process. Its log line is in logcat only, tag
+`Armbat`: `self-update: <what came of it>`.
+
+### Pull a bad app release
+
+Within 24 hours of its publishing no phone has installed it by itself. Mark it
+as a pre-release:
+
+```bash
+gh release edit v0.1.10 --prerelease
+```
+
+`releases/latest` then names the release before it, so no phone offers or
+installs the bad one any more, except from a card it already shows (for a day at
+most). Do not delete the page: the module's `update.json` may point at the zip on
+it. A phone that already has the bad version only moves to a higher
+`versionCode`, so the fix needs a new release, which waits its own 24 hours.
+
+### Check it on a phone
+
+Two debug builds under a package name of their own, and a release page on your
+computer:
+
+1. Build the old one and install it:
+
+   ```bash
+   ./gradlew :app:assembleDebug -Ptb32.buildTag=upd \
+     -Ptb32.releaseApplicationId=dev.armbat.debug.upd \
+     -Ptb32.updatesPage=http://127.0.0.1:8099
+   adb install app/build/outputs/apk/debug/app-debug.apk
+   ```
+
+2. Raise `versionCode` to 11 and `versionName` to 0.1.10 in
+   `app/build.gradle.kts`, build again with the same options, and put the APK in
+   an empty folder as `armbat-0.1.10-11.apk`. Undo the two numbers.
+3. In that folder, write the page and serve it. `date -d '2 days ago'` is what
+   lets it install; use `'1 hour ago'` for a release that is too new.
+
+   ```bash
+   apk=armbat-0.1.10-11.apk
+   printf '{"tag_name":"v0.1.10","published_at":"%s","assets":[{"name":"%s","size":%s,"digest":"sha256:%s","browser_download_url":"http://127.0.0.1:8099/%s"}]}' \
+     "$(date -u -d '2 days ago' +%FT%TZ)" $apk $(stat -c %s $apk) $(sha256sum $apk | cut -d' ' -f1) $apk > latest
+   python3 -m http.server 8099
+   ```
+
+4. `adb reverse tcp:8099 tcp:8099`, then `adb logcat -s Armbat`.
+5. Open the app, Settings: "Install updates automatically" is on and says it is
+   not allowed yet. Tap it, allow it in Android, come back. Go to the phone's
+   home screen and turn the screen off.
+6. Run the job: `adb shell cmd jobscheduler run -f dev.armbat.debug.upd 1413624626`.
+
+You should see `self-update: 0.1.10 handed to Android`, no question on the phone,
+and `versionCode=11` in `adb shell dumpsys package dev.armbat.debug.upd`. The next
+time the app opens it says "Updated to 0.1.10-upd" once.
+
+The other ways, each with the old build installed again (`adb install -r -d`):
+
+| Change | Log line |
+| --- | --- |
+| A game is open, or left with the home button | `not now: the app is in use` or `a game is open` |
+| `'1 hour ago'` in the page | `not now: out for less than a day` |
+| Delete `latest` after the download started | `failed: java.io.IOException: HTTP 404` |
+| The new APK signed with another key | `not now: the file is refused: it is signed with another key` |
+| Wi-Fi off | `not now: no Wi-Fi` |
+| Another app is its update owner, or the maker's Android asks | `Android answers -1`, then the card on home |
+
 ## Where files live
 
 The container keeps everything under one folder on shared storage: `armbat` in

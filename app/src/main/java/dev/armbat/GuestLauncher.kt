@@ -4176,6 +4176,9 @@ class GuestLauncher(private val host: Activity) {
         /** The process builds one guest world, however many copies of the container's activity it has. */
         private val claim = GuestClaim<GuestLauncher>()
 
+        /** A game starts, runs or waits in this process, or left it used up. Any thread. */
+        val gameOpen: Boolean get() = claim.taken
+
         /**
          * Writes what SharedPreferences.apply() still has in memory. The
          * platform holds an apply() back for 100 ms and writes it when an

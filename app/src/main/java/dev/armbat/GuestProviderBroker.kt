@@ -3,6 +3,7 @@ package dev.armbat
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
@@ -20,7 +21,8 @@ import android.os.Process
  * platform ended the process with an ANR for GuestService. A provider's call()
  * runs on a binder thread, so the answer no longer needs the main thread.
  *
- * Not exported: only this application's own processes (the slots) can call it.
+ * Not exported: only this application's own processes (the slots, and the
+ * update job in ":report", which asks [busy]) can call it.
  */
 class GuestProviderBroker : ContentProvider() {
     override fun onCreate(): Boolean = true
@@ -32,6 +34,9 @@ class GuestProviderBroker : ContentProvider() {
      * platform's acquireProvider waits for a provider's process.
      */
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (method == BUSY && Binder.getCallingUid() == Process.myUid()) {
+            return Bundle().apply { putBoolean(BUSY, GuestLauncher.gameOpen || ImportModel.importing) }
+        }
         if (method != METHOD || arg == null || Binder.getCallingUid() != Process.myUid()) {
             return null
         }
@@ -56,6 +61,17 @@ class GuestProviderBroker : ContentProvider() {
         private const val TAG = "Armbat"
         const val METHOD = "provider"
         const val BINDER = "binder"
+        private const val BUSY = "busy"
         val AUTHORITY = "${BuildConfig.APPLICATION_ID}.providers"
+
+        /**
+         * Whether the main process, which must be running, holds a game or
+         * imports one (SelfUpdate, in ":report"). True without an answer.
+         * Unstable: a main process that dies meanwhile does not take the
+         * caller's along.
+         */
+        fun busy(context: Context): Boolean = runCatching {
+            context.contentResolver.acquireUnstableContentProviderClient(AUTHORITY)?.use { it.call(BUSY, null, null) }
+        }.getOrNull()?.getBoolean(BUSY, true) ?: true
     }
 }

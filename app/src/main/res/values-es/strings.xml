@@ -86,8 +86,13 @@
     <string name="update_available">Versión %1$s disponible</string>
     <string name="update_failed">No se pudieron comprobar las actualizaciones</string>
     <string name="update_auto">Buscar actualizaciones</string>
-    <string name="update_auto_on">Una vez al día, al abrir la app</string>
+    <string name="update_auto_on">Una vez al día</string>
     <string name="update_auto_off">Desactivado</string>
+    <string name="update_self">Instalar actualizaciones automáticamente</string>
+    <string name="update_self_on">Con Wi-Fi y sin ningún juego abierto</string>
+    <string name="update_self_allow">Aún sin permiso: toca para darlo en los ajustes de Android</string>
+    <string name="update_done">Actualizado a %1$s</string>
+    <string name="update_notes">Novedades</string>
     <string name="update_notice">Nueva versión %1$s, toca para obtenerla</string>
     <string name="module_update_notice">Actualización del módulo %1$s lista: abre tu gestor de root para actualizar</string>
     <string name="update_title">Actualización disponible</string>

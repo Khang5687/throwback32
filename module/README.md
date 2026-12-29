@@ -307,6 +307,8 @@ Release (a bad update reaches every installed copy at once, and the URL is baked
    builds the module. Both ways the zip passes the gate with `--zip`. Then `release` makes a draft, puts the three
    files on it, downloads them again and compares them, publishes it as the latest release and, once the repository
    is public, checks that `zipUrl` answers 200. A failed build or gate leaves no public page.
+   From then on phones install the app by themselves one day after the page went public
+   (`DEVELOPING.md`, "App updates"). A bad release: see "Pull a bad app release" there.
 3. New module version only: merge the branch to `main` after the page is public. The button reads `update.json`
    from `main`, so it must never point at a zip that is not there yet. A push to `main` that names a missing page
    shows a CI warning.

@@ -161,9 +161,10 @@ internal abstract class GuestSteps {
  *
  * Android builds a second copy in the same process when a file manager opens an
  * archive in its own task. The native world is the process's, not the copy's
- * (see GuestLauncher.endWorld). Main thread only, except [used].
+ * (see GuestLauncher.endWorld). Main thread only, except [used] and [taken].
  */
 internal class GuestClaim<T : Any> {
+    @Volatile
     var holder: T? = null
         private set
     private var loading = false

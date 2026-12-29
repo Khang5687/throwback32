@@ -67,6 +67,7 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
         }
         pickedAt = SystemClock.elapsedRealtime()
         running = true
+        importing = true
         percent = -1
         job = viewModelScope.launch {
             try {
@@ -88,6 +89,7 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
                 throw cancel
             } finally {
                 running = false
+                importing = false
             }
         }
     }
@@ -99,6 +101,13 @@ class ImportModel(application: Application) : AndroidViewModel(application) {
 
     fun taken() {
         results = null
+    }
+
+    companion object {
+        /** An import runs in this process; read on a binder thread ([GuestProviderBroker]). */
+        @Volatile
+        var importing = false
+            private set
     }
 }
 

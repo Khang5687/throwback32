@@ -1,6 +1,7 @@
 More games start: Pixel Gun 3D 13.2.1, SAS: Zombie Assault 3 and Slug it Out.
 Zombies Ate My Friends turns its screens the right way round.
 Minecraft PE keeps its picture when the keyboard opens.
+Updates install themselves if allowed.
 Old games can look sharper: turn on Sharp picture on the game's page.
 A game you add before "All files access" is on is no longer lost.
 Games we tested start with their best settings. Your own pick always wins.
