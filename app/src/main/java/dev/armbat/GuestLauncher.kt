@@ -1437,21 +1437,29 @@ class GuestLauncher(private val host: Activity) {
                 // view tree that consumed the down is not offered the rest of it.
                 return false
             }
-            val scaled = MotionEvent.obtain(ev)
-            val matrix = android.graphics.Matrix()
-            matrix.setScale(1f / factor, 1f / factor)
-            matrix.postTranslate(-shiftX / factor, -shiftY / factor)
-            scaled.transform(matrix)
-            val handled = try {
-                // A window whose activity took the input queue reads touches
-                // there and nowhere else; the platform stops dispatching such a
-                // queue to the Java view tree, and the activity reaches Java
-                // only with the event it dispatches back itself. An activity
-                // that took no queue is an ordinary Java window: the event goes
-                // to it and it hands the event to its views.
-                GuestNatives.touch(scaled) || guest.dispatchTouchEvent(scaled)
-            } finally {
-                scaled.recycle()
+            val handled = if (kotlin.math.abs(factor - 1f) < 1e-4f &&
+                kotlin.math.abs(shiftX) < 0.5f &&
+                kotlin.math.abs(shiftY) < 0.5f
+            ) {
+                // Fast path for unscaled fullscreen: avoid copying every MOVE event.
+                GuestNatives.touch(ev) || guest.dispatchTouchEvent(ev)
+            } else {
+                val scaled = MotionEvent.obtain(ev)
+                val matrix = android.graphics.Matrix()
+                matrix.setScale(1f / factor, 1f / factor)
+                matrix.postTranslate(-shiftX / factor, -shiftY / factor)
+                scaled.transform(matrix)
+                try {
+                    // A window whose activity took the input queue reads touches
+                    // there and nowhere else; the platform stops dispatching such a
+                    // queue to the Java view tree, and the activity reaches Java
+                    // only with the event it dispatches back itself. An activity
+                    // that took no queue is an ordinary Java window: the event goes
+                    // to it and it hands the event to its views.
+                    GuestNatives.touch(scaled) || guest.dispatchTouchEvent(scaled)
+                } finally {
+                    scaled.recycle()
+                }
             }
             // The activity's own dispatchTouchEvent may report false after it has
             // already fed the engine. The host stops sending a gesture to a view
