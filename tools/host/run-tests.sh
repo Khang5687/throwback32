@@ -23,7 +23,10 @@
 # only way on aarch64) no NDK is needed.
 # ARMBAT_HOST_BUILD_PREFIX (for example "heavy") is put before the build
 # commands; ARMBAT_HOST_THREADS sets the thread-churn thread count (default
-# 2000, the device test's 10000 is slow under TSan).
+# 2000, the device test's 10000 is slow under TSan). ARMBAT_HOST_SECONDS is the
+# time limit of one test (default 1800). TB32_PROP_SEEDS=1:3 runs three cases of
+# each property: a test that starts many games (prop-library_order: 55 starts of
+# 15 s and up to 1.8 GB each under ASan) needs a quarter of an hour without it.
 #
 # Thread ids: 32-bit bionic keeps a mutex owner's tid in 16 bits, so a guest
 # thread whose tid is 65536 or more hangs in its first recursive mutex
@@ -106,6 +109,7 @@ if [[ -z $ARMBAT_NINJA ]]; then
 fi
 read -r -a prefix <<<"${ARMBAT_HOST_BUILD_PREFIX:-}"
 threads=${ARMBAT_HOST_THREADS:-2000}
+seconds=${ARMBAT_HOST_SECONDS:-1800}
 
 pidns=${ARMBAT_HOST_PIDNS:-auto}
 if [[ $pidns == auto ]]; then
@@ -139,9 +143,9 @@ run_test() {
             -v "$icu_data:/apex/com.android.i18n/etc/icu:ro" \
             -e ASAN_OPTIONS -e UBSAN_OPTIONS -e TSAN_OPTIONS -e TMPDIR -e ARMBAT_HOST_LOGCAT \
             -e TB32_PROP_SEEDS \
-            "$image" timeout -k 10 1800 "${norandom[@]}" "$@"
+            "$image" timeout -k 10 "$seconds" "${norandom[@]}" "$@"
     else
-        timeout -k 10 1800 "${norandom[@]}" "$@"
+        timeout -k 10 "$seconds" "${norandom[@]}" "$@"
     fi
 }
 
