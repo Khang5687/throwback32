@@ -1,9 +1,10 @@
 // Modified for Throwback32: updates come from the Throwback32 repository, and only the release package (BuildConfig.RELEASE_APPLICATION_ID, dev.throwback32 unless the build named another) offers them.
-// Also: the launch check asks GitHub at most once a day and keeps its answer across starts (a tap in Settings still asks now); Settings can turn the launch check off.
+// Also: the launch check asks GitHub at most once a day and keeps its answer across starts (a tap in Settings still asks now); Settings can turn the launch check off. SelfUpdate installs a release without a tap: a build's version code and the time it was published are read too, and requests can be held to one network.
 package dev.armbat
 
 import android.content.Context
 import android.content.Intent
+import android.net.Network
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -12,6 +13,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -36,12 +38,12 @@ object Updates {
     const val NIGHTLY = "nightly"
 
     private const val REPO = "Khang5687/throwback32"
-    private const val API = "https://api.github.com/repos/$REPO/releases"
+    // A debug build can be pointed at a test page (-Ptb32.updatesPage).
+    private val API = BuildConfig.UPDATES_PAGE.ifEmpty { "https://api.github.com/repos/$REPO/releases" }
+    private val FILES = BuildConfig.UPDATES_PAGE.ifEmpty { "https://github.com/$REPO/releases/download" }
+
     private const val NIGHTLY_TAG = "nightly"
     private const val TIMEOUT_MS = 15_000
-
-    /** How long a launch reuses the last answer before GitHub is asked again. */
-    private const val DAY_MS = 24 * 60 * 60 * 1000L
 
     private const val PREFS = "updates"
     private const val AUTO = "auto"
@@ -49,6 +51,9 @@ object Updates {
     private const val CHECKED_BY = "checked_by"
     private const val OFFER = "offer"
     private const val FAILED = "failed"
+
+    /** What is new in this version. */
+    const val NOTES = "https://github.com/$REPO/releases/tag/v${BuildConfig.VERSION_NAME}"
 
     /** The channel this APK was built for; set by the workflow, see build.gradle.kts. */
     val channel: String
@@ -71,6 +76,10 @@ object Updates {
         val size: Long,
         /** `sha256:...` when the API reports the asset hash. */
         val digest: String?,
+        /** The version code in the asset's name. */
+        val code: Int? = null,
+        /** When this file went out, by GitHub's clock (0: not told). */
+        val published: Long = 0L,
     )
 
     sealed interface Status {
@@ -107,12 +116,13 @@ object Updates {
         val prefs = prefs(context)
         val now = System.currentTimeMillis()
         if (!fresh && prefs.getString(CHECKED_BY, null) == thisBuild &&
-            !UpdateRules.due(prefs.getLong(CHECKED_AT, 0L), now, DAY_MS)
+            // How long a launch reuses the last answer before GitHub is asked again.
+            !UpdateRules.due(prefs.getLong(CHECKED_AT, 0L), now, UpdateRules.DAY_MS)
         ) {
             return@withLock kept(prefs.getString(OFFER, null), prefs.getBoolean(FAILED, false))
         }
         val result = withContext(Dispatchers.IO) {
-            runCatching { query() }.getOrElse { error ->
+            runCatching { newest(null).first }.getOrElse { error ->
                 ArmbatLog.w("Armbat", "update check failed: ${error.message}")
                 Status.Failed(error.message ?: error.javaClass.simpleName)
             }
@@ -134,7 +144,10 @@ object Updates {
     private val thisBuild: String
         get() = "${BuildConfig.VERSION_CODE}:${BuildConfig.BUILD_ID}"
 
-    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    // Written by the main process only. SelfUpdate's job reads the switches in
+    // ":report", which can outlive a change of theirs; turning one off also
+    // takes the job away (SelfUpdate.sync).
+    internal fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     /** The kept answer: the offer, else "tap to check" after a failed question, else up to date. */
     private fun kept(json: String?, failed: Boolean): Status {
@@ -152,6 +165,8 @@ object Updates {
         .put("url", update.url)
         .put("size", update.size)
         .put("digest", update.digest ?: "")
+        .put("code", update.code ?: 0)
+        .put("published", update.published)
         .toString()
 
     private fun fromJson(json: JSONObject) = Update(
@@ -160,6 +175,8 @@ object Updates {
         url = json.getString("url"),
         size = json.getLong("size"),
         digest = json.optString("digest").takeIf { it.isNotEmpty() },
+        code = json.optInt("code").takeIf { it > 0 },
+        published = json.optLong("published"),
     )
 
     /**
@@ -176,11 +193,18 @@ object Updates {
         context: Context,
         update: Update,
         onProgress: (Int) -> Unit,
-    ): File = withContext(Dispatchers.IO) {
-        GuestOffline.ourselves { download(File(context.cacheDir, "updates"), update, onProgress) }
-    }
+    ): File = withContext(Dispatchers.IO) { fetchFile(context, update, null, onProgress) }
 
-    private fun download(directory: File, update: Update, onProgress: (Int) -> Unit): File {
+    /** [download] on this thread, over [network] when one is given. */
+    internal fun fetchFile(context: Context, update: Update, network: Network?, onProgress: (Int) -> Unit): File =
+        GuestOffline.ourselves { download(directory(context), update, network, onProgress) }
+
+    internal fun directory(context: Context) = File(context.cacheDir, "updates")
+
+    /** Whether [url] is a file on our own release page, over https. */
+    internal fun ours(url: String): Boolean = url.startsWith("$FILES/")
+
+    private fun download(directory: File, update: Update, network: Network?, onProgress: (Int) -> Unit): File {
         directory.mkdirs()
         val target = File(directory, update.assetName)
         if (target.isFile) {
@@ -193,7 +217,7 @@ object Updates {
             target.delete()
         }
         directory.listFiles()?.forEach { if (it != target) it.delete() }
-        val connection = open(update.url, api = false)
+        val connection = open(update.url, network, api = false)
         return try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) {
                 throw IOException("HTTP ${connection.responseCode}")
@@ -264,8 +288,17 @@ object Updates {
         }
     }
 
-    private fun query(): Status {
-        val release = GuestOffline.ourselves { fetch(if (channel == NIGHTLY) "tags/$NIGHTLY_TAG" else "latest") }
+    /** The newest build of this channel against this one, and GitHub's own time (0: not told). */
+    internal fun newest(network: Network?): Pair<Status, Long> {
+        val (text, now) = GuestOffline.ourselves {
+            fetch(if (channel == NIGHTLY) "tags/$NIGHTLY_TAG" else "latest", network)
+        }
+        return read(text) to now
+    }
+
+    /** What the release [text] describes means for this build. */
+    internal fun read(text: String): Status {
+        val release = parse(text)
         val asset = release.assets.firstOrNull { it.name.endsWith(".apk") }
             ?: return Status.Failed("no apk asset in ${release.tag}")
         return if (channel == NIGHTLY) nightly(release, asset) else stable(release, asset)
@@ -287,6 +320,8 @@ object Updates {
                 url = asset.url,
                 size = asset.size,
                 digest = asset.digest,
+                code = remoteCode,
+                published = if (release.published > 0L) maxOf(release.published, asset.updated) else 0L,
             ),
         )
     }
@@ -321,48 +356,58 @@ object Updates {
         val url: String,
         val size: Long,
         val digest: String?,
+        /** A file put in the place of another one is as old as itself, not as the release. */
+        val updated: Long,
     )
 
-    private class Release(val tag: String, val notes: String, val assets: List<Asset>)
+    private class Release(val tag: String, val notes: String, val published: Long, val assets: List<Asset>)
 
-    private fun fetch(path: String): Release {
-        val connection = open("$API/$path")
+    private fun time(text: String): Long = runCatching { Instant.parse(text).toEpochMilli() }.getOrDefault(0L)
+
+    /** GitHub's answer, and the time it was given. */
+    private fun fetch(path: String, network: Network?): Pair<String, Long> {
+        val connection = open("$API/$path", network)
         try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) {
                 throw IOException("HTTP ${connection.responseCode}")
             }
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
-            val json = JSONObject(body)
-            val assets = json.optJSONArray("assets").let { array ->
-                if (array == null) {
-                    emptyList()
-                } else {
-                    (0 until array.length()).mapNotNull { index ->
-                        val asset = array.optJSONObject(index) ?: return@mapNotNull null
-                        Asset(
-                            name = asset.optString("name"),
-                            url = asset.optString("browser_download_url"),
-                            size = asset.optLong("size"),
-                            // Older responses carry no digest; the download is
-                            // then checked by size alone.
-                            digest = asset.optString("digest")
-                                .takeIf { it.startsWith("sha256:") },
-                        )
-                    }
-                }
-            }
-            return Release(
-                tag = json.optString("tag_name"),
-                notes = json.optString("body"),
-                assets = assets,
-            )
+            return connection.inputStream.bufferedReader().use { it.readText() } to connection.date
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun open(url: String, api: Boolean = true): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
+    private fun parse(text: String): Release {
+        val json = JSONObject(text)
+        val assets = json.optJSONArray("assets").let { array ->
+            if (array == null) {
+                emptyList()
+            } else {
+                (0 until array.length()).mapNotNull { index ->
+                    val asset = array.optJSONObject(index) ?: return@mapNotNull null
+                    Asset(
+                        name = asset.optString("name"),
+                        url = asset.optString("browser_download_url"),
+                        size = asset.optLong("size"),
+                        // Older responses carry no digest; the download is
+                        // then checked by size alone.
+                        digest = asset.optString("digest")
+                            .takeIf { it.startsWith("sha256:") },
+                        updated = time(asset.optString("updated_at")),
+                    )
+                }
+            }
+        }
+        return Release(
+            tag = json.optString("tag_name"),
+            notes = json.optString("body"),
+            published = time(json.optString("published_at")),
+            assets = assets,
+        )
+    }
+
+    private fun open(url: String, network: Network?, api: Boolean = true): HttpURLConnection =
+        ((network?.openConnection(URL(url)) ?: URL(url).openConnection()) as HttpURLConnection).apply {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
             instanceFollowRedirects = true

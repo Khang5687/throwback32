@@ -67,7 +67,16 @@ internal class GuestJobScheduler private constructor(
 
     override fun cancel(jobId: Int) = platform.cancel(jobId)
 
-    override fun cancelAll() = platform.cancelAll()
+    override fun cancelAll() {
+        if (Build.VERSION.SDK_INT >= 34) {
+            platform.cancelAll()
+        } else {
+            // One namespace for the whole container: other archives' jobs and
+            // the container's own (SelfUpdate) are in it too.
+            platform.allPendingJobs.filter { it.extras.getString(EXTRA_PACKAGE) == guestPackage }
+                .forEach { platform.cancel(it.id) }
+        }
+    }
 
     override fun cancelInAllNamespaces() {
         if (Build.VERSION.SDK_INT >= 34) {
@@ -75,7 +84,7 @@ internal class GuestJobScheduler private constructor(
                 .filter { it != null && isOwn(it) }
                 .forEach { platformScheduler().forNamespace(it!!).cancelAll() }
         } else {
-            platform.cancelAll()
+            cancelAll()
         }
     }
 

@@ -718,6 +718,13 @@ class MainActivity : ComponentActivity() {
         var works by remember { mutableStateOf<WorksTarget?>(null) }
         // The launch checks of the app and of the root module (Settings, on by default).
         var autoUpdates by remember { mutableStateOf(Updates.auto(context)) }
+        // Releases that install without a tap, and Android's leave for it (given on a system screen).
+        var selfUpdates by remember { mutableStateOf(SelfUpdate.on(context)) }
+        val installAllowed = remember(resumes) { Updates.canInstall(context) }
+        LaunchedEffect(autoUpdates, selfUpdates, installAllowed) {
+            withContext(Dispatchers.IO) { SelfUpdate.sync(applicationContext) }
+        }
+        val updated = remember { SelfUpdate.arrived(context) }
         // A newer root module than the installed one (root home notice), or null.
         var moduleUpdate by remember { mutableStateOf<ModuleUpdates.Info?>(null) }
         var rootChecked by remember { mutableStateOf(!rootLikely) }
@@ -1309,7 +1316,17 @@ class MainActivity : ComponentActivity() {
                     .semantics { testTagsAsResourceId = true },
             ) {
                 // The update the homes' card offers: whatever the last check found.
-                val appUpdate = (updateStatus as? Updates.Status.Available)?.update
+                val appUpdate = remember(updateStatus, autoUpdates, selfUpdates, installAllowed) {
+                    (updateStatus as? Updates.Status.Available)?.update?.takeIf { SelfUpdate.byTap(context, it) }
+                }
+                val updatedLine: @Composable () -> Unit = {
+                    if (updated) {
+                        LaunchedEffect(Unit) { SelfUpdate.setSeen(context) }
+                        UpdatedLine(version) {
+                            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Updates.NOTES))) }
+                        }
+                    }
+                }
                 when (val current = screen) {
                     Screen.Home -> {
                         val rootState = root
@@ -1345,6 +1362,7 @@ class MainActivity : ComponentActivity() {
                                 onSettings = { screen = Screen.Settings },
                                 banner = {
                                     Column {
+                                        updatedLine()
                                         appUpdate?.let { offer ->
                                             UpdateNotice(stringResource(R.string.update_notice, offer.version)) { updateOffer = offer }
                                         }
@@ -1383,6 +1401,7 @@ class MainActivity : ComponentActivity() {
                                             onOpenManager = rootManager?.let { manager -> { startActivity(manager.intent) } },
                                         )
                                     }
+                                    updatedLine()
                                     appUpdate?.let { offer ->
                                         UpdateNotice(stringResource(R.string.update_notice, offer.version)) { updateOffer = offer }
                                     }
@@ -1474,6 +1493,13 @@ class MainActivity : ComponentActivity() {
                             autoUpdates = on
                             Updates.setAuto(this@MainActivity, on)
                         },
+                        selfUpdates = selfUpdates,
+                        onSelfUpdates = { on ->
+                            selfUpdates = on
+                            SelfUpdate.setOn(this@MainActivity, on)
+                        },
+                        installAllowed = installAllowed,
+                        onAllowInstall = { Updates.requestInstallPermission(this@MainActivity) },
                         onCheckUpdates = { scope.launch { checkUpdates(manual = true) } },
                         onAbout = { screen = Screen.About },
                         onBack = ::back,

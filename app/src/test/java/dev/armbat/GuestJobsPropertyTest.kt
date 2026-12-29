@@ -179,6 +179,23 @@ class GuestJobsPropertyTest {
     @Test
     fun aLongerPackageNameIsAnotherArchive() = forAll(300) { random -> neighbours(random, listOf("com.game", "com.game.two", "com.gamer")) }
 
+    /** Below API 34 there is one namespace for all of them. */
+    @Test
+    @Config(sdk = [33, 34])
+    fun theContainersOwnJobIsNobodysToSeeOrCancel() {
+        val phone = Phone(null, HashMap())
+        val own = SelfUpdate.job(app)
+        phone.schedule(own)
+        val jobs = scheduler(phone, "com.game")
+        jobs.schedule(job(Random(1), "com.game"))
+        assertEquals(1, jobs.allPendingJobs.size)
+        assertEquals(null, jobs.getPendingJob(own.id))
+        jobs.cancelAll()
+        jobs.cancelInAllNamespaces()
+        assertEquals(emptyList<JobInfo>(), jobs.allPendingJobs)
+        assertEquals(listOf(own), phone.allPendingJobs)
+    }
+
     @Test
     fun theInputsSetZeroDeadlines() {
         if (System.getenv("TB32_PROP_SEEDS") != null) return

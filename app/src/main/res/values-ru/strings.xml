@@ -88,8 +88,13 @@
     <string name="update_available">Доступна версия %1$s</string>
     <string name="update_failed">Не удалось проверить обновления</string>
     <string name="update_auto">Проверять обновления</string>
-    <string name="update_auto_on">Раз в день, при открытии приложения</string>
+    <string name="update_auto_on">Раз в день</string>
     <string name="update_auto_off">Выключено</string>
+    <string name="update_self">Устанавливать обновления автоматически</string>
+    <string name="update_self_on">По Wi-Fi, когда не открыта ни одна игра</string>
+    <string name="update_self_allow">Пока не разрешено: нажмите, чтобы разрешить в настройках Android</string>
+    <string name="update_done">Обновлено до %1$s</string>
+    <string name="update_notes">Что нового</string>
     <string name="update_notice">Новая версия %1$s, нажмите, чтобы получить</string>
     <string name="module_update_notice">Готово обновление модуля %1$s: откройте root-менеджер, чтобы обновить</string>
     <string name="update_title">Доступно обновление</string>

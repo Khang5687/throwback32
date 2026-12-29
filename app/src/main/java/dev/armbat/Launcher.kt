@@ -713,6 +713,11 @@ fun SettingsScreen(
     onWidescreen: (Boolean) -> Unit,
     autoUpdates: Boolean,
     onAutoUpdates: (Boolean) -> Unit,
+    selfUpdates: Boolean,
+    onSelfUpdates: (Boolean) -> Unit,
+    /** Android lets this app install updates; else the row opens Android's switch ([onAllowInstall]). */
+    installAllowed: Boolean,
+    onAllowInstall: () -> Unit,
     crashMode: CrashReports.Mode,
     onCrashMode: (CrashReports.Mode) -> Unit,
     onCheckUpdates: () -> Unit,
@@ -777,6 +782,29 @@ fun SettingsScreen(
                 },
                 trailingContent = { Switch(checked = autoUpdates, onCheckedChange = onAutoUpdates) },
             )
+            if (SelfUpdate.supported) {
+                val on = autoUpdates && selfUpdates
+                val missing = on && !installAllowed
+                ListItem(
+                    modifier = Modifier.clickable(enabled = autoUpdates, role = if (missing) Role.Button else Role.Switch) {
+                        if (missing) onAllowInstall() else onSelfUpdates(!selfUpdates)
+                    },
+                    headlineContent = { Text(stringResource(R.string.update_self)) },
+                    supportingContent = {
+                        Text(
+                            stringResource(
+                                when {
+                                    missing -> R.string.update_self_allow
+                                    on -> R.string.update_self_on
+                                    else -> R.string.update_auto_off
+                                },
+                            ),
+                            color = if (missing) MaterialTheme.colorScheme.error else Color.Unspecified,
+                        )
+                    },
+                    trailingContent = { Switch(checked = on, enabled = autoUpdates, onCheckedChange = onSelfUpdates) },
+                )
+            }
             SettingsRow(
                 title = stringResource(R.string.about),
                 summary = "${stringResource(R.string.version_label)} $version",

@@ -85,8 +85,13 @@
     <string name="update_available">संस्करण %1$s उपलब्ध है</string>
     <string name="update_failed">अपडेट की जाँच नहीं हो सकी</string>
     <string name="update_auto">अपडेट जाँचें</string>
-    <string name="update_auto_on">दिन में एक बार, ऐप खुलने पर</string>
+    <string name="update_auto_on">दिन में एक बार</string>
     <string name="update_auto_off">बंद</string>
+    <string name="update_self">अपडेट अपने आप इंस्टॉल करें</string>
+    <string name="update_self_on">वाई-फ़ाई पर, जब कोई गेम खुला न हो</string>
+    <string name="update_self_allow">अभी अनुमति नहीं है, Android सेटिंग्स में देने के लिए टैप करें</string>
+    <string name="update_done">%1$s पर अपडेट हो गया</string>
+    <string name="update_notes">नया क्या है</string>
     <string name="update_notice">नया संस्करण %1$s, पाने के लिए टैप करें</string>
     <string name="module_update_notice">मॉड्यूल अपडेट %1$s तैयार है: अपडेट करने के लिए अपना रूट मैनेजर खोलें</string>
     <string name="update_title">अपडेट उपलब्ध है</string>

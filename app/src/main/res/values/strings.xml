@@ -125,8 +125,13 @@
     <string name="update_available">Version %1$s available</string>
     <string name="update_failed">Could not check for updates</string>
     <string name="update_auto">Check for updates</string>
-    <string name="update_auto_on">Once a day, when the app opens</string>
+    <string name="update_auto_on">Once a day</string>
     <string name="update_auto_off">Off</string>
+    <string name="update_self">Install updates automatically</string>
+    <string name="update_self_on">On Wi-Fi, when no game is open</string>
+    <string name="update_self_allow">Not allowed yet, tap to allow it in Android\'s settings</string>
+    <string name="update_done">Updated to %1$s</string>
+    <string name="update_notes">What\'s new</string>
     <string name="update_notice">New version %1$s, tap to get it</string>
     <string name="module_update_notice">Module update %1$s ready: open your root manager to update</string>
     <string name="update_title">Update available</string>

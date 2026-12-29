@@ -115,8 +115,13 @@
     <string name="update_available">有 %1$s 版本可用</string>
     <string name="update_failed">无法检查更新</string>
     <string name="update_auto">检查更新</string>
-    <string name="update_auto_on">每天一次，在打开应用时</string>
+    <string name="update_auto_on">每天一次</string>
     <string name="update_auto_off">已关闭</string>
+    <string name="update_self">自动安装更新</string>
+    <string name="update_self_on">连接 Wi-Fi 且没有打开游戏时</string>
+    <string name="update_self_allow">尚未允许，点按前往 Android 设置开启</string>
+    <string name="update_done">已更新到 %1$s</string>
+    <string name="update_notes">更新内容</string>
     <string name="update_notice">新版本 %1$s，点按获取</string>
     <string name="module_update_notice">模块更新 %1$s 已就绪：请打开 root 管理器进行更新</string>
     <string name="update_title">有可用更新</string>
