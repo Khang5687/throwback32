@@ -15,6 +15,15 @@ We tested one game on it in December 2026, with a build newer than 0.1.3.
 |---|---|---|---|
 | Angry Birds 8.0.3 | Cleared levels 1-1 and 1-2, 6 minutes, no crash | 58 on average | 5.5 s after launch |
 
+## On a Nothing Phone (3a)
+
+This phone has a Snapdragon 7s Gen 3 (SM7635) chip and Android 16, and lists no 32-bit support.
+We tested one game on it in December 2026 with Throwback32 0.1.8 (with the host fixes in this branch).
+
+| Game | What the test did | FPS | Draw calls / frame |
+|---|---|---|---|
+| Minecraft Pocket Edition 1.1.4.51 | Loaded a world and walked/turned camera (22-chunk render distance) | ~46 standing; 34–41 moving at 22 chunks | ~813 standing; ~1,700–1,920 moving at 22 chunks |
+
 ## Second start
 
 Throwback32 saves the code it translates, so the next start has less to do.
@@ -70,6 +79,7 @@ buttons. It did not log in or play.
 | Instagram | Login |
 | Jetpack Joyride | Title screen, with an "update" box |
 | Messenger | Login |
+| Minecraft Pocket Edition 1.1.4 | In a world. Touch, haptics, widescreen, and IME input work |
 | Minion Rush | In the game (a cutscene) |
 | MX Player | File list |
 | My Talking Tom | Age screen |
