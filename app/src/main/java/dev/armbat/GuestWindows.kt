@@ -7,8 +7,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inspector.WindowInspector
 import android.widget.FrameLayout
+import android.widget.TextView
 import java.util.Collections
 import java.util.WeakHashMap
 
@@ -49,8 +51,29 @@ internal object GuestWindows {
         }
         if (followed.add(root)) {
             root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> place(root) }
+            keepInlineIme(root)
         }
         place(root)
+    }
+
+    /**
+     * Legacy guest EditTexts rarely set NO_EXTRACT_UI / NO_FULLSCREEN, so in
+     * landscape Android opens a blank Holo fullscreen extract overlay that can
+     * trap the guest when closing the keyboard. Keep IME inline instead.
+     */
+    fun keepInlineIme(root: View) {
+        val observer = root.viewTreeObserver
+        if (!observer.isAlive) {
+            return
+        }
+        observer.addOnGlobalFocusChangeListener { _, newFocus ->
+            if (newFocus is TextView) {
+                val flags = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+                if ((newFocus.imeOptions and flags) != flags) {
+                    newFocus.imeOptions = newFocus.imeOptions or flags
+                }
+            }
+        }
     }
 
     /** [follow] for every window [ofGame] knows by its context: the ones a platform class showed. */

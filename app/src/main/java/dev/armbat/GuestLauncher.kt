@@ -1335,6 +1335,10 @@ class GuestLauncher(private val host: Activity) {
         private var covered = false
         private var focused: View? = null
 
+        init {
+            GuestWindows.keepInlineIme(this)
+        }
+
         /**
          * Another screen lies over this one. The guest's views are told what
          * the platform tells a window that is covered, so its surfaces go;
