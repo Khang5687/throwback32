@@ -124,6 +124,8 @@
     <string name="sixty_fps_warning" formatted="false">Este juego se hizo para 30 fps. A 60 se ve más fluido, pero las carreras van cerca de un 5% más lentas que el tiempo real, y el teléfono puede calentarse más. Puedes desactivarlo cuando quieras. El cambio se aplica en el próximo inicio del juego.</string>
     <string name="turn_on">Activar</string>
     <string name="root_sixty_fps_failed">No se pudo guardar el interruptor de 60 fps. Necesita root y el módulo más reciente.</string>
+    <string name="tested_setting">Ajuste probado</string>
+    <string name="sixty_fps_slower" formatted="false">Las carreras van cerca de un 5% más lentas</string>
     <string name="sharp_picture">Imagen nítida</string>
     <string name="sharp_picture_detail">Activado: más nítida, pero un teléfono lento puede ir más lento. Desactivado: el tamaño para el que se hizo el juego. El cambio se aplica en el próximo inicio del juego.</string>
     <string name="offline">Jugar sin conexión</string>

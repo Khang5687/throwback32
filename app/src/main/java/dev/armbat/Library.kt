@@ -1,4 +1,5 @@
 // Modified for Throwback32: scan() logs a library folder it cannot list; imports go through GameImport (split installs, .apks/.xapk/.apkm archives, expansion files; one at a time, staged in a hidden folder that read() clears after a killed import, putting a half-replaced game back first); delete, size and ABI lists cover the splits kept in <stem>.splits/; a picked plain file is added by reference (GameLinks) and copied behind the game; what an unchanged archive holds is read once per process; a game that was added is prepared for its first start (FirstStart).
+// Also: a game's version code is read too (TestedGames).
 package dev.armbat
 
 import android.content.Context
@@ -34,6 +35,8 @@ data class ApkInfo(
     val note: GameNote? = null,
     /** The Android version the game was made for, or null when nobody read it. */
     val targetSdk: Int? = null,
+    /** 0 when nobody read it; then [TestedGames] knows nothing of the game. */
+    val versionCode: Long = 0,
 )
 
 /**
@@ -393,6 +396,7 @@ class Library(private val context: Context) {
             arm64 = arm64,
             iconPath = icon?.absolutePath,
             targetSdk = app.targetSdkVersion,
+            versionCode = archive.longVersionCode,
         )
     }
 

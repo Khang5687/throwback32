@@ -34,6 +34,7 @@ constexpr char kTag[] = "Armbat";
 constexpr std::int64_t kMillisecondNs = 1'000'000;
 
 std::atomic<std::int64_t> g_guest_period{PeriodOf(kDefaultRate)};
+std::atomic<std::uint32_t> g_frames_shown{0};
 std::atomic<std::int64_t> g_panel_period{0};  // 0 until the platform says it
 
 std::int64_t Now() {
@@ -302,7 +303,10 @@ float ReportedRate(float panel_rate) {
                : panel_rate;
 }
 
+std::uint32_t FramesShown() { return g_frames_shown.load(std::memory_order_relaxed); }
+
 void BeforePresent(const void* target) {
+    g_frames_shown.fetch_add(1, std::memory_order_relaxed);
     if (target == nullptr || !Enabled()) {
         return;
     }

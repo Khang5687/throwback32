@@ -16,6 +16,9 @@ The module manager (KernelSU, Magisk, APatch) shows this file when it offers an 
 - A game's libraries now open one by one, when the game loads them, as on a phone. All of them used to open at the
   start, also those a game never asks for. A game with two builds of its engine inside (Talking Larry, Talking Santa)
   now runs the one it picks.
+- With Throwback32 app 0.1.9: games we tested get their best settings by themselves, such as 60 fps (on a fast phone)
+  and **Play offline** for Asphalt 8. The app sets them when you open it, and marks them "Tested setting". What you
+  picked yourself stays. If 60 fps is too much for your phone, it goes back to 30 when you open the app again.
 
 ## 0.2.6
 

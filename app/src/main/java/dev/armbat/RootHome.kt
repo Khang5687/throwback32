@@ -53,6 +53,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -132,7 +133,7 @@ fun RootHomeScreen(
                         onWorks = { onWorks(app) },
                         onFrameRate = onFrameRate?.let { { it(app) } },
                         onOffline = { onOffline(app, it) },
-                        sixtyFps = state.sixtyFps,
+                        sixtyFps = state.sixtyFps == true,
                         onSixtyFps = onSixtyFps,
                     )
                 }
@@ -215,6 +216,7 @@ private fun RootAppRow(
     sixtyFps: Boolean,
     onSixtyFps: (Boolean) -> Unit,
 ) {
+    val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
     var warning by remember { mutableStateOf(false) }
     if (warning) {
@@ -271,7 +273,16 @@ private fun RootAppRow(
                         }
                         if (app.info.packageName == FpsLimit.PACKAGE) {
                             DropdownMenuItem(
-                                text = { Text(stringResource(R.string.sixty_fps)) },
+                                text = {
+                                    Column {
+                                        Text(stringResource(R.string.sixty_fps))
+                                        if (sixtyFps && RootTested.tested(context, TestedSetting.SIXTY_FPS, app.info.packageName)) {
+                                            TestedNote()
+                                            // Nobody saw the box that says it (SixtyFpsWarning).
+                                            Text(stringResource(R.string.sixty_fps_slower), style = MaterialTheme.typography.bodySmall)
+                                        }
+                                    }
+                                },
                                 leadingIcon = { Checkbox(checked = sixtyFps, onCheckedChange = null) },
                                 onClick = {
                                     menuOpen = false
@@ -280,7 +291,14 @@ private fun RootAppRow(
                             )
                         }
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.offline)) },
+                            text = {
+                                Column {
+                                    Text(stringResource(R.string.offline))
+                                    if (offline && RootTested.tested(context, TestedSetting.OFFLINE, app.info.packageName)) {
+                                        TestedNote()
+                                    }
+                                }
+                            },
                             leadingIcon = { Checkbox(checked = offline, onCheckedChange = null) },
                             onClick = {
                                 menuOpen = false

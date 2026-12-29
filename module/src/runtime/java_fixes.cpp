@@ -389,12 +389,15 @@ void ShowStorageNote(JavaVM* vm, bool saved, const void* dex, std::size_t dex_si
         "dev.armbat.StorageNote");
 }
 
-void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass), const void* dex,
-                        std::size_t dex_size) {
+void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass),
+                        jint (*frames_shown)(JNIEnv*, jclass), const void* dex, std::size_t dex_size) {
     WithFixes(vm, dex, dex_size, [&](JNIEnv* env, jclass fixes) {
-        const JNINativeMethod count{"windowSurfaces", "()I", reinterpret_cast<void*>(window_surfaces)};
-        env->RegisterNatives(fixes, &count, 1);
-        if (Threw(env, "ModuleFixes.windowSurfaces")) {
+        const JNINativeMethod counts[] = {
+            {"windowSurfaces", "()I", reinterpret_cast<void*>(window_surfaces)},
+            {"framesShown", "()I", reinterpret_cast<void*>(frames_shown)},
+        };
+        env->RegisterNatives(fixes, counts, frames_shown != nullptr ? 2 : 1);
+        if (Threw(env, "ModuleFixes' native methods")) {
             return;
         }
         InstallThreadWindows(env, fixes);
@@ -402,11 +405,12 @@ void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*,
         if (current == nullptr) {
             return;
         }
-        const jmethodID watch = env->GetStaticMethodID(fixes, "gameWindows", "(Ljava/lang/reflect/Method;F)V");
+        const jmethodID watch = env->GetStaticMethodID(fixes, "gameWindows", "(Ljava/lang/reflect/Method;FZ)V");
         if (Threw(env, "ModuleFixes.gameWindows")) {
             return;
         }
-        env->CallStaticVoidMethod(fixes, watch, current, static_cast<double>(rate));
+        env->CallStaticVoidMethod(fixes, watch, current, static_cast<double>(rate),
+                                  static_cast<jboolean>(frames_shown != nullptr));
         if (!Threw(env, "watching the game's windows")) {
             FIX_LOG("java fixes: frame rate asked for, stored %g Hz", static_cast<double>(rate));
         }

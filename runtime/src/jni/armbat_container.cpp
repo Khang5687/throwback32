@@ -4,6 +4,7 @@
 // Also: loadArchive turns off the platform's compat changes that close the max-target-p and max-target-q lists (and meta-reflection) for an archive that targets below them, as the zygote does for an application.
 // Also: GuestNatives.create takes the native activity's saved state and saveState answers the next one; a key the archive's native loop left alone comes back through GuestNatives.keyRefused.
 // Also: GuestNatives.prepareLibrary unpacks a library of an archive that was not started yet.
+// Also: GuestNatives.framesShown counts the frames the guest showed (frame_pacing.h).
 // Also: GuestNatives.exiting ends the process first thing in exit(); GuestNatives.finishTranslations saves the last translations before a kill.
 // Also: GuestNatives.libraryLoaded and loadGuestFile take the class loader the library is loaded for (LibraryEntryScope).
 // Also: GuestNatives.registerNatives sends the guest's native Dialog.show and Toast.show calls to GuestUi (JniBridge::ShowThrough), and its native PendingIntent factories to GuestPendingIntents (MakePendingThrough).
@@ -750,6 +751,12 @@ Java_dev_armbat_GuestNatives_setFrameRate(JNIEnv*, jobject /*self*/, jfloat rate
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_armbat_GuestNatives_windowSurfaces(JNIEnv*, jobject /*self*/) {
     return static_cast<jint>(armbat::GuestWindowSurfaceCount());
+}
+
+// Throwback32: the frames the guest showed so far (SlowGame).
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_framesShown(JNIEnv*, jobject /*self*/) {
+    return static_cast<jint>(armbat::pacing::FramesShown());
 }
 
 namespace {

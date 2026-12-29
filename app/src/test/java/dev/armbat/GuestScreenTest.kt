@@ -28,12 +28,12 @@ class GuestScreenTest {
 
     @Test
     fun eachGameKeepsItsOwnChoiceAndStartsWithoutIt() {
-        assertFalse(GuestScreen.sharp(context, GAME))
+        assertFalse(GuestScreen.sharp(context, GAME, 1).on)
         GuestScreen.setSharp(context, GAME, true)
-        assertTrue(GuestScreen.sharp(context, GAME))
-        assertFalse(GuestScreen.sharp(context, OTHER))
+        assertTrue(GuestScreen.sharp(context, GAME, 1).on)
+        assertFalse(GuestScreen.sharp(context, OTHER, 1).on)
         GuestScreen.setSharp(context, GAME, false)
-        assertFalse(GuestScreen.sharp(context, GAME))
+        assertFalse(GuestScreen.sharp(context, GAME, 1).on)
     }
 
     @Test

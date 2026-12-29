@@ -4,6 +4,7 @@
 // Also: threadWindows() finds the platform's list of windows.
 // Also: windowFocus(), windowResized() and contentRect() tell a native game of its window's focus, size and free part.
 // Also: libraryLoaded() and loadGuestFile() take the class loader the library is loaded for; libraryLoaded() takes a path too.
+// Also: framesShown() counts the frames the guest showed.
 package dev.armbat
 
 import android.app.Activity
@@ -134,6 +135,9 @@ internal object GuestNatives {
      * reads it to tell whether an engine took the window it was handed.
      */
     external fun windowSurfaces(): Int
+
+    /** How many frames the guest has shown so far, however it draws them ([SlowGame]); it wraps. */
+    external fun framesShown(): Int
 
     /**
      * The frames a second the guest is to see and show, on any panel

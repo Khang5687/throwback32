@@ -91,7 +91,8 @@ int main(int argc, char** argv) {
     // What the phone runs for a game that draws itself. There is no Application here, so its windows are not watched
     // after this; the platform's list of windows must still reach ThreadWindows.java.
     if (std::strcmp(argv[4], "com.example.game") == 0) {
-        tb32::InstallGameWindows(vm, 60, [](JNIEnv*, jclass) -> jint { return 0; }, dex.data(), dex.size());
+        jint (*const none)(JNIEnv*, jclass) = [](JNIEnv*, jclass) -> jint { return 0; };
+        tb32::InstallGameWindows(vm, 60, none, std::atoi(argv[8]) == 60 ? none : nullptr, dex.data(), dex.size());
         if (!g_thread_windows) {
             std::printf("    the platform's list of windows was not found\n");
             return 1;

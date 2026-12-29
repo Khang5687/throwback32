@@ -21,7 +21,7 @@ sh "$root/module/src/fixes/build.sh" "$work/fixes.dex"
 javac -nowarn -d "$work/fixes" -classpath "$android" "$here/java-fixes/android/util/Log.java" \
     "$root/module/src/fixes/java/dev/armbat/"*.java "$app/FpsLimit.java" "$app/FrameRates.java" "$app/GuestHttp.java" \
     "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/OfflineNetwork.java" "$app/RateRetry.java" \
-    "$app/ThreadWindows.java"
+    "$app/SlowGame.java" "$app/ThreadWindows.java"
 javac -nowarn -d "$work/game" "$here/java-fixes/Game.java" "$here/java-fixes/dalvik/system/InMemoryDexClassLoader.java" \
     "$here/java-fixes/android/net/"*.java "$here/java-fixes/android/os/"*.java \
     "$here/java-fixes/android/view/"*.java

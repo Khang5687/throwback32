@@ -50,8 +50,8 @@ object RootModule {
         val tool: RootTool?,
         /** The packages that play offline ([setOffline]). */
         val offline: Set<String> = emptySet(),
-        /** Asphalt 8's 60 fps switch is on ([setSixtyFps]). */
-        val sixtyFps: Boolean = false,
+        /** Asphalt 8's 60 fps switch ([setSixtyFps]); null when the module has no choice for it. */
+        val sixtyFps: Boolean? = null,
     )
 
     /** A root manager to open: the tool it belongs to and its start intent. */
@@ -138,7 +138,7 @@ object RootModule {
             tango32On = values["tb32.tango32"] == "1",
             tool = RootTool.of(values["tb32.tool"]),
             offline = values["tb32.offline"].orEmpty().split(',').filterTo(mutableSetOf()) { it.isNotEmpty() },
-            sixtyFps = values["${CHOICE}fpslimit.${FpsLimit.PACKAGE}"] == FpsLimit.HIGH.toString(),
+            sixtyFps = values["${CHOICE}fpslimit.${FpsLimit.PACKAGE}"]?.toIntOrNull()?.let { it == FpsLimit.HIGH },
         )
     }
 
@@ -468,6 +468,7 @@ object RootApps {
             arm32 = emptyList(),
             arm64 = emptyList(),
             iconPath = iconPath(context, info.packageName),
+            versionCode = info.longVersionCode,
         )
     }
 

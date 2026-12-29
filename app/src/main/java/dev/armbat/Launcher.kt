@@ -2,6 +2,7 @@
 // Also: the shell is Material 3 (AppTheme): home is a plain list of the imported games with a Play button, settings a standard list with radio dialogs (crash reports among them), About carries the credits; the Holo launcher (wallpaper, pages, dock, soft keys) is gone. Home's title is the product name on one line, the Add button steps aside while the list moves down, and rows that share a label also show their package name. Home takes a banner above the list (the root module's "allow root" card, the update card); Settings has a Theme row (system, light, dark) and a "Check for updates" switch (the once-a-day launch check); a game's page has a "Does this game work?" button (WorksSheet) and a "Clear saved translations" row with their size (SavedTranslations), greyed out while the game starts or when nothing is saved.
 // Also: a game that is alive is marked in the list with Resume and Close, a tap on its row resumes it (a long press opens its details), and its details offer Close instead of Delete.
 // Also: the details screen of a game made for a small screen has a "Sharp picture" switch (GuestScreen).
+// Also: a switch of the details screen that is on because the game was tested with it says so (TestedNote).
 @file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package dev.armbat
@@ -508,19 +509,26 @@ internal fun FrameRateDialog(
 @Composable
 private fun SixtyFpsRow(app: ApkInfo) {
     val context = LocalContext.current
-    var on by remember(app.packageName) { mutableStateOf(GuestFpsLimit.stored(context, app.packageName) == FpsLimit.HIGH) }
+    fun now() = GuestFpsLimit.decide(context, app.packageName, app.versionCode)
+    var decided by remember(app) { mutableStateOf(now()) }
     var asking by remember { mutableStateOf(false) }
     fun pick(high: Boolean) {
         GuestFpsLimit.store(context, app.packageName, high)
-        on = high
+        decided = now()
     }
     fun switch(high: Boolean) {
         if (high) asking = true else pick(false)
     }
     ListItem(
-        modifier = Modifier.clickable(role = Role.Switch) { switch(!on) },
+        modifier = Modifier.clickable(role = Role.Switch) { switch(!decided.on) },
         headlineContent = { Text(stringResource(R.string.sixty_fps)) },
-        trailingContent = { Switch(checked = on, onCheckedChange = { switch(it) }) },
+        supportingContent = if (decided.on) {
+            // Said here too: a tested setting comes on without the box below.
+            { SettingDetail(R.string.sixty_fps_warning, decided) }
+        } else {
+            null
+        },
+        trailingContent = { Switch(checked = decided.on, onCheckedChange = { switch(it) }) },
     )
     if (asking) {
         SixtyFpsWarning(
@@ -531,6 +539,27 @@ private fun SixtyFpsRow(app: ApkInfo) {
             onDismiss = { asking = false },
         )
     }
+}
+
+/** What a switch of the page does, and that we turned it on, when we did ([TestedGames]). */
+@Composable
+private fun SettingDetail(@StringRes detail: Int, decided: TestedSettings.Decision) {
+    Column {
+        if (decided.tested) {
+            TestedNote()
+        }
+        Text(stringResource(detail))
+    }
+}
+
+/** Beside a setting that is on because we tested the game with it; root mode's home shows it too. */
+@Composable
+internal fun TestedNote() {
+    Text(
+        stringResource(R.string.tested_setting),
+        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.labelMedium,
+    )
 }
 
 /** What 60 fps costs, said before it is turned on; root mode's home shows it too. */
@@ -553,16 +582,17 @@ internal fun SixtyFpsWarning(onTurnOn: () -> Unit, onDismiss: () -> Unit) {
 @Composable
 private fun SharpPictureRow(app: ApkInfo) {
     val context = LocalContext.current
-    var sharp by remember(app.packageName) { mutableStateOf(GuestScreen.sharp(context, app.packageName)) }
+    fun now() = GuestScreen.sharp(context, app.packageName, app.versionCode)
+    var decided by remember(app) { mutableStateOf(now()) }
     fun pick(on: Boolean) {
         GuestScreen.setSharp(context, app.packageName, on)
-        sharp = on
+        decided = now()
     }
     ListItem(
-        modifier = Modifier.clickable(role = Role.Switch) { pick(!sharp) },
+        modifier = Modifier.clickable(role = Role.Switch) { pick(!decided.on) },
         headlineContent = { Text(stringResource(R.string.sharp_picture)) },
-        supportingContent = { Text(stringResource(R.string.sharp_picture_detail)) },
-        trailingContent = { Switch(checked = sharp, onCheckedChange = { pick(it) }) },
+        supportingContent = { SettingDetail(R.string.sharp_picture_detail, decided) },
+        trailingContent = { Switch(checked = decided.on, onCheckedChange = { pick(it) }) },
     )
 }
 
@@ -570,16 +600,17 @@ private fun SharpPictureRow(app: ApkInfo) {
 @Composable
 private fun OfflineRow(app: ApkInfo) {
     val context = LocalContext.current
-    var offline by remember(app.packageName) { mutableStateOf(GuestOffline.stored(context, app.packageName)) }
+    fun now() = GuestOffline.decide(context, app.packageName, app.versionCode)
+    var decided by remember(app) { mutableStateOf(now()) }
     fun pick(on: Boolean) {
         GuestOffline.store(context, app.packageName, on)
-        offline = on
+        decided = now()
     }
     ListItem(
-        modifier = Modifier.clickable(role = Role.Switch) { pick(!offline) },
+        modifier = Modifier.clickable(role = Role.Switch) { pick(!decided.on) },
         headlineContent = { Text(stringResource(R.string.offline)) },
-        supportingContent = { Text(stringResource(R.string.offline_detail)) },
-        trailingContent = { Switch(checked = offline, onCheckedChange = { pick(it) }) },
+        supportingContent = { SettingDetail(R.string.offline_detail, decided) },
+        trailingContent = { Switch(checked = decided.on, onCheckedChange = { pick(it) }) },
     )
 }
 

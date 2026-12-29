@@ -123,6 +123,8 @@
     <string name="sixty_fps_warning" formatted="false">यह गेम 30 fps के लिए बना था। 60 पर यह ज़्यादा स्मूद दिखता है, लेकिन रेस असली समय से लगभग 5% धीमी चलती हैं, और फ़ोन ज़्यादा गर्म हो सकता है। आप इसे कभी भी बंद कर सकते हैं। बदलाव गेम की अगली शुरुआत से लागू होगा।</string>
     <string name="turn_on">चालू करें</string>
     <string name="root_sixty_fps_failed">60 fps का स्विच सेव नहीं हो सका। इसके लिए root और सबसे नया मॉड्यूल चाहिए।</string>
+    <string name="tested_setting">टेस्ट की हुई सेटिंग</string>
+    <string name="sixty_fps_slower" formatted="false">रेस लगभग 5% धीमी चलती हैं</string>
     <string name="sharp_picture">शार्प तस्वीर</string>
     <string name="sharp_picture_detail">चालू: तस्वीर ज़्यादा साफ़, लेकिन धीमा फ़ोन और धीमा हो सकता है। बंद: वह साइज़ जिसके लिए गेम बना था। बदलाव गेम की अगली शुरुआत से लागू होगा।</string>
     <string name="offline">ऑफ़लाइन खेलें</string>

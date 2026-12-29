@@ -124,8 +124,9 @@ class RootCrashesTest {
         assertFalse(off.running)
         assertFalse(off.onNextBoot)
         assertTrue(off.tango32On)
-        assertTrue(RootModule.parseState("id=throwback32\ntb32.choice.fpslimit.${FpsLimit.PACKAGE}=60\n")!!.sixtyFps)
-        assertFalse(RootModule.parseState("id=throwback32\ntb32.choice.fpslimit.${FpsLimit.PACKAGE}=30\n")!!.sixtyFps)
+        assertEquals(true, RootModule.parseState("id=throwback32\ntb32.choice.fpslimit.${FpsLimit.PACKAGE}=60\n")!!.sixtyFps)
+        assertEquals(false, RootModule.parseState("id=throwback32\ntb32.choice.fpslimit.${FpsLimit.PACKAGE}=30\n")!!.sixtyFps)
+        assertNull(state.sixtyFps)
         val offline = RootModule.parseState("id=throwback32\ntb32.offline=com.one,com.two,\n")!!.offline
         assertEquals(setOf("com.one", "com.two"), offline)
         assertNull(RootModule.parseState("id=tango32\nversion=0.2.10\n"))

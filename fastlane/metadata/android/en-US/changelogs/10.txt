@@ -3,3 +3,5 @@ Zombies Ate My Friends turns its screens the right way round.
 Minecraft PE keeps its picture when the keyboard opens.
 Old games can look sharper: turn on Sharp picture on the game's page.
 A game you add before "All files access" is on is no longer lost.
+Games we tested start with their best settings. Your own pick always wins.
+Too slow with them? They turn off at the next start.

@@ -575,10 +575,13 @@ bool EnsureContainer(JNIEnv* env, const std::string& apk) {
     g_loaded_apk = apk;
     JavaVM* vm = nullptr;
     if (g_container->DrawsItself() && env->GetJavaVM(&vm) == JNI_OK) {
+        jint (*const frames)(JNIEnv*, jclass) = [](JNIEnv*, jclass) {
+            return static_cast<jint>(armbat::pacing::FramesShown());
+        };
         tb32::InstallGameWindows(
             vm, ChosenNumber("framerate"),
-            [](JNIEnv*, jclass) { return static_cast<jint>(armbat::GuestWindowSurfaceCount()); }, tb32_fixes_dex,
-            FixesDexSize());
+            [](JNIEnv*, jclass) { return static_cast<jint>(armbat::GuestWindowSurfaceCount()); },
+            ChosenNumber("fpslimit") == 60 ? frames : nullptr, tb32_fixes_dex, FixesDexSize());
     }
     const int marker = open(g_early_marker.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
     if (marker >= 0) {

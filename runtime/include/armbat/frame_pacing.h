@@ -50,6 +50,10 @@ float ReportedRate(float panel_rate);
 // `target` is the surface, window or queue a frame goes to. BeforePresent waits
 // until its next frame may be shown.
 void BeforePresent(const void* target);
+
+// The frames that went through BeforePresent so far, paced or not (SlowGame.java). It wraps.
+std::uint32_t FramesShown();
+
 void NoteSwapInterval(const void* target, int interval);
 void ForgetTarget(const void* target);
 

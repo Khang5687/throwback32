@@ -23,8 +23,10 @@ void InstallJavaFixes(JavaVM* vm, const std::string& package, const void* dex, s
 // its world once per frame at double speed. And an engine that missed its surface is told of it again
 // (GuestSurfaces.java). And a window the game opened on a thread of its own does not hold the main thread when the game
 // is left (ThreadWindows.java). `window_surfaces` says how many EGL window surfaces the guest made so far.
-void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass), const void* dex,
-                        std::size_t dex_size);
+// `frames_shown` says how many frames it showed: a mark in its files tells the Throwback32 app when 60 fps is too much
+// for this phone (SlowGame.java). Null for a game without that switch on.
+void InstallGameWindows(JavaVM* vm, float rate, jint (*window_surfaces)(JNIEnv*, jclass),
+                        jint (*frames_shown)(JNIEnv*, jclass), const void* dex, std::size_t dex_size);
 
 // StorageNote.java, for storage_access.cpp: whether to ask root for old-style storage, and the note afterwards,
 // with `saved` when the refused file or folder could be made after all. False, or nothing, when Java fails.

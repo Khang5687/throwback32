@@ -17,6 +17,7 @@
 // Also: a guest's popups open on Android 12 to 15 too (GuestPopups), and its windows get Back the way its own manifest asks for (takeBackRule).
 // Also: the guest's decor opens the soft keyboard while no view has the focus, keys reach the archive's input queue, and a window that asks for it makes room for the keyboard (GuestFrame).
 // Also: the size of the virtual screen is GuestScreen's, and "Sharp picture" is read once per launch, so a rotation keeps the size the game started with.
+// Also: a tested game starts with its tested settings (TestedSettings), and one that is too slow with them is found out (SlowGame).
 package dev.armbat
 
 import android.app.Activity
@@ -1676,6 +1677,10 @@ class GuestLauncher(private val host: Activity) {
     private var hosted: Hosted? = null
     private val frameRate = GuestFrameRate(host)
     private val mainCheck = MainThreadCheck { ArmbatLog.w(TAG, it) }
+
+    /** Set while a heavy setting that [TestedGames] turned on is in use. */
+    private var slowGame: SlowGame? = null
+
     // The archive's windows are the host's to the platform, which stops the host.
     private val threadWindows = runCatching {
         GuestNatives.threadWindows(ThreadWindows::class.java) { ArmbatLog.i(TAG, it) }
@@ -1856,7 +1861,8 @@ class GuestLauncher(private val host: Activity) {
         val screenOrientation: Int,
         val packageName: String,
         /** "Sharp picture" as it was when the game started. */
-        val sharp: Boolean,
+        val sharp: TestedSettings.Decision,
+        val versionCode: Long,
         val virtualWidth: Int,
         val virtualHeight: Int,
         val densityDpi: Int,
@@ -1983,8 +1989,8 @@ class GuestLauncher(private val host: Activity) {
         // resources describe, and those have to be the pixels of the surface it
         // renders into, not the panel's.
         val landscape = wantsLandscape(activity.screenOrientation)
-        val sharp = GuestScreen.sharp(host, archivePackage)
-        val (virtualWidth, virtualHeight) = GuestScreen.size(host, targetSdk, sharp, landscape)
+        val sharp = GuestScreen.sharp(host, archivePackage, archive.longVersionCode)
+        val (virtualWidth, virtualHeight) = GuestScreen.size(host, targetSdk, sharp.on, landscape)
         val densityDpi = virtualDensity(minOf(virtualWidth, virtualHeight))
         val screen = ApkResources.Screen(virtualWidth, virtualHeight, densityDpi)
         stage(LaunchStage.RESOURCES)
@@ -2003,6 +2009,7 @@ class GuestLauncher(private val host: Activity) {
             screenOrientation = activity.screenOrientation,
             packageName = archivePackage,
             sharp = sharp,
+            versionCode = archive.longVersionCode,
             virtualWidth = virtualWidth,
             virtualHeight = virtualHeight,
             densityDpi = densityDpi,
@@ -2065,13 +2072,12 @@ class GuestLauncher(private val host: Activity) {
             host.requestedOrientation = prepared.screenOrientation
         }
         frameRate.start(GuestProcess.guestPackage)
-        GuestOffline.start(host, GuestProcess.guestPackage)
-        GuestFpsLimit.start(host, GuestProcess.guestPackage)
+        followTested(prepared)
         val (virtualWidth, virtualHeight) = prepared.virtualWidth to prepared.virtualHeight
         ArmbatLog.i(
             TAG,
             "guest screen ${virtualWidth}x$virtualHeight at ${prepared.densityDpi}dpi " +
-                "for targetSdk $targetSdk" + if (prepared.sharp) ", sharp picture" else "",
+                "for targetSdk $targetSdk" + if (prepared.sharp.on) ", sharp picture" else "",
         )
         installProcessAssets(prepared.apkPath)
         val screen = createVirtualDisplay(virtualWidth, virtualHeight, prepared.densityDpi)
@@ -2245,6 +2251,7 @@ class GuestLauncher(private val host: Activity) {
         if (!presence.front) {
             return
         }
+        slowGame?.resumed()
         val ms = presence.returned() ?: return
         ArmbatLog.i(TAG, "launch: resumed ${session?.prepared?.packageName} in $ms ms")
     }
@@ -3364,6 +3371,30 @@ class GuestLauncher(private val host: Activity) {
         }
     }
 
+    /** The game's own switches for this run, and an eye on a heavy one that [TestedGames] turned on. */
+    private fun followTested(prepared: Prepared) {
+        val name = prepared.packageName
+        val offline = GuestOffline.start(host, name, prepared.versionCode)
+        val sixtyFps = GuestFpsLimit.start(host, name, prepared.versionCode)
+        TestedSettings.log(
+            name,
+            TestedSetting.SIXTY_FPS to sixtyFps,
+            TestedSetting.SHARP to prepared.sharp,
+            TestedSetting.OFFLINE to offline,
+        )
+        val heavy = when {
+            sixtyFps.tested -> TestedSetting.SIXTY_FPS
+            prepared.sharp.tested -> TestedSetting.SHARP
+            else -> return
+        }
+        val context = host.applicationContext
+        slowGame = SlowGame(context, GuestNatives::framesShown) {
+            if (heavy != TestedSetting.SIXTY_FPS || GuestFpsLimit.inUse(name)) {
+                TestedSettings.tooSlow(context, heavy, name)
+            }
+        }
+    }
+
     /** The container is on its way to the screen; [resume] follows and brings the archive along. */
     fun hostStarted() {
         threadWindows?.started(host)
@@ -3372,6 +3403,7 @@ class GuestLauncher(private val host: Activity) {
 
     fun pause() {
         presence.hostPaused()
+        slowGame?.paused()
         if (session != null) {
             windowKeys.leaving()
         }
@@ -3456,6 +3488,7 @@ class GuestLauncher(private val host: Activity) {
         if (session == null || !presence.cover()) {
             return
         }
+        slowGame?.paused()
         windowKeys.settle()
         pending.hold {
             hosted?.let {
@@ -3761,7 +3794,7 @@ class GuestLauncher(private val host: Activity) {
             return
         }
         val (width, height) =
-            GuestScreen.size(host, session.prepared.targetSdk, session.prepared.sharp, landscape)
+            GuestScreen.size(host, session.prepared.targetSdk, session.prepared.sharp.on, landscape)
         ArmbatLog.i(TAG, "guest screen rotated: ${width}x$height")
         val densityDpi = session.prepared.densityDpi
         val metrics = android.util.DisplayMetrics()
@@ -3819,6 +3852,8 @@ class GuestLauncher(private val host: Activity) {
         // session is being torn down would otherwise be built on a released
         // display.
         background.forget()
+        slowGame?.paused()
+        slowGame = null
         over = false
         val ending = session
         pending.hold {

@@ -1037,6 +1037,10 @@ class MainActivity : ComponentActivity() {
                 RootInstall.clean(context)
                 RootApps.installed(context, reports)
             }
+            val versions = rootApps.orEmpty().associate { it.info.packageName to it.info.versionCode }
+            if (withContext(Dispatchers.IO) { RootTested.apply(context, state, versions) }) {
+                root = (withContext(Dispatchers.IO) { RootModule.probe(context) } as? RootModule.Probe.Found)?.state ?: root
+            }
             // The module's update notice: asked at most once a day; its tap
             // opens the root manager, which installs modules.
             moduleUpdate = if (Updates.auto(context)) withContext(Dispatchers.IO) { ModuleUpdates.check(context, state) } else null
@@ -1086,7 +1090,9 @@ class MainActivity : ComponentActivity() {
             rootMessage = ""
             scope.launch {
                 val done = withContext(Dispatchers.IO) { RootModule.setOffline(packageName, on) }
-                if (!done) {
+                if (done) {
+                    RootTested.picked(context, TestedSetting.OFFLINE, packageName)
+                } else {
                     rootMessage = context.getString(R.string.root_offline_failed)
                 }
                 val probe = withContext(Dispatchers.IO) { RootModule.probe(context) }
@@ -1098,7 +1104,9 @@ class MainActivity : ComponentActivity() {
             rootMessage = ""
             scope.launch {
                 val done = withContext(Dispatchers.IO) { RootModule.setSixtyFps(on) }
-                if (!done) {
+                if (done) {
+                    RootTested.picked(context, TestedSetting.SIXTY_FPS, FpsLimit.PACKAGE)
+                } else {
                     rootMessage = context.getString(R.string.root_sixty_fps_failed)
                 }
                 val probe = withContext(Dispatchers.IO) { RootModule.probe(context) }

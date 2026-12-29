@@ -143,16 +143,18 @@ Tried a game that is not here? [Tell us how it went](https://github.com/Khang568
 ## Issues with one game
 
 - **Asphalt 8** hangs after its age question while its old server does not
-  answer. Let it download its files first, then turn on **Play offline** on its
-  details screen and start it again.
+  answer. Let it download its files first, then close it and start it again:
+  version 3.9.0 now turns on **Play offline** by itself once the files are
+  there. In another version, turn it on yourself on the details screen.
 - **Asphalt 8** draws 30 frames a second. Its details screen has a **60 fps**
-  switch, off by default: smoother, but races run about 5% slower than real
-  time and the phone may get warmer.
+  switch: smoother, but races run about 5% slower than real time and the phone
+  may get warmer. In version 3.9.0 it is on by itself on a fast phone; you can
+  turn it off.
 - **Plants vs. Zombies 2** and **Epic Citadel** cannot download their game files
   anymore. Add the `.obb` data file together with the APK.
 - **Angry Birds Go** 1.0.1 stops at "Download failed" when it is online: a
-  file it downloads arrives empty. Add the `.obb` data file and turn on
-  **Play offline**.
+  file it downloads arrives empty. Add the `.obb` data file; **Play offline**
+  then turns on by itself.
 - **Netflix** says it cannot reach its service, then closes. We do not know why
   yet.
 - **Soul Knight** closes the first time you start it, also with the root module.

@@ -212,6 +212,8 @@ open class GuestSlotService : Service() {
         const val EXTRA_APK = "dev.armbat.slot.APK"
         const val EXTRA_PACKAGE = "dev.armbat.slot.PACKAGE"
         const val EXTRA_PROCESS = "dev.armbat.slot.PROCESS"
+        /** Whether this run of the game plays offline ([GuestOffline]). */
+        const val EXTRA_OFFLINE = "dev.armbat.slot.OFFLINE"
         const val EXTRA_INTENT = "dev.armbat.slot.INTENT"
         /** On a start: the service the intent names ends, the others of this process go on. */
         const val EXTRA_STOP = "dev.armbat.slot.STOP"
@@ -296,11 +298,12 @@ internal object GuestSlotWorld {
         }
         building = wanted
         val application = context.applicationContext
+        val offline = intent.getBooleanExtra(GuestSlotService.EXTRA_OFFLINE, false)
         // From here on the game runs code in this process; a crash in it is
         // the game's, and gets a report like one in the shell.
         crashKey()?.let { CrashWatch.beginSlot(application, it, packageName, process) }
         Thread({
-            val prepared = runCatching { prepare(application, apkPath, packageName, process) }
+            val prepared = runCatching { prepare(application, apkPath, packageName, process, offline) }
                 .onFailure { ArmbatLog.e(TAG, "slot: $process did not boot", it) }
                 .getOrNull()
             main.post { finish(application, prepared, apkPath, packageName, process) }
@@ -330,13 +333,13 @@ internal object GuestSlotWorld {
 
     // Worker thread: everything the launcher's prepare does that does not
     // belong to an activity.
-    private fun prepare(context: Context, apkPath: String, packageName: String, process: String): Prepared {
+    private fun prepare(context: Context, apkPath: String, packageName: String, process: String, offline: Boolean): Prepared {
         ArmbatLog.i(TAG, "slot: booting $process from ${File(apkPath).name}")
         GuestStorage.ensure(packageName)
         LinkedFiles.start(context, packageName)
         GuestProcess.guestPackage = packageName
         GuestProcess.guestProcess = process
-        GuestOffline.start(context, packageName)
+        GuestOffline.follow(packageName, offline)
         GuestLauncher.presentGuestAbi(context)
         @Suppress("DEPRECATION")
         val archiveInfo = runCatching {

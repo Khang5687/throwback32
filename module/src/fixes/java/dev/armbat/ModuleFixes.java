@@ -29,7 +29,7 @@ import java.util.Map;
  * go in through the platform's own seams. java_fixes.cpp loads this class
  * from memory, only in the processes that need it, and calls the entry points
  * below. What a fix does is the app's own code: GuestHttp, GuestWebView,
- * FrameRates, GuestSurfaces, FpsLimit, OfflineNetwork, ThreadWindows.
+ * FrameRates, GuestSurfaces, FpsLimit, OfflineNetwork, SlowGame, ThreadWindows.
  */
 public final class ModuleFixes {
     private ModuleFixes() {
@@ -108,9 +108,10 @@ public final class ModuleFixes {
     /**
      * Every activity's window asks for {@code rate}, or for the default when
      * the panel no longer has it, and its surfaces are watched (GuestSurfaces).
+     * With {@code sixtyFps} on, so is its speed (SlowGame).
      */
-    public static void gameWindows(Method currentApplication, float rate) {
-        watch(currentApplication, new GameWindows(rate));
+    public static void gameWindows(Method currentApplication, float rate, boolean sixtyFps) {
+        watch(currentApplication, new GameWindows(rate, sixtyFps));
     }
 
     /** ThreadWindows for the activities of {@link #gameWindows}, which follows; the arguments are its constructor's. */
@@ -125,6 +126,28 @@ public final class ModuleFixes {
 
     /** How many EGL window surfaces the guest made so far (java_fixes.cpp registers it). */
     static native int windowSurfaces();
+
+    /** How many frames the guest showed so far; registered only for a game with 60 fps on. */
+    static native int framesShown();
+
+    /**
+     * Leaves the mark for the Throwback32 app, which reads it as root when the
+     * player opens it, and puts 30 fps back if our list had picked 60. Not in
+     * the run that downloads {@code options}: that one draws 30.
+     */
+    private static void tooSlow(File files, File options) {
+        if (!FpsLimit.has(options, FpsLimit.HIGH)) {
+            return;
+        }
+        File mark = new File(files, SlowGame.MARK);
+        mark.getParentFile().mkdirs();
+        try {
+            mark.createNewFile();
+            ArmbatLog.INSTANCE.i("Armbat", "fps: this phone is too slow for 60 fps");
+        } catch (IOException error) {
+            ArmbatLog.INSTANCE.w("Armbat", "fps: too slow for 60 fps, and no mark could be left: " + error);
+        }
+    }
 
     /**
      * Before the Application exists, it is asked for again from the front of
@@ -207,9 +230,12 @@ public final class ModuleFixes {
     private static final class GameWindows extends Watcher {
         private final float stored;
         private final Map<Activity, RateRetry> retries = new HashMap<>();
+        private final boolean sixtyFps;
+        private SlowGame speed;
 
-        GameWindows(float stored) {
+        GameWindows(float stored, boolean sixtyFps) {
             this.stored = stored;
+            this.sixtyFps = sixtyFps;
         }
 
         // Before the game's onCreate, so its first surface is made at this rate.
@@ -238,6 +264,15 @@ public final class ModuleFixes {
                     ArmbatLog.INSTANCE.i("Armbat", "display: " + line))).asked(rate);
             // The window reaches the screen after this, so the first surface is seen too.
             GuestSurfaces.watch(activity.getWindow().getDecorView(), ModuleFixes::windowSurfaces, rate);
+            if (sixtyFps) {
+                if (speed == null) {
+                    File files = activity.getFilesDir();
+                    File options = new File(activity.getExternalFilesDir(null), FpsLimit.FILE);
+                    speed = new SlowGame(activity.getApplicationContext(), ModuleFixes::framesShown,
+                            () -> tooSlow(files, options));
+                }
+                speed.resumed();
+            }
         }
 
         @Override
@@ -245,6 +280,9 @@ public final class ModuleFixes {
             RateRetry retry = retries.get(activity);
             if (retry != null) {
                 retry.stop();
+            }
+            if (speed != null) {
+                speed.paused();
             }
             if (threadWindows != null) {
                 threadWindows.paused(activity);

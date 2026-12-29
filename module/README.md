@@ -119,6 +119,11 @@ What you pick for one game in the Throwback32 app (frame rate, 60 fps, **Play of
 `/data/adb/throwback32` and set at each boot as a property, `debug.armbat.<name>.<package>`, which the game reads at its
 start. It counts for every user of the phone. Any app can read these properties; none can set them.
 
+A game we tested gets its best 60 fps and **Play offline** settings by itself (the list: `TestedGames.kt` in the app).
+The app writes them, as if you had picked them, when you open it; if you never open it, the list does nothing. The
+three-dot menu then says "Tested setting". What you pick yourself always wins, on or off, also what you picked before
+app 0.1.9. Only "Play offline" turned off by hand in an older app cannot be told from never touched.
+
 Not set on purpose: `ro.dalvik.vm.isa.arm`. It makes 64-bit processes load the 32-bit libraries of
 WebView and Play services (see `design.md`).
 
@@ -141,6 +146,9 @@ network, the phone and every other app keep it. If the game downloads files, let
 switch off. Pick it again to give the network back. Without the app:
 
     su -c 'sh /data/adb/modules/throwback32/offline.sh on com.gameloft.android.ANMP.GloftA8HM'    # or off
+
+For a game we tested, such as Asphalt 8 3.9.0, the app turns it on for you, but only once all the game's files are on
+the phone: a download is never cut off. So after the first download, open the Throwback32 app once.
 
 It is Android's own firewall for one app (`cmd connectivity set-package-networking-enabled`), set again after each
 boot. The game also hears what a phone in flight mode says, from its next start. Android 15, or a late Android 14: an
@@ -170,6 +178,11 @@ Asphalt 8 3.9.0 draws 30 frames a second. In the Throwback32 app, tap the three 
 a box says what it costs (races run about 5% slower than real time, the phone may get warmer). From its next start the
 game's own `FPSLimit` setting is 60; pick it again to put 30 back. At each start the module sets `GameOptions.jpk` to
 match, so a fresh download is covered.
+
+On a fast phone the app turns it on for you ("Tested setting" in the menu). The module then watches the speed: a game
+that shows fewer than 48 frames a second for more than half of any two minutes of play is too slow. It leaves a mark,
+`files/throwback32/too_slow`, in the game's own folder, and the app puts 30 back the next time you open it. A 60 that
+you picked yourself is never taken back.
 
 ## When a 32-bit app crashes
 

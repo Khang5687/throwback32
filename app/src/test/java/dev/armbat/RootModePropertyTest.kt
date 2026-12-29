@@ -81,7 +81,7 @@ class RootModePropertyTest {
         val state = RootModule.State(
             "0.${random.nextInt(9)}.${random.nextInt(99)}", 1 + random.nextInt(999), random.nextBoolean(), random.nextBoolean(), random.nextBoolean(),
             random.pick(null, *RootTool.entries.toTypedArray()),
-            sixtyFps = random.nextBoolean(),
+            sixtyFps = random.pick(true, false, null),
         )
         val fps = "tb32.choice.fpslimit.${FpsLimit.PACKAGE}"
         val lines = listOfNotNull(
@@ -89,7 +89,7 @@ class RootModePropertyTest {
             "tb32.disable=1".takeIf { !state.onNextBoot }, "tb32.running=1".takeIf { state.running },
             "tb32.tango32=1".takeIf { state.tango32On }, "tb32.tool=${state.tool?.id.orEmpty()}",
             "tb32.choice.fpslimit.com.other.game=60",
-            if (state.sixtyFps) "$fps=60" else random.pick("$fps=", "$fps=30", null),
+            state.sixtyFps?.let { if (it) "$fps=60" else "$fps=30" } ?: random.pick("$fps=", null),
         )
         assertEquals(state, RootModule.parseState(noisy(random, lines.shuffled(random))))
         assertNull(RootModule.parseState(noisy(random, lines.drop(1))))

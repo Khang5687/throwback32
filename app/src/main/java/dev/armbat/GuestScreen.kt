@@ -39,14 +39,15 @@ object GuestScreen {
     }
 
     /** Whether [packageName] has "Sharp picture" on. */
-    fun sharp(context: Context, packageName: String): Boolean =
-        context.getSharedPreferences(SHARP_PREFS, Context.MODE_PRIVATE).getBoolean(packageName, false)
+    internal fun sharp(context: Context, packageName: String, versionCode: Long): TestedSettings.Decision {
+        val picked = context.getSharedPreferences(SHARP_PREFS, Context.MODE_PRIVATE)
+        val own = if (picked.contains(packageName)) picked.getBoolean(packageName, false) else null
+        return TestedSettings.decide(context, TestedSetting.SHARP, packageName, versionCode, own)
+    }
 
-    /** Keeps the choice for [packageName]'s next start; the default is not stored. */
+    /** Keeps the player's choice for [packageName]'s next start; off too, because he picked it. */
     fun setSharp(context: Context, packageName: String, on: Boolean) {
-        val edit = context.getSharedPreferences(SHARP_PREFS, Context.MODE_PRIVATE).edit()
-        if (on) edit.putBoolean(packageName, true) else edit.remove(packageName)
-        edit.apply()
+        context.getSharedPreferences(SHARP_PREFS, Context.MODE_PRIVATE).edit().putBoolean(packageName, on).apply()
     }
 
     /** Whether "Sharp picture" changes anything for a game that targets [targetSdk]. */

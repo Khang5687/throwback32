@@ -110,11 +110,9 @@ internal class GuestFrameRate(private val host: Activity) : DisplayManager.Displ
         fun stored(context: Context, packageName: String): Float =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat(packageName, FrameRates.RATE)
 
-        /** Keeps [rate] for [packageName]'s next start; the default is not stored. */
+        /** Keeps [rate] for [packageName]'s next start; the default too, because the player picked it. */
         fun store(context: Context, packageName: String, rate: Float) {
-            val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            if (rate == FrameRates.RATE) edit.remove(packageName) else edit.putFloat(packageName, rate)
-            edit.apply()
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putFloat(packageName, rate).apply()
         }
     }
 }
@@ -124,22 +122,36 @@ internal object GuestFpsLimit {
     private const val TAG = "Armbat"
     private const val PREFS = "armbat.fps_limit"
 
-    /** The limit [packageName] starts with; 0 when its switch was never touched. */
-    fun stored(context: Context, packageName: String): Int =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(packageName, 0)
+    /** Whether [packageName] starts with 60 fps. */
+    fun decide(context: Context, packageName: String, versionCode: Long): TestedSettings.Decision {
+        val picked = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(packageName, 0)
+        val own = if (picked == 0) null else picked == FpsLimit.HIGH
+        return TestedSettings.decide(context, TestedSetting.SIXTY_FPS, packageName, versionCode, own)
+    }
 
-    /** Off is stored too: the next start puts the game's own limit back. */
+    /** Keeps the player's choice; off too: the next start puts the game's own limit back. */
     fun store(context: Context, packageName: String, high: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putInt(packageName, if (high) FpsLimit.HIGH else FpsLimit.OWN).apply()
     }
 
-    /** Sets the stored limit in the game's file, before any of its code reads it. */
-    fun start(context: Context, packageName: String) {
-        if (packageName != FpsLimit.PACKAGE) {
-            return
+    /**
+     * Sets the limit in the game's file, before any of its code reads it. One
+     * that nobody decided is left alone.
+     */
+    fun start(context: Context, packageName: String, versionCode: Long): TestedSettings.Decision {
+        val decided = decide(context, packageName, versionCode)
+        if (packageName == FpsLimit.PACKAGE && decided.by != TestedSettings.By.NOBODY) {
+            FpsLimit.set(file(packageName), if (decided.on) FpsLimit.HIGH else FpsLimit.OWN)?.let { ArmbatLog.i(TAG, "fps: $it") }
         }
-        val file = File(GuestStorage.externalFilesDir(packageName), FpsLimit.FILE)
-        FpsLimit.set(file, stored(context, packageName))?.let { ArmbatLog.i(TAG, "fps: $it") }
+        return decided
     }
+
+    /**
+     * Whether this run draws 60. It does not in the run that downloads the
+     * game's file, which comes with 30: [start] sets it at the next one.
+     */
+    fun inUse(packageName: String): Boolean = FpsLimit.has(file(packageName), FpsLimit.HIGH)
+
+    private fun file(packageName: String) = File(GuestStorage.externalFilesDir(packageName), FpsLimit.FILE)
 }

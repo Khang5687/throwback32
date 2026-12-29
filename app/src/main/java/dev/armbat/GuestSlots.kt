@@ -199,6 +199,7 @@ internal class GuestSlots(
                 .putExtra(GuestSlotService.EXTRA_APK, apkPath)
                 .putExtra(GuestSlotService.EXTRA_PACKAGE, guestPackage)
                 .putExtra(GuestSlotService.EXTRA_PROCESS, process)
+                .putExtra(GuestSlotService.EXTRA_OFFLINE, GuestOffline.on)
                 // One onBind per authority: the platform compares intents
                 // without their extras.
                 .putExtra(GuestSlotService.EXTRA_PROVIDER, authority)
@@ -413,6 +414,7 @@ internal class GuestSlots(
             .putExtra(GuestSlotService.EXTRA_APK, apkPath)
             .putExtra(GuestSlotService.EXTRA_PACKAGE, guestPackage)
             .putExtra(GuestSlotService.EXTRA_PROCESS, process)
+            .putExtra(GuestSlotService.EXTRA_OFFLINE, GuestOffline.on)
             .putExtra(GuestSlotService.EXTRA_INTENT, guest)
             // The platform runs onBind once per distinct intent and compares
             // intents without their extras: the identifier carries the guest

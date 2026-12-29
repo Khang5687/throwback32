@@ -299,6 +299,36 @@ its own (`module/ksu/own.sh`, `module/design.md`, "Other phones").
 `TB32_FAKE_ONLY='own-*'` runs only the second. Run it with `--ref <commit>`
 after any change to `module/ksu`: what happens on a OnePlus must stay the same.
 
+## Tested settings
+
+A game we tested starts with its best settings by itself. The list is
+`TestedGames.kt`: package, version codes, settings. `TestedSettings.kt` has the
+rules: the player's own choice wins, then a setting that was too slow on this
+phone stays off, then the list, then the default. The page shows "Tested
+setting" on a switch that the list turned on.
+
+To add a game:
+
+1. Test it on a phone with the setting on, as a player would. No test, no entry.
+   Write what you saw, the fps and the date as a comment on the entry.
+2. Take the version code from the APK: `aapt2 dump badging game.apk`. Name only
+   versions you tested.
+3. `SIXTY_FPS` and `SHARP` are heavy. Give them only to a game that holds 60 fps
+   with them: `SlowGame.java` turns them off on a phone that stays under 48.
+   Only a phone that `FastPhone` calls fast gets them. `SHARP` does nothing for
+   a game with a targetSdk of 23 or more.
+4. `OFFLINE` needs `files`: what proves that all the game's data is there, so
+   that a download is never cut off. For an `.obb` game that is the `.obb`. For a
+   game that downloads by itself, find what it writes last, not the files it
+   fills. No `files` means the APK holds everything.
+5. Run `./gradlew :app:testDebugUnitTest --tests '*TestedSettingsTest'`.
+
+A run's log says what was on and who decided:
+`settings: <package>: sharp on (tested setting), offline off (picked by the player)`.
+
+With the root module, `RootTested` writes the same list into the module when the
+app is opened (`module/README.md`). The module has no "Sharp picture".
+
 ## Repository layout
 
 ```

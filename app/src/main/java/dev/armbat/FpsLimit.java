@@ -49,6 +49,17 @@ final class FpsLimit {
         return set(file, fps, FpsLimit::write);
     }
 
+    /** Whether the limit in {@code file} is {@code fps} now. */
+    static boolean has(File file, int fps) {
+        return already(fps).equals(set(file, fps, (next, bytes) -> {
+            throw new IOException("only looked at");
+        }));
+    }
+
+    private static String already(int fps) {
+        return "FPSLimit already " + fps;
+    }
+
     static String set(File file, int fps, Writer writer) {
         if (fps != OWN && fps != HIGH) {
             return null;
@@ -111,7 +122,7 @@ final class FpsLimit {
                 return left(file, "more than one FPSLimit");
             }
             if (was == fps) {
-                return "FPSLimit already " + fps;
+                return already(fps);
             }
             bytes[digit] = (byte) ('0' + fps / 10);
             int checksum = crc(bytes, (int) data, (int) size);

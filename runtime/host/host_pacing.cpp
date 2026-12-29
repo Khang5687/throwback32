@@ -13,6 +13,7 @@ bool PanelOutruns() { return false; }
 std::int64_t ReportedPeriod(std::int64_t panel_period) { return panel_period; }
 float ReportedRate(float panel_rate) { return panel_rate; }
 void BeforePresent(const void*) {}
+std::uint32_t FramesShown() { return 0; }
 void NoteSwapInterval(const void*, int) {}
 void ForgetTarget(const void*) {}
 void AdoptChoreographer(const void*) {}

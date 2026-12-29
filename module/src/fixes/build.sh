@@ -20,7 +20,7 @@ mkdir -p "$work/classes"
 javac --release 11 -Xlint:-options -classpath "$jar" -d "$work/classes" \
     "$here/java/dev/armbat/"*.java "$app/FpsLimit.java" "$app/FrameRates.java" "$app/GuestHttp.java" \
     "$app/GuestSurfaces.java" "$app/GuestWebView.java" "$app/OfflineNetwork.java" "$app/RateRetry.java" \
-    "$app/ThreadWindows.java"
+    "$app/SlowGame.java" "$app/ThreadWindows.java"
 # API 34: the module's oldest Android.
 "$bt/d8" --release --min-api 34 --lib "$jar" --output "$work" $(find "$work/classes" -name '*.class')
 mv "$work/classes.dex" "$out"

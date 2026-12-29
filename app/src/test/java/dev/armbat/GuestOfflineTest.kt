@@ -59,12 +59,12 @@ class GuestOfflineTest {
         GuestOffline.native = before
     }
 
-    private fun play(game: String) = GuestOffline.start(context, game)
+    private fun play(game: String) = GuestOffline.start(context, game, 1)
 
     @Test
     fun onlyTheChosenGameIsOffline() {
         GuestOffline.store(context, GAME, true)
-        assertFalse(GuestOffline.stored(context, OTHER))
+        assertFalse(GuestOffline.decide(context, OTHER, 1).on)
 
         play(OTHER)
         assertFalse(GuestOffline.on)

@@ -43,19 +43,27 @@ internal object GuestOffline {
     // Swapped by tests, which have no native library.
     internal var native: (Boolean) -> Unit = { GuestNatives.setNetworkOff(it) }
 
-    fun stored(context: Context, packageName: String): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(packageName, false)
-
-    /** Keeps the choice for [packageName]'s next start; the default is not stored. */
-    fun store(context: Context, packageName: String, offline: Boolean) {
-        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-        if (offline) edit.putBoolean(packageName, true) else edit.remove(packageName)
-        edit.apply()
+    /** Whether [packageName] starts without a network. */
+    internal fun decide(context: Context, packageName: String, versionCode: Long): TestedSettings.Decision {
+        val picked = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val own = if (picked.contains(packageName)) picked.getBoolean(packageName, false) else null
+        return TestedSettings.decide(context, TestedSetting.OFFLINE, packageName, versionCode, own)
     }
 
-    /** Takes the choice stored for [packageName] for this run, before any of its code runs. */
-    fun start(context: Context, packageName: String) {
-        val offline = stored(context, packageName)
+    /** Keeps the player's choice for [packageName]'s next start; off too, because he picked it. */
+    fun store(context: Context, packageName: String, offline: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(packageName, offline).apply()
+    }
+
+    /** Settles it for [packageName]'s run, before any of its code runs. */
+    internal fun start(context: Context, packageName: String, versionCode: Long): TestedSettings.Decision {
+        val decided = decide(context, packageName, versionCode)
+        follow(packageName, decided.on)
+        return decided
+    }
+
+    /** The same in a slot process, which takes what the game's main process settled. */
+    fun follow(packageName: String, offline: Boolean) {
         set(offline)
         if (offline) {
             ArmbatLog.i(TAG, "offline: $packageName plays without a network (its details screen)")
