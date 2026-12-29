@@ -175,7 +175,7 @@ class TestedSettingsTest {
             val name = game.packageName
             assertFalse(name, game.versions.isEmpty())
             assertTrue(name, game.versions.first > 0)
-            assertFalse("$name: an entry without a setting", game.settings.isEmpty())
+            assertTrue("$name: an entry that changes nothing", game.settings.isNotEmpty() || game.oldUnityCache)
             if (TestedSetting.SIXTY_FPS in game.settings) {
                 assertEquals("only its file has the limit", FpsLimit.PACKAGE, name)
             }

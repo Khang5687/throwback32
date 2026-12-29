@@ -427,7 +427,13 @@ To add a game:
    that a download is never cut off. For an `.obb` game that is the `.obb`. For a
    game that downloads by itself, find what it writes last, not the files it
    fills. No `files` means the APK holds everything.
-5. Run `./gradlew :app:testDebugUnitTest --tests '*TestedSettingsTest'`.
+5. `oldUnityCache` is for a Unity game whose data only exists as an old copy.
+   Unity deletes a folder of `files/UnityCache/Shared/` that was not used for 150
+   days, by the date in line 2 of its `__info`. `UnityCache.kt` puts today there
+   before the game starts, when the date is more than 100 days old. The log says
+   `unity cache: <package>: <folder>: last use <old> -> <new>`, or why it left the
+   file as it is. In root mode this does not happen.
+6. Run `./gradlew :app:testDebugUnitTest --tests '*TestedSettingsTest'`.
 
 A run's log says what was on and who decided:
 `settings: <package>: sharp on (tested setting), offline off (picked by the player)`.

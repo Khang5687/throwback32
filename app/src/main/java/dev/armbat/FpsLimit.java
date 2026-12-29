@@ -67,7 +67,6 @@ final class FpsLimit {
         if (!file.isFile()) {
             return "no " + file.getName() + " yet";
         }
-        File next = null;
         try {
             if (file.length() > MOST) {
                 return left(file, "too large");
@@ -128,18 +127,29 @@ final class FpsLimit {
             int checksum = crc(bytes, (int) data, (int) size);
             zip.putInt(14, checksum);
             zip.putInt(central + 16, checksum);
-            // Written whole beside the old file, then renamed over it: a cut leaves the old one.
-            next = File.createTempFile(file.getName(), ".tb32", file.getParentFile());
+            replace(file, bytes, writer);
+            return "FPSLimit " + was + " -> " + fps;
+        } catch (IOException error) {
+            return left(file, error.toString());
+        }
+    }
+
+    /** Puts {@code bytes} in the place of {@code file}: all of them, or the old file stays. */
+    static void replace(File file, byte[] bytes) throws IOException {
+        replace(file, bytes, FpsLimit::write);
+    }
+
+    private static void replace(File file, byte[] bytes, Writer writer) throws IOException {
+        // Written whole beside the old file, then renamed over it: a cut leaves the old one.
+        File next = File.createTempFile(file.getName(), ".tb32", file.getParentFile());
+        try {
             writer.write(next, bytes);
             if (!next.renameTo(file)) {
                 throw new IOException("rename failed");
             }
-            return "FPSLimit " + was + " -> " + fps;
         } catch (IOException error) {
-            if (next != null) {
-                next.delete();
-            }
-            return left(file, error.toString());
+            next.delete();
+            throw error;
         }
     }
 

@@ -1884,6 +1884,7 @@ class GuestLauncher(private val host: Activity) {
         // is read from the manifest rather than from the guest's context.
         val archivePackage = archive.packageName.orEmpty()
         GuestStorage.ensure(archivePackage)
+        UnityCache.start(archivePackage, archive.longVersionCode)
         LinkedFiles.start(host, archivePackage)
         GuestProcess.guestPackage = archivePackage
         ArmbatLog.i(TAG, "guest package: $archivePackage")

@@ -120,7 +120,7 @@ object GuestStorage {
      * code. In the earlier layout that is its private folder: Zombiewood
      * deletes it when it is empty, and lost getFilesDir().
      */
-    private fun sharedDir(packageName: String): File = File(root(), "Android/data/$packageName")
+    fun sharedDir(packageName: String): File = File(root(), "Android/data/$packageName")
 
     private fun privateDir(packageName: String): File = File(root(), "$PRIVATE/$packageName")
 

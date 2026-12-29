@@ -45,6 +45,8 @@ internal data class TestedGame(
     val settings: Set<TestedSetting>,
     /** With all of them on the phone the game needs no download, and [TestedSetting.OFFLINE] may be on. */
     val files: List<GameFile> = emptyList(),
+    /** Its data only exists as an old copy, which Unity would delete for its age ([UnityCache]). */
+    val oldUnityCache: Boolean = false,
 )
 
 /**
@@ -78,6 +80,19 @@ internal object TestedGames {
         sharpOffline("com.wb.goog.batman.brawler2013", 3030),
         // Frontline Commando: D-Day 3.0.4: 59.9 fps in the first fight.
         sharpOffline("com.glu.flcn_new", 304),
+        // Frontline Commando 1.1.1: the first fight, offline (2026-12-29). Never "Sharp picture": its data has the intro film
+        // for a small screen only, and on one wider than about 1024 the game deletes that film and asks for the other.
+        TestedGame(
+            "com.glu.modwarsniper",
+            111L..111L,
+            setOf(TestedSetting.OFFLINE),
+            listOf(
+                GameFile(GameFile.Place.EXTERNAL_FILES, "intro.3gp"),
+                GameFile(GameFile.Place.EXTERNAL_FILES, "editor_menu.bytes"),
+                GameFile(GameFile.Place.EXTERNAL_FILES, "UnityCache/Shared/9adc6b8601869fd8ba405487d670c3af561925f6/__info"),
+            ),
+            oldUnityCache = true,
+        ),
         // RoboCop 3.0.6: 58.8 fps in the first lesson.
         sharpOffline("com.glu.robocop", 1309),
         // Deer Hunter Reloaded 3.8.2: 59 fps.
