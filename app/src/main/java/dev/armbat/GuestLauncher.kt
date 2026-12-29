@@ -3816,9 +3816,23 @@ class GuestLauncher(private val host: Activity) {
         if (!GuestScreen.widescreen(host)) {
             return if (landscape) height to width else width to height
         }
-        val panel = host.resources.displayMetrics
-        val ratio = maxOf(panel.widthPixels, panel.heightPixels).toFloat() /
-            minOf(panel.widthPixels, panel.heightPixels)
+        val metrics = host.resources.displayMetrics
+        val (panelWidth, panelHeight) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = if (host.isInMultiWindowMode) {
+                host.windowManager.currentWindowMetrics.bounds
+            } else {
+                host.windowManager.maximumWindowMetrics.bounds
+            }
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                bounds.width() to bounds.height()
+            } else {
+                metrics.widthPixels to metrics.heightPixels
+            }
+        } else {
+            metrics.widthPixels to metrics.heightPixels
+        }
+        val ratio = maxOf(panelWidth, panelHeight).toFloat() /
+            minOf(panelWidth, panelHeight)
         val short = minOf(width, height)
         val long = (short * ratio).toInt()
         return if (landscape) long to short else short to long
@@ -3887,15 +3901,18 @@ class GuestLauncher(private val host: Activity) {
         // The one mode this screen reports has the rate asked for here, 60 when
         // none is: the guest's Display then says what its window asked the panel for.
         val rate = GuestFrameRate.chosen
+        // Keep armbat-guest OFF (it is never rendered into) by passing a null
+        // surface so Android 16 PointerChoreographer does not hijack the mouse
+        // cursor viewport to the virtual display.
         val display = if (rate != FrameRates.RATE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             manager.createVirtualDisplay(
                 VirtualDisplayConfig.Builder("armbat-guest", width, height, densityDpi)
-                    .setSurface(surface)
+                    .setSurface(null)
                     .setRequestedRefreshRate(rate)
                     .build(),
             )
         } else {
-            manager.createVirtualDisplay("armbat-guest", width, height, densityDpi, surface, 0)
+            manager.createVirtualDisplay("armbat-guest", width, height, densityDpi, null, 0)
         } ?: throw IllegalStateException("the platform gave no virtual screen")
         ArmbatLog.i(TAG, "display: the guest reads ${display.display.refreshRate} Hz")
         return VirtualScreen(display, surface, texture)
