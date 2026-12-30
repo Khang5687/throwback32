@@ -174,6 +174,7 @@ class GuestDexRedirectPropertyTest {
             "dev.armbat.GuestRemoteViews" to VIEWS,
             "dev.armbat.GuestRemoteViews" to "Landroid/os/Parcel;",
             "dev.armbat.GuestRemoteViews" to "Landroid/widget/RemoteViews\$DrawInstructions;",
+            "dev.armbat.GuestMicrophone" to "IIIII",
         )
     }
 }

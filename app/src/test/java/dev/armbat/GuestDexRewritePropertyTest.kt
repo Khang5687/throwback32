@@ -473,7 +473,7 @@ internal class MadeDex(
                 4 -> call(STAYS.random(random))
                 5 -> call(PlatformCall(listOf(owner, "Lcom/example/D0C0;", "Landroid/app/AlertDialog;", "Landroid/widget/Toast;").random(random), "show", emptyList(), "V", Opcode.INVOKE_VIRTUAL))
                 6 -> allocate(DEX_LOADER)
-                else -> allocate(listOf(REMOTE_VIEWS, MEMORY_LOADER).random(random))
+                else -> allocate(listOf(REMOTE_VIEWS, MEMORY_LOADER, AUDIO_RECORD).random(random))
             }
             if (random.nextInt(3) == 0) plain()
         }
@@ -512,6 +512,7 @@ internal class MadeDex(
             val parameters = when (type) {
                 DEX_LOADER -> LOADER_PARAMETERS
                 REMOTE_VIEWS -> listOf("Ljava/lang/String;", "I")
+                AUDIO_RECORD -> List(5) { "I" }
                 else -> listOf("Ljava/nio/ByteBuffer;", "Ljava/lang/ClassLoader;")
             }
             val made = 5 + depth
@@ -529,7 +530,7 @@ internal class MadeDex(
                 )
             }
             if (leaves && random.nextBoolean()) leave(if (random.nextBoolean()) receiver.coerceAtMost(15) else 0) else if (random.nextInt(3) == 0) either()
-            val range = receiver > 15 || random.nextInt(3) == 0
+            val range = receiver > 15 || parameters.size > 4 || random.nextInt(3) == 0
             if (range && receiver + parameters.size >= locals) {
                 out.addInstruction(BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, receiver))
                 receiver = 0
@@ -624,6 +625,7 @@ internal class MadeDex(
         const val DEX_LOADER = "Ldalvik/system/DexClassLoader;"
         const val MEMORY_LOADER = "Ldalvik/system/InMemoryDexClassLoader;"
         const val REMOTE_VIEWS = "Landroid/widget/RemoteViews;"
+        const val AUDIO_RECORD = "Landroid/media/AudioRecord;"
         private const val STRING = "Ljava/lang/String;"
         val LOADER_PARAMETERS = listOf(STRING, STRING, STRING, "Ljava/lang/ClassLoader;")
 
@@ -712,6 +714,7 @@ internal object DexText {
         MadeDex.DEX_LOADER to "Ldev/armbat/GuestDexClassLoader;",
         MadeDex.MEMORY_LOADER to "Ldev/armbat/GuestInMemoryDexClassLoader;",
         MadeDex.REMOTE_VIEWS to "Ldev/armbat/GuestRemoteViews;",
+        MadeDex.AUDIO_RECORD to "Ldev/armbat/GuestMicrophone;",
     )
 
     fun of(type: ClassDef, moves: Moves? = null): List<String> {
