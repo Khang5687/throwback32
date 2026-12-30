@@ -1,7 +1,8 @@
 # Games and apps we tested
 
-These are our own tests. What players report is in the
-[game list](https://throwback32.netlify.app/works/) on the website.
+These are our own tests, except "Measured by players". More of what players
+report is in the [game list](https://throwback32.netlify.app/works/) on the
+website.
 
 The tables below come from a OnePlus 13 (Android 16) with old 32-bit APKs,
 November 2026.
@@ -139,6 +140,14 @@ storage, touch, sensors, crash handling and JIT probes. Two fail by design: the
 game runs in a 64-bit process, and Google Play billing is not there.
 
 Tried a game that is not here? [Tell us how it went](https://github.com/Khang5687/throwback32/issues/new/choose).
+
+## Measured by players
+
+We did not repeat these.
+
+| Game | Phone | What the player saw | FPS | Player |
+|---|---|---|---|---|
+| Minecraft Pocket Edition 1.1.4.51 | Nothing Phone (3a), Snapdragon 7s Gen 3, Android 16, no 32-bit support | In a world at 22 chunks. Touch, vibration, widescreen and typing work, with 0.1.8 and [his own changes](https://github.com/Khang5687/throwback32/pull/2) | About 46 standing, 34 to 41 moving | [CoolestEnoch](https://github.com/CoolestEnoch), December 2026 |
 
 ## Issues with one game
 

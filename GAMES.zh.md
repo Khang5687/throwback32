@@ -1,6 +1,6 @@
 # 我们测试过的游戏和应用
 
-这些是我们自己的测试。玩家的反馈见网站上的[游戏列表](https://throwback32.netlify.app/zh/works/)。
+除了“玩家的测试”一节，这些都是我们自己的测试。更多玩家反馈见网站上的[游戏列表](https://throwback32.netlify.app/zh/works/)。
 
 下面的表格来自 2026 年 11 月在 OnePlus 13（Android 16）上用旧的 32 位 APK 做的测试。
 
@@ -134,6 +134,14 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也没有 Google Play 结算。
 
 试过不在表里的游戏？[告诉我们结果](https://github.com/Khang5687/throwback32/issues/new/choose)。
+
+## 玩家的测试
+
+这些结果我们没有重新测试过。
+
+| 游戏 | 手机 | 玩家看到的结果 | FPS | 玩家 |
+|---|---|---|---|---|
+| Minecraft Pocket Edition 1.1.4.51（我的世界） | Nothing Phone (3a)，Snapdragon 7s Gen 3，Android 16，不提供 32 位支持 | 在世界中，22 区块视距。触控、震动、宽屏和输入文字都正常，使用 0.1.8 加上[他自己的改动](https://github.com/Khang5687/throwback32/pull/2) | 站立约 46，移动时 34 到 41 | [CoolestEnoch](https://github.com/CoolestEnoch)，2026 年 12 月 |
 
 ## 单个游戏的问题
 
