@@ -319,11 +319,12 @@ private fun RootAppRow(
 
 @Composable
 private fun WaitingReportRow(report: CrashReport, onOpen: () -> Unit) {
+    val kind = ScreenWords(LocalContext.current.resources).kind(report.crash.kind)
     ListItem(
         modifier = Modifier.clickable(onClick = onOpen),
         leadingContent = { GameIcon(report.iconPath, report.game.label, Modifier.size(40.dp)) },
         headlineContent = { Text(report.game.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        supportingContent = { Text("${report.crash.kind.label} · ${relativeTime(report.time)}", maxLines = 1) },
+        supportingContent = { Text("$kind · ${relativeTime(report.time)}", maxLines = 1) },
         trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = stringResource(R.string.root_review)) },
     )
 }

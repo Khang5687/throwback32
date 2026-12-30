@@ -5,8 +5,8 @@
     <string name="clear_search">Borrar búsqueda</string>
     <string name="close_search">Cerrar búsqueda</string>
     <string name="search_empty">Ningún juego coincide.</string>
-    <string name="empty_title">SIN APLICACIONES</string>
-    <string name="empty_hint">Añade un APK para empezar.</string>
+    <string name="empty_title">Aún no hay juegos</string>
+    <string name="empty_hint">Pulsa «Añadir juego» y elige un archivo APK, .apks o .xapk. Elige los APK divididos y los archivos .obb junto con el juego.</string>
     <string name="add_game">Añadir juego</string>
     <string name="back">Atrás</string>
 
@@ -29,7 +29,7 @@
     <string name="about_licence_text">GPL-3.0-or-later para la obra combinada y cada cambio de Throwback32; el código original de armbat sigue siendo Apache-2.0.</string>
     <string name="cancel">CANCELAR</string>
 
-    <string name="launch">INICIAR</string>
+    <string name="launch">Jugar</string>
     <string name="resume_game">CONTINUAR</string>
     <string name="close_game">CERRAR JUEGO</string>
     <string name="game_running">En ejecución</string>
@@ -97,8 +97,8 @@
     <string name="unit_kb">KB</string>
 
     <plurals name="app_count">
-        <item quantity="one">%d APP</item>
-        <item quantity="other">%d APPS</item>
+        <item quantity="one">%d juego</item>
+        <item quantity="other">%d juegos</item>
     </plurals>
     <string name="log_level">Nivel de registro</string>
     <string name="log_level_off">Apagado</string>
@@ -191,6 +191,25 @@
     <string name="crash_item_frames">Pila del juego</string>
     <string name="crash_item_log">Registro de Throwback32</string>
     <string name="crash_item_note">Tu nota</string>
+    <string name="crash_value_page_size">páginas de %1$d bytes</string>
+    <string name="crash_value_kind_java">Excepción de Java</string>
+    <string name="crash_value_kind_native">Fallo nativo</string>
+    <string name="crash_value_kind_abort">Cancelación (abort)</string>
+    <string name="crash_value_kind_anr">No responde</string>
+    <string name="crash_value_kind_memory">Cerrado por falta de memoria</string>
+    <string name="crash_value_signal">señal %1$d</string>
+    <string name="crash_value_platform">sistema: %1$s</string>
+    <string name="crash_value_process">proceso de servicio %1$s</string>
+    <string name="crash_value_registers">%1$s, con registros de la CPU</string>
+    <string name="crash_value_none">Ninguna</string>
+    <plurals name="crash_value_lines">
+        <item quantity="one">%1$d línea</item>
+        <item quantity="other">%1$d líneas</item>
+    </plurals>
+    <plurals name="crash_value_last_lines">
+        <item quantity="one">Última %1$d línea</item>
+        <item quantity="other">Últimas %1$d líneas</item>
+    </plurals>
 
     <string name="root_mode_on">Modo root: activado</string>
     <string name="root_mode_off">Modo root: desactivado</string>

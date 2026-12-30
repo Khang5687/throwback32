@@ -5,8 +5,8 @@
     <string name="clear_search">Очистить поиск</string>
     <string name="close_search">Закрыть поиск</string>
     <string name="search_empty">Подходящих игр нет.</string>
-    <string name="empty_title">ПУСТО</string>
-    <string name="empty_hint">Добавьте APK, чтобы начать.</string>
+    <string name="empty_title">Пока нет игр</string>
+    <string name="empty_hint">Нажмите «Добавить игру» и выберите файл APK, .apks или .xapk. Split APK и файлы .obb выбирайте вместе с игрой.</string>
     <string name="add_game">Добавить игру</string>
     <string name="back">Назад</string>
 
@@ -29,7 +29,7 @@
     <string name="about_licence_text">GPL-3.0-or-later для объединённого произведения и всех изменений Throwback32; исходный код armbat остаётся под Apache-2.0.</string>
     <string name="cancel">ОТМЕНА</string>
 
-    <string name="launch">ЗАПУСТИТЬ</string>
+    <string name="launch">Играть</string>
     <string name="resume_game">ПРОДОЛЖИТЬ</string>
     <string name="close_game">ЗАКРЫТЬ ИГРУ</string>
     <string name="game_running">Запущена</string>
@@ -97,10 +97,10 @@
     <string name="unit_kb">КБ</string>
 
     <plurals name="app_count">
-        <item quantity="one">%d ПРИЛОЖЕНИЕ</item>
-        <item quantity="few">%d ПРИЛОЖЕНИЯ</item>
-        <item quantity="many">%d ПРИЛОЖЕНИЙ</item>
-        <item quantity="other">%d ПРИЛОЖЕНИЯ</item>
+        <item quantity="one">%d игра</item>
+        <item quantity="few">%d игры</item>
+        <item quantity="many">%d игр</item>
+        <item quantity="other">%d игры</item>
     </plurals>
     <string name="log_level">Уровень лога</string>
     <string name="log_level_off">Выкл</string>
@@ -197,6 +197,29 @@
     <string name="crash_item_frames">Стек игры</string>
     <string name="crash_item_log">Журнал Throwback32</string>
     <string name="crash_item_note">Ваша заметка</string>
+    <string name="crash_value_page_size">страницы по %1$d байт</string>
+    <string name="crash_value_kind_java">Исключение Java</string>
+    <string name="crash_value_kind_native">Нативный сбой</string>
+    <string name="crash_value_kind_abort">Аварийная остановка</string>
+    <string name="crash_value_kind_anr">Не отвечает</string>
+    <string name="crash_value_kind_memory">Закрыта из-за нехватки памяти</string>
+    <string name="crash_value_signal">сигнал %1$d</string>
+    <string name="crash_value_platform">платформа: %1$s</string>
+    <string name="crash_value_process">служебный процесс %1$s</string>
+    <string name="crash_value_registers">%1$s, с регистрами процессора</string>
+    <string name="crash_value_none">Нет</string>
+    <plurals name="crash_value_lines">
+        <item quantity="one">%1$d строка</item>
+        <item quantity="few">%1$d строки</item>
+        <item quantity="many">%1$d строк</item>
+        <item quantity="other">%1$d строки</item>
+    </plurals>
+    <plurals name="crash_value_last_lines">
+        <item quantity="one">Последняя %1$d строка</item>
+        <item quantity="few">Последние %1$d строки</item>
+        <item quantity="many">Последние %1$d строк</item>
+        <item quantity="other">Последние %1$d строки</item>
+    </plurals>
 
     <string name="root_mode_on">Root-режим: вкл.</string>
     <string name="root_mode_off">Root-режим: выкл.</string>

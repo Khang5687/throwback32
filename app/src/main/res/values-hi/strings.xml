@@ -5,8 +5,8 @@
     <string name="clear_search">खोज मिटाएं</string>
     <string name="close_search">खोज बंद करें</string>
     <string name="search_empty">कोई गेम मेल नहीं खाता।</string>
-    <string name="empty_title">कोई ऐप नहीं</string>
-    <string name="empty_hint">शुरू करने के लिए APK जोड़ें।</string>
+    <string name="empty_title">अभी कोई गेम नहीं</string>
+    <string name="empty_hint">“गेम जोड़ें” पर टैप करें और APK, .apks या .xapk फ़ाइल चुनें। स्प्लिट APK और .obb फ़ाइलें गेम के साथ ही चुनें।</string>
     <string name="add_game">गेम जोड़ें</string>
     <string name="back">वापस जाएं</string>
 
@@ -29,7 +29,7 @@
     <string name="about_licence_text">संयुक्त कृति और Throwback32 के हर बदलाव के लिए GPL-3.0-or-later; armbat का मूल कोड Apache-2.0 ही रहता है।</string>
     <string name="cancel">रद्द करें</string>
 
-    <string name="launch">चलाएँ</string>
+    <string name="launch">खेलें</string>
     <string name="resume_game">जारी रखें</string>
     <string name="close_game">गेम बंद करें</string>
     <string name="game_running">चल रहा है</string>
@@ -97,8 +97,8 @@
     <string name="unit_kb">KB</string>
 
     <plurals name="app_count">
-        <item quantity="one">%d ऐप</item>
-        <item quantity="other">%d ऐप्स</item>
+        <item quantity="one">%d गेम</item>
+        <item quantity="other">%d गेम</item>
     </plurals>
     <string name="log_level">लॉग स्तर</string>
     <string name="log_level_off">बंद</string>
@@ -190,6 +190,25 @@
     <string name="crash_item_frames">गेम स्टैक</string>
     <string name="crash_item_log">Throwback32 लॉग</string>
     <string name="crash_item_note">आपका नोट</string>
+    <string name="crash_value_page_size">%1$d-बाइट पेज</string>
+    <string name="crash_value_kind_java">Java एक्सेप्शन</string>
+    <string name="crash_value_kind_native">नेटिव क्रैश</string>
+    <string name="crash_value_kind_abort">अबॉर्ट</string>
+    <string name="crash_value_kind_anr">जवाब नहीं दे रहा</string>
+    <string name="crash_value_kind_memory">मेमोरी की वजह से बंद</string>
+    <string name="crash_value_signal">सिग्नल %1$d</string>
+    <string name="crash_value_platform">प्लेटफ़ॉर्म: %1$s</string>
+    <string name="crash_value_process">सर्विस प्रोसेस %1$s</string>
+    <string name="crash_value_registers">%1$s, CPU रजिस्टर के साथ</string>
+    <string name="crash_value_none">कुछ नहीं</string>
+    <plurals name="crash_value_lines">
+        <item quantity="one">%1$d लाइन</item>
+        <item quantity="other">%1$d लाइनें</item>
+    </plurals>
+    <plurals name="crash_value_last_lines">
+        <item quantity="one">आखिरी %1$d लाइन</item>
+        <item quantity="other">आखिरी %1$d लाइनें</item>
+    </plurals>
 
     <string name="root_mode_on">रूट मोड: चालू</string>
     <string name="root_mode_off">रूट मोड: बंद</string>

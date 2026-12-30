@@ -12,6 +12,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.IOException
 
 /**
@@ -19,6 +20,7 @@ import java.io.IOException
  * are installed, and a game catches only the IOException it promises.
  */
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [31])
 class GuestPushTest {
     /** As the library in the archive: register does [answer]. */
     class Messaging(private val answer: (List<String>) -> String?) {

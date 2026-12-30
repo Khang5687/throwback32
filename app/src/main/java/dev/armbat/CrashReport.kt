@@ -22,6 +22,35 @@ enum class CrashKind(val wire: String, val label: String) {
     }
 }
 
+/**
+ * The words [CrashReport.contents] writes around a report's values. What is
+ * sent, shared or filed as a GitHub issue uses [English]; only the review
+ * screen passes the player's own.
+ */
+interface CrashWords {
+    fun pageSize(bytes: Long): String
+    fun kind(kind: CrashKind): String
+    fun signal(number: Int): String
+    fun platform(reason: String): String
+    fun serviceProcess(name: String): String
+    fun playedFor(stamp: String, minutes: Long): String
+    fun frames(count: Int, registers: Boolean): String
+    fun log(count: Int): String
+    val none: String
+
+    object English : CrashWords {
+        override fun pageSize(bytes: Long) = "$bytes-byte pages"
+        override fun kind(kind: CrashKind) = kind.label
+        override fun signal(number: Int) = "signal $number"
+        override fun platform(reason: String) = "platform: $reason"
+        override fun serviceProcess(name: String) = "service process $name"
+        override fun playedFor(stamp: String, minutes: Long) = "$stamp · after $minutes min of play"
+        override fun frames(count: Int, registers: Boolean) = "$count lines" + if (registers) ", with CPU registers" else ""
+        override fun log(count: Int) = "Last $count lines"
+        override val none = "None"
+    }
+}
+
 /** A GitHub issue the server matched a report to. */
 data class KnownIssue(val number: Int, val title: String, val url: String, val status: String)
 
@@ -100,7 +129,7 @@ data class CrashReport(
     data class Item(val key: String, val section: String, val label: String, val value: String)
 
     /** Everything the report carries, in the order the review screen lists it. */
-    fun contents(): List<Item> = listOf(
+    fun contents(words: CrashWords = CrashWords.English): List<Item> = listOf(
         Item("game", "game", "Game", "${game.label} ${game.version} · ${game.packageName}"),
         Item(
             "app",
@@ -110,30 +139,30 @@ data class CrashReport(
                 .filter { it.isNotEmpty() }
                 .joinToString(" · "),
         ),
-        Item("phone", "phone", "Phone", "${phone.brand} ${phone.model} · ${phone.maker} · ${phone.soc} · ${phone.pageSize}-byte pages"),
+        Item("phone", "phone", "Phone", "${phone.brand} ${phone.model} · ${phone.maker} · ${phone.soc} · ${words.pageSize(phone.pageSize)}"),
         Item("android", "phone", "Android", "${phone.android} (API ${phone.sdk})"),
         Item(
             "crash",
             "crash",
             "Crash",
             listOfNotNull(
-                crash.kind.label,
-                crash.signal?.let { "signal $it" },
-                "platform: ${crash.exitReason}",
-                crash.process.ifEmpty { null }?.let { "service process $it" },
+                words.kind(crash.kind),
+                crash.signal?.let(words::signal),
+                words.platform(crash.exitReason),
+                crash.process.ifEmpty { null }?.let(words::serviceProcess),
             )
                 .joinToString(" · "),
         ),
         Item("point", "crash", "Crash point", crash.point),
-        Item("when", "crash", "When", whenText()),
-        Item("frames", "frames", "Guest frames", "${frames.size} lines" + if (frames.any { it.startsWith("r0 ") }) ", with CPU registers" else ""),
-        Item("log", "log", "Throwback32 log", "Last ${log.size} lines"),
-        Item("note", "note", "Your note", note.ifEmpty { "None" }),
+        Item("when", "crash", "When", whenText(words)),
+        Item("frames", "frames", "Guest frames", words.frames(frames.size, frames.any { it.startsWith("r0 ") })),
+        Item("log", "log", "Throwback32 log", words.log(log.size)),
+        Item("note", "note", "Your note", note.ifEmpty { words.none }),
     )
 
-    private fun whenText(): String {
+    private fun whenText(words: CrashWords): String {
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(time))
-        return if (playMillis > 0) "$stamp · after ${playMinutes()} min of play" else stamp
+        return if (playMillis > 0) words.playedFor(stamp, playMinutes()) else stamp
     }
 
     /** Whole minutes of play, at least 1 once the game ran at all. */

@@ -197,6 +197,25 @@
     <string name="crash_item_frames">Guest frames</string>
     <string name="crash_item_log">Throwback32 log</string>
     <string name="crash_item_note">Your note</string>
+    <string name="crash_value_page_size">%1$d-byte pages</string>
+    <string name="crash_value_kind_java">Java exception</string>
+    <string name="crash_value_kind_native">Native crash</string>
+    <string name="crash_value_kind_abort">Abort</string>
+    <string name="crash_value_kind_anr">Not responding</string>
+    <string name="crash_value_kind_memory">Closed for memory</string>
+    <string name="crash_value_signal">signal %1$d</string>
+    <string name="crash_value_platform">platform: %1$s</string>
+    <string name="crash_value_process">service process %1$s</string>
+    <string name="crash_value_registers">%1$s, with CPU registers</string>
+    <string name="crash_value_none">None</string>
+    <plurals name="crash_value_lines">
+        <item quantity="one">%1$d lines</item>
+        <item quantity="other">%1$d lines</item>
+    </plurals>
+    <plurals name="crash_value_last_lines">
+        <item quantity="one">Last %1$d lines</item>
+        <item quantity="other">Last %1$d lines</item>
+    </plurals>
 
     <!-- Root mode home (RootHome.kt): shown while the root module is installed. -->
     <string name="root_mode_on">Root mode: on</string>

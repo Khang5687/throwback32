@@ -9,6 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
@@ -217,6 +218,45 @@ class CrashReportTest {
         val inGame = build(nativeLog, null)!!
         assertFalse(inGame.crash.inService)
         assertFalse(inGame.toJson().getJSONObject("crash").has("process"))
+    }
+
+    /**
+     * The review screen speaks the player's language; what is sent, shared and
+     * filed as an issue under Spanish is the English one, byte for byte.
+     */
+    @Test
+    fun onlyTheScreenChangesLanguage() {
+        val crashed = CrashReportBuilder.build(
+            "B1C2D3E4", 361_000L, session.copy(process = "com.example.game:push"),
+            CrashReportBuilder.Exit("crash-native", 11, ""), nativeLog, app, phone,
+        )!!
+        val reports = CrashKind.entries.map { crashed.copy(crash = crashed.crash.copy(kind = it)) } +
+            crashed.copy(frames = listOf("r0 00000000"), log = listOf("one line"), note = "opened the door")
+        fun sent(report: CrashReport) =
+            listOf(report.toJson().toString(), report.toText(), GitHubIssue.title(report), GitHubIssue.url(report))
+        fun screen(report: CrashReport) = report.contents(ScreenWords(RuntimeEnvironment.getApplication().resources))
+
+        RuntimeEnvironment.setQualifiers("en")
+        val english = reports.map(::sent)
+        // The English strings of the screen are the words that are sent.
+        for (report in reports) assertEquals(report.contents(), screen(report))
+
+        RuntimeEnvironment.setQualifiers("es")
+        assertEquals(english, reports.map(::sent))
+        val spanish = screen(crashed).associate { it.key to it.value }
+        assertTrue(spanish["phone"]!!.endsWith("· páginas de 16384 bytes"))
+        assertEquals("Fallo nativo · señal 11 · sistema: crash-native · proceso de servicio com.example.game:push", spanish["crash"])
+        assertTrue(spanish["when"]!!.endsWith("· tras 6 min de juego"))
+        assertEquals("3 líneas", spanish["frames"])
+        assertEquals("Últimas 2 líneas", spanish["log"])
+        assertEquals("Ninguna", spanish["note"])
+        val oneLine = screen(reports.last()).associate { it.key to it.value }
+        assertEquals("1 línea, con registros de la CPU", oneLine["frames"])
+        assertEquals("Última 1 línea", oneLine["log"])
+        for (report in reports.take(CrashKind.entries.size)) {
+            val kind = screen(report).first { it.key == "crash" }.value.substringBefore(" · ")
+            assertFalse("${report.crash.kind} reads $kind", kind == report.crash.kind.label)
+        }
     }
 
     @Test

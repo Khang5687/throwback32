@@ -6,7 +6,7 @@
     <string name="clear_search">清除搜索内容</string>
     <string name="close_search">关闭搜索</string>
     <string name="search_empty">没有匹配的游戏。</string>
-    <string name="empty_title">没有应用</string>
+    <string name="empty_title">还没有游戏</string>
     <string name="empty_hint">点按“添加游戏”，选择 APK、.apks 或 .xapk 文件。拆分 APK 和 .obb 文件请与游戏一起选择。</string>
     <string name="add_game">添加游戏</string>
     <string name="back">返回</string>
@@ -30,7 +30,7 @@
     <string name="about_licence_text">合并后的作品及 Throwback32 的所有改动采用 GPL-3.0-or-later；armbat 的原始代码仍为 Apache-2.0。</string>
     <string name="cancel">取消</string>
 
-    <string name="launch">启动</string>
+    <string name="launch">开始游戏</string>
     <string name="resume_game">继续</string>
     <string name="close_game">关闭游戏</string>
     <string name="game_running">运行中</string>
@@ -98,7 +98,7 @@
     <string name="unit_kb">KB</string>
 
     <plurals name="app_count">
-        <item quantity="other">%d 个应用</item>
+        <item quantity="other">%d 个游戏</item>
     </plurals>
     <string name="log_level">日志级别</string>
     <string name="log_level_off">关闭</string>
@@ -189,6 +189,23 @@
     <string name="crash_item_frames">游戏调用栈</string>
     <string name="crash_item_log">Throwback32 日志</string>
     <string name="crash_item_note">你的备注</string>
+    <string name="crash_value_page_size">%1$d 字节内存页</string>
+    <string name="crash_value_kind_java">Java 异常</string>
+    <string name="crash_value_kind_native">原生代码崩溃</string>
+    <string name="crash_value_kind_abort">异常中止</string>
+    <string name="crash_value_kind_anr">无响应</string>
+    <string name="crash_value_kind_memory">因内存不足被关闭</string>
+    <string name="crash_value_signal">信号 %1$d</string>
+    <string name="crash_value_platform">系统记录：%1$s</string>
+    <string name="crash_value_process">服务进程 %1$s</string>
+    <string name="crash_value_registers">%1$s，含 CPU 寄存器</string>
+    <string name="crash_value_none">无</string>
+    <plurals name="crash_value_lines">
+        <item quantity="other">%1$d 行</item>
+    </plurals>
+    <plurals name="crash_value_last_lines">
+        <item quantity="other">最后 %1$d 行</item>
+    </plurals>
 
     <string name="root_mode_on">Root 模式：开</string>
     <string name="root_mode_off">Root 模式：关</string>

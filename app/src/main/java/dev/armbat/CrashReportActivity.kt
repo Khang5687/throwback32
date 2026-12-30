@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.Resources
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
@@ -410,7 +411,7 @@ internal fun CrashReviewScreen(
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     // One row per item the report carries; the JSON that is
                     // sent has these sections and no others (CrashReport.contents).
-                    for (item in report.contents()) {
+                    for (item in report.contents(ScreenWords(context.resources))) {
                         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                             Text(
                                 stringResource(contentLabel(item.key)),
@@ -566,6 +567,31 @@ private fun whenLine(context: Context, report: CrashReport): String {
     } else {
         time
     }
+}
+
+/** The review screen's words for [CrashReport.contents], in the player's language. */
+internal class ScreenWords(private val resources: Resources) : CrashWords {
+    override fun pageSize(bytes: Long) = resources.getString(R.string.crash_value_page_size, bytes)
+    override fun kind(kind: CrashKind) = resources.getString(
+        when (kind) {
+            CrashKind.JAVA -> R.string.crash_value_kind_java
+            CrashKind.NATIVE -> R.string.crash_value_kind_native
+            CrashKind.ABORT -> R.string.crash_value_kind_abort
+            CrashKind.ANR -> R.string.crash_value_kind_anr
+            CrashKind.MEMORY -> R.string.crash_value_kind_memory
+        },
+    )
+    override fun signal(number: Int) = resources.getString(R.string.crash_value_signal, number)
+    override fun platform(reason: String) = resources.getString(R.string.crash_value_platform, reason)
+    override fun serviceProcess(name: String) = resources.getString(R.string.crash_value_process, name)
+    override fun playedFor(stamp: String, minutes: Long) =
+        resources.getQuantityString(R.plurals.crash_play_time, minutes.toInt(), stamp, minutes.toInt())
+    override fun frames(count: Int, registers: Boolean): String {
+        val lines = resources.getQuantityString(R.plurals.crash_value_lines, count, count)
+        return if (registers) resources.getString(R.string.crash_value_registers, lines) else lines
+    }
+    override fun log(count: Int) = resources.getQuantityString(R.plurals.crash_value_last_lines, count, count)
+    override val none: String get() = resources.getString(R.string.crash_value_none)
 }
 
 /** The review screen's name for each item of [CrashReport.contents]. */
