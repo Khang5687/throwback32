@@ -93,6 +93,17 @@ class GuestScreenTest {
         23 to (1080 to 2430),
     )
 
+    /** Up to Android 14 displayMetrics is the window without its cutout and navigation bar; the picture covers those too. */
+    @Test
+    fun widescreenCountsTheCutoutAndTheNavigationBar() {
+        val panel = context.resources.displayMetrics
+        for ((width, height) in listOf(800 to 1650, 1700 to 750)) {
+            panel.widthPixels = width
+            panel.heightPixels = height
+            sizes(sharp = false, wide = true, 19 to (480 to 1080), 23 to (1080 to 2430))
+        }
+    }
+
     /** Checks each targetSdk's short and long side, upright and lying. */
     private fun sizes(sharp: Boolean, wide: Boolean, vararg expected: Pair<Int, Pair<Int, Int>>) {
         GuestScreen.setWidescreen(context, wide)

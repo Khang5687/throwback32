@@ -1,8 +1,9 @@
-// Modified for Throwback32: the size of a guest's screen is worked out here, and "Sharp picture" draws one old game at 1080.
+// Modified for Throwback32: the size of a guest's screen is worked out here, and "Sharp picture" draws one old game at 1080; widescreen has the shape of the whole window.
 package dev.armbat
 
 import android.content.Context
 import android.os.Build
+import android.view.WindowManager
 
 /**
  * How large a guest's screen is, and how much of the panel it takes.
@@ -73,14 +74,16 @@ object GuestScreen {
      * panel: these games scale their width and their height independently and
      * only lay out along the short side, so on a 19.5:9 phone the same
      * interface simply has more room, and the picture fills the display the way
-     * it does when the application is installed on the device.
+     * it does when the application is installed on the device. The panel is the
+     * window's whole size, because the picture covers all of it: up to Android
+     * 14 displayMetrics leaves out the cutout and the navigation bar, which
+     * left bars beside the picture, and other ones after a turn.
      */
     fun size(context: Context, targetSdk: Int, sharp: Boolean, landscape: Boolean): Pair<Int, Int> {
         val (short, eraLong) = if (sharp) MODERN else era(targetSdk)
         val long = if (widescreen(context)) {
-            val panel = context.resources.displayMetrics
-            val ratio = maxOf(panel.widthPixels, panel.heightPixels).toFloat() /
-                minOf(panel.widthPixels, panel.heightPixels)
+            val panel = context.getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+            val ratio = maxOf(panel.width(), panel.height()).toFloat() / minOf(panel.width(), panel.height())
             (short * ratio).toInt()
         } else {
             eraLong
