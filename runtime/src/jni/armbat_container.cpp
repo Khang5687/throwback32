@@ -916,9 +916,7 @@ Java_dev_armbat_GuestNatives_touch(JNIEnv* env, jobject /*self*/, jobject event)
         pointer.y = env->CallFloatMethod(event, methods.y, index);
         // A native activity whose window covers the display sees raw and local
         // coordinates in the same space; the guest's window is the whole virtual
-        // screen, so they agree here as well. The event's own raw coordinates
-        // describe the phone and are of no use to the guest: forwarding them
-        // made every position outside the letterbox land somewhere else.
+        // screen, so they agree here as well.
         pointer.raw_x = pointer.x;
         pointer.raw_y = pointer.y;
         pointer.pressure = env->CallFloatMethod(event, methods.pressure, index);

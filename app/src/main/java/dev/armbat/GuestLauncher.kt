@@ -18,6 +18,7 @@
 // Also: the guest's decor opens the soft keyboard while no view has the focus, keys reach the archive's input queue, and a window that asks for it makes room for the keyboard (GuestFrame).
 // Also: the size of the virtual screen is GuestScreen's, and "Sharp picture" is read once per launch, so a rotation keeps the size the game started with.
 // Also: a tested game starts with its tested settings (TestedSettings), and one that is too slow with them is found out (SlowGame).
+// Also: a touch has the guest's pixels in every value it answers, getRawX and the finger's size too (GuestFrame.inGame).
 package dev.armbat
 
 import android.app.Activity
@@ -1527,6 +1528,50 @@ class GuestLauncher(private val host: Activity) {
         }
 
         private var forwarding = false
+        private val fingers = Array(MAX_FINGERS) { MotionEvent.PointerProperties() }
+        private val places = Array(MAX_FINGERS) { MotionEvent.PointerCoords() }
+
+        /**
+         * [event] as the guest's own screen would have made it.
+         *
+         * Built anew: MotionEvent.transform changes getX and leaves getRawX and
+         * the finger's size in the panel's pixels. On a phone getRawX is getX in
+         * a window that fills the screen. Talking Larry measures with it how far
+         * a finger slid, and took a still finger for a stroke.
+         */
+        fun inGame(event: MotionEvent): MotionEvent {
+            val count = event.pointerCount
+            for (index in 0 until count) {
+                event.getPointerProperties(index, fingers[index])
+            }
+            fun read(sample: Int) {
+                for (index in 0 until count) {
+                    val place = places[index]
+                    if (sample < event.historySize) {
+                        event.getHistoricalPointerCoords(index, sample, place)
+                    } else {
+                        event.getPointerCoords(index, place)
+                    }
+                    place.x = (place.x - shiftX) / factor
+                    place.y = (place.y - shiftY) / factor
+                    place.touchMajor /= factor
+                    place.touchMinor /= factor
+                    place.toolMajor /= factor
+                    place.toolMinor /= factor
+                }
+            }
+            fun time(sample: Int) = if (sample < event.historySize) event.getHistoricalEventTime(sample) else event.eventTime
+            read(0)
+            val made = MotionEvent.obtain(
+                event.downTime, time(0), event.action, count, fingers, places, event.metaState, event.buttonState,
+                event.xPrecision, event.yPrecision, event.deviceId, event.edgeFlags, event.source, event.flags,
+            )
+            for (sample in 1..event.historySize) {
+                read(sample)
+                made.addBatch(time(sample), places, event.metaState)
+            }
+            return made
+        }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             // This frame is the guest's window: the one place an event enters
@@ -1545,11 +1590,7 @@ class GuestLauncher(private val host: Activity) {
                 // view tree that consumed the down is not offered the rest of it.
                 return false
             }
-            val scaled = MotionEvent.obtain(ev)
-            val matrix = android.graphics.Matrix()
-            matrix.setScale(1f / factor, 1f / factor)
-            matrix.postTranslate(-shiftX / factor, -shiftY / factor)
-            scaled.transform(matrix)
+            val scaled = inGame(ev)
             val handled = try {
                 // A window whose activity took the input queue reads touches
                 // there and nowhere else; the platform stops dispatching such a
@@ -4179,6 +4220,9 @@ class GuestLauncher(private val host: Activity) {
         // QueuedWork's one message, and how long its writes may take.
         private const val QUEUED_WORK_RUN = 1
         private const val PREFERENCES_WAIT_MS = 2_000L
+
+        /** MotionEvent's own limit, MAX_POINTERS. */
+        private const val MAX_FINGERS = 16
 
         /** How long a popup the archive opens behind the library may be seen. */
         private const val LATE_WINDOW_MS = 250L
