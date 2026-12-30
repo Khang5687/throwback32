@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row; importing: progress, and why a file was refused; the library screen's search, add and back; a game that is alive (Resume, Close). -->
 <resources>
-    <string name="app_name">Throwback32</string>
 
     <string name="search_hint">搜索</string>
     <string name="clear_search">清除搜索内容</string>
@@ -22,6 +21,13 @@
     <string name="about">关于</string>
     <string name="version_label">版本</string>
     <string name="about_description">在 64 位 Android 上运行 32 位 ARM 应用。</string>
+    <string name="about_credits">致谢</string>
+    <string name="about_credit_armbat">Throwback32 基于 dima-xd 的 armbat。</string>
+    <string name="about_credit_dynarmic">A32/T32 到 arm64 的 JIT（0BSD）。</string>
+    <string name="about_credit_thumb">whodfisbane 作品：另一个基于 Dynarmic 的应用内 32 位运行器。</string>
+    <string name="about_credit_thanks">感谢证明这件事可以做到。</string>
+    <string name="about_licence">许可证</string>
+    <string name="about_licence_text">合并后的作品及 Throwback32 的所有改动采用 GPL-3.0-or-later；armbat 的原始代码仍为 Apache-2.0。</string>
     <string name="cancel">取消</string>
 
     <string name="launch">启动</string>
@@ -132,6 +138,83 @@
     <string name="install_permission_title">允许安装更新</string>
     <string name="install_permission_detail">请在系统设置中允许 Throwback32 安装未知应用，然后再次点按“更新”。</string>
 
+    <string name="close">关闭</string>
+    <string name="crash_reports">崩溃报告</string>
+    <string name="crash_reports_note">报告有助于修复游戏。不会收集个人信息。</string>
+    <string name="crash_reports_question">游戏意外关闭时如何处理。</string>
+    <string name="crash_mode_ask">每次询问</string>
+    <string name="crash_mode_ask_detail">默认</string>
+    <string name="crash_mode_auto">自动发送</string>
+    <string name="crash_mode_auto_detail">仍会收到通知</string>
+    <string name="crash_mode_off">关闭</string>
+    <string name="crash_channel_name">崩溃报告</string>
+    <string name="crash_notification_title">%1$s 已停止运行</string>
+    <string name="crash_notification_title_service">%1$s：某个后台部分已停止</string>
+    <string name="crash_notification_text">点按查看发生了什么并报告</string>
+    <string name="crash_notification_sent">报告 #%1$s 已发送。点按查看详情。</string>
+    <string name="crash_title">崩溃报告</string>
+    <string name="crash_headline">游戏意外关闭。</string>
+    <string name="crash_headline_service">游戏的某个后台部分已停止。游戏可能仍在运行。</string>
+    <plurals name="crash_play_time">
+        <item quantity="other">%1$s · 游玩 %2$d 分钟后</item>
+    </plurals>
+    <string name="crash_note_label">当时你在做什么？</string>
+    <string name="crash_note_optional">可选</string>
+    <string name="crash_note_hint">例如：打开了地下室的门</string>
+    <string name="crash_contents">此报告包含的内容</string>
+    <string name="crash_private">不含个人文件。不含账号信息。</string>
+    <string name="crash_send">发送报告</string>
+    <string name="crash_sending">正在发送…</string>
+    <string name="crash_send_failed">无法发送（%1$s）。请重试，或使用 GitHub 或“分享”。</string>
+    <string name="crash_github">提交 GitHub issue</string>
+    <string name="crash_github_hint">GitHub 会在浏览器中打开，报告内容已填好。</string>
+    <string name="crash_share">分享报告</string>
+    <plurals name="crash_others">
+        <item quantity="other">另有 %d 人报告过此问题。</item>
+    </plurals>
+    <string name="crash_known_issues">查看此游戏的已知问题 ›</string>
+    <string name="crash_thanks">谢谢。</string>
+    <string name="crash_sent">报告 %1$s 已发送。</string>
+    <string name="crash_sent_detail">就这次崩溃与我们联系时，请提供报告 ID。修复会随常规更新发布。</string>
+    <string name="crash_known_issue">GitHub 上的已知问题</string>
+    <string name="crash_copy_id">复制报告 ID</string>
+    <string name="crash_track">在 GitHub 上跟踪</string>
+    <string name="crash_done">完成</string>
+    <string name="crash_report_id">报告 ID</string>
+    <string name="crash_item_game">游戏</string>
+    <string name="crash_item_phone">手机</string>
+    <string name="crash_item_crash">崩溃</string>
+    <string name="crash_item_point">崩溃位置</string>
+    <string name="crash_item_when">时间</string>
+    <string name="crash_item_frames">游戏调用栈</string>
+    <string name="crash_item_log">Throwback32 日志</string>
+    <string name="crash_item_note">你的备注</string>
+
+    <string name="root_mode_on">Root 模式：开</string>
+    <string name="root_mode_off">Root 模式：关</string>
+    <string name="root_module_version">模块 %1$s（%2$d）</string>
+    <string name="root_reboot_note">开关在重启后生效。</string>
+    <string name="root_turns_on">下次重启后开启。</string>
+    <string name="root_turns_off">下次重启后关闭。</string>
+    <string name="root_tango32_on">tango32 已开启。请在 %1$s 中关闭它，然后重启。</string>
+    <string name="root_switch_failed">无法更改开关。Throwback32 是否仍有 root 权限？</string>
+    <string name="root_apps">32 位应用</string>
+    <string name="root_frame_rate_failed">无法保存帧率。需要 root 权限和最新的模块。</string>
+    <string name="root_apps_empty">未安装 32 位应用。可在此添加游戏，或像其他应用一样安装。</string>
+    <string name="root_install_no_game">这些附加文件需要先有对应的游戏。请先添加游戏，再添加文件。</string>
+    <string name="root_install_other_version">已安装此游戏的另一个版本，Android 不会用这个版本覆盖它。请先卸载那个版本。这会删除它的游戏存档。</string>
+    <string name="root_install_off">Root 模式已关闭，因此 Android 不接受 32 位游戏。请开启它，重启后再试。</string>
+    <string name="root_install_failed">Android 未能安装：%1$s</string>
+    <string name="root_app_ok">正常</string>
+    <string name="root_app_last_crash">上次崩溃：%1$s</string>
+    <string name="root_reports">待发送的报告</string>
+    <string name="root_review">查看</string>
+    <string name="root_access_banner">已找到 root 模块。请在 %1$s &gt; 超级用户中允许 Throwback32，以便管理该模块。</string>
+    <string name="root_access_banner_any">已找到 root 模块。请在 root 管理器的超级用户列表中允许 Throwback32，以便管理该模块。</string>
+    <string name="root_open_manager">打开 %1$s</string>
+    <string name="root_open_manager_any">打开 root 管理器</string>
+    <string name="root_manager_any">root 管理器</string>
+
     <string name="works_ask">这个游戏能玩吗？</string>
     <string name="works_title">%1$s 能玩吗？</string>
     <string name="works_works">能玩</string>
@@ -164,6 +247,9 @@
     <string name="sharp_picture_detail">开：画面更清晰，但较慢的手机可能会变得更慢。关：游戏原本的画面大小。更改在游戏下次启动时生效。</string>
     <string name="offline">离线游玩</string>
     <string name="offline_detail">游戏没有网络，手机的网络不受影响。适用于一直等待服务器而卡住的老游戏。如果游戏需要下载文件，请先联网让它下载完。更改在游戏下次启动时生效。</string>
+    <string name="more">更多</string>
+    <string name="root_app_offline">离线运行</string>
+    <string name="root_offline_failed">无法更改“离线游玩”。需要 root 权限、最新的模块，以及 Android 15 或较新的 Android 14。飞行模式也能达到同样效果。</string>
     <!-- GuestPlayBox: 每次启动游戏时，若出现 Google 对话框，显示一条提示。 -->
     <string name="play_box_note">未安装 Google Play 服务。游戏的某些功能可能无法使用。</string>
 </resources>

@@ -2,8 +2,13 @@
 <!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row; a game that is alive (Resume, Close). -->
 <resources>
     <string name="search_hint">खोजें</string>
+    <string name="clear_search">खोज मिटाएं</string>
+    <string name="close_search">खोज बंद करें</string>
+    <string name="search_empty">कोई गेम मेल नहीं खाता।</string>
     <string name="empty_title">कोई ऐप नहीं</string>
     <string name="empty_hint">शुरू करने के लिए APK जोड़ें।</string>
+    <string name="add_game">गेम जोड़ें</string>
+    <string name="back">वापस जाएं</string>
 
     <string name="settings">सेटिंग्स</string>
     <string name="language">भाषा</string>
@@ -15,6 +20,13 @@
     <string name="about">परिचय</string>
     <string name="version_label">संस्करण</string>
     <string name="about_description">64-बिट Android पर 32-बिट ARM ऐप्स चलाता है।</string>
+    <string name="about_credits">श्रेय</string>
+    <string name="about_credit_armbat">Throwback32, dima-xd के armbat पर आधारित है।</string>
+    <string name="about_credit_dynarmic">A32/T32 से arm64 वाला JIT (0BSD)।</string>
+    <string name="about_credit_thumb">whodfisbane की तरफ़ से: Dynarmic पर बना, ऐप के अंदर 32-बिट चलाने वाला एक और टूल।</string>
+    <string name="about_credit_thanks">यह दिखाने के लिए धन्यवाद कि ऐसा हो सकता है।</string>
+    <string name="about_licence">लाइसेंस</string>
+    <string name="about_licence_text">संयुक्त कृति और Throwback32 के हर बदलाव के लिए GPL-3.0-or-later; armbat का मूल कोड Apache-2.0 ही रहता है।</string>
     <string name="cancel">रद्द करें</string>
 
     <string name="launch">चलाएँ</string>
@@ -42,6 +54,29 @@
     <string name="none">कोई नहीं</string>
     <string name="arm32_none_arm64">कोई नहीं (केवल ARM64)</string>
     <string name="arm32_none_java">कोई नहीं (केवल JAVA)</string>
+    <string name="import_title">गेम जोड़ा जा रहा है</string>
+    <string name="import_reading">फ़ाइल पढ़ी जा रही है…</string>
+    <string name="import_copying">कॉपी हो रही है… %1$d%%</string>
+    <string name="import_refused">%1$s नहीं जोड़ा जा सका</string>
+    <string name="import_several">सब कुछ नहीं जोड़ा गया</string>
+    <string name="import_files_added">गेम की फ़ाइलें जोड़ दी गईं</string>
+    <string name="import_files_added_detail">%1$s की अतिरिक्त फ़ाइलें अपनी जगह पर हैं।</string>
+    <string name="import_files_need_game">%1$s की फ़ाइलें अपनी जगह पर हैं। अब उसका APK जोड़ें।</string>
+    <string name="import_unreadable">फ़ाइल खराब है, या उसमें कोई गेम नहीं है।</string>
+    <string name="import_encrypted">यह फ़ाइल एन्क्रिप्टेड है। गेम को सादी APK, .apks या .xapk फ़ाइल के रूप में लें।</string>
+    <string name="import_incomplete">गेम का एक हिस्सा गायब है। बेस APK और उसके सभी स्प्लिट APK एक साथ चुनें।</string>
+    <string name="import_unnamed_files">इस फ़ाइल से पता नहीं चलता कि यह किस गेम की है। इसका नाम main.1.com.example.game.obb जैसा होना चाहिए।</string>
+    <string name="import_64bit">यह गेम पहले से 64-बिट है। इसे फ़ोन पर सामान्य तरीके से इंस्टॉल करें।</string>
+    <string name="import_other_processor">यह गेम किसी और तरह के प्रोसेसर (%1$s) के लिए है। इसका ARM 32-बिट संस्करण (armeabi-v7a) लें।</string>
+    <string name="import_newer_android">इस गेम के लिए Android %1$s या उससे नया संस्करण चाहिए।</string>
+    <string name="import_no_room">पर्याप्त खाली जगह नहीं है: इसे %1$s चाहिए और %2$s खाली है।</string>
+    <string name="import_not_saved">फ़ोन फ़ाइलें सहेज नहीं सका। स्टोरेज जाँचें और फिर कोशिश करें।</string>
+    <string name="game_copying">अभी कॉपी हो रही है। फ़िलहाल चुनी हुई फ़ाइल रखे रहें।</string>
+    <string name="game_no_room">कॉपी नहीं हुई: पर्याप्त खाली जगह नहीं है। चुनी हुई फ़ाइल रखें और कुछ जगह खाली करें।</string>
+    <string name="game_not_saved">कॉपी नहीं हुई: फ़ोन इसे सहेज नहीं सका। चुनी हुई फ़ाइल रखें।</string>
+    <string name="game_file_gone">चुनी हुई फ़ाइल अब नहीं है। गेम फिर से जोड़ें।</string>
+    <string name="game_file_changed">चुनी हुई फ़ाइल बदल दी गई है। गेम फिर से जोड़ें।</string>
+    <string name="game_file_damaged">चुनी हुई फ़ाइल खराब है। नई फ़ाइल लें और गेम फिर से जोड़ें।</string>
 
     <string name="error_already_added">पहले से जोड़ा गया</string>
     <string name="error_already_added_detail">%1$s पहले से लाइब्रेरी में है।</string>
@@ -102,6 +137,85 @@
     <string name="install_permission_title">अपडेट इंस्टॉल करने की अनुमति दें</string>
     <string name="install_permission_detail">सिस्टम सेटिंग्स में Throwback32 को अज्ञात ऐप इंस्टॉल करने की अनुमति दें, फिर दोबारा अपडेट करें चुनें।</string>
 
+    <string name="close">बंद करें</string>
+    <string name="crash_reports">क्रैश रिपोर्ट</string>
+    <string name="crash_reports_note">रिपोर्ट से गेम ठीक करने में मदद मिलती है। कोई निजी जानकारी इकट्ठा नहीं की जाती।</string>
+    <string name="crash_reports_question">जब कोई गेम अचानक बंद हो जाए तो क्या करें।</string>
+    <string name="crash_mode_ask">हर बार पूछें</string>
+    <string name="crash_mode_ask_detail">डिफ़ॉल्ट</string>
+    <string name="crash_mode_auto">अपने आप भेजें</string>
+    <string name="crash_mode_auto_detail">आपको सूचना फिर भी मिलेगी</string>
+    <string name="crash_mode_off">बंद</string>
+    <string name="crash_channel_name">क्रैश रिपोर्ट</string>
+    <string name="crash_notification_title">%1$s रुक गया</string>
+    <string name="crash_notification_title_service">%1$s: बैकग्राउंड वाला एक हिस्सा रुक गया</string>
+    <string name="crash_notification_text">क्या हुआ यह देखने और रिपोर्ट करने के लिए टैप करें</string>
+    <string name="crash_notification_sent">रिपोर्ट #%1$s भेज दी गई। विवरण के लिए टैप करें।</string>
+    <string name="crash_title">क्रैश रिपोर्ट</string>
+    <string name="crash_headline">गेम अचानक बंद हो गया।</string>
+    <string name="crash_headline_service">गेम का बैकग्राउंड वाला एक हिस्सा रुक गया। हो सकता है गेम अभी भी चल रहा हो।</string>
+    <plurals name="crash_play_time">
+        <item quantity="one">%1$s · %2$d मिनट खेलने के बाद</item>
+        <item quantity="other">%1$s · %2$d मिनट खेलने के बाद</item>
+    </plurals>
+    <string name="crash_note_label">आप क्या कर रहे थे?</string>
+    <string name="crash_note_optional">वैकल्पिक</string>
+    <string name="crash_note_hint">जैसे, तहख़ाने का दरवाज़ा खोला</string>
+    <string name="crash_contents">इस रिपोर्ट में क्या है</string>
+    <string name="crash_private">कोई निजी फ़ाइल नहीं। खाते की कोई जानकारी नहीं।</string>
+    <string name="crash_send">रिपोर्ट भेजें</string>
+    <string name="crash_sending">भेजी जा रही है…</string>
+    <string name="crash_send_failed">भेजा नहीं जा सका (%1$s)। फिर कोशिश करें, या GitHub या शेयर करें का इस्तेमाल करें।</string>
+    <string name="crash_github">GitHub इश्यू खोलें</string>
+    <string name="crash_github_hint">GitHub आपके ब्राउज़र में भरी हुई रिपोर्ट के साथ खुलता है।</string>
+    <string name="crash_share">रिपोर्ट शेयर करें</string>
+    <plurals name="crash_others">
+        <item quantity="one">%d और व्यक्ति ने इसकी रिपोर्ट की।</item>
+        <item quantity="other">%d और लोगों ने इसकी रिपोर्ट की।</item>
+    </plurals>
+    <string name="crash_known_issues">इस गेम की ज्ञात समस्याएं देखें ›</string>
+    <string name="crash_thanks">धन्यवाद।</string>
+    <string name="crash_sent">रिपोर्ट %1$s भेज दी गई।</string>
+    <string name="crash_sent_detail">इस क्रैश के बारे में हमसे बात करें तो रिपोर्ट ID बताएं। सुधार सामान्य अपडेट में आते हैं।</string>
+    <string name="crash_known_issue">GitHub पर ज्ञात समस्या</string>
+    <string name="crash_copy_id">रिपोर्ट ID कॉपी करें</string>
+    <string name="crash_track">GitHub पर ट्रैक करें</string>
+    <string name="crash_done">हो गया</string>
+    <string name="crash_report_id">रिपोर्ट ID</string>
+    <string name="crash_item_game">गेम</string>
+    <string name="crash_item_phone">फ़ोन</string>
+    <string name="crash_item_crash">क्रैश</string>
+    <string name="crash_item_point">क्रैश की जगह</string>
+    <string name="crash_item_when">कब</string>
+    <string name="crash_item_frames">गेम स्टैक</string>
+    <string name="crash_item_log">Throwback32 लॉग</string>
+    <string name="crash_item_note">आपका नोट</string>
+
+    <string name="root_mode_on">रूट मोड: चालू</string>
+    <string name="root_mode_off">रूट मोड: बंद</string>
+    <string name="root_module_version">मॉड्यूल %1$s (%2$d)</string>
+    <string name="root_reboot_note">स्विच रीबूट के बाद असर करता है।</string>
+    <string name="root_turns_on">अगले रीबूट के बाद चालू होगा।</string>
+    <string name="root_turns_off">अगले रीबूट के बाद बंद होगा।</string>
+    <string name="root_tango32_on">tango32 चालू है। इसे %1$s में बंद करें, फिर रीबूट करें।</string>
+    <string name="root_switch_failed">स्विच बदला नहीं जा सका। क्या Throwback32 को अब भी रूट की अनुमति है?</string>
+    <string name="root_apps">32-बिट ऐप्स</string>
+    <string name="root_frame_rate_failed">फ़्रेम रेट सेव नहीं हो सका। इसके लिए रूट और सबसे नया मॉड्यूल चाहिए।</string>
+    <string name="root_apps_empty">कोई 32-बिट ऐप इंस्टॉल नहीं है। यहाँ गेम जोड़ें, या उसे किसी भी ऐप की तरह इंस्टॉल करें।</string>
+    <string name="root_install_no_game">इन अतिरिक्त फ़ाइलों के लिए पहले उनका गेम चाहिए। पहले गेम जोड़ें, फिर फ़ाइलें।</string>
+    <string name="root_install_other_version">इस गेम का कोई और संस्करण इंस्टॉल है, और Android इसे उसके ऊपर इंस्टॉल नहीं करेगा। पहले उसे अनइंस्टॉल करें। इससे उसके सहेजे गए गेम मिट जाते हैं।</string>
+    <string name="root_install_off">रूट मोड बंद है, इसलिए Android 32-बिट गेम नहीं लेता। इसे चालू करें, रीबूट करें और फिर कोशिश करें।</string>
+    <string name="root_install_failed">Android ने इसे इंस्टॉल नहीं किया: %1$s</string>
+    <string name="root_app_ok">ठीक</string>
+    <string name="root_app_last_crash">पिछला क्रैश: %1$s</string>
+    <string name="root_reports">भेजे जाने के इंतज़ार में रिपोर्ट</string>
+    <string name="root_review">देखें</string>
+    <string name="root_access_banner">रूट मॉड्यूल मिला। इसे मैनेज करने के लिए %1$s &gt; Superuser में Throwback32 को अनुमति दें।</string>
+    <string name="root_access_banner_any">रूट मॉड्यूल मिला। इसे मैनेज करने के लिए अपने रूट मैनेजर की Superuser सूची में Throwback32 को अनुमति दें।</string>
+    <string name="root_open_manager">%1$s खोलें</string>
+    <string name="root_open_manager_any">रूट मैनेजर खोलें</string>
+    <string name="root_manager_any">अपने रूट मैनेजर</string>
+
     <string name="works_ask">क्या यह गेम चलता है?</string>
     <string name="works_title">क्या %1$s चलता है?</string>
     <string name="works_works">चलता है</string>
@@ -134,6 +248,9 @@
     <string name="sharp_picture_detail">चालू: तस्वीर ज़्यादा साफ़, लेकिन धीमा फ़ोन और धीमा हो सकता है। बंद: वह साइज़ जिसके लिए गेम बना था। बदलाव गेम की अगली शुरुआत से लागू होगा।</string>
     <string name="offline">ऑफ़लाइन खेलें</string>
     <string name="offline_detail">गेम को नेटवर्क नहीं मिलता; फ़ोन का नेटवर्क चालू रहता है। उन पुराने गेम के लिए जो सर्वर का इंतज़ार करते हुए अटक जाते हैं। अगर गेम फ़ाइलें डाउनलोड करता है, तो पहले उसे ऑनलाइन पूरा होने दें। बदलाव गेम के अगले स्टार्ट से लागू होगा।</string>
+    <string name="more">और</string>
+    <string name="root_app_offline">ऑफ़लाइन चलता है</string>
+    <string name="root_offline_failed">\"ऑफ़लाइन खेलें\" बदला नहीं जा सका। इसके लिए रूट, सबसे नया मॉड्यूल, और Android 15 या बाद वाला Android 14 चाहिए। फ़्लाइट मोड भी यही काम करता है।</string>
     <!-- GuestPlayBox: Google का बॉक्स दिखने पर हर गेम स्टार्ट पर एक नोट। -->
     <string name="play_box_note">Google Play सेवाएँ इंस्टॉल नहीं हैं। गेम की कुछ सुविधाएँ काम नहीं कर सकतीं।</string>
 </resources>
