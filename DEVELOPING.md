@@ -82,6 +82,13 @@ limit, cores and memory tagging.
   (Eyes 2.0, when an advert opened). `GuestSurfaces` tells `SurfaceView`, in the
   app and the root module; log line `surface: <view> left the window without
   telling SurfaceView, told it`. The render thread is not touched.
+- **Touches.** The picture is enlarged to the panel, so each touch is built anew
+  in the game's pixels (`GuestFrame.inGame`): place, `getRawX`, finger size and
+  history. `getRawX` equals `getX`, as in a window that fills the screen.
+  Android's own `MotionEvent.transform` leaves `getRawX` in the panel's pixels,
+  2.25 times too large for a 480 picture on a 1080 panel; Talking Larry took a
+  still finger for a stroke. App only: the root module does not enlarge. Not
+  covered: a full-screen dialog of the game's own (`GuestWindows`).
 - **No Google services.** The push library inside some games crashes without
   them, where it promises an `IOException` (Kendall & Kylie). `GuestDex` sends
   `GoogleCloudMessaging.register` to `GuestPush`, which gives that answer; log
