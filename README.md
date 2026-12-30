@@ -112,9 +112,14 @@ and install it in your root manager. Details, known issues and how to undo it:
 ## Report a problem
 
 When a game crashes, Throwback32 shows a notification. Tap it to read the
-report, then send it, open a GitHub issue with it, or share it. Nothing leaves
+report, then send it, open a GitHub issue with it, or share it. No report leaves
 your phone before you have seen it, unless you turn on automatic sending in
 Settings. It has no personal files or account info.
+
+Once a day the app downloads a small list of fixed games from GitHub; GitHub
+counts the downloads, which tells us roughly how many phones use the app, and
+the app sends no name, no ID and no game. Turning off **Check for updates** in
+Settings stops this, except while you wait for a game you ticked.
 
 Each game page also has **Does this game work?** Your answer (never your note)
 goes to the public game list. It counts once per install and game version, with
@@ -124,6 +129,10 @@ With Partly and Doesn't work you can tick **Add the log**, off by default. It
 sends up to 500 last lines of that game's last run, without account names,
 e-mail addresses, phone numbers or the names of your own files. Tap **Read the
 log** to see every line first. The log is never on the public list.
+
+After a report you can tick **Tell me when this game is fixed**. The app
+compares that list on your phone and shows a notification when the fix is out,
+or a line on the home screen without notifications.
 
 You can also [open an issue](https://github.com/Khang5687/throwback32/issues/new/choose).
 Security problems: see [SECURITY.md](SECURITY.md).

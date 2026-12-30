@@ -124,6 +124,11 @@ fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
                     Spacer(Modifier.size(12.dp))
                     Text(stringResource(R.string.works_sent), style = MaterialTheme.typography.bodyLarge)
                 }
+                if (verdict != WorksReport.Verdict.WORKS) {
+                    Spacer(Modifier.height(8.dp))
+                    val had = if (target.mode == WorksReport.Mode.APP) BuildConfig.VERSION_CODE else FixStore.module(context)
+                    TellMeBox(target.app.packageName, target.app.label, target.app.version, target.mode, had)
+                }
                 if (logRefused) {
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -209,6 +214,7 @@ fun WorksSheet(target: WorksTarget, onDismiss: () -> Unit) {
                             }
                             sending = false
                             result.onSuccess {
+                                FixNotices.answered(context, target.app.packageName, target.app.version, target.mode)
                                 logRefused = asksLog && addLog && !log.isNullOrEmpty() && it.log.isEmpty()
                                 sent = true
                             }.onFailure { error = context.getString(R.string.works_failed, it.message ?: it.javaClass.simpleName) }

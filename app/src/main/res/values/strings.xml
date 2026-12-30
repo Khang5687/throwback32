@@ -291,4 +291,20 @@
 
     <!-- GuestPlayBox: one note per game start when a Google box appears. -->
     <string name="play_box_note">Google Play services is not installed. Some game features may not work.</string>
+    <string name="fix_tell_me">Tell me when this game is fixed</string>
+    <string name="fix_tell_detail">The app looks once a day. Which games you have stays on your phone.</string>
+    <string name="fix_tell_blocked">Notifications are off. You will see it on the home screen.</string>
+    <string name="fix_line">Got a fix in %1$s</string>
+    <string name="fix_row">New fix</string>
+    <string name="fix_home">%1$s got a fix in %2$s</string>
+    <string name="fix_home_module">%1$s got a fix in module %2$s</string>
+    <string name="fix_try">Does it work now?</string>
+    <string name="fix_get">Get version %1$s</string>
+    <string name="fix_open">Open</string>
+    <string name="fix_notice_title">%1$s got a fix</string>
+    <string name="fix_notice_ready">Your version %1$s has the fix. Tap to try it.</string>
+    <string name="fix_notice_ready_module">Your module %1$s has the fix. Tap to try it.</string>
+    <string name="fix_notice_update">The fix is in update %1$s. Tap to get it.</string>
+    <string name="fix_notice_update_module">The fix is in module %1$s. Tap to see it.</string>
+    <string name="fix_channel">Game fixes</string>
 </resources>

@@ -235,6 +235,75 @@ The other ways, each with the old build installed again (`adb install -r -d`):
 | Wi-Fi off | `not now: no Wi-Fi` |
 | Another app is its update owner, or the maker's Android asks | `Android answers -1`, then the card on home |
 
+## Fix notices
+
+A player who ticks "Tell me when this game is fixed" (after a crash report, or
+after Partly or Doesn't work) is told by the app, without an account and without
+Google services. Everyone else who has a fixed game sees "Got a fix in 0.1.9" on
+its row and page until the line is closed or the game was played with the fix.
+
+The list is `fixes.json` in the repository root. The app does not read it there:
+it downloads the copy attached to the pre-release with the tag `fixes`
+(`FixCheck.PUBLISHED`; a pre-release, so "latest" never points at it). Format 1:
+
+```json
+{
+  "format": 1,
+  "fixes": [
+    {
+      "package": "com.eyesthegame.eyes",
+      "versions": ["2.0"],
+      "app": { "code": 10, "name": "0.1.9" },
+      "module": { "code": 9, "name": "0.2.7" },
+      "tip": { "en": "Short plain text", "ru": "..." }
+    }
+  ]
+}
+```
+
+- `package`: the game. `versions`: its version names the fix is about; leave it
+  out for all.
+- `app`, `module`: the first version of the app, or of the root module, that has
+  the fix (`code` is the version code). One of the two or both.
+- `tip`: optional, at most 200 characters a language (`en`, `es`, `hi`, `ru`,
+  `zh`); a missing language shows English.
+- The file is at most 64 KB and 500 entries. Anything wrong in it and the app
+  keeps the list it had. An app that does not know a later `format` does the
+  same.
+
+Publish a fix: add the entry, run `python3 tools/check_fixes.py`, commit, then
+upload the file to the `fixes` release. It may be there before the app release:
+the app says nothing about a version that is neither installed nor offered. Add
+only what was seen to work on a phone. Keep old entries: a player may update
+months later.
+
+GitHub's download count of the file is a rough number of phones a day. A new
+upload starts that count at 0, so read it first:
+
+```bash
+gh api repos/Khang5687/throwback32/releases/tags/fixes --jq '.assets[].download_count'
+gh release upload fixes fixes.json --clobber
+```
+
+The first time, make the release:
+
+```bash
+gh release create fixes fixes.json --prerelease --title "List of fixed games" \
+  --notes "The app downloads this file once a day. See DEVELOPING.md, Fix notices."
+```
+
+On the phone: a job in `:report` (`FixCheck`), once a day on any network, fetches
+the whole file and compares it there, so no game name and no ID is sent. Once
+GitHub has answered with the file, the phone does not ask again that day (UTC),
+and the request carries no header of the app's own; keep both, or the count is
+wrong. With "Check for updates" off it runs only while a ticked box waits. A notice is posted
+once a game and fix, and only for a fix newer than what the game failed with.
+Without the notification permission home shows a line instead. Reports sent
+before the box existed get that line once. A debug build built with
+`-Ptb32.updatesPage=<page>` reads `<page>/fixes.json`. The log tag is `Armbat`:
+`fix check: <what came of it>`; run the job now with
+`adb shell cmd jobscheduler run -f <package> 1413624627`.
+
 ## Where files live
 
 The container keeps everything under one folder on shared storage: `armbat` in

@@ -85,6 +85,8 @@ fun RootHomeScreen(
     onOpenReport: (CrashReport) -> Unit,
     onSettings: () -> Unit,
     banner: @Composable () -> Unit = {},
+    /** The fix a game's row names, or null. */
+    fix: (RootApps.App) -> FoundFix? = { null },
 ) {
     Scaffold(
         topBar = {
@@ -135,6 +137,7 @@ fun RootHomeScreen(
                         onOffline = { onOffline(app, it) },
                         sixtyFps = state.sixtyFps == true,
                         onSixtyFps = onSixtyFps,
+                        fix = fix(app),
                     )
                 }
             }
@@ -215,6 +218,7 @@ private fun RootAppRow(
     onOffline: (Boolean) -> Unit,
     sixtyFps: Boolean,
     onSixtyFps: (Boolean) -> Unit,
+    fix: FoundFix?,
 ) {
     val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
@@ -233,17 +237,20 @@ private fun RootAppRow(
         leadingContent = { AppIcon(app.info, Modifier.size(48.dp)) },
         headlineContent = { Text(app.info.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
-            val crash = app.lastCrash
-            if (crash == null) {
-                val mode = if (offline) R.string.root_app_offline else R.string.root_app_ok
-                Text(listOf(app.info.version, stringResource(mode)).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 1)
-            } else {
-                Text(
-                    stringResource(R.string.root_app_last_crash, relativeTime(crash)),
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column {
+                val crash = app.lastCrash
+                if (crash == null) {
+                    val mode = if (offline) R.string.root_app_offline else R.string.root_app_ok
+                    Text(listOf(app.info.version, stringResource(mode)).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 1)
+                } else {
+                    Text(
+                        stringResource(R.string.root_app_last_crash, relativeTime(crash)),
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                fix?.let { Text(stringResource(R.string.fix_row), color = MaterialTheme.colorScheme.primary) }
             }
         },
         trailingContent = {

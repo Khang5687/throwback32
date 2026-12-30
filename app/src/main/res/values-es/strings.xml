@@ -273,4 +273,20 @@
     <string name="root_offline_failed">No se pudo cambiar \"Jugar sin conexión\". Necesita root, el módulo más reciente y Android 15 o un Android 14 de los últimos. El modo avión hace lo mismo.</string>
     <!-- GuestPlayBox: una nota por inicio de juego cuando aparece un aviso de Google. -->
     <string name="play_box_note">Los servicios de Google Play no están instalados. Es posible que algunas funciones del juego no funcionen.</string>
+    <string name="fix_tell_me">Avísame cuando arreglen este juego</string>
+    <string name="fix_tell_detail">La app mira una vez al día. Qué juegos tienes no sale de tu teléfono.</string>
+    <string name="fix_tell_blocked">Las notificaciones están desactivadas. Lo verás en la pantalla de inicio.</string>
+    <string name="fix_line">Arreglado en %1$s</string>
+    <string name="fix_row">Hay arreglo</string>
+    <string name="fix_home">%1$s: arreglado en %2$s</string>
+    <string name="fix_home_module">%1$s: arreglado en el módulo %2$s</string>
+    <string name="fix_try">¿Funciona ahora?</string>
+    <string name="fix_get">Obtener la versión %1$s</string>
+    <string name="fix_open">Abrir</string>
+    <string name="fix_notice_title">%1$s: hay un arreglo</string>
+    <string name="fix_notice_ready">Tu versión %1$s tiene el arreglo. Toca para probarlo.</string>
+    <string name="fix_notice_ready_module">Tu módulo %1$s tiene el arreglo. Toca para probarlo.</string>
+    <string name="fix_notice_update">El arreglo está en la actualización %1$s. Toca para obtenerla.</string>
+    <string name="fix_notice_update_module">El arreglo está en el módulo %1$s. Toca para verlo.</string>
+    <string name="fix_channel">Arreglos de juegos</string>
 </resources>

@@ -95,12 +95,18 @@ https://github.com/user-attachments/assets/996810bc-64ad-4fd8-850a-2c643f3a4c5c
 游戏崩溃时，Throwback32 会显示一条通知。点击通知查看报告，然后可以发送报告、用它打开 GitHub issue，或者分享它。
 除非你在设置中打开自动发送，否则在你看过之前，报告不会离开手机。报告不含个人文件或账号信息。
 
+应用每天从 GitHub 下载一次已修复游戏的小清单；GitHub 会统计下载次数，我们借此大致知道有多少手机在使用本应用，应用不会发送姓名、任何标识或游戏信息。
+在设置中关闭 **Check for updates** 就会停止下载，但你勾选的游戏还在等待修复时除外。
+
 每个游戏页面还有 **Does this game work?**。你的回答（不含备注）会显示在公开的游戏列表上。
 每个安装对每个游戏版本只计一次，使用应用自己生成的随机数，绝不是设备标识。
 
 选择 Partly 或 Doesn't work 时，可以勾选 **Add the log**（附上日志），默认不勾选。
 它会发送游戏上次运行的最后几行（最多 500 行），并去掉账号名、邮箱地址、电话号码和你自己的文件名。
 发送前点击 **Read the log** 可以看到每一行。日志不会出现在公开列表上。
+
+发送报告后可以勾选 **Tell me when this game is fixed**（这个游戏修好后通知我）。
+应用在手机上比对上述清单，修复发布后会发通知；没有通知权限时，会在主屏幕上显示一行提示。
 
 你也可以[提交 GitHub issue](https://github.com/Khang5687/throwback32/issues/new/choose)。
 安全问题见 [SECURITY.md](SECURITY.md)（英文）。

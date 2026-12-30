@@ -269,4 +269,20 @@
     <string name="root_offline_failed">无法更改“离线游玩”。需要 root 权限、最新的模块，以及 Android 15 或较新的 Android 14。飞行模式也能达到同样效果。</string>
     <!-- GuestPlayBox: 每次启动游戏时，若出现 Google 对话框，显示一条提示。 -->
     <string name="play_box_note">未安装 Google Play 服务。游戏的某些功能可能无法使用。</string>
+    <string name="fix_tell_me">这个游戏修好后通知我</string>
+    <string name="fix_tell_detail">应用每天查看一次。你有哪些游戏只留在你的手机上。</string>
+    <string name="fix_tell_blocked">通知已关闭。你会在主屏幕上看到。</string>
+    <string name="fix_line">已在 %1$s 中修复</string>
+    <string name="fix_row">有修复</string>
+    <string name="fix_home">%1$s 已在 %2$s 中修复</string>
+    <string name="fix_home_module">%1$s 已在模块 %2$s 中修复</string>
+    <string name="fix_try">现在能玩了吗？</string>
+    <string name="fix_get">获取 %1$s 版</string>
+    <string name="fix_open">打开</string>
+    <string name="fix_notice_title">%1$s 已修复</string>
+    <string name="fix_notice_ready">你的版本 %1$s 已包含修复。点按试试。</string>
+    <string name="fix_notice_ready_module">你的模块 %1$s 已包含修复。点按试试。</string>
+    <string name="fix_notice_update">修复在更新 %1$s 中。点按获取。</string>
+    <string name="fix_notice_update_module">修复在模块 %1$s 中。点按查看。</string>
+    <string name="fix_channel">游戏修复</string>
 </resources>
