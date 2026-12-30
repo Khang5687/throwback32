@@ -1,0 +1,2 @@
+/* What oldmedia.cpp shows: not its operator delete, which another library would take for the platform's. */
+{ global: _ZN7android*; _ZNK7android*; local: *; };

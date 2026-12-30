@@ -759,6 +759,24 @@ armbat_guest_module("${_newer_so}" "c.so"
     "${_shim_work}/newer.S" "${_shim_work}/newer.map"
     "${_sysroot_dir}/lib/libc.so" "${_sysroot_dir}/lib/libdl.so"
     "${_crt_dir}/../libc.a" "${_crt_dir}/../libm.a")
+# Android 4's private libstagefright, libutils and libui, as far as old Adobe AIR
+# links them (runtime/guest/oldmedia.cpp): one source, each under a hidden name
+# of its own, because the linker opens every DT_NEEDED by its file name.
+set(_oldmedia_headers "")
+set(_oldmedia_flags ${ARMBAT_GUEST_LINKED_CXX_FLAGS} "-std=c++17" "-Wall" "-Wextra" "-nostdlib++"
+    "-Wl,--no-undefined" "-Wl,--hash-style=both"
+    "-Wl,--version-script=${PROJECT_SOURCE_DIR}/runtime/guest/oldmedia.map")
+foreach(_entry IN ITEMS stagefright:kStagefright utils:kUtils ui:kUi)
+    string(REPLACE ":" ";" _parts "${_entry}")
+    list(GET _parts 0 _library)
+    list(GET _parts 1 _name)
+    set(_oldmedia_so "${_guest_lib_dir}/_ib${_library}.so")
+    armbat_guest_module("${_oldmedia_so}" "_ib${_library}.so"
+        "${PROJECT_SOURCE_DIR}/runtime/guest/oldmedia.cpp" "${ARMBAT_GUEST_CXX}" "${_oldmedia_flags}")
+    set(_oldmedia_header "${CMAKE_BINARY_DIR}/generated/guest_ib${_library}.h")
+    armbat_embed_binary("${_oldmedia_so}" "${_oldmedia_header}" guest_oldmedia "${_name}")
+    list(APPEND _oldmedia_headers "${_oldmedia_header}")
+endforeach()
 set(_newer_header "${CMAKE_BINARY_DIR}/generated/guest_newer.h")
 armbat_embed_binary("${_newer_so}" "${_newer_header}" guest_newer kNewer)
 add_custom_target(guest_shims DEPENDS ${_shim_outputs} "${_icu_shim}" "${_newer_so}")
@@ -789,7 +807,8 @@ set(_shim_embeds
 )
 set(_icu_header "${CMAKE_BINARY_DIR}/generated/shim_libicu.h")
 armbat_embed_binary("${_icu_shim}" "${_icu_header}" shims kIcu)
-set(_shim_header_list "${_newer_header}" "${_icu_header}" "${_shim_work}/refused_names.inc")
+set(_shim_header_list "${_newer_header}" "${_icu_header}" "${_shim_work}/refused_names.inc"
+    ${_oldmedia_headers})
 foreach(_entry IN LISTS _shim_embeds)
     string(REPLACE ":" ";" _parts "${_entry}")
     list(GET _parts 0 _library)
@@ -1375,6 +1394,33 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(tb32_newer_guest ALL DEPENDS "${_tb32_newer_apk}")
+
+# tb32-oldmedia (tests/hard/oldmedia.cpp): a library that needs libstagefright,
+# libutils and libui by name, like Adobe AIR's. It links against copies of our
+# three that carry those names. Headless under throwback32-run.
+set(_tb32_oldmedia_so "${_guest_lib_dir}/libtb32_oldmedia.so")
+set(_tb32_oldmedia_apk "${_tb32_bench_dir}/tb32-oldmedia.apk")
+set(_tb32_oldmedia_links "")
+foreach(_library IN ITEMS stagefright utils ui)
+    set(_link "${_guest_lib_dir}/libtb32_link_${_library}.so")
+    armbat_guest_module("${_link}" "lib${_library}.so"
+        "${PROJECT_SOURCE_DIR}/runtime/guest/oldmedia.cpp" "${ARMBAT_GUEST_CXX}" "${_oldmedia_flags}")
+    list(APPEND _tb32_oldmedia_links "${_link}")
+endforeach()
+armbat_guest_module("${_tb32_oldmedia_so}" "libtb32_oldmedia.so"
+    "${PROJECT_SOURCE_DIR}/tests/hard/oldmedia.cpp" "${ARMBAT_GUEST_CXX}"
+    "${ARMBAT_GUEST_LINKED_CXX_FLAGS};-std=c++17;-nostdlib++;-Wl,--no-as-needed;-ldl"
+    ${_tb32_oldmedia_links})
+add_custom_command(
+    OUTPUT "${_tb32_oldmedia_apk}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_tb32_bench_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+            --library "${_tb32_oldmedia_so}" --name "libtb32_oldmedia.so" --output "${_tb32_oldmedia_apk}"
+    DEPENDS "${_tb32_oldmedia_so}" "${PROJECT_SOURCE_DIR}/tools/make_test_apk.py"
+    COMMENT "Packaging tb32-oldmedia.apk"
+    VERBATIM
+)
+add_custom_target(tb32_oldmedia_guest ALL DEPENDS "${_tb32_oldmedia_apk}")
 
 # tb32-vkclear (tests/vulkan/tb32vk.c): the Vulkan bridge's end-to-end test.
 # One library: its main() runs headless under throwback32-run, and its

@@ -1,8 +1,12 @@
 // Modified for Throwback32: the host player opens in the guest player's own play state (was always playing), so buffers an engine queues before it plays are not consumed, and no queue callback runs, until it does; the host queue holds as many buffers as the guest's buffer-queue locator asks for (at least 2, at most 32), so a stopped player can be primed in full.
+// Also: a player whose source is a file (SL_DATALOCATOR_URI, SL_DATALOCATOR_ANDROIDFD) is the platform's own player of that file, with its play, seek, volume and prefetch interfaces; it was silent.
 // Also: slQueryNumSupportedEngineInterfaces and slQuerySupportedEngineInterfaces answer the engine's own QueryNumSupportedInterfaces list (empty); SL_IID_ANDROIDEFFECTCAPABILITIES has its own table (no effects, every index out of range) instead of no-op stubs that leave the count unwritten.
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 #include <android/log.h>
+#include <fcntl.h>
+#include <strings.h>
+#include <unistd.h>
 
 #include "armbat/log.h"
 
@@ -42,6 +46,9 @@
 // them at the device rate and calls back, which is what the guest's buffer
 // queue callback expects to see, and the platform handles mixing, resampling,
 // volume keys and audio focus on its own.
+//
+// A player of a file has no samples to forward: the platform decodes the file.
+// Its player is made with the guest's, and the guest's calls go to it.
 
 namespace armbat {
 namespace {
@@ -103,6 +110,12 @@ struct AudioDevice {
     SLVolumeItf volume = nullptr;  // null when the platform's player has none
     SLAndroidSimpleBufferQueueItf queue = nullptr;
 
+    // Set for a player of a file: `file` is the container's own descriptor of
+    // it, and the mix is shared (FileOutput), not the device's.
+    int file = -1;
+    SLSeekItf seek = nullptr;
+    SLPrefetchStatusItf prefetch = nullptr;
+
     // The host queue holds the guest's own number of buffers; the copies have
     // to stay alive until it has played them, and the free slot count is what
     // the guest's Enqueue waits for. An engine primes all of them while its
@@ -123,6 +136,15 @@ struct AudioDevice {
     std::uint32_t itf = 0;
     std::uint32_t callback = 0;
     std::uint32_t context = 0;
+
+    // The same for the events of a file's player.
+    struct Listener {
+        std::uint32_t itf = 0;
+        std::uint32_t callback = 0;
+        std::uint32_t context = 0;
+    };
+    Listener on_play;
+    Listener on_prefetch;
 };
 
 struct ObjectState {
@@ -172,6 +194,7 @@ struct CallbackRequest {
     std::uint32_t callback = 0;
     std::uint32_t itf = 0;
     std::uint32_t context = 0;
+    std::uint32_t event = 0;              // what a play or prefetch callback is told; a queue's takes no third argument
     const AudioDevice* device = nullptr;  // whose buffer it was; never followed
 };
 
@@ -202,7 +225,7 @@ void CallbackLoop() {
             g_callback_running = request.device;
         }
         if (runner) {
-            runner(request.callback, {request.itf, request.context});
+            runner(request.callback, {request.itf, request.context, request.event});
         }
         {
             const std::lock_guard lock(g_callback_mutex);
@@ -280,6 +303,8 @@ std::string InterfaceKey(const std::string& name) {
     if (name == "SL_IID_VOLUME") return "volume";
     if (name == "SL_IID_ANDROIDCONFIGURATION") return "configuration";
     if (name == "SL_IID_OUTPUTMIX") return "outputmix";
+    if (name == "SL_IID_SEEK") return "seek";
+    if (name == "SL_IID_PREFETCHSTATUS") return "prefetchstatus";
     // The platform hands every engine this interface. A no-op table would
     // answer QueryNumEffects with success and leave the count as the caller's
     // stack had it; Skype then loops over that many "effects" for as long as
@@ -345,8 +370,23 @@ std::uint32_t VtableFor(const std::string& key) {
         place(4, "sl.play.RegisterCallback");
         place(5, "sl.play.SetCallbackEventsMask");
         place(6, "sl.play.GetCallbackEventsMask");
+        place(7, "sl.play.SetMarkerPosition");
+        place(8, "sl.play.ClearMarkerPosition");
         place(9, "sl.play.GetMarkerPosition");
+        place(10, "sl.play.SetPositionUpdatePeriod");
         place(11, "sl.play.GetPositionUpdatePeriod");
+    } else if (key == "seek") {
+        place(0, "sl.seek.SetPosition");
+        place(1, "sl.seek.SetLoop");
+        place(2, "sl.seek.GetLoop");
+    } else if (key == "prefetchstatus") {
+        place(0, "sl.prefetch.GetPrefetchStatus");
+        place(1, "sl.prefetch.GetFillLevel");
+        place(2, "sl.prefetch.RegisterCallback");
+        place(3, "sl.prefetch.SetCallbackEventsMask");
+        place(4, "sl.prefetch.GetCallbackEventsMask");
+        place(5, "sl.prefetch.SetFillUpdatePeriod");
+        place(6, "sl.prefetch.GetFillUpdatePeriod");
     } else if (key == "androidbufferqueue") {
         place(0, "sl.queue.Enqueue");
         place(1, "sl.queue.Clear");
@@ -616,6 +656,12 @@ void CloseDevice(AudioDevice& device) {
         device.play = nullptr;
         device.volume = nullptr;
         device.queue = nullptr;
+        device.seek = nullptr;
+        device.prefetch = nullptr;
+    }
+    if (device.file >= 0) {
+        ::close(device.file);
+        device.file = -1;
     }
     if (device.mix_object != nullptr) {
         (*device.mix_object)->Destroy(device.mix_object);
@@ -676,6 +722,139 @@ void ApplyVolume(const AudioDevice* device, std::int32_t level, bool muted) {
     (*device->volume)->SetMute(device->volume, muted ? SL_BOOLEAN_TRUE : SL_BOOLEAN_FALSE);
 }
 
+// The platform's engine and output mix, for `engine_object`, `engine` and
+// `mix_object` of a device; false when it has none.
+bool OpenOutput(AudioDevice& device) {
+    // The HLE mirrors the platform's own API surface, deprecated entry points
+    // included, so this one warning is expected rather than actionable.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    const SLresult created =
+        slCreateEngine(&device.engine_object, 0, nullptr, 0, nullptr, nullptr);
+#pragma clang diagnostic pop
+    if (created != SL_RESULT_SUCCESS || device.engine_object == nullptr) {
+        LogOnce("opensles-device", "opensles: no output engine");
+        return false;
+    }
+    (*device.engine_object)->Realize(device.engine_object, SL_BOOLEAN_FALSE);
+    (*device.engine_object)->GetInterface(device.engine_object, SL_IID_ENGINE, &device.engine);
+    if (device.engine == nullptr ||
+        (*device.engine)->CreateOutputMix(device.engine, &device.mix_object, 0, nullptr,
+                                          nullptr) != SL_RESULT_SUCCESS ||
+        device.mix_object == nullptr) {
+        LogOnce("opensles-device", "opensles: no output mix");
+        CloseDevice(device);
+        return false;
+    }
+    (*device.mix_object)->Realize(device.mix_object, SL_BOOLEAN_FALSE);
+    return true;
+}
+
+// The one output all players of files share, open until the process ends: a
+// game loads each of its sounds into a player of its own, and the platform
+// counts a mix against the 32 objects it allows. Called with g_mutex held.
+AudioDevice* FileOutput() {
+    static AudioDevice* const output = [] {
+        auto* made = new AudioDevice;
+        if (!OpenOutput(*made)) {
+            delete made;
+            made = nullptr;
+        }
+        return made;
+    }();
+    return output;
+}
+
+// Runs on the platform's thread; hands an event of a file's player to the guest.
+void HostEvent(AudioDevice* device, AudioDevice::Listener AudioDevice::* which, SLuint32 event) {
+    CallbackRequest request;
+    {
+        const std::lock_guard lock(device->mutex);
+        const AudioDevice::Listener& listener = device->*which;
+        request = {listener.callback, listener.itf, listener.context, event, device};
+    }
+    if (request.callback != 0) {
+        PostCallback(request);
+    }
+}
+
+// The file a source names: the guest's descriptor or a path of the guest's, with
+// or without "file://". The descriptor in `locator` is the container's own copy,
+// since the platform reads it only once the player starts to play. False for a
+// source that is no file; `locator->fd` is -1 for one that does not open.
+bool ReadFileSource(HleCall& call, std::uint32_t source, std::uint32_t sink, SLDataLocator_AndroidFD* locator) {
+    std::uint32_t from[2] = {};
+    std::uint32_t to = 0;
+    std::uint32_t kind = 0;
+    if (!call.CopyIn(source, from, sizeof(from)) || !call.CopyIn(from[0], &kind, sizeof(kind)) ||
+        (kind != SL_DATALOCATOR_URI && kind != SL_DATALOCATOR_ANDROIDFD)) {
+        return false;
+    }
+    std::uint32_t target = 0;
+    if (!call.CopyIn(sink, &to, sizeof(to)) || !call.CopyIn(to, &target, sizeof(target)) ||
+        target != SL_DATALOCATOR_OUTPUTMIX) {
+        LogOnce("opensles-decode", "opensles: a file decoded into the game's own buffers is not supported");
+        return false;
+    }
+    *locator = {SL_DATALOCATOR_ANDROIDFD, -1, 0, SL_DATALOCATOR_ANDROIDFD_USE_FILE_SIZE};
+    if (kind == SL_DATALOCATOR_ANDROIDFD) {
+        // No padding between the fields: the 32-bit guest's struct is the host's.
+        if (call.CopyIn(from[0], locator, sizeof(*locator))) {
+            locator->fd = ::fcntl(locator->fd, F_DUPFD_CLOEXEC, 0);
+        }
+        return true;
+    }
+    std::uint32_t text = 0;
+    std::string uri;
+    if (call.CopyIn(from[0] + 4, &text, sizeof(text)) && call.ReadCString(text, uri, 4096)) {
+        locator->fd = OpenGuestFile(::strncasecmp(uri.c_str(), "file://", 7) == 0 ? uri.substr(7) : uri);
+    }
+    return true;
+}
+
+// The platform's player of a file, stopped. Takes the descriptor over. Called
+// with g_mutex held.
+std::shared_ptr<AudioDevice> OpenFilePlayer(SLDataLocator_AndroidFD& locator) {
+    if (locator.fd < 0) {
+        LogOnce("opensles-file", "opensles: a sound file does not open");
+        return nullptr;
+    }
+    auto device = std::make_shared<AudioDevice>();
+    device->file = locator.fd;
+    AudioDevice* const output = FileOutput();
+    if (output == nullptr) {
+        CloseDevice(*device);
+        return nullptr;
+    }
+    SLDataFormat_MIME mime = {SL_DATAFORMAT_MIME, nullptr, SL_CONTAINERTYPE_UNSPECIFIED};
+    SLDataSource source = {&locator, &mime};
+    SLDataLocator_OutputMix mix = {SL_DATALOCATOR_OUTPUTMIX, output->mix_object};
+    SLDataSink sink = {&mix, nullptr};
+    const SLInterfaceID ids[] = {SL_IID_SEEK, SL_IID_VOLUME, SL_IID_PREFETCHSTATUS};
+    const SLboolean required[] = {SL_BOOLEAN_FALSE, SL_BOOLEAN_FALSE, SL_BOOLEAN_FALSE};
+    const SLresult made = (*output->engine)->CreateAudioPlayer(output->engine, &device->player_object, &source, &sink,
+                                                               3, ids, required);
+    if (made == SL_RESULT_SUCCESS && device->player_object != nullptr) {
+        const auto get = [&device](SLInterfaceID id, auto* itf) {
+            if ((*device->player_object)->GetInterface(device->player_object, id, itf) != SL_RESULT_SUCCESS) {
+                *itf = nullptr;
+            }
+        };
+        (*device->player_object)->Realize(device->player_object, SL_BOOLEAN_FALSE);
+        get(SL_IID_PLAY, &device->play);
+        get(SL_IID_SEEK, &device->seek);
+        get(SL_IID_VOLUME, &device->volume);
+        get(SL_IID_PREFETCHSTATUS, &device->prefetch);
+    }
+    if (device->play == nullptr) {
+        LogOnce("opensles-file-player", "opensles: the platform refused a file's player: " + std::to_string(made));
+        CloseDevice(*device);
+        return nullptr;
+    }
+    LogOnce("opensles-file-player", "opensles: a file's player opened");
+    return device;
+}
+
 // Interleaved signed 16-bit PCM, which is what every Android engine hands to
 // OpenSL ES. Anything else is left silent rather than played as noise.
 //
@@ -695,28 +874,9 @@ std::shared_ptr<AudioDevice> OpenDevice(const PcmFormat& format, std::uint32_t p
     auto device = std::make_shared<AudioDevice>();
     device->depth = std::clamp(format.queue_buffers, AudioDevice::kMinQueueDepth,
                                AudioDevice::kMaxQueueDepth);
-    // The HLE mirrors the platform's own API surface, deprecated entry points
-    // included, so this one warning is expected rather than actionable.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    const SLresult created =
-        slCreateEngine(&device->engine_object, 0, nullptr, 0, nullptr, nullptr);
-#pragma clang diagnostic pop
-    if (created != SL_RESULT_SUCCESS || device->engine_object == nullptr) {
-        LogOnce("opensles-device", "opensles: no output engine");
+    if (!OpenOutput(*device)) {
         return nullptr;
     }
-    (*device->engine_object)->Realize(device->engine_object, SL_BOOLEAN_FALSE);
-    (*device->engine_object)->GetInterface(device->engine_object, SL_IID_ENGINE, &device->engine);
-    if (device->engine == nullptr ||
-        (*device->engine)->CreateOutputMix(device->engine, &device->mix_object, 0, nullptr,
-                                           nullptr) != SL_RESULT_SUCCESS ||
-        device->mix_object == nullptr) {
-        LogOnce("opensles-device", "opensles: no output mix");
-        CloseDevice(*device);
-        return nullptr;
-    }
-    (*device->mix_object)->Realize(device->mix_object, SL_BOOLEAN_FALSE);
 
     SLDataLocator_AndroidSimpleBufferQueue locator = {
         SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, device->depth};
@@ -812,7 +972,16 @@ void EngineCreateAudioPlayer(HleCall& call) {
     WriteU32(call, out, block);
 
     PcmFormat format;
-    if (ReadPcmFormat(call, call.Arg(2), &format)) {
+    SLDataLocator_AndroidFD file = {};
+    if (ReadFileSource(call, call.Arg(2), call.Arg(3), &file)) {
+        const std::lock_guard lock(g_mutex);
+        if (ObjectState* state = Owner(block)) {
+            state->device = OpenFilePlayer(file);
+            state->device_failed = state->device == nullptr;
+        } else if (file.fd >= 0) {
+            ::close(file.fd);
+        }
+    } else if (ReadPcmFormat(call, call.Arg(2), &format)) {
         LogOnce("opensles-player-format",
                 "opensles: player " + std::to_string(format.rate) + " Hz " +
                     std::to_string(format.channels) + " ch " + std::to_string(format.bits) +
@@ -837,6 +1006,18 @@ void EngineQuerySupportedInterfaces(HleCall& call) {
 }
 
 // ---- play interface -------------------------------------------------------
+// The platform's player when `self` belongs to a player of a file, else null.
+// Called with g_mutex held; a player of buffers answers for itself.
+AudioDevice* FilePlayer(std::uint32_t self) {
+    const ObjectState* state = Owner(self);
+    return state != nullptr && state->device != nullptr && state->device->file >= 0 ? state->device.get() : nullptr;
+}
+
+void SetListener(HleCall& call, AudioDevice* device, AudioDevice::Listener AudioDevice::* which) {
+    const std::lock_guard lock(device->mutex);
+    device->*which = {call.Arg(0), call.Arg(1), call.Arg(2)};
+}
+
 
 void PlaySetPlayState(HleCall& call) {
     const std::lock_guard lock(g_mutex);
@@ -865,40 +1046,170 @@ void PlayGetPlayState(HleCall& call) {
         call.Return(kSlParameterInvalid);
         return;
     }
-    WriteU32(call, call.Arg(1), state->play_state);
+    SLuint32 now = state->play_state;
+    if (const AudioDevice* file = FilePlayer(call.Arg(0))) {
+        (*file->play)->GetPlayState(file->play, &now);  // a file that ended has paused itself
+    }
+    WriteU32(call, call.Arg(1), now);
     call.Return(kSlSuccess);
 }
 
-void PlayGetDuration(HleCall& call) {
-    WriteU32(call, call.Arg(1), kSlTimeUnknown);
-    call.Return(kSlSuccess);
+// A getter of the play interface: the platform's answer for a file's player,
+// `otherwise` for a player of buffers.
+void PlayGet(HleCall& call, SLresult (*SLPlayItf_::*getter)(SLPlayItf, SLuint32*), std::uint32_t otherwise) {
+    const std::lock_guard lock(g_mutex);
+    SLuint32 value = otherwise;
+    SLresult result = SL_RESULT_SUCCESS;
+    if (const AudioDevice* file = FilePlayer(call.Arg(0))) {
+        result = ((*file->play)->*getter)(file->play, &value);
+    }
+    WriteU32(call, call.Arg(1), value);
+    call.Return(result);
 }
 
-void PlayGetPosition(HleCall& call) {
-    WriteU32(call, call.Arg(1), 0);
-    call.Return(kSlSuccess);
+void PlaySet(HleCall& call, SLresult (*SLPlayItf_::*setter)(SLPlayItf, SLuint32)) {
+    const std::lock_guard lock(g_mutex);
+    const AudioDevice* file = FilePlayer(call.Arg(0));
+    call.Return(file != nullptr ? ((*file->play)->*setter)(file->play, call.Arg(1)) : kSlSuccess);
+}
+
+void PlayGetDuration(HleCall& call) { PlayGet(call, &SLPlayItf_::GetDuration, kSlTimeUnknown); }
+void PlayGetPosition(HleCall& call) { PlayGet(call, &SLPlayItf_::GetPosition, 0); }
+void PlayGetCallbackEventsMask(HleCall& call) { PlayGet(call, &SLPlayItf_::GetCallbackEventsMask, 0); }
+void PlayGetMarkerPosition(HleCall& call) { PlayGet(call, &SLPlayItf_::GetMarkerPosition, 0); }
+void PlayGetPositionUpdatePeriod(HleCall& call) { PlayGet(call, &SLPlayItf_::GetPositionUpdatePeriod, 1000); }
+void PlaySetCallbackEventsMask(HleCall& call) { PlaySet(call, &SLPlayItf_::SetCallbackEventsMask); }
+void PlaySetMarkerPosition(HleCall& call) { PlaySet(call, &SLPlayItf_::SetMarkerPosition); }
+void PlaySetPositionUpdatePeriod(HleCall& call) { PlaySet(call, &SLPlayItf_::SetPositionUpdatePeriod); }
+
+void PlayClearMarkerPosition(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    const AudioDevice* file = FilePlayer(call.Arg(0));
+    call.Return(file != nullptr ? (*file->play)->ClearMarkerPosition(file->play) : kSlSuccess);
 }
 
 void PlayRegisterCallback(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    if (AudioDevice* file = FilePlayer(call.Arg(0))) {
+        SetListener(call, file, &AudioDevice::on_play);
+        (*file->play)->RegisterCallback(
+            file->play,
+            [](SLPlayItf, void* device, SLuint32 event) {
+                HostEvent(static_cast<AudioDevice*>(device), &AudioDevice::on_play, event);
+            },
+            file);
+    }
     call.Return(kSlSuccess);
 }
 
-void PlaySetCallbackEventsMask(HleCall& call) {
+// ---- seek interface: a player of buffers has none, and says it did ----------
+
+void SeekSetPosition(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    const AudioDevice* file = FilePlayer(call.Arg(0));
+    call.Return(file != nullptr && file->seek != nullptr
+                    ? (*file->seek)->SetPosition(file->seek, call.Arg(1), call.Arg(2))
+                    : kSlSuccess);
+}
+
+void SeekSetLoop(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    const AudioDevice* file = FilePlayer(call.Arg(0));
+    // SLboolean: only the low byte of the register is the value.
+    const SLboolean loop = (call.Arg(1) & 0xFF) != 0 ? SL_BOOLEAN_TRUE : SL_BOOLEAN_FALSE;
+    call.Return(file != nullptr && file->seek != nullptr
+                    ? (*file->seek)->SetLoop(file->seek, loop, call.Arg(2), call.Arg(3))
+                    : kSlSuccess);
+}
+
+void SeekGetLoop(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    SLboolean loop = SL_BOOLEAN_FALSE;
+    SLmillisecond start = 0;
+    SLmillisecond end = SL_TIME_UNKNOWN;
+    if (const AudioDevice* file = FilePlayer(call.Arg(0)); file != nullptr && file->seek != nullptr) {
+        (*file->seek)->GetLoop(file->seek, &loop, &start, &end);
+    }
+    const std::uint8_t byte = loop != SL_BOOLEAN_FALSE ? 1 : 0;
+    if (call.Arg(1) != 0) {
+        call.CopyOut(call.Arg(1), &byte, sizeof(byte));
+    }
+    WriteU32(call, call.Arg(2), start);
+    WriteU32(call, call.Arg(3), end);
     call.Return(kSlSuccess);
 }
 
-void PlayGetCallbackEventsMask(HleCall& call) {
-    WriteU32(call, call.Arg(1), 0);
+// ---- prefetch status: a player of buffers is always ready --------------------
+
+SLPrefetchStatusItf Prefetch(std::uint32_t self) {
+    const AudioDevice* file = FilePlayer(self);
+    return file != nullptr ? file->prefetch : nullptr;
+}
+
+void PrefetchGetStatus(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    SLuint32 status = SL_PREFETCHSTATUS_SUFFICIENTDATA;
+    if (SLPrefetchStatusItf itf = Prefetch(call.Arg(0))) {
+        (*itf)->GetPrefetchStatus(itf, &status);
+    }
+    WriteU32(call, call.Arg(1), status);
     call.Return(kSlSuccess);
 }
 
-void PlayGetMarkerPosition(HleCall& call) {
-    WriteU32(call, call.Arg(1), 0);
+void PrefetchGetFillLevel(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    SLpermille level = 1000;
+    if (SLPrefetchStatusItf itf = Prefetch(call.Arg(0))) {
+        (*itf)->GetFillLevel(itf, &level);
+    }
+    WriteU16(call, call.Arg(1), static_cast<std::uint16_t>(level));
     call.Return(kSlSuccess);
 }
 
-void PlayGetPositionUpdatePeriod(HleCall& call) {
-    WriteU32(call, call.Arg(1), 1000);
+void PrefetchRegisterCallback(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    if (SLPrefetchStatusItf itf = Prefetch(call.Arg(0))) {
+        AudioDevice* file = FilePlayer(call.Arg(0));
+        SetListener(call, file, &AudioDevice::on_prefetch);
+        (*itf)->RegisterCallback(
+            itf,
+            [](SLPrefetchStatusItf, void* device, SLuint32 event) {
+                HostEvent(static_cast<AudioDevice*>(device), &AudioDevice::on_prefetch, event);
+            },
+            file);
+    }
+    call.Return(kSlSuccess);
+}
+
+void PrefetchSetCallbackEventsMask(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    SLPrefetchStatusItf itf = Prefetch(call.Arg(0));
+    call.Return(itf != nullptr ? (*itf)->SetCallbackEventsMask(itf, call.Arg(1)) : kSlSuccess);
+}
+
+void PrefetchGetCallbackEventsMask(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    SLuint32 mask = 0;
+    if (SLPrefetchStatusItf itf = Prefetch(call.Arg(0))) {
+        (*itf)->GetCallbackEventsMask(itf, &mask);
+    }
+    WriteU32(call, call.Arg(1), mask);
+    call.Return(kSlSuccess);
+}
+
+void PrefetchSetFillUpdatePeriod(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    SLPrefetchStatusItf itf = Prefetch(call.Arg(0));
+    call.Return(itf != nullptr ? (*itf)->SetFillUpdatePeriod(itf, static_cast<SLpermille>(call.Arg(1))) : kSlSuccess);
+}
+
+void PrefetchGetFillUpdatePeriod(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    SLpermille period = 100;
+    if (SLPrefetchStatusItf itf = Prefetch(call.Arg(0))) {
+        (*itf)->GetFillUpdatePeriod(itf, &period);
+    }
+    WriteU16(call, call.Arg(1), static_cast<std::uint16_t>(period));
     call.Return(kSlSuccess);
 }
 
@@ -1241,6 +1552,21 @@ void RegisterOpenslesFunctions(HleRegistry& registry) {
     registry.Add("sl.play.GetCallbackEventsMask", PlayGetCallbackEventsMask);
     registry.Add("sl.play.GetMarkerPosition", PlayGetMarkerPosition);
     registry.Add("sl.play.GetPositionUpdatePeriod", PlayGetPositionUpdatePeriod);
+    registry.Add("sl.play.SetMarkerPosition", PlaySetMarkerPosition);
+    registry.Add("sl.play.ClearMarkerPosition", PlayClearMarkerPosition);
+    registry.Add("sl.play.SetPositionUpdatePeriod", PlaySetPositionUpdatePeriod);
+
+    registry.Add("sl.seek.SetPosition", SeekSetPosition);
+    registry.Add("sl.seek.SetLoop", SeekSetLoop);
+    registry.Add("sl.seek.GetLoop", SeekGetLoop);
+
+    registry.Add("sl.prefetch.GetPrefetchStatus", PrefetchGetStatus);
+    registry.Add("sl.prefetch.GetFillLevel", PrefetchGetFillLevel);
+    registry.Add("sl.prefetch.RegisterCallback", PrefetchRegisterCallback);
+    registry.Add("sl.prefetch.SetCallbackEventsMask", PrefetchSetCallbackEventsMask);
+    registry.Add("sl.prefetch.GetCallbackEventsMask", PrefetchGetCallbackEventsMask);
+    registry.Add("sl.prefetch.SetFillUpdatePeriod", PrefetchSetFillUpdatePeriod);
+    registry.Add("sl.prefetch.GetFillUpdatePeriod", PrefetchGetFillUpdatePeriod);
 
     registry.Add("sl.queue.Enqueue", QueueEnqueue);
     registry.Add("sl.queue.Clear", QueueClear);

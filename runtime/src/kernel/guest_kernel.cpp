@@ -1993,6 +1993,10 @@ void GuestKernel::RegisterGuestFd(int fd) {
     TrackGuestFd(fd);
 }
 
+int GuestKernel::OpenForHost(const std::string& guest_path) const {
+    return ::open(MapPath(ResolveGuestPath(guest_path)).c_str(), O_RDONLY | O_CLOEXEC);
+}
+
 int GuestKernel::CreateAshmemRegion(std::uint32_t size) {
     if (size == 0) {
         return -EINVAL;

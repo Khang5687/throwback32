@@ -172,6 +172,10 @@ public:
     // is not one (ASharedMemory_getSize then answers 0, as the platform).
     bool AshmemRegionSize(int fd, std::uint32_t* size) const;
 
+    // A read-only descriptor of the file a guest path names, or -1. It is the
+    // container's own: the guest's close() does not know it.
+    int OpenForHost(const std::string& guest_path) const;
+
     // The system calls of all guest threads so far.
     std::uint64_t Calls() const {
         std::uint64_t sum = 0;

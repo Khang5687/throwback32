@@ -6,6 +6,8 @@
 // nothing, so a guest import of libandroid, OpenSL ES, NdkMedia, camera,
 // Vulkan or the GLES 3 core finds no entry. The guest-memory plumbing is the
 // real thing, as guest_android.cpp has it: guest_gles.cpp still uses it.
+#include <fcntl.h>
+
 #include "armbat/guest_memory.h"
 #include "armbat/hle.h"
 
@@ -38,6 +40,7 @@ void ReleaseHostWindow(void*) {}
 // The OpenSL ES callback thread is not built, so nothing runs guest calls.
 void SetGuestCallRunner(GuestCallRunner) {}
 void StopGuestCallThread() {}
+int OpenGuestFile(const std::string& guest_path) { return ::open(guest_path.c_str(), O_RDONLY | O_CLOEXEC); }
 
 bool VulkanBridgeEnabled() { return false; }
 

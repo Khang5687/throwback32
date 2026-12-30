@@ -121,6 +121,9 @@ class Platform:
         for path in glob.glob(os.path.join(build, "icu-armeabi-v7a", "libicu*[cn].so")) + glob.glob(
                 os.path.join(build, "shims", "icu", "lib", "*.so")):
             self.libraries[os.path.basename(path)] = read_file(path)
+        # Android 4's private media libraries (runtime/guest/oldmedia.cpp).
+        for path in glob.glob(os.path.join(build, "guest", "_ib*.so")):
+            self.libraries[os.path.basename(path)] = read_file(path)
         newer = os.path.join(build, "guest", "c.so")
         if os.path.isfile(newer):
             self.libraries["c.so"] = read_file(newer)

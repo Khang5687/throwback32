@@ -30,6 +30,9 @@
 #include "guest_compat.h"
 #include "guest_fastmath.h"
 #include "guest_fastmem.h"
+#include "guest_ibstagefright.h"
+#include "guest_ibui.h"
+#include "guest_ibutils.h"
 #include "guest_net.h"
 #include "guest_newer.h"
 #include "guest_props.h"
@@ -144,6 +147,13 @@ const Image kImages[] = {
      shims::kBinderNdkSize},
     {"_ibneuralnetworks.so", "/system/lib/_ibneuralnetworks.so", shims::kNeuralnetworksImage,
      shims::kNeuralnetworksSize},
+    // Throwback32: what old Adobe AIR links of Android 4's private media
+    // libraries (runtime/guest/oldmedia.cpp), under hidden names as well.
+    {"_ibstagefright.so", "/system/lib/_ibstagefright.so", guest_oldmedia::kStagefrightImage,
+     guest_oldmedia::kStagefrightSize},
+    {"_ibutils.so", "/system/lib/_ibutils.so", guest_oldmedia::kUtilsImage,
+     guest_oldmedia::kUtilsSize},
+    {"_ibui.so", "/system/lib/_ibui.so", guest_oldmedia::kUiImage, guest_oldmedia::kUiSize},
     {"libnativehelper.so", "/system/lib/libnativehelper.so", shims::kNativehelperImage,
      shims::kNativehelperSize},
     {"libsync.so", "/system/lib/libsync.so", shims::kSyncImage, shims::kSyncSize},

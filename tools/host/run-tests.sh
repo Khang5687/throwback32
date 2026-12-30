@@ -9,7 +9,7 @@
 #
 # all: asan and tsan. plain: no sanitizer, full speed.
 #
-# Tests: selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls mapshared names structcopy oldlocks
+# Tests: selftest t32hard thread-churn guest-file late-library icu newer oldmedia exclusive-aba unix-socket fifo tmpfile syscalls mapshared names structcopy oldlocks
 # log-ring crash-record texture-decode shader-repair frame-pacing guest-pages library-stamps linked-archive network-off refused-create crossing, and prop-<name>
 # for each tests/property/<name>.cpp (default: all). Only the programs of the named tests are built. A test fails when
 # it exits non-zero or when its sanitizer reports
@@ -58,7 +58,7 @@ case "$(uname -m)" in
 aarch64 | arm64) arch=arm64 ;;
 *) arch=x64 ;;
 esac
-all_tests=(selftest t32hard thread-churn guest-file late-library icu newer exclusive-aba unix-socket fifo tmpfile syscalls mapshared names structcopy oldlocks
+all_tests=(selftest t32hard thread-churn guest-file late-library icu newer oldmedia exclusive-aba unix-socket fifo tmpfile syscalls mapshared names structcopy oldlocks
     log-ring crash-record texture-decode shader-repair frame-pacing guest-pages library-stamps linked-archive network-off refused-create crossing)
 for source in "$root"/tests/property/*.cpp; do
     all_tests+=("prop-$(basename "$source" .cpp)")
@@ -81,7 +81,7 @@ programs=()
 for test in "${tests[@]}"; do
     case "$test" in
     selftest) programs+=(armbat-selftest) ;;
-    t32hard | icu | newer | unix-socket | fifo | tmpfile | syscalls | mapshared | names | structcopy | oldlocks)
+    t32hard | icu | newer | oldmedia | unix-socket | fifo | tmpfile | syscalls | mapshared | names | structcopy | oldlocks)
         programs+=(throwback32-run) ;;
     texture-decode | shader-repair | frame-pacing) programs+=("tb32-$test-test") ;;
     crossing) programs+=(tb32-crossing-bench) ;;
@@ -184,7 +184,7 @@ for f in "${flavours[@]}"; do
         continue
     fi
     if ! "${prefix[@]}" "$cmake" --build "$build" --target "${programs[@]}" tb32_bench_guests \
-        tb32_sysload_guests tb32_apportable_guests tb32_icu_guest tb32_constructor_guest tb32_newer_guest \
+        tb32_sysload_guests tb32_apportable_guests tb32_icu_guest tb32_constructor_guest tb32_newer_guest tb32_oldmedia_guest \
         -- -k 0 >"$build/host-build.log" 2>&1; then
         echo "FAIL $preset build (see $build/host-build.log)"
         failed=1
@@ -210,6 +210,7 @@ for f in "${flavours[@]}"; do
         late-library) cmd=("$build/tests/tb32-late-library" "$build/bench/tb32-sysload-late.apk" "$cache" "$build/bench/sysload") ;;
         icu) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-icu.apk" "$cache") ;;
         newer) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-newer.apk" "$cache") ;;
+        oldmedia) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-oldmedia.apk" "$cache") ;;
         exclusive-aba) cmd=("$build/tests/tb32-exclusive-aba" 8 20000 8) ;;
         unix-socket) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-unixsock.apk" "$cache") ;;
         fifo) cmd=("$build/tests/throwback32-run" "$build/bench/tb32-fifo.apk" "$cache") ;;

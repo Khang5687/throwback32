@@ -352,6 +352,10 @@ using GuestCallRunner =
     std::function<bool(std::uint32_t entry, const std::vector<std::uint32_t>& args)>;
 void SetGuestCallRunner(GuestCallRunner runner);
 
+// The file a guest path names, for a platform player that reads it itself;
+// see GuestKernel::OpenForHost. -1 without one.
+int OpenGuestFile(const std::string& guest_path);
+
 // Stops the thread that delivers those callbacks. Called before the container
 // tears down the arena that thread runs on.
 void StopGuestCallThread();
