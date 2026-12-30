@@ -157,6 +157,13 @@ class CrashReportActivity : ComponentActivity() {
                         onCopy = { copyId(report.id) },
                         onTrack = { url -> openUrl(url) },
                         onDone = { finish() },
+                        tellMe = {
+                            val game = report.game
+                            val mode = remember { FixNotices.modeOf(this, game.packageName) }
+                            // Had: what it crashed with, so only a later fix is told of.
+                            val had = if (mode == WorksReport.Mode.APP) report.app.versionCode else FixStore.module(this)
+                            TellMeBox(game.packageName, game.label, game.version, mode, had)
+                        },
                     )
                 }
             }
@@ -446,7 +453,14 @@ internal fun CrashReviewScreen(
 }
 
 @Composable
-internal fun CrashSentScreen(report: CrashReport, onCopy: () -> Unit, onTrack: (String) -> Unit, onDone: () -> Unit) {
+internal fun CrashSentScreen(
+    report: CrashReport,
+    onCopy: () -> Unit,
+    onTrack: (String) -> Unit,
+    onDone: () -> Unit,
+    /** The "Tell me when this game is fixed" box, under the thanks. */
+    tellMe: @Composable () -> Unit = {},
+) {
     val known = report.sent?.known
     Scaffold(
         bottomBar = {
@@ -498,6 +512,8 @@ internal fun CrashSentScreen(report: CrashReport, onCopy: () -> Unit, onTrack: (
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
+                Spacer(Modifier.height(12.dp))
+                tellMe()
             }
             if (known != null) {
                 Card(

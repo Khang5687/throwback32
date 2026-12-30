@@ -283,4 +283,20 @@
     <string name="root_offline_failed">Не удалось изменить «Играть без сети». Нужны root-доступ, самый новый модуль и Android 15 или поздняя сборка Android 14. Режим полёта делает то же самое.</string>
     <!-- GuestPlayBox: одна заметка на запуск игры, когда появляется окно Google. -->
     <string name="play_box_note">Сервисы Google Play не установлены. Некоторые функции игры могут не работать.</string>
+    <string name="fix_tell_me">Сообщить, когда игру исправят</string>
+    <string name="fix_tell_detail">Приложение проверяет раз в день. Список ваших игр не покидает телефон.</string>
+    <string name="fix_tell_blocked">Уведомления выключены. Вы увидите это на главном экране.</string>
+    <string name="fix_line">Исправлено в %1$s</string>
+    <string name="fix_row">Есть фикс</string>
+    <string name="fix_home">%1$s: исправлено в %2$s</string>
+    <string name="fix_home_module">%1$s: исправлено в модуле %2$s</string>
+    <string name="fix_try">Теперь работает?</string>
+    <string name="fix_get">Скачать версию %1$s</string>
+    <string name="fix_open">Открыть</string>
+    <string name="fix_notice_title">%1$s: есть исправление</string>
+    <string name="fix_notice_ready">В вашей версии %1$s это исправлено. Нажмите, чтобы проверить.</string>
+    <string name="fix_notice_ready_module">В вашем модуле %1$s это исправлено. Нажмите, чтобы проверить.</string>
+    <string name="fix_notice_update">Исправление в обновлении %1$s. Нажмите, чтобы получить его.</string>
+    <string name="fix_notice_update_module">Исправление в модуле %1$s. Нажмите, чтобы посмотреть.</string>
+    <string name="fix_channel">Исправления игр</string>
 </resources>

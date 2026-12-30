@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "fixes": [
+    {
+      "package": "com.eyesthegame.eyes",
+      "versions": ["2.0"],
+      "app": { "code": 10, "name": "0.1.9" },
+      "module": { "code": 9, "name": "0.2.7" }
+    },
+    {
+      "package": "com.glu.kandk",
+      "versions": ["2.8.0"],
+      "app": { "code": 10, "name": "0.1.9" }
+    },
+    {
+      "package": "com.glu.stardomng",
+      "versions": ["3.5.0"],
+      "app": { "code": 10, "name": "0.1.9" }
+    },
+    {
+      "package": "com.nerdcorps.slugitout",
+      "versions": ["2.8.2", "2.9.2"],
+      "app": { "code": 10, "name": "0.1.9" },
+      "module": { "code": 9, "name": "0.2.7" }
+    }
+  ]
+}

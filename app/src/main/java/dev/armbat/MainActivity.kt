@@ -133,6 +133,9 @@ class MainActivity : ComponentActivity() {
     /** Counts `launch` requests that reach the shell after its start. */
     private var launchRequests by mutableStateOf(0)
 
+    /** A tap on a fix notice, or on its line on home: the game whose page to open, and how it runs. */
+    private var fixAsked by mutableStateOf<Pair<String, WorksReport.Mode>?>(null)
+
     /** The shell while it lies over an archive that is alive. */
     private var overlay: ComposeView? = null
 
@@ -173,6 +176,9 @@ class MainActivity : ComponentActivity() {
         if ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             playApk = null
             intent = ownStart()
+        }
+        if (savedInstanceState == null) {
+            intent?.let(::takeFix)
         }
         // A guest activity waited for another application's answer when the
         // platform ended this process; it is brought back once the shell has
@@ -258,6 +264,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        takeFix(intent)
         if (intent.action == ACTION_CLOSE) {
             closeGuest()
             return
@@ -277,6 +284,13 @@ class MainActivity : ComponentActivity() {
             guest.isRunning() -> restartWith(Intent(intent))
             else -> launchRequests++
         }
+    }
+
+    private fun takeFix(intent: Intent) {
+        val game = intent.getStringExtra(FixNotices.EXTRA_PACKAGE) ?: return
+        val wire = intent.getStringExtra(FixNotices.EXTRA_MODE)
+        fixAsked = game to (WorksReport.Mode.entries.firstOrNull { it.wire == wire } ?: WorksReport.Mode.APP)
+        intent.removeExtra(FixNotices.EXTRA_PACKAGE)
     }
 
     /** Back to the archive this copy of the activity holds (see [GuestLauncher.wanted]). Posted: the tap that asks for it comes from the view this removes. */
@@ -732,6 +746,14 @@ class MainActivity : ComponentActivity() {
             withContext(Dispatchers.IO) { SelfUpdate.sync(applicationContext) }
         }
         val updated = remember { SelfUpdate.arrived(context) }
+        // Fix notices: what the screens show, read again when [fixChanges] moves, and the game a notice asked for.
+        var fixes by remember { mutableStateOf(FixBoard.EMPTY) }
+        var fixHomeLines by remember { mutableStateOf<List<FixHomeLine>>(emptyList()) }
+        var fixChanges by remember { mutableStateOf(0) }
+        var askedFix by remember { mutableStateOf<Pair<String, WorksReport.Mode>?>(null) }
+        LaunchedEffect(Unit) {
+            withContext(Dispatchers.IO) { FixCheck.sync(applicationContext) }
+        }
         // A newer root module than the installed one (root home notice), or null.
         var moduleUpdate by remember { mutableStateOf<ModuleUpdates.Info?>(null) }
         var rootChecked by remember { mutableStateOf(!rootLikely) }
@@ -779,9 +801,44 @@ class MainActivity : ComponentActivity() {
             updateStatus = Updates.Status.Checking
             val result = Updates.check(context, fresh = manual)
             updateStatus = result
-            val found = (result as? Updates.Status.Available)?.update ?: return
+            val found = (result as? Updates.Status.Available)?.update
+            // A fix in a release the player can take now is told of (FixList.find).
+            found?.code?.let { code ->
+                withContext(Dispatchers.IO) { FixStore.setReleased(context, WorksReport.Mode.APP, code) }
+                fixChanges++
+            }
+            if (found == null) {
+                return
+            }
             if (manual) {
                 updateOffer = found
+            }
+        }
+
+        /** The fix is in an update: offers it, asking GitHub again when the kept answer has none. */
+        suspend fun offerUpdate() {
+            if (!Updates.enabled) {
+                return
+            }
+            var status = Updates.check(context, fresh = false)
+            if (status !is Updates.Status.Available) {
+                status = Updates.check(context, fresh = true)
+            }
+            updateStatus = status
+            updateOffer = (status as? Updates.Status.Available)?.update
+        }
+
+        fun closeFix(packageName: String, mode: WorksReport.Mode, code: Int) {
+            scope.launch {
+                withContext(Dispatchers.IO) { FixNotices.close(context, packageName, mode, code) }
+                fixChanges++
+            }
+        }
+
+        fun played(app: ApkInfo, mode: WorksReport.Mode) {
+            scope.launch {
+                withContext(Dispatchers.IO) { FixNotices.played(context, app.packageName, app.version, mode) }
+                fixChanges++
             }
         }
 
@@ -880,6 +937,7 @@ class MainActivity : ComponentActivity() {
             launchError = ""
             launchStage = LaunchStage.PREPARE
             running = app.path
+            played(app, WorksReport.Mode.APP)
             FirstStart.of(this@MainActivity).starting(app.packageName)
             // From here on a death of this process is the game's: the watcher
             // in ":report" turns it into a crash report (CrashWatchService).
@@ -1042,6 +1100,7 @@ class MainActivity : ComponentActivity() {
                 return
             }
             val reports = withContext(Dispatchers.IO) {
+                FixStore.setModule(context, state.versionCode)
                 runCatching { RootCrashes.collect(context) }
                     .onFailure { ArmbatLog.w("CrashReport", "root crash import failed: $it") }
                 CrashReports.all(context)
@@ -1058,6 +1117,10 @@ class MainActivity : ComponentActivity() {
             // The module's update notice: asked at most once a day; its tap
             // opens the root manager, which installs modules.
             moduleUpdate = if (Updates.auto(context)) withContext(Dispatchers.IO) { ModuleUpdates.check(context, state) } else null
+            moduleUpdate?.let { module ->
+                withContext(Dispatchers.IO) { FixStore.setReleased(context, WorksReport.Mode.MODULE, module.versionCode) }
+                fixChanges++
+            }
             if (moduleUpdate != null && rootManager == null) {
                 rootManager = withContext(Dispatchers.IO) { RootModule.manager(context, state.tool) }
             }
@@ -1225,6 +1288,46 @@ class MainActivity : ComponentActivity() {
             run(app, ask = false)
         }
 
+        LaunchedEffect(resumes, fixChanges, root, works) {
+            val read = withContext(Dispatchers.IO) {
+                FixNotices.tell(context)
+                val board = FixNotices.load(context)
+                board to FixNotices.homeLines(context, board)
+            }
+            fixes = read.first
+            fixHomeLines = read.second
+        }
+
+        // A fix notice was tapped: the game's page, or root mode's home, asks
+        // whether it works now.
+        LaunchedEffect(fixAsked, apps, rootChecked, root != null) {
+            val asked = fixAsked ?: return@LaunchedEffect
+            if (!rootChecked) {
+                return@LaunchedEffect
+            }
+            var app: ApkInfo? = null
+            if (root == null || alive != null) {
+                // The library is still being read.
+                if (apps.isEmpty()) {
+                    return@LaunchedEffect
+                }
+                app = apps.firstOrNull { it.packageName == asked.first }
+            }
+            screen = app?.let { Screen.Details(it) } ?: Screen.Home
+            askedFix = asked
+            fixAsked = null
+            val game = app ?: return@LaunchedEffect
+            scope.launch {
+                // Read now: the app may have been updated since the notice.
+                val found = withContext(Dispatchers.IO) {
+                    FixNotices.load(context).find(game.packageName, game.version, WorksReport.Mode.APP)
+                }
+                if (found != null && !found.ready) {
+                    offerUpdate()
+                }
+            }
+        }
+
         // The launcher is the only place the container is shown, so a start of
         // it is the moment to ask whether a newer build exists.
         LaunchedEffect(Unit) {
@@ -1315,6 +1418,7 @@ class MainActivity : ComponentActivity() {
 
         // About is reached from Settings, so back from it returns there.
         fun back() {
+            askedFix = null
             screen = if (screen == Screen.About) Screen.Settings else Screen.Home
         }
 
@@ -1342,6 +1446,22 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                // Home's lines for players whom no notification can reach (FixNotices.homeLines).
+                val fixLines: @Composable () -> Unit = {
+                    for (line in fixHomeLines) {
+                        val module = line.mode == WorksReport.Mode.MODULE
+                        FixNote(
+                            stringResource(if (module) R.string.fix_home_module else R.string.fix_home, line.label, line.found.at.name),
+                            line.found,
+                            action = stringResource(R.string.fix_open),
+                            onAction = {
+                                closeFix(line.packageName, line.mode, line.found.at.code)
+                                fixAsked = line.packageName to line.mode
+                            },
+                            onClose = { closeFix(line.packageName, line.mode, line.found.at.code) },
+                        )
+                    }
+                }
                 when (val current = screen) {
                     Screen.Home -> {
                         val rootState = root
@@ -1358,7 +1478,11 @@ class MainActivity : ComponentActivity() {
                                     picking = true
                                     picker.launch(arrayOf("*/*"))
                                 },
-                                onOpenApp = { RootApps.open(context, it.info.packageName) },
+                                onOpenApp = {
+                                    played(it.info, WorksReport.Mode.MODULE)
+                                    RootApps.open(context, it.info.packageName)
+                                },
+                                fix = { fixes.line(it.info.packageName, it.info.version, WorksReport.Mode.MODULE) },
                                 onFrameRate = if (rates.size > 1) {
                                     { app ->
                                         scope.launch {
@@ -1386,6 +1510,34 @@ class MainActivity : ComponentActivity() {
                                                 rootManager?.let { startActivity(it.intent) }
                                             }
                                         }
+                                        fixLines()
+                                        // The game a module's fix notice was about: root mode has no page of its own.
+                                        askedFix?.takeIf { it.second == WorksReport.Mode.MODULE }?.let { (game, mode) ->
+                                            val app = rootApps?.firstOrNull { it.info.packageName == game }?.info
+                                            val found = app?.let { fixes.find(game, it.version, mode) }
+                                            if (app != null && found != null) {
+                                                FixNote(
+                                                    stringResource(R.string.fix_home_module, app.label, found.at.name),
+                                                    found,
+                                                    action = if (found.ready) {
+                                                        stringResource(R.string.fix_try)
+                                                    } else {
+                                                        rootManager?.let { stringResource(R.string.root_open_manager_any) }
+                                                    },
+                                                    onAction = {
+                                                        if (found.ready) {
+                                                            works = WorksTarget(app, mode)
+                                                        } else {
+                                                            rootManager?.let { startActivity(it.intent) }
+                                                        }
+                                                    },
+                                                    onClose = {
+                                                        askedFix = null
+                                                        closeFix(game, mode, found.at.code)
+                                                    },
+                                                )
+                                            }
+                                        }
                                     }
                                 },
                             )
@@ -1409,6 +1561,7 @@ class MainActivity : ComponentActivity() {
                                     picker.launch(arrayOf("*/*"))
                                 },
                                 onSettings = { screen = Screen.Settings },
+                                fix = { fixes.line(it.packageName, it.version, WorksReport.Mode.APP) },
                                 banner = {
                                     if (rootRefused) {
                                         RootAccessBanner(
@@ -1420,6 +1573,7 @@ class MainActivity : ComponentActivity() {
                                     appUpdate?.let { offer ->
                                         UpdateNotice(stringResource(R.string.update_notice, offer.version)) { updateOffer = offer }
                                     }
+                                    fixLines()
                                 },
                             )
                         }
@@ -1453,6 +1607,37 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onWorks = { works = WorksTarget(current.app, WorksReport.Mode.APP) },
+                            fix = {
+                                // A player who tapped a notice is asked; everyone else sees the line.
+                                val asked = askedFix?.first == game
+                                val found = if (asked) {
+                                    fixes.find(game, current.app.version, WorksReport.Mode.APP)
+                                } else {
+                                    fixes.line(game, current.app.version, WorksReport.Mode.APP)
+                                }
+                                if (found != null) {
+                                    FixNote(
+                                        stringResource(R.string.fix_line, found.at.name),
+                                        found,
+                                        action = when {
+                                            !found.ready && Updates.enabled -> stringResource(R.string.fix_get, found.at.name)
+                                            found.ready && asked -> stringResource(R.string.fix_try)
+                                            else -> null
+                                        },
+                                        onAction = {
+                                            if (found.ready) {
+                                                works = WorksTarget(current.app, WorksReport.Mode.APP)
+                                            } else {
+                                                scope.launch { offerUpdate() }
+                                            }
+                                        },
+                                        onClose = {
+                                            askedFix = null
+                                            closeFix(game, WorksReport.Mode.APP, found.at.code)
+                                        },
+                                    )
+                                }
+                            },
                             onBack = ::back,
                             savedBytes = savedBytes,
                             onClearSaved = {
@@ -1527,7 +1712,15 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                works?.let { target -> WorksSheet(target, onDismiss = { works = null }) }
+                works?.let { target ->
+                    WorksSheet(
+                        target,
+                        onDismiss = {
+                            works = null
+                            askedFix = null
+                        },
+                    )
+                }
 
                 rateFor?.let { (app, chosen) ->
                     FrameRateDialog(

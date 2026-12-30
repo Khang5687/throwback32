@@ -409,6 +409,13 @@
             android:exported="false"
             android:process=":report" />
 
+        <!-- The daily look at the list of fixed games (FixCheck), away from the game's process. -->
+        <service
+            android:name=".FixCheckJob"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:process=":report" />
+
         <!--
             Crash reports. A guest runs in the shell's process, so the watcher
             that turns its death into a report lives in another one; the review

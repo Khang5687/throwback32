@@ -190,6 +190,8 @@ fun HomeScreen(
     onSettings: () -> Unit,
     /** Above the list: the root mode banner when the module is there but root is not allowed, and the update card. */
     banner: @Composable () -> Unit = {},
+    /** The fix a game's row names, or null. */
+    fix: (ApkInfo) -> FoundFix? = { null },
 ) {
     var searching by rememberSaveable { mutableStateOf(query.isNotEmpty()) }
     val searchFocus = remember { FocusRequester() }
@@ -336,6 +338,7 @@ fun HomeScreen(
                             onLaunch = { onLaunch(app) },
                             onDetails = { onDetails(app) },
                             onClose = onClose,
+                            fix = fix(app),
                         )
                     }
                 }
@@ -353,6 +356,7 @@ private fun GameRow(
     onLaunch: () -> Unit,
     onDetails: () -> Unit,
     onClose: () -> Unit,
+    fix: FoundFix?,
 ) {
     ListItem(
         modifier = if (alive) {
@@ -371,6 +375,7 @@ private fun GameRow(
                     Text(app.version, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 app.note?.let { GameNoteLine(it) }
+                fix?.let { Text(stringResource(R.string.fix_row), color = MaterialTheme.colorScheme.primary) }
                 if (showPackage) {
                     // Whole, over two lines if it must, broken only after a
                     // dot (a zero-width space there): the part that tells the
@@ -627,6 +632,8 @@ fun DetailsScreen(
     onBack: () -> Unit,
     savedBytes: Long,
     onClearSaved: () -> Unit,
+    /** The line of a fix of this game, above "Does this game work?". */
+    fix: @Composable () -> Unit = {},
 ) {
     Scaffold(topBar = { SubScreenBar(app.label, onBack) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
@@ -643,6 +650,7 @@ fun DetailsScreen(
                         }
                     },
                 )
+                fix()
                 OutlinedButton(
                     onClick = onWorks,
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),

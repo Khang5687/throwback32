@@ -272,4 +272,20 @@
     <string name="root_offline_failed">\"ऑफ़लाइन खेलें\" बदला नहीं जा सका। इसके लिए रूट, सबसे नया मॉड्यूल, और Android 15 या बाद वाला Android 14 चाहिए। फ़्लाइट मोड भी यही काम करता है।</string>
     <!-- GuestPlayBox: Google का बॉक्स दिखने पर हर गेम स्टार्ट पर एक नोट। -->
     <string name="play_box_note">Google Play सेवाएँ इंस्टॉल नहीं हैं। गेम की कुछ सुविधाएँ काम नहीं कर सकतीं।</string>
+    <string name="fix_tell_me">यह गेम ठीक होने पर मुझे बताएँ</string>
+    <string name="fix_tell_detail">ऐप दिन में एक बार देखता है। आपके पास कौन से गेम हैं, यह आपके फ़ोन में ही रहता है।</string>
+    <string name="fix_tell_blocked">सूचनाएँ बंद हैं। आप इसे होम स्क्रीन पर देखेंगे।</string>
+    <string name="fix_line">%1$s में ठीक किया गया</string>
+    <string name="fix_row">नया सुधार</string>
+    <string name="fix_home">%1$s: %2$s में ठीक किया गया</string>
+    <string name="fix_home_module">%1$s: मॉड्यूल %2$s में ठीक किया गया</string>
+    <string name="fix_try">क्या अब चलता है?</string>
+    <string name="fix_get">संस्करण %1$s पाएँ</string>
+    <string name="fix_open">खोलें</string>
+    <string name="fix_notice_title">%1$s ठीक कर दिया गया</string>
+    <string name="fix_notice_ready">आपके संस्करण %1$s में यह सुधार है। आज़माने के लिए टैप करें।</string>
+    <string name="fix_notice_ready_module">आपके मॉड्यूल %1$s में यह सुधार है। आज़माने के लिए टैप करें।</string>
+    <string name="fix_notice_update">सुधार अपडेट %1$s में है। पाने के लिए टैप करें।</string>
+    <string name="fix_notice_update_module">सुधार मॉड्यूल %1$s में है। देखने के लिए टैप करें।</string>
+    <string name="fix_channel">गेम के सुधार</string>
 </resources>
