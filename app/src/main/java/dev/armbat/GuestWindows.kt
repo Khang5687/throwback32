@@ -9,9 +9,12 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewTreeObserver
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inspector.WindowInspector
 import android.widget.FrameLayout
+import android.widget.TextView
 import java.util.Collections
 import java.util.WeakHashMap
 import kotlin.math.ceil
@@ -50,8 +53,40 @@ internal object GuestWindows {
     private val followed: MutableSet<FrameLayout> =
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<FrameLayout, Boolean>()))
 
+    private val editors = ViewTreeObserver.OnGlobalFocusChangeListener { _, focused -> keepInlineIme(focused) }
+
+    /**
+     * Old games rarely set NO_EXTRACT_UI or NO_FULLSCREEN on a text field, so
+     * in landscape Android's keyboard covers the game with a page of its own
+     * that shows the field's text. For Minecraft PE's hidden field a player got
+     * a blank page, and the game was stuck when he closed the keyboard. So the
+     * keyboard stays below the game. It reads the options after the view has
+     * the focus, and this is called on the way there.
+     */
+    fun keepInlineIme(focused: View?) {
+        // A button is a TextView too.
+        if (focused !is TextView || !focused.onCheckIsTextEditor()) {
+            return
+        }
+        val flags = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        if (focused.imeOptions and flags != flags) {
+            focused.imeOptions = focused.imeOptions or flags
+        }
+    }
+
+    /** [keepInlineIme] for the text field that has the focus in the window of [root], and for the next ones. */
+    private fun watchEditors(root: View) {
+        // A dialog shown again has a new observer; the listener is in each once.
+        root.viewTreeObserver.run {
+            removeOnGlobalFocusChangeListener(editors)
+            addOnGlobalFocusChangeListener(editors)
+        }
+        keepInlineIme(root.findFocus())
+    }
+
     /** Places what the window of [root] holds, now and whenever the window is laid out. Its own thread only. */
     fun follow(root: View?) {
+        root?.let(::watchEditors)
         // The platform's own frame around what the game put in. A bare view the
         // game hands to the window manager has none that could be moved.
         if (root !is FrameLayout || root.javaClass.classLoader != View::class.java.classLoader) {
@@ -68,7 +103,13 @@ internal object GuestWindows {
         if (picture() == null) {
             return
         }
-        WindowInspector.getGlobalWindowViews().filter { ofGame(it.context) }.forEach { root -> root.post { follow(root) } }
+        WindowInspector.getGlobalWindowViews().filter { ofGame(it.context) }.forEach { root ->
+            // The new window takes the focus next, and the keyboard reads its field then.
+            if (root.handler?.looper?.isCurrentThread == true) {
+                watchEditors(root)
+            }
+            root.post { follow(root) }
+        }
     }
 
     /** The game's screen moved, or has a new shape. */

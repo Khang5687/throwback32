@@ -12,7 +12,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.TextView
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -38,6 +42,10 @@ import kotlin.random.Random
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class GuestWindowsPropertyTest {
+    private companion object {
+        const val INLINE = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+    }
+
     /** What the game put in its window: it notes its size and the touches it is given. */
     private class Touched(context: Context) : View(context) {
         var touchX = Float.NaN
@@ -279,6 +287,34 @@ class GuestWindowsPropertyTest {
         root.layoutParams = WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_PANEL, 0, 0)
         GuestWindows.follow(root)
         assertSame(content, root.getChildAt(0))
+    }
+
+    /** The game's own windows: a dialog, shown twice, and a popup, which is found when the container's window loses the focus. */
+    @Test
+    fun theKeyboardStaysBelowAWindowOfTheGame() {
+        GuestWindows.picture = { GuestWindows.Picture(0f, 0f, 1f, 800, 480) }
+        val fields = List(3) { EditText(activity) }
+        val dialog = Dialog(activity)
+        dialog.setContentView(LinearLayout(activity).apply { fields.forEach(::addView) })
+        fields[0].requestFocus()
+        for (field in fields.take(2)) {
+            GuestUi.show(dialog)
+            shadowOf(Looper.getMainLooper()).idle()
+            field.requestFocus()
+            assertEquals("field ${fields.indexOf(field)}", INLINE, field.imeOptions and INLINE)
+            dialog.dismiss()
+        }
+        assertEquals("one without the focus", 0, fields[2].imeOptions)
+
+        val typed = EditText(activity)
+        val popup = PopupWindow(typed, 200, 100, true)
+        typed.requestFocus()
+        popup.showAtLocation(activity.window.decorView, 0, 0, 0)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, typed.imeOptions)
+        GuestWindows.followAll { true }
+        assertEquals("before the popup takes the focus", INLINE, typed.imeOptions and INLINE)
+        popup.dismiss()
     }
 
     @Test

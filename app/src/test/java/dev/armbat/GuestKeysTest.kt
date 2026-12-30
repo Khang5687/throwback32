@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -62,6 +63,42 @@ class GuestKeysTest {
     }
 
     private fun down(code: Int) = KeyEvent(KeyEvent.ACTION_DOWN, code)
+
+    /** What the keyboard is told when the field gets the focus: it asks for the options then, not before. */
+    private class Field(activity: Activity) : EditText(activity) {
+        var told = 0
+
+        override fun onFocusChanged(focused: Boolean, direction: Int, previous: android.graphics.Rect?) {
+            super.onFocusChanged(focused, direction, previous)
+            if (focused) {
+                told = EditorInfo().also(::onCreateInputConnection).imeOptions
+            }
+        }
+    }
+
+    private val inline = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+
+    /** Minecraft PE types into a hidden field, and in landscape the keyboard's own page covered the game, blank. */
+    @Test
+    fun theKeyboardStaysBelowTheGame() {
+        val field = Field(game).apply { imeOptions = EditorInfo.IME_ACTION_SEND }
+        val button = Button(game).apply { isFocusableInTouchMode = true }
+        show(LinearLayout(game).apply { addView(button); addView(field) })
+        button.requestFocus()
+        assertEquals("a button is no text field", 0, button.imeOptions)
+        field.requestFocus()
+        assertEquals(inline, field.told and inline)
+        assertEquals("the field's own key stays", EditorInfo.IME_ACTION_SEND, field.told and EditorInfo.IME_MASK_ACTION)
+    }
+
+    @Test
+    fun theKeyboardStaysBelowAGameThatTookTheFocusInOnCreate() {
+        val field = EditText(game)
+        game.setContentView(field)
+        field.requestFocus()
+        frame.addView(decor, FrameLayout.LayoutParams(640, 360))
+        assertEquals(inline, field.imeOptions and inline)
+    }
 
     @Test
     fun theDecorOpensTheKeyboard() {

@@ -89,6 +89,13 @@ limit, cores and memory tagging.
   2.25 times too large for a 480 picture on a 1080 panel; Talking Larry took a
   still finger for a stroke. App only: the root module does not enlarge. Not
   covered: a full-screen dialog of the game's own (`GuestWindows`).
+- **Keyboard in landscape.** Android's keyboard fills the screen with a text
+  page of its own unless the text field forbids it. `GuestWindows.keepInlineIme`
+  forbids it for every text field of the game that gets the focus, in its
+  activity, dialogs and popups. Not covered: a view of the game's own that is no
+  `TextView`. Check: Minecraft PE 1.1.4 in landscape, open the chat, type, close
+  the keyboard with Back; the world stays visible all the time and the game
+  answers after it.
 - **No Google services.** The push library inside some games crashes without
   them, where it promises an `IOException` (Kendall & Kylie). `GuestDex` sends
   `GoogleCloudMessaging.register` to `GuestPush`, which gives that answer; log

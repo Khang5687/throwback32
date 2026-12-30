@@ -19,6 +19,7 @@
 // Also: the size of the virtual screen is GuestScreen's, and "Sharp picture" is read once per launch, so a rotation keeps the size the game started with.
 // Also: a tested game starts with its tested settings (TestedSettings), and one that is too slow with them is found out (SlowGame).
 // Also: a touch has the guest's pixels in every value it answers, getRawX and the finger's size too (GuestFrame.inGame).
+// Also: the soft keyboard has no full-screen page of its own over the guest (GuestWindows.keepInlineIme).
 package dev.armbat
 
 import android.app.Activity
@@ -1376,6 +1377,12 @@ class GuestLauncher(private val host: Activity) {
             isFocusableInTouchMode = true
             descendantFocusability = FOCUS_BEFORE_DESCENDANTS
             defaultFocusHighlightEnabled = false
+        }
+
+        /** Every focus in the guest's own window passes here before the keyboard hears of it, also one taken before the frame is shown. */
+        override fun requestChildFocus(child: View?, focused: View?) {
+            GuestWindows.keepInlineIme(focused)
+            super.requestChildFocus(child, focused)
         }
 
         override fun checkInputConnectionProxy(view: View): Boolean =
