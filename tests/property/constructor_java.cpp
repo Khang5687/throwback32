@@ -3,6 +3,9 @@
 // A library's constructor may call Java, long before the library's JNI_OnLoad: on
 // a phone the Java VM is up before any library is.
 //
+// And its JNI_OnLoad runs once, also when a class it asks for loads the library
+// again (My Derp).
+//
 // The launch and the load are the application's own entries (GuestNatives), over
 // the small model of Java in jni_java.h; the library is
 // tests/hard/constructor_java.c.
@@ -24,6 +27,18 @@ namespace {
 
 std::string g_folder;
 std::string g_archive_path;
+decltype(JNINativeInterface::FindClass) g_find_class = nullptr;
+
+// Java starts LoadsItself the first time the library asks for it.
+jclass StartsLoadsItself(JNIEnv* env, const char* name) {
+    static bool started = false;
+    if (std::strcmp(name, "com/example/game/LoadsItself") == 0 && !started) {
+        started = true;
+        Java_dev_armbat_GuestNatives_libraryLoaded(
+            &g_env, nullptr, static_cast<jstring>(J().Refer(J().NewString("tb32_constructor"))), nullptr);
+    }
+    return g_find_class(env, name);
+}
 
 std::string ConstructorCallsJava(prop::Random&) {
     // The host build leaves libnativehelper out (runtime/src/hle/guest_newer_api.cpp).
@@ -59,7 +74,14 @@ std::string ConstructorCallsJava(prop::Random&) {
     if (steps == 0 || !g_container->RunOnGuestThread(steps, {}, &low, &high)) {
         return "steps() did not run";
     }
-    return low == 15 ? "" : "the constructor got as far as " + std::to_string(low) + " of 15";
+    if (low != 15) {
+        return "the constructor got as far as " + std::to_string(low) + " of 15";
+    }
+    const std::uint32_t on_loads = g_container->FindExport("on_loads");
+    if (on_loads == 0 || !g_container->RunOnGuestThread(on_loads, {}, &low, &high)) {
+        return "on_loads() did not run";
+    }
+    return low == 1 ? "" : "JNI_OnLoad ran " + std::to_string(low) + " times";
 }
 
 }  // namespace
@@ -74,6 +96,9 @@ int main(int argc, char** argv) {
     Java::Instance() = new Java;
     BuildTable();
     AddFramework();
+    J().AddClass("com/example/game/LoadsItself");
+    g_find_class = g_functions.FindClass;
+    g_functions.FindClass = StartsLoadsItself;
     g_invoke.AttachCurrentThreadAsDaemon = g_invoke.AttachCurrentThread;
     prop::Check("a library's constructor calls Java", 1, ConstructorCallsJava);
     const int answer = prop::Finish();
