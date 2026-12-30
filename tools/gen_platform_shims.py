@@ -445,6 +445,9 @@ NEWER_FUNCTIONS = {
 # hidden, like the refusing calls in c.so. Only src/kernel/refused_imports.cpp
 # leads an application there, from a library that cannot load without it.
 HIDDEN_LIBRARIES = ("libOpenMAXAL", "libamidi", "libbinder_ndk", "libneuralnetworks")
+# Android 4's private libraries, which runtime/guest/oldmedia.cpp stands in for
+# under the same kind of name.
+OLD_LIBRARIES = ("libstagefright", "libutils", "libui")
 
 # libGLESv1_CM's array calls with an explicit byte count, which the driver only
 # checks: the call without it, under the name the container serves.
@@ -617,7 +620,7 @@ def write_newer(ndk: str, out_dir: str, sysroot: str, others: list[str]) -> int:
     with open(os.path.join(out_dir, "newer.S"), "w", encoding="ascii", newline="\n") as handle:
         handle.write(emit_assembly("runtime/guest/newer.c", sorted(trampolines.items()), True))
     # What refused_imports.cpp looks for in an application's strong imports.
-    refused = set(trampolines) | {library + ".so" for library in HIDDEN_LIBRARIES}
+    refused = set(trampolines) | {library + ".so" for library in HIDDEN_LIBRARIES + OLD_LIBRARIES}
     for library in HIDDEN_LIBRARIES:
         for level in levels:
             stub = os.path.join(level, library + ".so")

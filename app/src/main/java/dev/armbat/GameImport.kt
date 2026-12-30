@@ -72,15 +72,17 @@ internal class PickedFile(val name: String, val open: () -> Opened) {
  * It takes plain APKs, a base with its splits, and archives that hold either:
  * `.apks` (bundletool and SAI), `.xapk`, `.apkm`, or a plain zip, each with or
  * without expansion files. What an archive is follows from its content, not
- * from its extension. Loose `.obb` files go to the game their name says.
+ * from its extension. Loose `.obb` files go to the game their name says. What
+ * an archive has in `Android/data/<package>` of a game it brings goes to that
+ * game's external folder, where nothing that is there already is touched.
  *
  * Everything is written to a hidden folder inside the library first, and moved
  * into place by renames once it is complete, so a full disk, a damaged archive
  * or a cancel leaves the library as it was. Each rename is written down before
  * it is made, so an import that dies between two of them is taken back by the
  * next [clean]. An archive's own paths are never
- * trusted: APKs are stored under their package and split names, expansion
- * files below the game's own obb folder, and both are checked.
+ * trusted: APKs are stored under their package and split names, the other
+ * files below the game's own folders, and both are checked.
  *
  * With [links], a game that is nothing but plain APK files is not copied here:
  * it is added by reference, and [GameLinks.settle] makes the copy later. With
@@ -107,6 +109,9 @@ internal class GameImport(
 
         /** Where the game looks for its expansion files. */
         fun expansionFolder(packageName: String): File
+
+        /** The game's external folder, or null where an import brings nothing for it. */
+        fun dataFolder(packageName: String): File? = null
 
         /** Creates the game's data folders. */
         fun prepare(packageName: String)
@@ -147,6 +152,9 @@ internal class GameImport(
     private val opened = ArrayList<Closeable>()
     private val apks = ArrayList<Apk>()
     private val expansions = ArrayList<Expansion>()
+
+    /** What goes to a game's external folder. */
+    private val data = ArrayList<Expansion>()
     private var written = 0L
     private var planned = 0L
     private var unpacked = 0
@@ -239,6 +247,7 @@ internal class GameImport(
         val install = xapkExpansions(zip)
         val inside = ArrayList<Apk>()
         val found = ArrayList<Expansion>()
+        val external = ArrayList<Expansion>()
         for (entry in zip.entries) {
             val path = entry.name.replace('\\', '/')
             val segments = path.split('/')
@@ -252,7 +261,8 @@ internal class GameImport(
                 continue
             }
             val target = expansionTarget(install[path] ?: path)
-            if (target == null && !file.endsWith(".apk", true)) {
+            val place = if (target == null) dataTarget(install[path] ?: path) else null
+            if (target == null && place == null && !file.endsWith(".apk", true)) {
                 continue
             }
             if (entry.encrypted) {
@@ -260,6 +270,12 @@ internal class GameImport(
             }
             if (target != null) {
                 found += expansion(target.first, target.second, entry.size, packed = true) { zip.open(entry) }
+                continue
+            }
+            if (place != null) {
+                if (place.second.substringBefore('/') !in GuestStorage.EARLIER_FOLDERS) {
+                    external += expansion(place.first, place.second, entry.size, packed = true) { zip.open(entry) }
+                }
                 continue
             }
             val stored = zip.stored(entry)
@@ -281,6 +297,7 @@ internal class GameImport(
         // An archive may only bring files for the games it brings.
         val games = inside.mapTo(HashSet()) { it.header.packageName }
         expansions += found.filter { games.isEmpty() || it.packageName == null || it.packageName in games }
+        data += external.filter { it.packageName in games }
     }
 
     /** Where an .xapk's manifest.json wants its expansion files, by entry name. */
@@ -302,16 +319,25 @@ internal class GameImport(
      * by its name.
      */
     private fun expansionTarget(path: String): Pair<String?, String>? {
+        below("obb", path)?.let { return it }
+        val file = path.substringAfterLast('/')
+        return if (file.endsWith(".obb", true)) gameOf(file) to file else null
+    }
+
+    /** The same for the game's external folder: anything below `Android/data/<package>/`. */
+    private fun dataTarget(path: String): Pair<String, String>? = below("data", path)
+
+    /** The package and the rest of [path] when it goes below `Android/<kind>/<package>/`, at any depth. */
+    private fun below(kind: String, path: String): Pair<String, String>? {
         val segments = path.split('/')
         for (index in 1 until segments.size - 2) {
-            if (segments[index].equals("obb", true) && segments[index - 1].equals("Android", true) &&
+            if (segments[index].equals(kind, true) && segments[index - 1].equals("Android", true) &&
                 isPackage(segments[index + 1])
             ) {
                 return segments[index + 1] to segments.drop(index + 2).joinToString("/")
             }
         }
-        val file = segments.last()
-        return if (file.endsWith(".obb", true)) gameOf(file) to file else null
+        return null
     }
 
     /** The game an expansion file's name says, or null when it says none: "main.3.data.obb" is as unnamed as "data.obb". */
@@ -507,6 +533,7 @@ internal class GameImport(
 
         val installed = shelf.installed(game)
         val there = listOfNotNull(links?.sound(game)) + installed
+        val external = missing(game, there.isNotEmpty())
         // Without a game there is no tile to say "keep the file you picked".
         val mayLink = !replaceChanged && (set != null || there.isNotEmpty())
         val (linked, copied) = wanted.partition { mayLink && linkable(it) }
@@ -515,7 +542,7 @@ internal class GameImport(
             set = null
         }
         plan(
-            wanted.map { it.size } +
+            (wanted + external).map { it.size } +
                 set?.let { (it.splits + it.base).filter { apk -> apk.staged == null }.map(Apk::size) }.orEmpty(),
         )
 
@@ -539,6 +566,10 @@ internal class GameImport(
         for (expansion in copied) {
             write(expansion.open(), File(files, expansion.path), if (expansion.packed) Part.UNPACK else Part.COPY)
         }
+        val fresh = File(staging, "$game/data")
+        for (file in external) {
+            write(file.open(), File(fresh, file.path), Part.UNPACK)
+        }
         check()
 
         val target = parsed?.let { File(root, fileName(game, it.version)) }
@@ -550,10 +581,12 @@ internal class GameImport(
                 for (expansion in copied) {
                     obbs?.drop(game, expansion.path)
                     val place = File(folder, expansion.path)
-                    if (!place.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
-                        throw IOException("${expansion.path} leaves $folder")
-                    }
+                    checkInside(place, folder)
                     moves.replace(File(files, expansion.path), place)
+                }
+                if (external.isNotEmpty()) {
+                    // Asked after prepare: where it is depends on what the game had before.
+                    shelf.dataFolder(game)?.let { fill(fresh, it, it, moves) }
                 }
                 if (target != null) {
                     moves.install(base, target, installed.map { File(it.path) })
@@ -568,7 +601,7 @@ internal class GameImport(
         }
         if (target == null) {
             val app = twin ?: there.firstOrNull()
-            return if (candidates.isNotEmpty() && wanted.isEmpty() && app != null) {
+            return if (candidates.isNotEmpty() && wanted.isEmpty() && external.isEmpty() && app != null) {
                 ImportResult.Duplicate(app)
             } else {
                 ImportResult.Expansions(game, if (linked.isEmpty()) app else app?.copy(note = GameNote.COPYING))
@@ -578,9 +611,43 @@ internal class GameImport(
         for (old in installed) {
             old.iconPath?.let { File(it).delete() }
         }
-        ArmbatLog.i(TAG, "import set: $game base + ${set?.splits?.size ?: 0} splits, ${wanted.size} expansion files")
+        ArmbatLog.i(
+            TAG,
+            "import set: $game base + ${set?.splits?.size ?: 0} splits, ${wanted.size} expansion files, ${external.size} data files",
+        )
         val app = shelf.inspect(target.path) ?: throw Refusal(ImportProblem.Unreadable)
         return ImportResult.Added(app, replaced = twin != null)
+    }
+
+    /**
+     * The external files the archive brings for [game], less those a game that
+     * is [there] has: a save, or a file of an earlier import. A new game is not
+     * asked for its folder yet, since asking settles where that is
+     * ([GuestStorage]); [fill] looks again.
+     */
+    private fun missing(game: String, there: Boolean): List<Expansion> {
+        val files = data.filter { it.packageName == game }.distinctBy { it.path }
+        if (files.isEmpty() || !there) {
+            return files
+        }
+        val folder = shelf.dataFolder(game) ?: return emptyList()
+        return files.filterNot { File(folder, it.path).exists() }
+    }
+
+    /** Moves what [to] does not have out of [from], a whole folder at once where it can: each move is synced. */
+    private fun fill(from: File, to: File, folder: File, moves: Moves) {
+        if (!to.exists()) {
+            checkInside(to, folder)
+            moves.replace(from, to)
+        } else if (from.isDirectory && to.isDirectory) {
+            from.listFiles().orEmpty().forEach { fill(it, File(to, it.name), folder, moves) }
+        }
+    }
+
+    private fun checkInside(place: File, folder: File) {
+        if (place != folder && !place.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
+            throw IOException("$place leaves $folder")
+        }
     }
 
     private fun sameBuild(stored: ApkInfo, new: ApkSet, version: String?): Boolean =

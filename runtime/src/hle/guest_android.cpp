@@ -2132,6 +2132,10 @@ void ReleaseHostWindow(void* window) {
     }
 }
 
+int OpenGuestFile(const std::string& guest_path) {
+    return g_kernel != nullptr ? g_kernel->OpenForHost(guest_path) : -1;
+}
+
 std::uint32_t AllocateGuestAnonymous(std::uint32_t length) {
     return g_memory != nullptr && length != 0 ? g_memory->Anonymous(length) : 0;
 }

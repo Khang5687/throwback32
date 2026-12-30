@@ -143,6 +143,8 @@ object GuestDex {
     private const val GUEST_IN_MEMORY_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestInMemoryDexClassLoader;"
     private const val REMOTE_VIEWS_CLASS = "Landroid/widget/RemoteViews;"
     private const val GUEST_REMOTE_VIEWS_CLASS = "Ldev/armbat/GuestRemoteViews;"
+    private const val AUDIO_RECORD_CLASS = "Landroid/media/AudioRecord;"
+    private const val GUEST_MICROPHONE_CLASS = "Ldev/armbat/GuestMicrophone;"
 
     // A class lookup on a dex the guest opened as a DexFile ([GuestDexFiles]);
     // by name and parameters (loadClassBinaryName is the platform's hidden
@@ -164,6 +166,8 @@ object GuestDex {
         DEX_CLASS_LOADER_CLASS to GUEST_DEX_CLASS_LOADER_CLASS,
         IN_MEMORY_DEX_CLASS_LOADER_CLASS to GUEST_IN_MEMORY_DEX_CLASS_LOADER_CLASS,
         REMOTE_VIEWS_CLASS to GUEST_REMOTE_VIEWS_CLASS,
+        // Silence for an old archive whose player said no ([GuestMicrophone]).
+        AUDIO_RECORD_CLASS to GUEST_MICROPHONE_CLASS,
     )
 
     // The archive's RemoteViews name layouts the notification shade cannot

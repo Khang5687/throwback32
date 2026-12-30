@@ -2,7 +2,8 @@
 //
 // OpenSL ES (guest_opensles.cpp): a guest player against a model of a device's
 // one. The platform's engine is a fake that plays a buffer only when the test
-// says so, so the order of play and callbacks is the seed's.
+// says so, so the order of play and callbacks is the seed's. A player of a file
+// is the platform's own: what the guest asks of it is what the fake was asked.
 #if !__has_include(<SLES/OpenSLES.h>)
 #include <cstdio>
 int main() {
@@ -14,6 +15,8 @@ int main() {
 
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -48,7 +51,8 @@ const SLInterfaceID_ kEngineId{1, 0, 0, 0, {0}};
 const SLInterfaceID_ kPlayId{2, 0, 0, 0, {0}};
 const SLInterfaceID_ kQueueId{3, 0, 0, 0, {0}};
 const SLInterfaceID_ kVolumeId{4, 0, 0, 0, {0}};
-const SLInterfaceID_ kOtherId{5, 0, 0, 0, {0}};
+const SLInterfaceID_ kSeekId{5, 0, 0, 0, {0}};
+const SLInterfaceID_ kPrefetchId{6, 0, 0, 0, {0}};
 
 struct HostPlayer {
     bool alive = false;
@@ -61,6 +65,12 @@ struct HostPlayer {
     slAndroidSimpleBufferQueueCallback callback = nullptr;
     void* context = nullptr;
     std::deque<std::pair<const void*, SLuint32>> waiting;
+    // A player of a file.
+    SLDataLocator_AndroidFD file{0, -1, 0, 0};
+    SLboolean loop = SL_BOOLEAN_FALSE;
+    SLuint32 events = 0;
+    slPlayCallback on_play = nullptr;
+    void* play_context = nullptr;
 };
 
 HostPlayer g_host;
@@ -73,13 +83,17 @@ extern const SLEngineItf_* const g_engine;
 extern const SLPlayItf_* const g_play;
 extern const SLAndroidSimpleBufferQueueItf_* const g_queue;
 extern const SLVolumeItf_* const g_volume;
+extern const SLSeekItf_* const g_seek;
+extern const SLPrefetchStatusItf_* const g_prefetch;
 
 SLresult Realize(SLObjectItf, SLboolean) { return SL_RESULT_SUCCESS; }
 SLresult GetInterface(SLObjectItf self, const SLInterfaceID id, void* out) {
     const void* itf = nullptr;
     if (self == &g_engine_object && id == &kEngineId) itf = &g_engine;
     if (self == &g_player_object && id == &kPlayId) itf = &g_play;
-    if (self == &g_player_object && id == &kQueueId) itf = &g_queue;
+    if (self == &g_player_object && id == &kQueueId && g_host.file.fd < 0) itf = &g_queue;
+    if (self == &g_player_object && id == &kSeekId && g_host.file.fd >= 0) itf = &g_seek;
+    if (self == &g_player_object && id == &kPrefetchId && g_host.file.fd >= 0) itf = &g_prefetch;
     if (self == &g_player_object && id == &kVolumeId) itf = &g_volume;
     std::memcpy(out, &itf, sizeof(itf));
     return itf != nullptr ? SL_RESULT_SUCCESS : SL_RESULT_FEATURE_UNSUPPORTED;
@@ -95,12 +109,54 @@ SLresult CreatePlayer(SLEngineItf, SLObjectItf* out, SLDataSource* source, SLDat
                       const SLboolean*) {
     g_host = HostPlayer{};
     g_host.alive = true;
-    g_host.depth = static_cast<SLDataLocator_AndroidSimpleBufferQueue*>(source->pLocator)->numBuffers;
+    if (*static_cast<SLuint32*>(source->pLocator) == SL_DATALOCATOR_ANDROIDFD) {
+        g_host.file = *static_cast<SLDataLocator_AndroidFD*>(source->pLocator);
+    } else {
+        g_host.depth = static_cast<SLDataLocator_AndroidSimpleBufferQueue*>(source->pLocator)->numBuffers;
+    }
     *out = &g_player_object;
     return SL_RESULT_SUCCESS;
 }
 SLresult SetPlayState(SLPlayItf, SLuint32 state) {
+    // The platform reads the file when it first plays, not before.
+    if (g_host.file.fd >= 0 && state == SL_PLAYSTATE_PLAYING && g_host.state != state) {
+        std::string bytes(64, '\0');
+        const bool whole = g_host.file.length == SL_DATALOCATOR_ANDROIDFD_USE_FILE_SIZE;
+        const std::size_t most = whole ? bytes.size() : static_cast<std::size_t>(g_host.file.length);
+        const ssize_t got = ::pread(g_host.file.fd, bytes.data(), most, g_host.file.offset);
+        bytes.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
+        g_heard.push_back(bytes);
+    }
     g_host.state = state;
+    return SL_RESULT_SUCCESS;
+}
+SLresult GetHostPlayState(SLPlayItf, SLuint32* out) {
+    *out = g_host.state;
+    return SL_RESULT_SUCCESS;
+}
+SLresult GetPlayDuration(SLPlayItf, SLmillisecond* out) {
+    *out = 4321;
+    return SL_RESULT_SUCCESS;
+}
+SLresult SetPlayEvents(SLPlayItf, SLuint32 events) {
+    g_host.events = events;
+    return SL_RESULT_SUCCESS;
+}
+SLresult RegisterPlay(SLPlayItf, slPlayCallback callback, void* context) {
+    g_host.on_play = callback;
+    g_host.play_context = context;
+    return SL_RESULT_SUCCESS;
+}
+SLresult SetSeekPosition(SLSeekItf, SLmillisecond position, SLuint32) {
+    g_host.position = position;
+    return SL_RESULT_SUCCESS;
+}
+SLresult SetSeekLoop(SLSeekItf, SLboolean loop, SLmillisecond, SLmillisecond) {
+    g_host.loop = loop;
+    return SL_RESULT_SUCCESS;
+}
+SLresult GetPrefetch(SLPrefetchStatusItf, SLuint32* out) {
+    *out = SL_PREFETCHSTATUS_UNDERFLOW;
     return SL_RESULT_SUCCESS;
 }
 SLresult GetPlayPosition(SLPlayItf, SLmillisecond* out) {
@@ -152,8 +208,14 @@ const SLEngineItf_ kEngineTable = Filled<SLEngineItf_>([](SLEngineItf_& t) {
 });
 const SLPlayItf_ kPlayTable = Filled<SLPlayItf_>([](SLPlayItf_& t) {
     t.SetPlayState = SetPlayState;
+    t.GetPlayState = GetHostPlayState;
+    t.GetDuration = GetPlayDuration;
     t.GetPosition = GetPlayPosition;
+    t.RegisterCallback = RegisterPlay;
+    t.SetCallbackEventsMask = SetPlayEvents;
 });
+const SLSeekItf_ kSeekTable = {SetSeekPosition, SetSeekLoop, nullptr};
+const SLPrefetchStatusItf_ kPrefetchTable = Filled<SLPrefetchStatusItf_>([](SLPrefetchStatusItf_& t) { t.GetPrefetchStatus = GetPrefetch; });
 const SLAndroidSimpleBufferQueueItf_ kQueueTable = {Enqueue, Clear, GetQueueState, RegisterCallback};
 const SLVolumeItf_ kVolumeTable = Filled<SLVolumeItf_>([](SLVolumeItf_& t) {
     t.SetVolumeLevel = SetLevel;
@@ -167,6 +229,8 @@ const SLEngineItf_* const g_engine = &kEngineTable;
 const SLPlayItf_* const g_play = &kPlayTable;
 const SLAndroidSimpleBufferQueueItf_* const g_queue = &kQueueTable;
 const SLVolumeItf_* const g_volume = &kVolumeTable;
+const SLSeekItf_* const g_seek = &kSeekTable;
+const SLPrefetchStatusItf_* const g_prefetch = &kPrefetchTable;
 
 // The device plays its next buffer to the end and says so.
 bool HostPlaysOne() {
@@ -186,6 +250,8 @@ const SLInterfaceID SL_IID_ENGINE = &kEngineId;
 const SLInterfaceID SL_IID_PLAY = &kPlayId;
 const SLInterfaceID SL_IID_ANDROIDSIMPLEBUFFERQUEUE = &kQueueId;
 const SLInterfaceID SL_IID_VOLUME = &kVolumeId;
+const SLInterfaceID SL_IID_SEEK = &kSeekId;
+const SLInterfaceID SL_IID_PREFETCHSTATUS = &kPrefetchId;
 SLresult slCreateEngine(SLObjectItf* out, SLuint32, const SLEngineOption*, SLuint32, const SLInterfaceID*,
                         const SLboolean*) {
     *out = &g_engine_object;
@@ -206,6 +272,7 @@ constexpr std::uint32_t kFullQueue = 7;             // SL_RESULT_BUFFER_INSUFFIC
 
 media::Guest* g_guest = nullptr;
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_ran;  // each guest callback: interface, context
+std::uint32_t g_event = 0;                                   // the last one's third argument
 
 std::uint32_t InterfaceId(const std::string& name) {
     static std::vector<std::string> made;
@@ -280,7 +347,7 @@ bool RunOneCallback() {
         request = armbat::g_callback_queue.front();
         armbat::g_callback_queue.pop_front();
     }
-    g_guest->CallAt(request.callback, {request.itf, request.context});
+    g_guest->CallAt(request.callback, {request.itf, request.context, request.event});
     return true;
 }
 
@@ -487,13 +554,92 @@ std::string GetterProperty(Random& random) {
     return "";
 }
 
+// A game that hands over whole sound files, by path (SlidingChen) or by
+// descriptor (Angry Birds Go), and closes its descriptor right after.
+std::string FileProperty(Random& random) {
+    g_heard.clear();
+    g_ran.clear();
+    std::string bytes(20 + random.Below(40), '\0');
+    for (char& byte : bytes) byte = static_cast<char>('a' + random.Below(26));
+    char path[] = "/tmp/media_opensles.XXXXXX";
+    const int fd = ::mkstemp(path);
+    const bool written = fd >= 0 && ::write(fd, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size());
+    const bool by_path = random.Chance(50);
+    std::string expected = bytes;
+    const std::uint32_t at = kSource + 16;
+    if (by_path) {
+        const std::uint32_t locator[] = {SL_DATALOCATOR_URI, kSource + 0x100};
+        g_guest->Put(at, locator);
+        g_guest->PutText(kSource + 0x100, (random.Chance(50) ? "file://" : "") + std::string(path));
+    } else {
+        const std::uint32_t offset = random.Below(8);
+        const std::uint32_t length = 1 + random.Below(12);
+        expected = bytes.substr(offset, length);
+        const std::uint32_t locator[] = {SL_DATALOCATOR_ANDROIDFD, static_cast<std::uint32_t>(fd), offset, 0, length, 0};
+        g_guest->Put(at, locator);
+    }
+    const std::uint32_t mime[] = {SL_DATAFORMAT_MIME, 0, SL_CONTAINERTYPE_UNSPECIFIED};
+    const std::uint32_t source[] = {at, kSource + 64, kSource + 80, 0};  // the source, then the sink
+    const std::uint32_t mix[] = {SL_DATALOCATOR_OUTPUTMIX, 0};
+    g_guest->Put(kSource + 64, mime);
+    g_guest->Put(kSource + 80, mix);
+    g_guest->Put(kSource, source);
+    SL(SLEngineItf_, CreateAudioPlayer, Engine(), kOut, kSource, kSource + 8, 0, 0, 0);
+    const auto object = g_guest->Get<std::uint32_t>(kOut);
+    if (fd >= 0) ::close(fd);
+    ::unlink(path);
+    if (!written) return "the test cannot write its file";
+
+    SL(SLObjectItf_, Realize, object, 0);
+    const std::uint32_t play = Interface(object, "SL_IID_PLAY");
+    const std::uint32_t seek = Interface(object, "SL_IID_SEEK");
+    const std::uint32_t volume = Interface(object, "SL_IID_VOLUME");
+    const std::uint32_t prefetch = Interface(object, "SL_IID_PREFETCHSTATUS");
+    const bool loop = random.Chance(50);
+    const std::int32_t level = -static_cast<std::int32_t>(random.Below(5000));
+    SL(SLPlayItf_, RegisterCallback, play, g_guest->Address("test.queue"), 0xBEE);
+    SL(SLPlayItf_, SetCallbackEventsMask, play, SL_PLAYEVENT_HEADATEND);
+    SL(SLSeekItf_, SetLoop, seek, loop ? 1u : 0u, 0, SL_TIME_UNKNOWN);
+    SL(SLVolumeItf_, SetVolumeLevel, volume, static_cast<std::uint32_t>(level));
+    SL(SLPlayItf_, SetPlayState, play, SL_PLAYSTATE_PLAYING);
+    const auto got = [](std::uint32_t itf, std::size_t offset) {
+        Method(itf, offset, {kOut});
+        return g_guest->Get<std::uint32_t>(kOut);
+    };
+    std::string broke;
+    if (!g_host.alive || g_heard != std::vector<std::string>{expected}) {
+        broke = "the platform did not play the file";
+    } else if ((g_host.loop != 0) != loop || g_host.level != level || g_host.events != SL_PLAYEVENT_HEADATEND) {
+        broke = "the platform's player was not told the loop, the volume or the events";
+    } else if (got(play, offsetof(SLPlayItf_, GetDuration)) != 4321 ||
+               got(prefetch, offsetof(SLPrefetchStatusItf_, GetPrefetchStatus)) != SL_PREFETCHSTATUS_UNDERFLOW) {
+        broke = "the guest does not see the platform's duration or prefetch status";
+    } else {
+        // The end of the file: the platform pauses the player and says so.
+        g_host.state = SL_PLAYSTATE_PAUSED;
+        g_host.on_play(&g_play, g_host.play_context, SL_PLAYEVENT_HEADATEND);
+        if (got(play, offsetof(SLPlayItf_, GetPlayState)) != SL_PLAYSTATE_PAUSED) {
+            broke = "a sound that ended still plays for the guest";
+        } else if (!RunOneCallback() || g_ran.back() != std::make_pair(play, 0xBEEu) || g_event != SL_PLAYEVENT_HEADATEND) {
+            broke = "the guest did not hear of the end";
+        }
+    }
+    const int kept = g_host.file.fd;
+    SL(SLObjectItf_, Destroy, object, );
+    if (broke.empty() && (g_host.alive || ::fcntl(kept, F_GETFD) != -1)) broke = "Destroy left the player or its descriptor";
+    return broke.empty() ? "" : broke + (by_path ? " (by path)" : " (by descriptor)");
+}
+
 }  // namespace
 
 int main() {
     media::Guest guest;
     g_guest = &guest;
     armbat::RegisterOpenslesFunctions(guest.Registry());
-    guest.Callback("test.queue", [](armbat::HleCall& call) { g_ran.emplace_back(call.Arg(0), call.Arg(1)); });
+    guest.Callback("test.queue", [](armbat::HleCall& call) {
+        g_ran.emplace_back(call.Arg(0), call.Arg(1));
+        g_event = call.Arg(2);
+    });
     if (!guest.Ready()) {
         std::puts("FAIL media_opensles: no guest");
         return 1;
@@ -521,6 +667,8 @@ int main() {
                 [&](Random& random) { return QueueProperty(random, basic, {.destroy = true}); });
     prop::Check("opensles: the device plays at the guest's volume", 800,
                 [&](Random& random) { return QueueProperty(random, with({Op::kVolume, Op::kMute}), {}); });
+
+    prop::Check("opensles: a player of a file is the platform's player of that file", 200, FileProperty);
 
     armbat::MediaStopGuestCallThread();
     return prop::Finish();

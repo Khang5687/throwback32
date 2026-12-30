@@ -63,6 +63,18 @@ limit, cores and memory tagging.
   keep finding nothing: apps ask that way first and then take their path for an
   older phone. `tools/check_api_coverage.py --strict` fails when a public name
   has no answer.
+- **Android 4's private media libraries.** Adobe AIR of 2012-2014 links
+  `libstagefright`, `libutils` and `libui` by name. `runtime/guest/oldmedia.cpp`
+  stands in for the part it uses, by the same hidden names; it has no decoder,
+  so AIR decodes video itself. `libssl` and `libcrypto` are not carried: a phone
+  without 32-bit system libraries cannot load a game that links them.
+- **Sound files in OpenSL ES.** A player whose source is a file or a descriptor
+  is the platform's own player of that file (`guest_opensles.cpp`), also inside
+  the archive. A source on the web, and a file decoded into the game's own
+  buffers, are not built.
+- **A refused microphone.** A game made before Android 6 (target below 23) reads
+  silence when the player says no, as on a phone (`GuestMicrophone`). Only Java's
+  `AudioRecord`; `MediaRecorder` and native recorders get the phone's error.
 - **Textures and shaders.** PVRTC, ATC and S3TC textures are decoded to RGBA8
   when the GPU lacks the format (`gles: <format> is not in this GPU, decoded
   ...`). `debug.armbat.gltex` (`all`, or any of `pvrtc`, `atc`, `s3tc`) also
@@ -354,8 +366,11 @@ An imported archive is stored as `<packageName>-<versionName>.apk`, for example
 `com.mojang.minecraftpe-1.2.0.81.apk`, and the splits of a split install next to
 it in `<packageName>-<versionName>.splits/`, each named after its split. An
 import takes plain APKs, a base with its splits, `.apks`, `.xapk` and `.apkm`
-archives, a zip with an APK and `Android/obb/<package>/`, and loose `.obb` files
-(`GameImport`). It is written to the hidden folder `.incoming-set/` first and
+archives, a zip with an APK, `Android/obb/<package>/` and
+`Android/data/<package>/`, and loose `.obb` files (`GameImport`). Files below
+`Android/data/<package>/` go to the game's external folder; a file that is there
+already stays, so an import never replaces a save, and `shared_prefs/`,
+`databases/` and `external/` in the zip are left out. It is written to the hidden folder `.incoming-set/` first and
 renamed into place, and each rename is written down before it is made, so an
 import that fails, is cancelled or is cut off changes nothing. Importing another
 version of the same package replaces the previous one. An APK copied into the
