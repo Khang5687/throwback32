@@ -67,7 +67,9 @@ private:
 inline int g_failures = 0;
 
 // Runs `body(random)` for seeds 1 to `cases`; it returns what broke, or "".
-// Stops a property at its third failure.
+// Stops a property at its third failure. One case means the body may run only
+// once in a process (it starts the container, or deletes its files), so
+// TB32_PROP_SEEDS cannot ask for more there.
 template <typename Body>
 void Check(const char* name, std::uint64_t cases, Body&& body) {
     std::uint64_t first = 1;
@@ -75,7 +77,7 @@ void Check(const char* name, std::uint64_t cases, Body&& body) {
     if (const char* const seeds = std::getenv("TB32_PROP_SEEDS"); seeds != nullptr && *seeds != '\0') {
         char* rest = nullptr;
         first = std::strtoull(seeds, &rest, 10);
-        count = *rest == ':' ? std::strtoull(rest + 1, nullptr, 10) : 1;
+        count = *rest == ':' && cases > 1 ? std::strtoull(rest + 1, nullptr, 10) : 1;
     }
     int failed = 0;
     for (std::uint64_t seed = first; seed < first + count && failed < 3; ++seed) {

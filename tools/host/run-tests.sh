@@ -24,8 +24,9 @@
 # ARMBAT_HOST_BUILD_PREFIX (for example "heavy") is put before the build
 # commands; ARMBAT_HOST_THREADS sets the thread-churn thread count (default
 # 2000, the device test's 10000 is slow under TSan). ARMBAT_HOST_SECONDS is the
-# time limit of one test (default 1800). TB32_PROP_SEEDS=1:3 runs three cases of
-# each property: a test that starts many games (prop-library_order: 55 starts of
+# time limit of one test (default 1800; under TSan t32hard and thread-churn need
+# more than 500). TB32_PROP_SEEDS=1:3 runs three cases of each property that has
+# more than one: a test that starts many games (prop-library_order: 55 starts of
 # 15 s and up to 1.8 GB each under ASan) needs a quarter of an hour without it.
 #
 # Thread ids: 32-bit bionic keeps a mutex owner's tid in 16 bits, so a guest
