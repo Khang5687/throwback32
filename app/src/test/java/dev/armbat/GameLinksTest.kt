@@ -4,6 +4,7 @@ package dev.armbat
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.file.Files
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -405,6 +406,27 @@ class GameLinksTest {
         links().sweep()
         assertEquals(emptyList<ApkInfo>(), shown())
         assertEquals(emptyList<String>(), private.list()!!.toList())
+    }
+
+    /** Astro Party 2.0.3: the game resolves the path of its APK, and must get the same path back. */
+    @Test
+    fun noFolderAboveAGameIsALink() {
+        val real = File(folder.root, "data/data/app/files").apply { mkdirs() }
+        val named = File(folder.root, "data/user/0/app/files")
+        File(folder.root, "data/user").mkdirs()
+        Files.createSymbolicLink(File(folder.root, "data/user/0").toPath(), File(folder.root, "data/data").toPath())
+        // As app 0.1.8 added it, with the copy still to be made.
+        private = File(named, "linked")
+        val old = added(import(picked("game.apk", apk())))
+        assertEquals(File(named, "linked/$GAME-1.0.apk").path, old.path)
+
+        private = GameLinks.folder(named)
+        val path = File(real.canonicalFile, "linked/$GAME-1.0.apk").path
+        assertEquals(path, shown().single().path)
+        assertEquals(File(root, "$GAME-1.0.apk"), links().placed(path))
+        assertNull(settle())
+        assertEquals(path, shown().single().path)
+        assertEquals(File(root, "$GAME-1.0.apk"), File(path).canonicalFile)
     }
 
     @Test

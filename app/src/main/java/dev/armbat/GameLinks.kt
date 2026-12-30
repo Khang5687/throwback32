@@ -42,6 +42,8 @@ enum class GameNote(
  * link is one rename, so a game that runs keeps a path that works; what it
  * has open or mapped stays the picked file. The game keeps this path for as
  * long as the library has the copy. (The shared storage itself has no links.)
+ * No folder above it is a link ([folder]): the runtime hides the last link
+ * from the game, not one on the way to it.
  *
  * `<package>.json` next to the link says what is still to be copied. It is
  * written before the copy starts and deleted after the link has moved, so an
@@ -448,7 +450,8 @@ internal class GameLinks(
         }
         val note = GameNote.entries.first { it.name == json.getString("note") }
         val app = ApkInfo(
-            path = json.getString("path"),
+            // By name: up to app 0.1.8 the folder was written as the platform names it.
+            path = File(folder, File(json.getString("path")).name).path,
             label = json.getString("label"),
             packageName = json.getString("package"),
             version = json.getString("version"),
@@ -489,6 +492,15 @@ internal class GameLinks(
         const val STAGING = ".incoming-copy"
 
         private const val DRAFT = "draft-"
+
+        /**
+         * The folder for the links in the app's [files]. Android names those
+         * /data/user/0/<app>/files, and /data/user/0 is a link to /data/data.
+         * An Apportable game (Astro Party) resolves every path before it looks
+         * whether it leads into its own APK, so it did not find itself under
+         * the first name.
+         */
+        fun folder(files: File): File = File(files.canonicalFile, "linked")
 
         /** Held while a record is replaced, or trusted to be the current one. */
         private val RECORDS = Any()

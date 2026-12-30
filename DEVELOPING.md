@@ -287,7 +287,10 @@ their path adds the game by reference (`GameLinks`): the game is in the library
 and starts from the picked files at once, through links in the app's private
 `files/linked/`, while a thread copies them to `.incoming-copy/`, checks every
 entry's CRC, renames the copy into place and moves the links to it. The game
-keeps the path of its link from then on. `files/linked/<package>.json` says what
+keeps the path of its link from then on. That path is `/data/data/<app>/...`, not
+Android's `/data/user/0/<app>/...`, which goes through a link: an Apportable game
+resolves its path and then no longer knows its own APK.
+`files/linked/<package>.json` says what
 is still to be copied; it goes when the copy is in, so a copy that is cut off
 starts again with the app. The picked files are only read. One that is gone,
 changed or damaged before the copy is in place is named as such on the game's

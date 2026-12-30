@@ -159,7 +159,7 @@ class Library(private val context: Context) {
     // ---- Games added by reference ---------------------------------------
 
     private fun links() =
-        GameLinks(File(context.filesDir, "linked"), GuestStorage.root(), importing, step = CopyBreak::await)
+        GameLinks(GameLinks.folder(context.filesDir), GuestStorage.root(), importing, step = CopyBreak::await)
 
     private fun obbs() = ObbLinks(LinkedFiles.records(context), GuestStorage.root(), step = CopyBreak::await)
 
