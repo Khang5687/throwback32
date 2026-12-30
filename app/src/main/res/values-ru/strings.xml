@@ -2,8 +2,13 @@
 <!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row; a game that is alive (Resume, Close). -->
 <resources>
     <string name="search_hint">Поиск</string>
+    <string name="clear_search">Очистить поиск</string>
+    <string name="close_search">Закрыть поиск</string>
+    <string name="search_empty">Подходящих игр нет.</string>
     <string name="empty_title">ПУСТО</string>
     <string name="empty_hint">Добавьте APK, чтобы начать.</string>
+    <string name="add_game">Добавить игру</string>
+    <string name="back">Назад</string>
 
     <string name="settings">Настройки</string>
     <string name="language">Язык</string>
@@ -15,6 +20,13 @@
     <string name="about">О программе</string>
     <string name="version_label">Версия</string>
     <string name="about_description">Запускает 32-битные ARM-приложения на 64-битном Android.</string>
+    <string name="about_credits">Благодарности</string>
+    <string name="about_credit_armbat">Throwback32 основан на armbat от dima-xd.</string>
+    <string name="about_credit_dynarmic">JIT из A32/T32 в arm64 (0BSD).</string>
+    <string name="about_credit_thumb">От whodfisbane: ещё один запуск 32-битного кода внутри приложения на Dynarmic.</string>
+    <string name="about_credit_thanks">Спасибо, что показали: это возможно.</string>
+    <string name="about_licence">Лицензия</string>
+    <string name="about_licence_text">GPL-3.0-or-later для объединённого произведения и всех изменений Throwback32; исходный код armbat остаётся под Apache-2.0.</string>
     <string name="cancel">ОТМЕНА</string>
 
     <string name="launch">ЗАПУСТИТЬ</string>
@@ -42,6 +54,29 @@
     <string name="none">НЕТ</string>
     <string name="arm32_none_arm64">НЕТ (В APK ТОЛЬКО ARM64)</string>
     <string name="arm32_none_java">НЕТ (ТОЛЬКО JAVA)</string>
+    <string name="import_title">Добавление игры</string>
+    <string name="import_reading">Чтение файла…</string>
+    <string name="import_copying">Копирование… %1$d%%</string>
+    <string name="import_refused">Не удалось добавить %1$s</string>
+    <string name="import_several">Добавлено не всё</string>
+    <string name="import_files_added">Файлы игры добавлены</string>
+    <string name="import_files_added_detail">Дополнительные файлы для %1$s на месте.</string>
+    <string name="import_files_need_game">Файлы для %1$s на месте. Теперь добавьте APK игры.</string>
+    <string name="import_unreadable">Файл повреждён, или в нём нет игры.</string>
+    <string name="import_encrypted">Этот файл зашифрован. Найдите игру в виде обычного файла APK, .apks или .xapk.</string>
+    <string name="import_incomplete">Не хватает части игры. Выберите вместе базовый APK и все его split APK.</string>
+    <string name="import_unnamed_files">По этому файлу не понять, к какой игре он относится. Его имя должно выглядеть так: main.1.com.example.game.obb.</string>
+    <string name="import_64bit">Эта игра уже 64-битная. Установите её на телефон обычным способом.</string>
+    <string name="import_other_processor">Эта игра для другого типа процессора (%1$s). Найдите её 32-битную ARM-версию (armeabi-v7a).</string>
+    <string name="import_newer_android">Этой игре нужен Android %1$s или новее.</string>
+    <string name="import_no_room">Недостаточно свободного места: нужно %1$s, свободно %2$s.</string>
+    <string name="import_not_saved">Телефон не смог сохранить файлы. Проверьте память и повторите попытку.</string>
+    <string name="game_copying">Копирование ещё идёт. Пока не удаляйте выбранный файл.</string>
+    <string name="game_no_room">Не скопировано: недостаточно свободного места. Не удаляйте выбранный файл и освободите место.</string>
+    <string name="game_not_saved">Не скопировано: телефон не смог сохранить. Не удаляйте выбранный файл.</string>
+    <string name="game_file_gone">Выбранного файла больше нет. Добавьте игру заново.</string>
+    <string name="game_file_changed">Выбранный файл был изменён. Добавьте игру заново.</string>
+    <string name="game_file_damaged">Выбранный файл повреждён. Найдите новый и добавьте игру заново.</string>
 
     <string name="error_already_added">Уже добавлено</string>
     <string name="error_already_added_detail">%1$s уже есть в библиотеке.</string>
@@ -105,6 +140,89 @@
     <string name="install_permission_title">Разрешите установку обновлений</string>
     <string name="install_permission_detail">Разрешите Throwback32 устанавливать неизвестные приложения в настройках системы и снова нажмите «ОБНОВИТЬ».</string>
 
+    <string name="close">Закрыть</string>
+    <string name="crash_reports">Отчёты о сбоях</string>
+    <string name="crash_reports_note">Отчёты помогают исправлять игры. Личная информация не собирается.</string>
+    <string name="crash_reports_question">Что делать, когда игра неожиданно закрывается.</string>
+    <string name="crash_mode_ask">Спрашивать каждый раз</string>
+    <string name="crash_mode_ask_detail">По умолчанию</string>
+    <string name="crash_mode_auto">Отправлять автоматически</string>
+    <string name="crash_mode_auto_detail">Уведомление всё равно придёт</string>
+    <string name="crash_mode_off">Выключено</string>
+    <string name="crash_channel_name">Отчёты о сбоях</string>
+    <string name="crash_notification_title">%1$s: игра остановилась</string>
+    <string name="crash_notification_title_service">%1$s: остановилась фоновая часть</string>
+    <string name="crash_notification_text">Нажмите, чтобы узнать, что случилось, и сообщить</string>
+    <string name="crash_notification_sent">Отчёт #%1$s отправлен. Нажмите, чтобы узнать подробности.</string>
+    <string name="crash_title">Отчёт о сбое</string>
+    <string name="crash_headline">Игра неожиданно закрылась.</string>
+    <string name="crash_headline_service">Остановилась фоновая часть игры. Сама игра, возможно, ещё работает.</string>
+    <plurals name="crash_play_time">
+        <item quantity="one">%1$s · после %2$d мин игры</item>
+        <item quantity="few">%1$s · после %2$d мин игры</item>
+        <item quantity="many">%1$s · после %2$d мин игры</item>
+        <item quantity="other">%1$s · после %2$d мин игры</item>
+    </plurals>
+    <string name="crash_note_label">Что вы делали?</string>
+    <string name="crash_note_optional">необязательно</string>
+    <string name="crash_note_hint">Например: открыл дверь в подвал</string>
+    <string name="crash_contents">Что входит в этот отчёт</string>
+    <string name="crash_private">Без личных файлов. Без данных аккаунтов.</string>
+    <string name="crash_send">Отправить отчёт</string>
+    <string name="crash_sending">Отправка…</string>
+    <string name="crash_send_failed">Не удалось отправить (%1$s). Повторите попытку или используйте GitHub или «Поделиться».</string>
+    <string name="crash_github">Создать issue на GitHub</string>
+    <string name="crash_github_hint">GitHub откроется в браузере с уже заполненным отчётом.</string>
+    <string name="crash_share">Поделиться отчётом</string>
+    <plurals name="crash_others">
+        <item quantity="one">Об этом сообщил ещё %d человек.</item>
+        <item quantity="few">Об этом сообщили ещё %d человека.</item>
+        <item quantity="many">Об этом сообщили ещё %d человек.</item>
+        <item quantity="other">Об этом сообщили ещё %d человека.</item>
+    </plurals>
+    <string name="crash_known_issues">Известные проблемы этой игры ›</string>
+    <string name="crash_thanks">Спасибо.</string>
+    <string name="crash_sent">Отчёт %1$s отправлен.</string>
+    <string name="crash_sent_detail">Если будете писать нам об этом сбое, укажите ID отчёта. Исправления приходят с обычными обновлениями.</string>
+    <string name="crash_known_issue">Известная проблема на GitHub</string>
+    <string name="crash_copy_id">Копировать ID отчёта</string>
+    <string name="crash_track">Следить на GitHub</string>
+    <string name="crash_done">Готово</string>
+    <string name="crash_report_id">ID отчёта</string>
+    <string name="crash_item_game">Игра</string>
+    <string name="crash_item_phone">Телефон</string>
+    <string name="crash_item_crash">Сбой</string>
+    <string name="crash_item_point">Место сбоя</string>
+    <string name="crash_item_when">Когда</string>
+    <string name="crash_item_frames">Стек игры</string>
+    <string name="crash_item_log">Журнал Throwback32</string>
+    <string name="crash_item_note">Ваша заметка</string>
+
+    <string name="root_mode_on">Root-режим: вкл.</string>
+    <string name="root_mode_off">Root-режим: выкл.</string>
+    <string name="root_module_version">Модуль %1$s (%2$d)</string>
+    <string name="root_reboot_note">Переключатель сработает после перезагрузки.</string>
+    <string name="root_turns_on">Включится после следующей перезагрузки.</string>
+    <string name="root_turns_off">Выключится после следующей перезагрузки.</string>
+    <string name="root_tango32_on">tango32 включён. Выключите его в %1$s и перезагрузите телефон.</string>
+    <string name="root_switch_failed">Не удалось изменить переключатель. У Throwback32 ещё есть root-доступ?</string>
+    <string name="root_apps">32-битные приложения</string>
+    <string name="root_frame_rate_failed">Не удалось сохранить частоту кадров. Нужны root-доступ и самый новый модуль.</string>
+    <string name="root_apps_empty">32-битные приложения не установлены. Добавьте игру здесь или установите её как обычное приложение.</string>
+    <string name="root_install_no_game">Для этих дополнительных файлов сначала нужна их игра. Добавьте игру, затем файлы.</string>
+    <string name="root_install_other_version">Установлена другая версия этой игры, и Android не поставит эту поверх неё. Сначала удалите ту. При этом удалятся её сохранения.</string>
+    <string name="root_install_off">Root-режим выключен, поэтому Android не принимает 32-битные игры. Включите его, перезагрузите телефон и повторите попытку.</string>
+    <string name="root_install_failed">Android не установил: %1$s</string>
+    <string name="root_app_ok">ОК</string>
+    <string name="root_app_last_crash">Последний сбой: %1$s</string>
+    <string name="root_reports">Отчёты, ждущие отправки</string>
+    <string name="root_review">Смотреть</string>
+    <string name="root_access_banner">Найден root-модуль. Чтобы управлять им, разрешите Throwback32 в %1$s &gt; «Суперпользователь».</string>
+    <string name="root_access_banner_any">Найден root-модуль. Чтобы управлять им, разрешите Throwback32 в списке «Суперпользователь» вашего root-менеджера.</string>
+    <string name="root_open_manager">Открыть %1$s</string>
+    <string name="root_open_manager_any">Открыть root-менеджер</string>
+    <string name="root_manager_any">вашем root-менеджере</string>
+
     <string name="works_ask">Эта игра работает?</string>
     <string name="works_title">%1$s работает?</string>
     <string name="works_works">Работает</string>
@@ -137,6 +255,9 @@
     <string name="sharp_picture_detail">Вкл.: картинка чётче, но медленный телефон может работать медленнее. Выкл.: размер, под который сделана игра. Изменение действует со следующего запуска игры.</string>
     <string name="offline">Играть без сети</string>
     <string name="offline_detail">Игра не получает сеть, у телефона она остаётся. Для старых игр, которые зависают в ожидании сервера. Если игра загружает файлы, сначала дайте ей закончить это с сетью. Изменение действует со следующего запуска игры.</string>
+    <string name="more">Ещё</string>
+    <string name="root_app_offline">Играет без сети</string>
+    <string name="root_offline_failed">Не удалось изменить «Играть без сети». Нужны root-доступ, самый новый модуль и Android 15 или поздняя сборка Android 14. Режим полёта делает то же самое.</string>
     <!-- GuestPlayBox: одна заметка на запуск игры, когда появляется окно Google. -->
     <string name="play_box_note">Сервисы Google Play не установлены. Некоторые функции игры могут не работать.</string>
 </resources>

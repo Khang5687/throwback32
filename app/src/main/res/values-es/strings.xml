@@ -2,8 +2,13 @@
 <!-- Modified for Throwback32: the app is named Throwback32; the Theme setting; the "Does this game work?" sheet; the update cards and the "Check for updates" switch; the game page's "Clear saved translations" row; a game that is alive (Resume, Close). -->
 <resources>
     <string name="search_hint">Buscar</string>
+    <string name="clear_search">Borrar búsqueda</string>
+    <string name="close_search">Cerrar búsqueda</string>
+    <string name="search_empty">Ningún juego coincide.</string>
     <string name="empty_title">SIN APLICACIONES</string>
     <string name="empty_hint">Añade un APK para empezar.</string>
+    <string name="add_game">Añadir juego</string>
+    <string name="back">Atrás</string>
 
     <string name="settings">Ajustes</string>
     <string name="language">Idioma</string>
@@ -15,6 +20,13 @@
     <string name="about">Acerca de</string>
     <string name="version_label">Versión</string>
     <string name="about_description">Ejecuta aplicaciones ARM de 32 bits en Android de 64 bits.</string>
+    <string name="about_credits">Créditos</string>
+    <string name="about_credit_armbat">Throwback32 se basa en armbat, de dima-xd.</string>
+    <string name="about_credit_dynarmic">El JIT de A32/T32 a arm64 (0BSD).</string>
+    <string name="about_credit_thumb">De whodfisbane: otro ejecutor de 32 bits dentro de una app, sobre Dynarmic.</string>
+    <string name="about_credit_thanks">Gracias por demostrar que se puede hacer.</string>
+    <string name="about_licence">Licencia</string>
+    <string name="about_licence_text">GPL-3.0-or-later para la obra combinada y cada cambio de Throwback32; el código original de armbat sigue siendo Apache-2.0.</string>
     <string name="cancel">CANCELAR</string>
 
     <string name="launch">INICIAR</string>
@@ -42,6 +54,29 @@
     <string name="none">NINGUNA</string>
     <string name="arm32_none_arm64">NINGUNA (SOLO ARM64)</string>
     <string name="arm32_none_java">NINGUNA (SOLO JAVA)</string>
+    <string name="import_title">Añadiendo juego</string>
+    <string name="import_reading">Leyendo el archivo…</string>
+    <string name="import_copying">Copiando… %1$d%%</string>
+    <string name="import_refused">No se pudo añadir %1$s</string>
+    <string name="import_several">No se añadió todo</string>
+    <string name="import_files_added">Archivos del juego añadidos</string>
+    <string name="import_files_added_detail">Los archivos adicionales de %1$s están en su sitio.</string>
+    <string name="import_files_need_game">Los archivos de %1$s están en su sitio. Ahora añade su APK.</string>
+    <string name="import_unreadable">El archivo está dañado o no contiene ningún juego.</string>
+    <string name="import_encrypted">Este archivo está cifrado. Consigue el juego como un archivo APK, .apks o .xapk normal.</string>
+    <string name="import_incomplete">Falta una parte del juego. Elige juntos el APK base y todos sus APK divididos.</string>
+    <string name="import_unnamed_files">Este archivo no indica a qué juego pertenece. Su nombre debe ser como main.1.com.example.game.obb.</string>
+    <string name="import_64bit">Este juego ya es de 64 bits. Instálalo en el teléfono de la forma normal.</string>
+    <string name="import_other_processor">Este juego es para otro tipo de procesador (%1$s). Consigue su versión ARM de 32 bits (armeabi-v7a).</string>
+    <string name="import_newer_android">Este juego necesita Android %1$s o posterior.</string>
+    <string name="import_no_room">No hay espacio suficiente: necesita %1$s y hay %2$s libres.</string>
+    <string name="import_not_saved">El teléfono no pudo guardar los archivos. Revisa el almacenamiento y vuelve a intentarlo.</string>
+    <string name="game_copying">Aún se está copiando. Por ahora, conserva el archivo que elegiste.</string>
+    <string name="game_no_room">No se copió: no hay espacio suficiente. Conserva el archivo que elegiste y libera espacio.</string>
+    <string name="game_not_saved">No se copió: el teléfono no pudo guardarlo. Conserva el archivo que elegiste.</string>
+    <string name="game_file_gone">El archivo que elegiste ya no está. Vuelve a añadir el juego.</string>
+    <string name="game_file_changed">El archivo que elegiste ha cambiado. Vuelve a añadir el juego.</string>
+    <string name="game_file_damaged">El archivo que elegiste está dañado. Consigue otro y vuelve a añadir el juego.</string>
 
     <string name="error_already_added">Ya está en la lista</string>
     <string name="error_already_added_detail">%1$s ya está en la biblioteca.</string>
@@ -103,6 +138,85 @@
     <string name="install_permission_title">Permite instalar actualizaciones</string>
     <string name="install_permission_detail">Permite que Throwback32 instale aplicaciones desconocidas en los ajustes del sistema y vuelve a pulsar ACTUALIZAR.</string>
 
+    <string name="close">Cerrar</string>
+    <string name="crash_reports">Informes de fallos</string>
+    <string name="crash_reports_note">Los informes ayudan a arreglar juegos. No se recopila información personal.</string>
+    <string name="crash_reports_question">Qué hacer cuando un juego se cierra de forma inesperada.</string>
+    <string name="crash_mode_ask">Preguntarme cada vez</string>
+    <string name="crash_mode_ask_detail">Predeterminado</string>
+    <string name="crash_mode_auto">Enviar automáticamente</string>
+    <string name="crash_mode_auto_detail">Aun así recibirás una notificación</string>
+    <string name="crash_mode_off">Desactivado</string>
+    <string name="crash_channel_name">Informes de fallos</string>
+    <string name="crash_notification_title">%1$s se ha detenido</string>
+    <string name="crash_notification_title_service">%1$s: se detuvo una parte en segundo plano</string>
+    <string name="crash_notification_text">Toca para ver qué pasó e informar</string>
+    <string name="crash_notification_sent">Informe #%1$s enviado. Toca para ver los detalles.</string>
+    <string name="crash_title">Informe de fallo</string>
+    <string name="crash_headline">El juego se cerró de forma inesperada.</string>
+    <string name="crash_headline_service">Se detuvo una parte del juego en segundo plano. Puede que el juego siga en ejecución.</string>
+    <plurals name="crash_play_time">
+        <item quantity="one">%1$s · tras %2$d min de juego</item>
+        <item quantity="other">%1$s · tras %2$d min de juego</item>
+    </plurals>
+    <string name="crash_note_label">¿Qué estabas haciendo?</string>
+    <string name="crash_note_optional">opcional</string>
+    <string name="crash_note_hint">p. ej., Abrí la puerta del sótano</string>
+    <string name="crash_contents">Qué contiene este informe</string>
+    <string name="crash_private">Sin archivos personales. Sin información de cuentas.</string>
+    <string name="crash_send">Enviar informe</string>
+    <string name="crash_sending">Enviando…</string>
+    <string name="crash_send_failed">No se pudo enviar (%1$s). Vuelve a intentarlo o usa GitHub o Compartir.</string>
+    <string name="crash_github">Abrir issue en GitHub</string>
+    <string name="crash_github_hint">GitHub se abre en tu navegador con el informe ya rellenado.</string>
+    <string name="crash_share">Compartir informe</string>
+    <plurals name="crash_others">
+        <item quantity="one">%d persona más informó de esto.</item>
+        <item quantity="other">%d personas más informaron de esto.</item>
+    </plurals>
+    <string name="crash_known_issues">Ver problemas conocidos de este juego ›</string>
+    <string name="crash_thanks">Gracias.</string>
+    <string name="crash_sent">Informe %1$s enviado.</string>
+    <string name="crash_sent_detail">Usa el ID del informe si nos hablas de este fallo. Los arreglos llegan con una actualización normal.</string>
+    <string name="crash_known_issue">Problema conocido en GitHub</string>
+    <string name="crash_copy_id">Copiar ID del informe</string>
+    <string name="crash_track">Seguir en GitHub</string>
+    <string name="crash_done">Hecho</string>
+    <string name="crash_report_id">ID del informe</string>
+    <string name="crash_item_game">Juego</string>
+    <string name="crash_item_phone">Teléfono</string>
+    <string name="crash_item_crash">Fallo</string>
+    <string name="crash_item_point">Punto del fallo</string>
+    <string name="crash_item_when">Cuándo</string>
+    <string name="crash_item_frames">Pila del juego</string>
+    <string name="crash_item_log">Registro de Throwback32</string>
+    <string name="crash_item_note">Tu nota</string>
+
+    <string name="root_mode_on">Modo root: activado</string>
+    <string name="root_mode_off">Modo root: desactivado</string>
+    <string name="root_module_version">Módulo %1$s (%2$d)</string>
+    <string name="root_reboot_note">El interruptor surte efecto después de reiniciar.</string>
+    <string name="root_turns_on">Se activa tras el próximo reinicio.</string>
+    <string name="root_turns_off">Se desactiva tras el próximo reinicio.</string>
+    <string name="root_tango32_on">tango32 está activado. Desactívalo en %1$s y reinicia.</string>
+    <string name="root_switch_failed">No se pudo cambiar el interruptor. ¿Throwback32 sigue teniendo permiso de root?</string>
+    <string name="root_apps">Apps de 32 bits</string>
+    <string name="root_frame_rate_failed">No se pudieron guardar los fotogramas por segundo. Necesita root y el módulo más reciente.</string>
+    <string name="root_apps_empty">No hay apps de 32 bits instaladas. Añade un juego aquí o instálalo como cualquier app.</string>
+    <string name="root_install_no_game">Estos archivos adicionales necesitan primero su juego. Añade el juego y después los archivos.</string>
+    <string name="root_install_other_version">Hay instalada otra versión de este juego y Android no instalará esta encima. Desinstala primero aquella. Eso borra sus partidas guardadas.</string>
+    <string name="root_install_off">El modo root está desactivado, así que Android no admite juegos de 32 bits. Actívalo, reinicia y vuelve a intentarlo.</string>
+    <string name="root_install_failed">Android no lo instaló: %1$s</string>
+    <string name="root_app_ok">OK</string>
+    <string name="root_app_last_crash">Último fallo: %1$s</string>
+    <string name="root_reports">Informes pendientes de envío</string>
+    <string name="root_review">Revisar</string>
+    <string name="root_access_banner">Se encontró el módulo root. Permite Throwback32 en %1$s &gt; Superusuario para gestionarlo.</string>
+    <string name="root_access_banner_any">Se encontró el módulo root. Permite Throwback32 en la lista de superusuario de tu gestor de root para gestionarlo.</string>
+    <string name="root_open_manager">Abrir %1$s</string>
+    <string name="root_open_manager_any">Abrir gestor de root</string>
+    <string name="root_manager_any">tu gestor de root</string>
+
     <string name="works_ask">¿Funciona este juego?</string>
     <string name="works_title">¿Funciona %1$s?</string>
     <string name="works_works">Funciona</string>
@@ -135,6 +249,9 @@
     <string name="sharp_picture_detail">Activado: más nítida, pero un teléfono lento puede ir más lento. Desactivado: el tamaño para el que se hizo el juego. El cambio se aplica en el próximo inicio del juego.</string>
     <string name="offline">Jugar sin conexión</string>
     <string name="offline_detail">El juego no tiene red; el teléfono la conserva. Para juegos antiguos que se quedan colgados esperando a un servidor. Si el juego descarga archivos, deja que termine primero con conexión. El cambio se aplica en el próximo inicio del juego.</string>
+    <string name="more">Más</string>
+    <string name="root_app_offline">Juega sin conexión</string>
+    <string name="root_offline_failed">No se pudo cambiar \"Jugar sin conexión\". Necesita root, el módulo más reciente y Android 15 o un Android 14 de los últimos. El modo avión hace lo mismo.</string>
     <!-- GuestPlayBox: una nota por inicio de juego cuando aparece un aviso de Google. -->
     <string name="play_box_note">Los servicios de Google Play no están instalados. Es posible que algunas funciones del juego no funcionen.</string>
 </resources>
