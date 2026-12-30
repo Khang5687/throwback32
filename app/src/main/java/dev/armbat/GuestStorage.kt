@@ -227,7 +227,7 @@ object GuestStorage {
     private const val TOGETHER = "-together"
 
     /** No guest gets a folder of these names below Android/data/<package> any more. */
-    private val EARLIER_FOLDERS = listOf("shared_prefs", "databases", "external")
+    val EARLIER_FOLDERS = listOf("shared_prefs", "databases", "external")
 
     /**
      * The external files directory of a guest. It is deliberately not the same
@@ -239,7 +239,8 @@ object GuestStorage {
 
     fun externalCacheDir(packageName: String): File = File(externalDir(packageName), "cache")
 
-    private fun externalDir(packageName: String): File =
+    /** The guest's external folder, what Android/data/<package> is on a device. */
+    fun externalDir(packageName: String): File =
         if (isApart(packageName)) sharedDir(packageName) else File(sharedDir(packageName), "external")
 
     /** The guest's expansion files, the stand-in for Android/obb. */

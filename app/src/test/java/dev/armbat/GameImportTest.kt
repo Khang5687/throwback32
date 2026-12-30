@@ -211,6 +211,61 @@ class GameImportTest {
     }
 
     @Test
+    fun zipWithTheGamesDataFolder() {
+        val archive = zip(
+            "Game v1/game.apk" to apk(),
+            "Game v1/Android/data/$GAME/files/data/level1.pak" to OBB,
+            "Game v1/Android/data/$GAME/files/data/level2.pak" to OBB,
+            "Game v1/Android/data/$GAME/files/save.dat" to OBB,
+            "Game v1/Android/data/$GAME/databases/old.db" to OBB,
+            "Game v1/Android/data/com.example.other/files/x.pak" to OBB,
+        )
+        added(run("game.zip" to archive))
+        assertEquals(
+            listOf(
+                "Android/data/$GAME/files/data/level1.pak",
+                "Android/data/$GAME/files/data/level2.pak",
+                "Android/data/$GAME/files/save.dat",
+                "$GAME-1.0.apk",
+            ),
+            files(),
+        )
+
+        // Played since: the save stays, and only what is gone comes back.
+        val external = File(root, "Android/data/$GAME")
+        File(external, "files/save.dat").writeText("level 9")
+        File(external, "files/data/level2.pak").delete()
+        assertTrue(run("game.zip" to archive).single() is ImportResult.Expansions)
+        assertEquals("level 9", File(external, "files/save.dat").readText())
+        assertArrayEquals(OBB, File(external, "files/data/level2.pak").readBytes())
+        assertTrue(run("game.zip" to archive).single() is ImportResult.Duplicate)
+    }
+
+    @Test
+    fun aDataFolderCannotLeaveItsGame() {
+        refused(ImportProblem.Unreadable, "game.zip" to zip("game.apk" to apk(), "Android/data/$GAME/files/../../x" to OBB))
+        refused(ImportProblem.Unreadable, "game.zip" to zip("game.apk" to apk(), "Android/data/$GAME/files//x" to OBB))
+    }
+
+    @Test
+    fun aFailedMoveTakesTheDataBack() {
+        run("game.apk" to apk())
+        val before = contents()
+        val archive = zip("game.apk" to apk(code = 2, name = "2.0"), "Android/data/$GAME/files/a/b.pak" to OBB)
+        var broken = false
+        val importer = GameImport(root, SDK, shelf, { freeBytes }, rename = { from, to ->
+            // The game's own archive cannot be moved in, and all that can be taken back is.
+            if (to.name.endsWith("2.0.apk")) broken = true
+            !to.name.endsWith("2.0.apk") && from.renameTo(to)
+        })
+        val result = importer.run(listOf(picked("game.zip", archive))).single()
+
+        assertEquals(ImportProblem.NotSaved, (result as ImportResult.Refused).problem)
+        assertTrue(broken)
+        assertEquals(before, contents())
+    }
+
+    @Test
     fun looseExpansionFile() {
         val result = run("main.12.$GAME (1).obb" to OBB)
 
@@ -497,8 +552,11 @@ class GameImportTest {
 
         override fun expansionFolder(packageName: String) = File(root, "Android/obb/$packageName")
 
+        override fun dataFolder(packageName: String) = File(root, "Android/data/$packageName")
+
         override fun prepare(packageName: String) {
             expansionFolder(packageName).mkdirs()
+            File(dataFolder(packageName), "files").mkdirs()
         }
     }
 

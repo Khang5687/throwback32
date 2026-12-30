@@ -236,6 +236,7 @@ class Library(private val context: Context) {
             override fun inspect(path: String) = this@Library.inspect(path)
             override fun installed(packageName: String) = scan().filter { it.packageName == packageName }
             override fun expansionFolder(packageName: String) = GuestStorage.obbDir(packageName)
+            override fun dataFolder(packageName: String) = GuestStorage.externalDir(packageName)
             override fun prepare(packageName: String) = GuestStorage.ensure(packageName)
         }
         val obbs = obbs()
