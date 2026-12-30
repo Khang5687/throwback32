@@ -74,7 +74,7 @@ class WorksLogTest {
         assertEquals(listOf(start("com.a"), line("login <email>"), line("open /sdcard/<media>")), log)
     }
 
-    /** The check of supabase/migrations/20261227090000_works_log.sql, counted as PostgreSQL prints jsonb. */
+    /** The check of supabase/migrations/20261231090000_works_log.sql, counted as PostgreSQL prints jsonb. */
     @Test
     fun theTableTakesAnyLog() = forAll(cases = 100) { random ->
         val lines = List(random.nextInt(1200)) { index -> line("$index " + random.text(if (random.nextInt(9) == 0) 896 else 120)) }
