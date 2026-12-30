@@ -19,6 +19,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
+import org.json.JSONObject
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
@@ -107,6 +108,25 @@ class GameLinksTest {
         assertNull(settle())
         assertEquals(listOf("$GAME-1.0.apk", "$GAME-1.0.splits/config.armeabi_v7a.apk"), files())
         assertArrayEquals(own[abi], File(ApkSplits.paths(app.path).single()).readBytes())
+    }
+
+    /** Records of app 0.1.8 have no version code; the game's page and its settings need it. */
+    @Test
+    fun aRecordWithoutAVersionCodeAsksTheArchive() {
+        val apk = picked("game.apk", apk(code = 7))
+        val app = added(import(apk))
+        val record = File(private, "$GAME.json")
+        val json = JSONObject(record.readText())
+        assertEquals(7, json.remove("versionCode"))
+        record.writeText(json.toString())
+
+        assertEquals(app, links().find(GAME)!!.app)
+        // The card is out: the game is still listed, and right again when the card is back.
+        val aside = File(folder.root, "aside")
+        assertTrue(apk.renameTo(aside))
+        assertEquals(0L, links().find(GAME)!!.app.versionCode)
+        assertTrue(aside.renameTo(apk))
+        assertEquals(7L, links().find(GAME)!!.app.versionCode)
     }
 
     @Test
@@ -408,7 +428,11 @@ class GameLinksTest {
             val header = zip.getInputStream(zip.getEntry(ApkManifest.FILE)).use { ApkManifest.header(it.readBytes()) }
                 ?: return null
             val size = ApkSplits.all(path).sumOf { File(it).length() }
-            ApkInfo(path, "Game", header.packageName, header.versionName.orEmpty(), size, emptyList(), emptyList(), null, targetSdk = 19)
+            val code = header.versionCode?.toLong() ?: 0
+            ApkInfo(
+                path, "Game", header.packageName, header.versionName.orEmpty(), size, emptyList(), emptyList(), null,
+                targetSdk = 19, versionCode = code,
+            )
         }
 
         override fun installed(packageName: String): List<ApkInfo> = placed().filter { it.packageName == packageName }

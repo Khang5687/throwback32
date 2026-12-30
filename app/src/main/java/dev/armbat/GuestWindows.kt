@@ -1,8 +1,11 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.R
 import android.content.Context
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -11,6 +14,7 @@ import android.view.inspector.WindowInspector
 import android.widget.FrameLayout
 import java.util.Collections
 import java.util.WeakHashMap
+import kotlin.math.ceil
 
 /**
  * The windows a game opens itself, over its activity's: dialogs, most of all.
@@ -24,8 +28,14 @@ import java.util.WeakHashMap
  * lower than the finger by the height of the margin. So what such a window
  * holds is placed as the activity is.
  *
- * A window smaller than the panel shares no pixels with the activity, and stays
- * as the game made it.
+ * A box in the middle of the panel (Android's own "Yes / No" ones) shares no
+ * pixels with the activity, but it was made for the game's screen too: at 480
+ * lines on a panel of 1080 it came out 2.25 times too small. So the box is
+ * measured as on a screen like the game's and drawn as much larger as the
+ * game's picture is ([Magnified]).
+ *
+ * A window with a size of its own in pixels, a popup, and a box the game's
+ * picture needs no scaling for stay as the game made them.
  */
 internal object GuestWindows {
     private const val TAG = "Armbat"
@@ -66,9 +76,16 @@ internal object GuestWindows {
 
     private fun place(root: FrameLayout) {
         val window = root.layoutParams as? WindowManager.LayoutParams ?: return
-        val content = root.getChildAt(0) ?: return
         val game = picture() ?: return
-        if (window.width != MATCH_PARENT || window.height != MATCH_PARENT) {
+        val full = window.width == MATCH_PARENT && window.height == MATCH_PARENT
+        val box = !full && window.width < 0 && window.height < 0 &&
+            window.type in WindowManager.LayoutParams.FIRST_APPLICATION_WINDOW..WindowManager.LayoutParams.LAST_APPLICATION_WINDOW
+        if (box && game.scale != 1f) {
+            magnify(root)
+        }
+        val content = root.getChildAt(0) ?: return
+        (content as? Magnified)?.show(if (box) game.scale else 1f, game.width)
+        if (!full) {
             return
         }
         val at = IntArray(2).also(root::getLocationOnScreen)
@@ -92,6 +109,117 @@ internal object GuestWindows {
         content.scaleY = game.scale
         content.translationX = left
         content.translationY = top
+    }
+
+    /** Puts a [Magnified] around what the window of [root] holds. */
+    private fun magnify(root: FrameLayout) {
+        val content = root.getChildAt(0)
+        // Taking a surface out of a window that shows it would end the thread that draws it.
+        if (content == null || content is Magnified || root.isAttachedToWindow && holdsSurface(content)) {
+            return
+        }
+        val focused = content.findFocus()
+        val magnified = Magnified(root.context)
+        val place = content.layoutParams
+        root.removeViewAt(0)
+        magnified.addView(content, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(magnified, 0, place)
+        focused?.requestFocus()
+        ArmbatLog.i(TAG, "window: ${name(content)} enlarged as the game's picture")
+    }
+
+    private fun holdsSurface(view: View): Boolean = view is SurfaceView ||
+        view is ViewGroup && (0 until view.childCount).any { holdsSurface(view.getChildAt(it)) }
+
+    /**
+     * What a box holds, measured in the game's pixels and drawn [factor] times
+     * larger; Android leads the touches back through the same scale. The box's
+     * width is found the way ViewRootImpl and DecorView do it, which know only
+     * the panel's pixels here.
+     */
+    private class Magnified(context: Context) : FrameLayout(context) {
+        private var factor = 1f
+        private var screen = 0
+
+        /** [screen] is the width of the game's screen. */
+        fun show(factor: Float, screen: Int) {
+            if (factor != this.factor || screen != this.screen) {
+                this.factor = factor
+                this.screen = screen
+                requestLayout()
+            }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val content = getChildAt(0)
+            if (factor == 1f || content == null) {
+                return super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+            val height = inGame(heightMeasureSpec)
+            if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY) {
+                content.measure(inGame(widthMeasureSpec), height)
+            } else {
+                val preferred = preferredWidth()
+                // The theme's frame around the box is the window's own, and part of those widths.
+                val frame = (parent as? View)?.run { paddingLeft + paddingRight } ?: 0
+                for (width in listOf(preferred, (preferred + screen) / 2, screen)) {
+                    content.measure(MeasureSpec.makeMeasureSpec((width - frame).coerceAtLeast(0), MeasureSpec.AT_MOST), height)
+                    if (content.measuredWidthAndState and MEASURED_STATE_TOO_SMALL == 0) {
+                        break
+                    }
+                }
+                val least = leastWidth() - frame
+                if (content.measuredWidth < least) {
+                    content.measure(MeasureSpec.makeMeasureSpec(least, MeasureSpec.EXACTLY), height)
+                }
+            }
+            // Too small a limit is said to be so, and ViewRootImpl offers more.
+            setMeasuredDimension(
+                resolveSizeAndState(onPanel(content.measuredWidth), widthMeasureSpec, 0),
+                resolveSizeAndState(onPanel(content.measuredHeight), heightMeasureSpec, 0),
+            )
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            val content = getChildAt(0) ?: return
+            content.pivotX = 0f
+            content.pivotY = 0f
+            content.scaleX = factor
+            content.scaleY = factor
+            if (factor == 1f) {
+                super.onLayout(changed, left, top, right, bottom)
+            } else {
+                content.layout(0, 0, content.measuredWidth, content.measuredHeight)
+            }
+        }
+
+        private fun onPanel(size: Int) = ceil(size * factor).toInt()
+
+        /** The hundredth keeps what [onPanel] made of a whole number of the game's pixels that number. */
+        private fun inGame(spec: Int) =
+            MeasureSpec.makeMeasureSpec((MeasureSpec.getSize(spec) / factor + 0.01f).toInt(), MeasureSpec.getMode(spec))
+
+        /** The width a box is tried with first (ViewRootImpl.measureHierarchy). */
+        private fun preferredWidth(): Int {
+            val id = resources.getIdentifier("config_prefDialogWidth", "dimen", "android")
+            return if (id == 0) screen else resources.getDimensionPixelSize(id).coerceIn(1, screen)
+        }
+
+        /** The width the box's theme asks for at least (DecorView.onMeasure). */
+        private fun leastWidth(): Int {
+            val metrics = resources.displayMetrics
+            val portrait = metrics.widthPixels < metrics.heightPixels
+            val value = TypedValue()
+            val attribute = if (portrait) R.attr.windowMinWidthMinor else R.attr.windowMinWidthMajor
+            if (!context.theme.resolveAttribute(attribute, value, true)) {
+                return 0
+            }
+            return when (value.type) {
+                TypedValue.TYPE_DIMENSION -> value.getDimension(metrics).toInt()
+                TypedValue.TYPE_FRACTION -> value.getFraction(screen.toFloat(), screen.toFloat()).toInt()
+                else -> 0
+            }.coerceAtMost(screen)
+        }
     }
 
     /** The first class of the game's own in the window, which says whose it is. */

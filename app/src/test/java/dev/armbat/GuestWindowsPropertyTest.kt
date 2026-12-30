@@ -10,12 +10,19 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.TextView
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import kotlin.math.min
@@ -25,7 +32,8 @@ import kotlin.random.Random
  * A full-screen window a game opens itself lies over the game's screen pixel by
  * pixel, wherever that is on the panel: The Blockheads takes its touches in
  * such a window, and with a margin of 228 above the picture each one landed 228
- * too low. A smaller window stays as the game made it.
+ * too low. A box is as large on the game's picture as it is on a screen of the
+ * game's size.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -151,8 +159,130 @@ class GuestWindowsPropertyTest {
         dialog.dismiss()
     }
 
+    /** Text that wraps, or a view of a size of its own, in a box; what it is told is what a screen of the game's size tells it. */
+    private fun box(content: View): Dialog = Dialog(activity, R.style.Theme_DeviceDefault_Dialog).apply {
+        window!!.setBackgroundDrawable(null)
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        setContentView(content)
+    }
+
+    /** ViewRootImpl's way: some widths to choose from, then the size the box asked for. */
+    private fun layoutBox(root: View, width: Int, height: Int) {
+        val preferred = root.resources.getDimensionPixelSize(root.resources.getIdentifier("config_prefDialogWidth", "dimen", "android"))
+        // Last of all: the real ViewRootImpl lays the window out for the test's own small screen when the queue runs.
+        repeat(2) {
+            shadowOf(Looper.getMainLooper()).idle()
+            for (limit in listOf(preferred, (preferred + width) / 2, width).map { minOf(it, width) }) {
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(limit, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST),
+                )
+                if (root.measuredWidthAndState and View.MEASURED_STATE_TOO_SMALL == 0) break
+            }
+            val (w, h) = root.measuredWidth to root.measuredHeight
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+            )
+            root.layout(0, 0, w, h)
+        }
+    }
+
     @Test
-    fun aSmallerWindowIsLeftAlone() {
+    fun aBoxIsAsLargeAsOnAScreenLikeTheGames() = forAll(80) { random ->
+        val width = random.nextInt(700, 1300)
+        val height = random.nextInt(480, 720)
+        val scale = random.nextInt(4, 13) / 4f
+        val words = List(random.nextInt(1, 60)) { "word" }.joinToString(" ")
+        val own = random.nextInt(20, width / 2) to random.nextInt(20, height / 2)
+        fun content() = Touched(activity).takeIf { random.nextInt(2) == 0 } ?: TextView(activity).apply { text = words }
+        val first = content()
+        fun params(view: View) = if (view is Touched) ViewGroup.LayoutParams(own.first, own.second) else ViewGroup.LayoutParams(-2, -2)
+
+        // On the game's own screen: no scaling, nothing of ours in the window.
+        shadowOf(RuntimeEnvironment.getApplication().getSystemService(WindowManager::class.java).defaultDisplay).run {
+            setWidth(width)
+            setHeight(height)
+        }
+        first.layoutParams = params(first)
+        val phone = box(first).also { it.setContentView(first, params(first)) }
+        GuestWindows.picture = { GuestWindows.Picture(0f, 0f, 1f, width, height) }
+        GuestUi.show(phone)
+        layoutBox(phone.window!!.decorView, width, height)
+        val size = phone.window!!.decorView.run { this.width to this.height }
+        val asked = first.width to first.height
+
+        val second = if (first is Touched) Touched(activity) else TextView(activity).apply { text = words }
+        val dialog = box(second).also { it.setContentView(second, params(second)) }
+        GuestWindows.picture = { GuestWindows.Picture(50f, 0f, scale, width, height) }
+        if (random.nextBoolean()) {
+            GuestUi.show(dialog)
+        } else {
+            // One the platform showed is found when it has been laid out.
+            dialog.show()
+            layoutBox(dialog.window!!.decorView, (width * scale).toInt() + 100, (height * scale).toInt())
+            GuestWindows.followAll { true }
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        val root = dialog.window!!.decorView
+        layoutBox(root, (width * scale).toInt() + 100, (height * scale).toInt())
+
+        val told = "$width x $height at $scale, ${first.javaClass.simpleName}"
+        assertEquals("width, $told", asked.first, second.width)
+        assertEquals("height, $told", asked.second, second.height)
+        // The theme's frame around it is not enlarged.
+        val across = root.paddingLeft + root.paddingRight
+        val down = root.paddingTop + root.paddingBottom
+        assertEquals("the box's width, $told", (size.first - across) * scale, root.width - across.toFloat(), 1.01f)
+        assertEquals("the box's height, $told", (size.second - down) * scale, root.height - down.toFloat(), 1.01f)
+        if (second is Touched) {
+            val at = IntArray(2).also(second::getLocationInWindow)
+            val x = random.nextInt(second.width)
+            val y = random.nextInt(second.height)
+            touch(root, at[0] + x * scale, at[1] + y * scale)
+            assertEquals("x of a touch, $told", x.toFloat(), second.touchX, 0.51f)
+            assertEquals("y of a touch, $told", y.toFloat(), second.touchY, 0.51f)
+        }
+        phone.dismiss()
+        dialog.dismiss()
+    }
+
+    @Test
+    fun aBoxThatGrowsOrGetsAWindowOfItsOwnSizeFollows() {
+        GuestWindows.picture = { GuestWindows.Picture(0f, 0f, 2f, 800, 480) }
+        val text = TextView(activity).apply { text = "one" }
+        val dialog = box(text)
+        GuestUi.show(dialog)
+        val root = dialog.window!!.decorView
+        layoutBox(root, 1600, 960)
+        val one = root.height
+        text.minHeight = text.height + 100
+        layoutBox(root, 1600, 960)
+        assertEquals("the box's height", one + 200, root.height)
+
+        // The game now asks for pixels: its own, as before.
+        dialog.window!!.setLayout(300, 200)
+        GuestWindows.moved()
+        layout(root, 300, 200)
+        assertEquals(300, text.rootView.width)
+        val at = IntArray(2).also(text::getLocationInWindow)
+        assertTrue("${text.width}", at[0] + text.width <= 300 && text.width > 200)
+        dialog.dismiss()
+    }
+
+    @Test
+    fun aPopupIsLeftAlone() {
+        GuestWindows.picture = { GuestWindows.Picture(0f, 0f, 2f, 800, 480) }
+        val root = FrameLayout(activity)
+        val content = Touched(activity)
+        root.addView(content)
+        root.layoutParams = WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_PANEL, 0, 0)
+        GuestWindows.follow(root)
+        assertSame(content, root.getChildAt(0))
+    }
+
+    @Test
+    fun aBoxOnAPictureWithoutScalingIsLeftAlone() {
         GuestWindows.picture = { placed(1080, 2376, 1080, 1920) }
         val dialog = Dialog(activity, R.style.Theme_DeviceDefault_Dialog)
         dialog.setContentView(Touched(activity), ViewGroup.LayoutParams(300, 200))

@@ -488,6 +488,8 @@ void WritePollResult(HleCall& call, const PollOut& out, std::int32_t fd, std::in
 // AMotionEvent_* family about it. Here the event lives in the guest, in a slot
 // of the HLE data area, and the readers decode that layout.
 
+constexpr std::uint32_t kInputAxes = 48;  // up to AMOTION_EVENT_AXIS_GENERIC_16
+
 struct GuestInputEvent {
     std::int32_t type;
     std::int32_t source;
@@ -505,8 +507,9 @@ struct GuestInputEvent {
     // carries milliseconds, so the reader scales them.
     std::int64_t down_time;
     std::int64_t event_time;
+    float axes[kInputAxes];  // InputEvent::axes, all zero when it has none
 };
-static_assert(sizeof(GuestInputEvent) == 64, "the guest layout is 32-bit");
+static_assert(sizeof(GuestInputEvent) == 256, "the guest layout is 32-bit");
 
 struct GuestInputPointer {
     std::int32_t id;
@@ -832,6 +835,7 @@ std::uint32_t StoreInputEvent(HleRegistry& registry, const InputEvent& event) {
         event.pointers.size(), kInputPointers));
     header.down_time = event.down_time;
     header.event_time = event.event_time;
+    std::copy_n(event.axes.begin(), std::min<std::size_t>(event.axes.size(), kInputAxes), header.axes);
     std::memcpy(memory, &header, sizeof(header));
     for (std::uint32_t index = 0; index < kInputPointers; ++index) {
         GuestInputPointer pointer{};
@@ -3075,7 +3079,12 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
             case 5: value = pointer->touch_minor; break;  // AMOTION_EVENT_AXIS_TOUCH_MINOR
             case 6: value = pointer->touch_major; break;  // AMOTION_EVENT_AXIS_TOOL_MAJOR
             case 7: value = pointer->touch_minor; break;  // AMOTION_EVENT_AXIS_TOOL_MINOR
-            default: break;
+            default:
+                // A gamepad's event has one pointer.
+                if (call.Arg(1) < kInputAxes && call.Arg(2) == 0) {
+                    value = MotionEventAt(call, call.Arg(0))->axes[call.Arg(1)];
+                }
+                break;
         }
         ReturnFloat(call, value);
     };

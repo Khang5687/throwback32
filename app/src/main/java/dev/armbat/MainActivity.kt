@@ -12,7 +12,9 @@ import android.content.res.Resources
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import androidx.activity.ComponentActivity
@@ -479,6 +481,11 @@ class MainActivity : ComponentActivity() {
             return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val taken = if (event.isFromSource(InputDevice.SOURCE_CLASS_JOYSTICK)) guest.stick(event) else null
+        return taken ?: super.dispatchGenericMotionEvent(event)
     }
 
     override fun onDestroy() {

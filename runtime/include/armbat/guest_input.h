@@ -53,6 +53,9 @@ struct InputEvent {
     std::int64_t down_time = 0;
     std::int64_t event_time = 0;
     std::vector<InputPointer> pointers;
+    // What a gamepad's sticks, hat and triggers say, by AMOTION_EVENT_AXIS_*;
+    // empty for any other event.
+    std::vector<float> axes;
     // Not zero: the platform side waits for the archive's answer to this event
     // (GuestInputQueue::SetAnswerHandler).
     std::uint64_t ticket = 0;

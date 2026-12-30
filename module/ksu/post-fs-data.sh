@@ -5,6 +5,8 @@
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"
 mkdir -p "$TB32_STATE"
+# Up to module 0.2.6 every user could write the files here (common.sh, umask).
+chmod -R go-w "$TB32_STATE"
 tb32_log "post-fs-data: start"
 TB32_T0=$(tb32_uptime_cs)
 trap 'tb32_log_elapsed post-fs-data' EXIT

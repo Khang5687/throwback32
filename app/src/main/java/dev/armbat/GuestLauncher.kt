@@ -1504,6 +1504,14 @@ class GuestLauncher(private val host: Activity) {
             return !decor.hasFocus() && decor.dispatchKeyEvent(event)
         }
 
+        /**
+         * A gamepad's stick, hat or trigger: the archive's input [queue] first,
+         * then its activity, which leads it to the view with the focus. Android
+         * makes arrow keys of one that neither takes; they come as keys.
+         */
+        fun stick(event: MotionEvent, queue: (MotionEvent) -> Boolean): Boolean =
+            queue(event) || guest.dispatchGenericMotionEvent(event)
+
         /** Where the guest's screen is on the panel, for the windows the guest opens over it. */
         fun picture(): GuestWindows.Picture? {
             if (width == 0 || height == 0) {
@@ -1883,7 +1891,7 @@ class GuestLauncher(private val host: Activity) {
         // storage. The guest itself answers as the container's package, so this
         // is read from the manifest rather than from the guest's context.
         val archivePackage = archive.packageName.orEmpty()
-        GuestStorage.ensure(archivePackage)
+        GuestStorage.start(archivePackage)
         UnityCache.start(archivePackage, archive.longVersionCode)
         LinkedFiles.start(host, archivePackage)
         GuestProcess.guestPackage = archivePackage
@@ -3666,6 +3674,10 @@ class GuestLauncher(private val host: Activity) {
         val hosted = hosted?.takeUnless { presence.covered } ?: return false
         return hosted.frame.key(event) { queueKey(hosted, it) }
     }
+
+    /** A gamepad's stick, hat or trigger. Null when no archive is on screen (see [GuestFrame.stick]). */
+    fun stick(event: MotionEvent): Boolean? =
+        hosted?.takeUnless { presence.covered }?.frame?.stick(event, GuestNatives::touch)
 
     private fun queueKey(hosted: Hosted, event: KeyEvent): Boolean {
         GuestNatives.onKeyRefused = { left -> host.runOnUiThread { keyRefused(hosted, left) } }

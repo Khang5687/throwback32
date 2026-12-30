@@ -23,6 +23,7 @@ check() {
 has() { grep -q -- "$2" "$1"; }          # has <file> <fixed text or regex>
 hasnt() { ! grep -q -- "$2" "$1" 2> /dev/null; }
 count_is() { n=$(grep -c -- "$2" "$1" 2> /dev/null); [ "${n:-0}" = "$3" ]; } # count_is <file> <pattern> <n>
+root_only() { [ -e "$1/tb32.log" ] && [ -z "$(find "$1" -perm /022)" ]; } # root_only <folder>
 nprops() { n=0; for f in /data/props/*; do [ -e "$f" ] && n=$((n + 1)); done; echo $n; }
 
 fake_phone() {
@@ -73,7 +74,12 @@ scn_boot() {
   # A tool that is not KernelSU can have magiskpolicy; KernelSU may have it too and must not use it.
   cp /stubs/stub.sh /fake/bin/magiskpolicy
   if [ "$mode" = env ]; then tool_env "$tool"; else unset KSU APATCH MAGISK_VER_CODE; tool_files "$tool"; fi
+  # The root tools' own umask, and what an earlier version of the module left with it.
+  umask 0
+  mkdir -p /data/adb/throwback32/crashes/1-2
+  for f in status.txt fail_count crashes/1-2/meta; do echo 0 > /data/adb/throwback32/$f; done
   run_boot
+  check "only root can write the state files, old and new" root_only /data/adb/throwback32
   check "exit 0" [ "$(cat /data/boot.rc)" = 0 ]
   check "stage tmpfs has source $src" count_is /proc/mounts "^$src /mnt/tb32 tmpfs " 1
   check "overlay /system/bin has source $src" count_is /proc/mounts "^$src /system/bin overlay " 1
@@ -285,12 +291,15 @@ scn_service() {
   fake_phone
   mkdir -p /data/adb/throwback32
   tool_env "$tool"
+  umask 0
   echo 1 > /data/props/sys.boot_completed
   ( ash "$M/service.sh" ) > /data/svc.out 2>&1
   i=0
   # Its last line: the file is there before it is complete.
   until has /data/adb/throwback32/status.txt "^root tool: " 2> /dev/null || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
   check "status.txt names the tool and source" has /data/adb/throwback32/status.txt "^root tool: $tool (mount source $(src_of "$tool"))\$"
+  check "status.txt, tb32.log and fail_count are 0644" \
+    [ "$(cd /data/adb/throwback32 && stat -c %a status.txt tb32.log fail_count | tr '\n' ' ')" = "644 644 644 " ]
 }
 
 # Every file and folder below $1: name, kind, links, content.
@@ -480,6 +489,22 @@ scn_savedtrim() {
   trim
   check "the next run trims" gone 0/com.e
   check "the guard is gone after a run" [ ! -e $st/savedtrim.run ]
+  # A game that swaps its file for a pipe after the list is made (here while the file before it goes) holds up
+  # nothing: the next oldest file goes.
+  saved_file 0 com.o 100 202511300100
+  saved_file 0 com.p 900 202512010100
+  saved_file 0 com.q 200 202512020100
+  p=$(saved_path 0 com.p)
+  printf '#!/busybox ash\nif [ -f %s ]; then rm %s && mkfifo %s; fi\n' "$p" "$p" "$p" > /fake/bin/flock
+  (trim; : > /data/trim.done) &
+  r=$!
+  i=0
+  while [ ! -e /data/trim.done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+  check "a pipe in a file's place does not hang the trim" [ -e /data/trim.done ]
+  check "the pipe is left, and logged" has $st/tb32.log "savedtrim: kept $p, in use"
+  check "the next oldest file goes" gone 0/com.q
+  check "the guard is gone after the pipe" [ ! -e $st/savedtrim.run ]
+  kill $r 2> /dev/null
 }
 
 # --- crashwatch.sh: a trim in the background at its start, past a guard a killed run left.

@@ -335,7 +335,7 @@ internal object GuestSlotWorld {
     // belong to an activity.
     private fun prepare(context: Context, apkPath: String, packageName: String, process: String, offline: Boolean): Prepared {
         ArmbatLog.i(TAG, "slot: booting $process from ${File(apkPath).name}")
-        GuestStorage.ensure(packageName)
+        GuestStorage.start(packageName)
         LinkedFiles.start(context, packageName)
         GuestProcess.guestPackage = packageName
         GuestProcess.guestProcess = process

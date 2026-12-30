@@ -415,6 +415,7 @@ void AddEvents() {
     pointer("getPressure", "(I)F", &armbat::InputPointer::pressure);
     pointer("getSize", "(I)F", &armbat::InputPointer::size);
     pointer("getToolType", "(I)I", &armbat::InputPointer::tool_type);
+    add(kMotion, "getAxisValue", "(I)F", [](const jvalue* arguments) { return g_event.axes.at(static_cast<std::size_t>(arguments[0].i)); });
 }
 
 std::string Difference(const armbat::InputEvent& got, const armbat::InputEvent& want) {
@@ -432,6 +433,7 @@ std::string Difference(const armbat::InputEvent& got, const armbat::InputEvent& 
         {"scan code", got.scan_code == want.scan_code},
         {"down time", got.down_time == want.down_time},
         {"event time", got.event_time == want.event_time},
+        {"position of a stick", got.axes == want.axes},
         {"number of fingers", got.pointers.size() == want.pointers.size()}};
     for (const auto& [name, equal] : same) {
         if (!equal) {
@@ -455,8 +457,10 @@ std::string Difference(const armbat::InputEvent& got, const armbat::InputEvent& 
 // A guest that took its window's input queue reads every touch and key from it,
 // with each number the platform gave, and its Java side is not offered it too.
 // The raw position is the one in the guest's window: the phone's own screen is
-// larger than the one the guest sees.
+// larger than the one the guest sees. A gamepad's stick goes there too, and also
+// to the Java side while the guest leaves sticks alone: it answered the last so.
 std::string QueuesInput(prop::Random& random) {
+    static bool refused = false;
     static armbat::GuestInputQueue& queue = armbat::GuestInputQueue::Instance();
     const bool key = random.Chance(40);
     const auto any = [&] { return static_cast<std::int32_t>(random.Word()); };
@@ -489,16 +493,29 @@ std::string QueuesInput(prop::Random& random) {
             event.pointers.push_back(finger);
         }
     }
+    const bool stick = !key && (event.source & 0x10) != 0;
+    for (int axis = 0; stick && axis < 48; ++axis) {
+        event.axes.push_back(static_cast<float>(random.Below(2001)) / 1000 - 1);
+    }
     const bool taken = random.Chance(80);
     const bool live = random.Chance(90);
     const int fd = taken ? queue.Attach() : -1;
     g_input_live = live;
     g_event = event;
     const jobject given = J().Refer(J().New(key ? "android/view/KeyEvent" : "android/view/MotionEvent"), 'F');
-    const bool queued = (key ? Java_dev_armbat_GuestNatives_key(&g_env, nullptr, given)
-                             : Java_dev_armbat_GuestNatives_touch(&g_env, nullptr, given)) == JNI_TRUE;
+    const bool ours = (key ? Java_dev_armbat_GuestNatives_key(&g_env, nullptr, given)
+                           : Java_dev_armbat_GuestNatives_touch(&g_env, nullptr, given)) == JNI_TRUE;
     armbat::InputEvent got;
     const bool read = queue.Pop(&got);
+    if (read && ours != !(stick && refused)) {
+        return ours ? "the Java side misses a stick the guest leaves alone" : "the Java side gets what the guest takes";
+    }
+    const bool queued = read || ours;
+    if (read && stick) {
+        refused = random.Chance(50);
+        queue.SetAnswerHandler(&KeyAnswered);
+        queue.Answer(got.ticket, !refused);
+    }
     if (taken) {
         queue.Detach(fd);
     }

@@ -1,5 +1,7 @@
 # Throwback32 file, GPL-3.0-or-later; see LICENSE.
 # Shared by the Throwback32 module scripts. POSIX sh (BusyBox ash of KernelSU, Magisk or APatch).
+# The root tools start scripts with umask 0, and what they write is for root to change only.
+umask 022
 TB32_STATE=/data/adb/throwback32
 TB32_LOG=$TB32_STATE/tb32.log
 TB32_STAGE=/mnt/tb32

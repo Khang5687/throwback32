@@ -8,6 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.locks.Lock
 import java.util.concurrent.locks.ReentrantLock
+import java.util.zip.ZipFile
 import kotlin.concurrent.withLock
 import org.json.JSONArray
 import org.json.JSONException
@@ -457,7 +458,8 @@ internal class GameLinks(
             iconPath = if (json.has("icon")) json.getString("icon") else null,
             note = note,
             targetSdk = if (json.has("targetSdk")) json.getInt("targetSdk") else null,
-            versionCode = json.optLong("versionCode"),
+            // Up to app 0.1.8 a record did not say it.
+            versionCode = json.optLong("versionCode").takeIf { it != 0L } ?: versionCode(json.getString("path")),
         )
         Link(json.getLong("id"), app, sources, note, json.getBoolean("copied"))
     } catch (_: IOException) {
@@ -470,6 +472,13 @@ internal class GameLinks(
         ArmbatLog.w(TAG, "import: cannot read $file: $error")
         null
     }
+
+    /** 0 when the archive cannot be read now. */
+    private fun versionCode(apk: String): Long = runCatching {
+        ZipFile(apk).use { zip ->
+            zip.getInputStream(zip.getEntry(ApkManifest.FILE)).use { ApkManifest.header(it.readBytes()) }
+        }?.versionCode?.toLong()
+    }.getOrNull() ?: 0
 
     private fun strings(list: JSONArray): List<String> = (0 until list.length()).map(list::getString)
 

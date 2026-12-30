@@ -74,7 +74,8 @@ class ObbLinksPropertyTest {
         private val shelf = object : GameImport.Shelf {
             override fun inspect(path: String): ApkInfo? = ZipFile(path).use { zip ->
                 val header = ApkManifest.header(zip.getInputStream(zip.getEntry(ApkManifest.FILE)).readBytes()) ?: return null
-                ApkInfo(path, "Game", header.packageName, header.versionName.orEmpty(), 0, emptyList(), emptyList(), null)
+                val code = header.versionCode?.toLong() ?: 0
+                ApkInfo(path, "Game", header.packageName, header.versionName.orEmpty(), 0, emptyList(), emptyList(), null, versionCode = code)
             }
 
             override fun installed(packageName: String): List<ApkInfo> =

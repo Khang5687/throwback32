@@ -73,16 +73,20 @@ internal object TestedSettings {
 
     /** Whether [file] is in the app's own folders for [packageName]. */
     private fun inLibrary(packageName: String, file: GameFile): Boolean {
-        val folder = when (file.place) {
-            GameFile.Place.FILES -> File(GuestStorage.dataDir(packageName), "files")
-            GameFile.Place.EXTERNAL_FILES -> GuestStorage.externalFilesDir(packageName)
-            GameFile.Place.OBB -> GuestStorage.obbDir(packageName)
+        val folders = when (file.place) {
+            GameFile.Place.FILES -> listOf(File(GuestStorage.dataDir(packageName), "files"))
+            // The second is another one only in the earlier layout, for a game that builds the path itself.
+            GameFile.Place.EXTERNAL_FILES ->
+                listOf(GuestStorage.externalFilesDir(packageName), File(GuestStorage.sharedDir(packageName), "files"))
+            GameFile.Place.OBB -> listOf(GuestStorage.obbDir(packageName))
         }
-        val found = File(folder, file.path)
-        return try {
-            found.isFile && (file.text == null || found.length() == file.text.length.toLong() && found.readText() == file.text)
-        } catch (_: IOException) {
-            false
+        return folders.any { folder ->
+            val found = File(folder, file.path)
+            try {
+                found.isFile && (file.text == null || found.length() == file.text.length.toLong() && found.readText() == file.text)
+            } catch (_: IOException) {
+                false
+            }
         }
     }
 

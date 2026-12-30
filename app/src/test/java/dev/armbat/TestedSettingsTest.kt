@@ -1,8 +1,10 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.app.AppOpsManager
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import dev.armbat.TestedSettings.By
 import dev.armbat.TestedSettings.Decision
 import org.junit.Assert.assertEquals
@@ -13,7 +15,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowEnvironment
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
 
@@ -164,6 +168,29 @@ class TestedSettingsTest {
         // The player deleted the files outside; they must come again.
         File(GuestStorage.externalFilesDir(FpsLimit.PACKAGE), FpsLimit.FILE).delete()
         assertFalse(now())
+    }
+
+    /** A game that builds the path of its outside folder itself has its data beside its private files in the earlier layout. */
+    @Test
+    fun offlineFindsTheDataInBothLayouts() {
+        val game = "com.glu.modwarsniper"
+        val row = TestedGames.all.single { it.packageName == game }
+        // Without all files access the storage decides nothing.
+        ShadowEnvironment.addExternalDir(GuestStorage.root().parent)
+        val uid = Process.myUid()
+        shadowOf(context.packageManager).setPackagesForUid(uid, context.packageName)
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            "android:manage_external_storage", uid, context.packageName, AppOpsManager.MODE_ALLOWED,
+        )
+        for (earlier in listOf(false, true)) {
+            File(GuestStorage.root(), "Android").deleteRecursively()
+            if (earlier) file(GuestStorage.sharedDir(game), "shared_prefs/save.xml")
+            GuestStorage.ensure(game)
+            assertFalse(offline(game, 111).on)
+            for (data in row.files) file(File(GuestStorage.sharedDir(game), "files"), data.path)
+            assertEquals(earlier, GuestStorage.dataDir(game) == GuestStorage.sharedDir(game))
+            assertTrue("earlier layout: $earlier", offline(game, 111).on)
+        }
     }
 
     // --- The list's own shape

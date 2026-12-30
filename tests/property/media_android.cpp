@@ -403,6 +403,10 @@ armbat::InputEvent NewEvent(Random& random) {
         }
         pointer.tool_type = static_cast<std::int32_t>(random.Below(5));
     }
+    // A gamepad's sticks, hat and triggers.
+    if (event.type == 2 && random.Chance(40)) {
+        for (int axis = 0; axis < 48; ++axis) event.axes.push_back(Coordinate(random));
+    }
     return event;
 }
 
@@ -472,6 +476,10 @@ std::string CheckEvent(std::uint32_t handle, const armbat::InputEvent& event, Ra
             real("AMotionEvent_getAxisValue", {e, static_cast<std::uint32_t>(field.axis), i}, field.value);
             real("AMotionEvent_getHistoricalAxisValue", {e, static_cast<std::uint32_t>(field.axis), i, 0}, field.value);
         }
+        const std::uint32_t axis = 8 + random.Below(48);  // 47 is the last there is
+        const float value = i == 0 && axis < event.axes.size() ? event.axes[axis] : 0.0f;
+        real("AMotionEvent_getAxisValue", {e, axis, i}, value);
+        real("AMotionEvent_getHistoricalAxisValue", {e, axis, i, 0}, value);
     }
     return broke;
 }

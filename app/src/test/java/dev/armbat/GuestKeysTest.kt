@@ -3,7 +3,9 @@ package dev.armbat
 
 import android.app.Activity
 import android.os.Looper
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -31,6 +33,9 @@ import org.robolectric.annotation.Config
 class GuestKeysTest {
     class Game : Activity() {
         val keys = mutableListOf<Int>()
+        val sticks = mutableListOf<Float>()
+
+        override fun onGenericMotionEvent(event: MotionEvent): Boolean = sticks.add(event.x)
 
         override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
             keys += code
@@ -103,6 +108,19 @@ class GuestKeysTest {
         assertTrue(frame.key(down(KeyEvent.KEYCODE_BUTTON_A)) { queued += it.keyCode; false })
         assertEquals(listOf(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_BUTTON_A), queued)
         assertEquals(listOf(KeyEvent.KEYCODE_BUTTON_A), game.keys)
+    }
+
+    /** Unity's activity reads a gamepad in onGenericMotionEvent, and a native game in its queue. */
+    @Test
+    fun aStickGoesToTheQueueAndThenToTheActivity() {
+        show()
+        fun stick(x: Float) = MotionEvent.obtain(1, 1, MotionEvent.ACTION_MOVE, x, 0f, 0).apply { source = InputDevice.SOURCE_JOYSTICK }
+        val queued = mutableListOf<Float>()
+        assertTrue(frame.stick(stick(0.5f)) { queued += it.x; true })
+        assertEquals("one the game's queue took", emptyList<Float>(), game.sticks)
+        assertTrue(frame.stick(stick(-1f)) { queued += it.x; false })
+        assertEquals("not scaled like a touch", listOf(0.5f, -1f), queued)
+        assertEquals(listOf(-1f), game.sticks)
     }
 
     @Test

@@ -52,7 +52,15 @@ echo "$list" | while read -r _ kb f; do
   fi
   if [ "$has_flock" = 1 ]; then
     # Taken while it is deleted: a game starting meanwhile finds the file held and runs without it.
-    ( exec 8<"$f" && flock -n -x 8 && rm -f "$f" ) 2>/dev/null
+    # The game owns the folder and can put a pipe there after the checks above; opening one waits for good, so the
+    # try gets 5 s. (Opening with <> does not wait, but as root it would also make a file behind a link.)
+    ( exec 8<"$f" && flock -n -x 8 && rm -f "$f" ) 2>/dev/null &
+    try=$!
+    for _ in 1 2 3 4 5; do
+      kill -0 $try 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 $try 2>/dev/null
   else
     rm -f "$f"
   fi

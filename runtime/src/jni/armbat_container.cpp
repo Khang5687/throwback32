@@ -75,9 +75,20 @@ std::atomic<bool> g_input_live{false};
 jclass g_key_class = nullptr;
 jmethodID g_key_refused = nullptr;
 
+// The ticket of a gamepad's stick, hat or trigger, which no reference has. On a
+// device Android turns such an event into arrow keys when nobody took it, but
+// the archive answers later, on its own thread. So the last answer stands for
+// the next event too; a moving stick sends many.
+constexpr std::uint64_t kStickTicket = 1;
+std::atomic<bool> g_stick_refused{false};
+
 // The archive's answer to a key: the ticket is a global reference to its
 // KeyEvent, given back here. A key it left alone goes on to its activity.
 void KeyAnswered(std::uint64_t ticket, bool handled) {
+    if (ticket == kStickTicket) {
+        g_stick_refused.store(!handled, std::memory_order_relaxed);
+        return;
+    }
     armbat::JniBridge* bridge = armbat::CurrentJniBridge();
     JNIEnv* env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
     if (env == nullptr) {
@@ -774,6 +785,7 @@ struct MotionAccessors {
     jmethodID pressure = nullptr;
     jmethodID size = nullptr;
     jmethodID tool_type = nullptr;
+    jmethodID axis = nullptr;
     jmethodID source = nullptr;
     jmethodID device_id = nullptr;
     jmethodID meta_state = nullptr;
@@ -803,6 +815,7 @@ const MotionAccessors& Accessors(JNIEnv* env, jobject event) {
     accessors.pressure = env->GetMethodID(type, "getPressure", "(I)F");
     accessors.size = env->GetMethodID(type, "getSize", "(I)F");
     accessors.tool_type = env->GetMethodID(type, "getToolType", "(I)I");
+    accessors.axis = env->GetMethodID(type, "getAxisValue", "(I)F");
     accessors.source = env->GetMethodID(type, "getSource", "()I");
     accessors.device_id = env->GetMethodID(type, "getDeviceId", "()I");
     accessors.meta_state = env->GetMethodID(type, "getMetaState", "()I");
@@ -869,7 +882,8 @@ const KeyAccessors& AccessorsForKey(JNIEnv* env, jobject event) {
 //
 // Answers true when the event went to the queue. An archive that has not taken
 // the queue is an ordinary Java window: the frame then offers the event to its
-// activity, which dispatches it to the views.
+// activity, which dispatches it to the views. A gamepad's stick comes this way
+// too, and also answers false while the archive leaves sticks alone.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_armbat_GuestNatives_touch(JNIEnv* env, jobject /*self*/, jobject event) {
     if (event == nullptr || !g_input_live.load(std::memory_order_relaxed)) {
@@ -914,6 +928,16 @@ Java_dev_armbat_GuestNatives_touch(JNIEnv* env, jobject /*self*/, jobject event)
         }
         input.pointers.push_back(pointer);
     }
+    constexpr std::int32_t kJoystickClass = 0x10;  // AINPUT_SOURCE_CLASS_JOYSTICK
+    const bool stick = (input.source & kJoystickClass) != 0 && methods.axis != nullptr;
+    if (stick) {
+        constexpr jint kAxes = 48;  // up to AMOTION_EVENT_AXIS_GENERIC_16
+        input.axes.reserve(kAxes);
+        for (jint axis = 0; axis < kAxes; ++axis) {
+            input.axes.push_back(env->CallFloatMethod(event, methods.axis, axis));
+        }
+        input.ticket = kStickTicket;
+    }
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         return JNI_FALSE;
@@ -931,7 +955,10 @@ Java_dev_armbat_GuestNatives_touch(JNIEnv* env, jobject /*self*/, jobject event)
     // now the queue's, and the Java view tree is not offered it again. The
     // archive reaches Java with the copy it dispatches itself, which is what
     // the platform does for a window that took its input queue.
-    return armbat::GuestInputQueue::Instance().Push(std::move(input)) ? JNI_TRUE : JNI_FALSE;
+    if (!armbat::GuestInputQueue::Instance().Push(std::move(input))) {
+        return JNI_FALSE;
+    }
+    return stick && g_stick_refused.load(std::memory_order_relaxed) ? JNI_FALSE : JNI_TRUE;
 }
 
 // One key the guest's window received. A native activity reads every key

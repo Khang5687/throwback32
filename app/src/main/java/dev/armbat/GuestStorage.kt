@@ -13,6 +13,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.ConcurrentHashMap
 import androidx.core.net.toUri
 
 /**
@@ -32,8 +33,8 @@ import androidx.core.net.toUri
  *
  * The last one stands for /data/data/<package>. Earlier builds had it at
  * Android/data/<package> and the external folders in `external` below it. A
- * guest with files from then keeps that layout for good: they are its saves
- * ([isApart]).
+ * guest with files from then keeps that layout for good, also when they are
+ * copied in after it was added: they are its saves ([isApart]).
  *
  * `Android` is spelled as on a device because guests compose these paths
  * themselves: the APK expansion library, Halfbrick's Mortar, PopCap's and
@@ -127,12 +128,16 @@ object GuestStorage {
     /**
      * Whether the guest's private and external folders lie apart, as on a
      * device, or in the earlier layout, one inside the other. This is the one
-     * place that decides it, once for each guest: a folder with files in it at
-     * Android/data/<package> before the first answer is from an earlier build
-     * (or a save put there for one), and stays the private one. The answer is
-     * an empty file beside the private folders, made before any folder is, so
-     * nothing a guest or "clear data" deletes can change it, and neither can a
-     * process that ends in between.
+     * place that decides it: a folder with files in it at Android/data/<package>
+     * before the first answer is from an earlier build (or a save put there for
+     * one), and stays the private one. The answer is a file beside the private
+     * folders, made before any folder is, so nothing a guest or "clear data"
+     * deletes can change it, and neither can a process that ends in between.
+     *
+     * "Together" is for good. "Apart" is once the guest has a private file; the
+     * answer's file is empty until then. Up to there an earlier build's save may
+     * still be copied in, on a new phone after the game was added
+     * ([holdsEarlierSaves]), and makes it "together".
      *
      * Without access to the storage nothing there can be known, and nothing is
      * decided.
@@ -141,25 +146,62 @@ object GuestStorage {
         if (packageName.isEmpty()) {
             return false
         }
+        val private = privateDir(packageName)
+        playing[private]?.let { return it }
         decided(packageName)?.let { return it }
+        val apartAnswer = answer(packageName, APART)
+        val open = apartAnswer.exists()
         if (!isAvailable()) {
-            return false
+            return open
         }
-        val hasPrivate = privateDir(packageName).exists()
-        val apart = hasPrivate ||
-            !holdsFiles(sharedDir(packageName)) && !holdsFiles(File(root(), "android/data/$packageName"))
+        val hasPrivate = private.exists()
+        val played = holdsFiles(private)
+        val apart = played || !holdsEarlierSaves(packageName) &&
+            (open || hasPrivate || !holdsFiles(sharedDir(packageName)) && !holdsFiles(File(root(), "android/data/$packageName")))
         // The folder just seen may be from another process of the container that
         // decided in between.
         decided(packageName)?.let { return it }
-        val answer = File(root(), "$PRIVATE/$packageName${if (apart) APART else TOGETHER}")
-        answer.parentFile?.mkdirs()
-        if (runCatching { answer.createNewFile() }.isFailure) {
-            ArmbatLog.w("Armbat", "storage: could not write ${answer.path}")
-            // The earlier layout needs no answer: the guest's files tell it.
-            return hasPrivate
+        if (apart && open && !played) {
+            return true
         }
-        ArmbatLog.i("Armbat", "storage: $packageName keeps its private files in ${if (apart) PRIVATE else "Android/data"}")
+        val written = runCatching {
+            apartAnswer.parentFile?.mkdirs()
+            when {
+                played -> apartAnswer.writeText("1\n")
+                apart -> apartAnswer.createNewFile()
+                else -> {
+                    // It counts more than the other, which may stay behind when the process ends here.
+                    answer(packageName, TOGETHER).createNewFile()
+                    apartAnswer.delete()
+                }
+            }
+        }
+        if (written.isFailure) {
+            ArmbatLog.w("Armbat", "storage: could not write the answer for $packageName: ${written.exceptionOrNull()}")
+            // The earlier layout needs no answer: the guest's files tell it.
+            return apart && (open || hasPrivate)
+        }
+        if (!open || !apart) {
+            ArmbatLog.i("Armbat", "storage: $packageName keeps its private files in ${if (apart) PRIVATE else "Android/data"}")
+        }
         return apart
+    }
+
+    /** What only an earlier build had below Android/data/<package>, with a file in it. */
+    private fun holdsEarlierSaves(packageName: String): Boolean =
+        EARLIER_FOLDERS.any { holdsFiles(File(sharedDir(packageName), it)) }
+
+    /** The answers for guests that run in this process: a save copied in now must not move their folders. */
+    private val playing = ConcurrentHashMap<File, Boolean>()
+
+    /** [ensure] for a guest that is about to run in this process. */
+    fun start(packageName: String) {
+        val private = privateDir(packageName)
+        playing.remove(private)
+        ensure(packageName)
+        if (isAvailable()) {
+            playing[private] = isApart(packageName)
+        }
     }
 
     /** Whether anything but empty folders is there. A folder that cannot be read may hold a save. */
@@ -169,17 +211,23 @@ object GuestStorage {
         else -> file.listFiles()?.any(::holdsFiles) ?: true
     }
 
+    /** The answer once it is for good. */
     private fun decided(packageName: String): Boolean? = when {
-        File(root(), "$PRIVATE/$packageName$APART").exists() -> true
-        File(root(), "$PRIVATE/$packageName$TOGETHER").exists() -> false
+        answer(packageName, TOGETHER).exists() -> false
+        answer(packageName, APART).length() > 0 -> true
         else -> null
     }
+
+    private fun answer(packageName: String, kind: String) = File(root(), "$PRIVATE/$packageName$kind")
 
     private const val PRIVATE = "Android/private"
 
     // No package name has a dash in it.
     private const val APART = "-apart"
     private const val TOGETHER = "-together"
+
+    /** No guest gets a folder of these names below Android/data/<package> any more. */
+    private val EARLIER_FOLDERS = listOf("shared_prefs", "databases", "external")
 
     /**
      * The external files directory of a guest. It is deliberately not the same

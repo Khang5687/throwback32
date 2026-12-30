@@ -249,9 +249,13 @@ itself, and its external ones in `external/files/` and `external/cache/` below
 it. A game that builds the path of its external folder by hand, as many old ones
 do, got its private one, and some delete that folder. A game that has a file
 below `Android/data/<package>/` when the app first looks for it keeps that layout
-for good, so no save moves. `GuestStorage.isApart` decides it once and writes the
-answer beside the private folders, as an empty file `<package>-apart` or
-`<package>-together`. A backup needs all of `Android/`, that file too.
+for good, so no save moves. `GuestStorage.isApart` decides it and writes the
+answer beside the private folders, as a file `<package>-apart` or
+`<package>-together`. "Apart" stays open, and its file empty, until the game has
+its first private file: when `shared_prefs/`, `databases/` or `external/` with a
+file in it shows up below `Android/data/<package>/` before that, a player copied
+an earlier version's saves in after he added the game, and it becomes "together".
+A backup needs all of `Android/`, that file too.
 
 An imported archive is stored as `<packageName>-<versionName>.apk`, for example
 `com.mojang.minecraftpe-1.2.0.81.apk`, and the splits of a split install next to

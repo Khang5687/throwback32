@@ -18,6 +18,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowEnvironment
+import org.robolectric.util.ReflectionHelpers
 
 /** The tree the games' files live in: which one it is, where in it a game's folders are, and that nothing in it is lost. */
 @RunWith(RobolectricTestRunner::class)
@@ -52,15 +53,15 @@ class GuestStoragePropertyTest {
             repeat(random.nextInt(4)) { index ->
                 Files.createSymbolicLink(File(folders.random(random), "link$index").toPath(), targets.random(random).toPath())
             }
-            val expected = files(external).filterKeys {
+            val expected = files(external).withoutAnswers().filterKeys {
                 !it.startsWith("armbat/Android/data/$game/") && !it.startsWith("armbat/Android/private/$game/")
             }
 
             assertTrue(GuestStorage.clear(game))
             assertFalse(data.exists() || GuestStorage.externalFilesDir(game).exists())
-            assertEquals(expected, files(external))
+            assertEquals(expected, files(external).withoutAnswers())
             assertFalse("no game named", GuestStorage.clear(""))
-            assertEquals(expected, files(external))
+            assertEquals(expected, files(external).withoutAnswers())
         }
     }
 
@@ -137,7 +138,7 @@ class GuestStoragePropertyTest {
             assertEquals(
                 before.filterValues { it.isNotEmpty() }
                     .mapKeys { (path, _) -> path.replace("armbat/android/data/$GAME/", "armbat/Android/data/$GAME/") },
-                files(external).filterValues { it.isNotEmpty() },
+                files(external).withoutAnswers().filterValues { it.isNotEmpty() },
             )
             repeat(random.nextInt(6)) {
                 when (random.nextInt(6)) {
@@ -155,6 +156,73 @@ class GuestStoragePropertyTest {
             GuestStorage.clear(GAME)
             assertFalse(shared.exists() || apart.exists())
             check()
+        }
+    }
+
+    /**
+     * A save of an earlier build that is copied in after the game was added is the game's save, in any order of adding,
+     * looking, copying, starting and kills in between, unless the game has a save of its own by then. That one stays.
+     */
+    @Test
+    fun aSaveCopiedInLateIsNotHidden() = forAll(cases = 500) { random ->
+        inFolder { external ->
+            ShadowEnvironment.setExternalStorageDirectory(external.toPath())
+            grant(true)
+            val root = File(external, "armbat")
+            val shared = File(root, "Android/data/$GAME")
+            val apart = File(root, "Android/private/$GAME")
+            val processes = ReflectionHelpers.getField<MutableMap<*, *>>(GuestStorage, "playing")
+            processes.clear()
+            var answer: File? = null
+            var final = false
+            var played = false
+            var early: File? = null
+            var own: File? = null
+            var runs = false
+
+            fun look(ask: () -> Unit = {}) {
+                if (!runs && !final) {
+                    final = played || early != null || answer == null && files(shared).isNotEmpty()
+                    answer = if (final && !played) shared else apart
+                }
+                ask()
+                assertEquals(answer, GuestStorage.dataDir(GAME))
+                assertEquals(File(shared, if (answer == shared) "external/files" else "files"), GuestStorage.externalFilesDir(GAME))
+                own?.let { assertTrue("the game's own save", it.isFile && it.startsWith(GuestStorage.dataDir(GAME))) }
+                if (!played && !runs) early?.let { assertEquals("7", File(GuestStorage.dataDir(GAME), it.relativeTo(shared).path).readText()) }
+            }
+            repeat(random.nextInt(1, 12)) {
+                when (random.nextInt(7)) {
+                    0, 1 -> look { GuestStorage.ensure(GAME) }
+                    // What 0.1.8 left, its empty folders too.
+                    2 -> {
+                        listOf("files", "cache", "databases", "shared_prefs", "external/files").forEach { File(shared, it).mkdirs() }
+                        early = File(shared, listOf("databases/a.db", "shared_prefs/a.xml", "external/files/a").random(random))
+                            .apply { writeText("7") }
+                    }
+                    // Only the empty folders, or a game's data for its outside folder: no save.
+                    3 -> if (random.nextBoolean()) File(shared, "shared_prefs").mkdirs() else random.tree(shared)
+                    4 -> if (!runs) look { GuestStorage.start(GAME) }.also { runs = true }
+                    5 -> if (runs) {
+                        own = File(GuestStorage.dataDir(GAME), "files/own").apply { parentFile!!.mkdirs() }.apply { writeText("1") }
+                        if (answer == apart) played = true
+                    }
+                    else -> {
+                        // The process ends, maybe between the two files of a changed answer.
+                        processes.clear()
+                        runs = false
+                        val open = File(root, "Android/private/$GAME-apart")
+                        if (!final && !played && early != null && open.exists()) {
+                            File(root, "Android/private/$GAME-together").createNewFile()
+                        }
+                    }
+                }
+            }
+            look()
+            processes.clear()
+            runs = false
+            look()
+            look()
         }
     }
 
@@ -265,6 +333,9 @@ class GuestStoragePropertyTest {
         assertEquals(tags[0] == tags[1], one.startsWith(two) || two.startsWith(one))
         assertEquals(File("/sdcard"), one.parentFile)
     }
+
+    /** Without what [GuestStorage] writes down about where a game's private folder is. */
+    private fun Map<String, String>.withoutAnswers() = filterKeys { !it.endsWith("-apart") }
 
     private fun Random.tree(top: File) {
         top.mkdirs()

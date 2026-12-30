@@ -153,6 +153,9 @@ internal object GuestNatives {
      * Answers true when the archive is reading that queue: from then on the
      * touch belongs to it, exactly as on a device, and the Java view tree must
      * not also receive it.
+     *
+     * A gamepad's stick, hat or trigger goes the same way. The answer is false
+     * too when the archive's loop finished the last one as not handled.
      */
     external fun touch(event: MotionEvent): Boolean
 
