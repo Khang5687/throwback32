@@ -33,7 +33,9 @@ import java.util.function.IntSupplier;
  * in the seconds after it, the change is reported to the guest's callbacks
  * again, with the same values. The framework itself repeats surfaceChanged
  * whenever a surface is redrawn or resized, so an engine has to take the repeat
- * as a no-op once it has the window.
+ * as a no-op once it has the window. A game with no library draws from Java,
+ * which the count does not see, so it is never told again: the render thread of
+ * the Orange (橙光) visual novels makes a new window surface for every change.
  *
  * <p>A view that leaves the window without telling SurfaceView is put right too
  * ({@link Leaver}): Unity 4's.
@@ -60,7 +62,8 @@ final class GuestSurfaces {
     /**
      * Watches the SurfaceViews under {@code root}, now and as the guest adds
      * them. {@code windowSurfaces} counts the EGL window surfaces the guest
-     * made so far; {@code rate} is the one its windows ask for.
+     * made so far, null for a game with no library; {@code rate} is the one its
+     * windows ask for.
      */
     static void watch(View root, IntSupplier windowSurfaces, float rate) {
         scan(root, windowSurfaces, rate);
@@ -168,6 +171,9 @@ final class GuestSurfaces {
                 holder.getSurface().setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
             } catch (RuntimeException error) {
                 ArmbatLog.INSTANCE.w(TAG, "surface: frame rate not set for " + name + ": " + error);
+            }
+            if (windowSurfaces == null) {
+                return;
             }
             // This callback was added after the guest's own, so the guest has
             // already seen this change: a window surface it makes from now on

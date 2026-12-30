@@ -82,6 +82,10 @@ limit, cores and memory tagging.
   (Eyes 2.0, when an advert opened). `GuestSurfaces` tells `SurfaceView`, in the
   app and the root module; log line `surface: <view> left the window without
   telling SurfaceView, told it`. The render thread is not touched.
+- **An engine that missed its window.** When no EGL window surface was made in
+  the 1.5, 4 and 10 seconds after a surface changed, the game hears of it again
+  (`GuestSurfaces`). Only a game with ARM libraries: one without draws from
+  Java, which the count does not see, and may build its picture anew each time.
 - **Touches.** The picture is enlarged to the panel, so each touch is built anew
   in the game's pixels (`GuestFrame.inGame`): place, `getRawX`, finger size and
   history. `getRawX` equals `getX`, as in a window that fills the screen.
@@ -102,6 +106,12 @@ limit, cores and memory tagging.
   line `push: no Google services here`. App only: with the root module the phone
   has its own Google services. A game that renames the library's classes is not
   covered.
+- **Splash screen theme.** An app may tell Android which theme its next splash
+  screen gets (`SplashScreen.setSplashScreenTheme`). Android looks the theme up
+  in the activity it knows, which is ours, and threw in the app's `onCreate`
+  (ZArchiver 1.0.10). `GuestDex` sends the call to `GuestSplash`, which leaves
+  it out: a guest never starts from an icon of its own. App only; with the root
+  module the app has its own package.
 - **Background.** An app whose last screen closes ends after half a second,
   unless one of its services is in the foreground. Then the library shows and
   the app runs on, until 60 seconds after its last foreground service stops.

@@ -308,6 +308,10 @@ object GuestDex {
     private const val CLOUD_MESSAGING_CLASS = "Lcom/google/android/gms/gcm/GoogleCloudMessaging;"
     private const val GUEST_PUSH = "Ldev/armbat/GuestPush;"
 
+    // The theme of an app's next splash screen, kept by package ([GuestSplash]). An interface.
+    private const val SPLASH_SCREEN_CLASS = "Landroid/window/SplashScreen;"
+    private const val GUEST_SPLASH = "Ldev/armbat/GuestSplash;"
+
     // UI a guest shows from a thread whose Looper never loops ([GuestUi]).
     // Instance calls on whatever subclass the call site names, so the class
     // lineage decides; the helper takes the framework type first.
@@ -356,6 +360,7 @@ object GuestDex {
         RESTRICTIONS_MANAGER_CLASS,
         URL_CLASS,
         CLOUD_MESSAGING_CLASS,
+        SPLASH_SCREEN_CLASS,
         DEX_FILE_CLASS,
         PENDING_INTENT_CLASS,
         ENVIRONMENT_CLASS,
@@ -1306,11 +1311,15 @@ object GuestDex {
      *   IOException the library promises. It takes the receiver as Object,
      *   because the class is the archive's.
      *
+     * SplashScreen.setSplashScreenTheme(int): the platform looks the theme up
+     *   in the resources of the activity it knows, the container's, and throws
+     *   (ZArchiver 1.0.10); [GuestSplash] leaves it out.
+     *
      * The static replacements keep the same name and prototype, so the call
      * site needs no other change; the instance ones (VideoView, Runtime,
      * AlarmManager, ActivityManager, NotificationManager, AccountManager,
      * WebChromeClient, Notification.Builder, Class, UserManager,
-     * RestrictionsManager, DexFile, Geocoder, ShortcutManager) take the
+     * RestrictionsManager, DexFile, Geocoder, ShortcutManager, SplashScreen) take the
      * receiver as their first argument and become a static call on the same
      * registers.
      */
@@ -1426,6 +1435,13 @@ object GuestDex {
                 },
                 Opcode.INVOKE_VIRTUAL,
                 Opcode.INVOKE_VIRTUAL_RANGE,
+            )
+            SPLASH_SCREEN_CLASS -> Triple(
+                GUEST_SPLASH.takeIf {
+                    reference.name == "setSplashScreenTheme" && reference.parameterTypes.map { it.toString() } == listOf("I")
+                },
+                Opcode.INVOKE_INTERFACE,
+                Opcode.INVOKE_INTERFACE_RANGE,
             )
             DEX_FILE_CLASS -> Triple(
                 GUEST_DEX_FILES.takeIf {

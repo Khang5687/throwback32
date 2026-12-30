@@ -3,6 +3,10 @@ package dev.armbat
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.SurfaceTexture
+import android.os.Looper
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
@@ -12,8 +16,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
+import java.lang.reflect.Proxy
+import java.time.Duration
+import java.util.function.IntSupplier
 
 /**
  * Unity 4's view keeps onDetachedFromWindow to itself, so SurfaceView still
@@ -75,6 +83,53 @@ class GuestSurfacesTest {
             firstPicture(view)
         }
         assertEquals(root, view.parent)
+    }
+
+    /** A view with a surface; Robolectric's own holder has none and keeps its callbacks to itself. */
+    class Shown(context: Context) : Plain(context) {
+        val calls = ArrayList<SurfaceHolder.Callback>()
+        private val surface = Surface(SurfaceTexture(0))
+        private val shown = Proxy.newProxyInstance(
+            javaClass.classLoader, arrayOf(SurfaceHolder::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "addCallback" -> null.also { calls += args[0] as SurfaceHolder.Callback }
+                "getSurface" -> surface
+                else -> null
+            }
+        } as SurfaceHolder
+
+        override fun getHolder(): SurfaceHolder = shown
+    }
+
+    /** How often the game hears of its surface when Android reports it once and no window surface is counted. */
+    private fun reports(windowSurfaces: IntSupplier?): Int {
+        var heard = 0
+        val view = Shown(activity)
+        view.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) = Unit
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                heard++
+            }
+            override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+        })
+        root.addView(view)
+        GuestSurfaces.watch(root, windowSurfaces, 60f)
+        ReflectionHelpers.setField(SurfaceView::class.java, view, "mCallbacks", view.calls)
+        view.calls.toList().forEach { it.surfaceChanged(view.holder, 4, 800, 480) }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        return heard
+    }
+
+    @Test
+    fun anEngineThatMadeNoWindowSurfaceHearsOfItAgain() {
+        assertEquals(4, reports { 0 })
+    }
+
+    /** A799C090: the game drew from Java, and each repeat made its render thread build a new surface. */
+    @Test
+    fun aGameWithoutLibrariesHearsOfItsSurfaceOnce() {
+        assertEquals(1, reports(null))
     }
 
     @Test
