@@ -2,10 +2,21 @@
   "format": 1,
   "fixes": [
     {
+      "package": "br.com.tapps.myderp",
+      "versions": ["1.0.4"],
+      "app": { "code": 10, "name": "0.1.9" },
+      "module": { "code": 9, "name": "0.2.7" }
+    },
+    {
       "package": "com.eyesthegame.eyes",
       "versions": ["2.0"],
       "app": { "code": 10, "name": "0.1.9" },
       "module": { "code": 9, "name": "0.2.7" }
+    },
+    {
+      "package": "com.eyesthegame.eyes",
+      "versions": ["2.0.3"],
+      "app": { "code": 10, "name": "0.1.9" }
     },
     {
       "package": "com.glu.kandk",
@@ -18,10 +29,25 @@
       "app": { "code": 10, "name": "0.1.9" }
     },
     {
+      "package": "com.glu.zamf1",
+      "versions": ["2.1.1"],
+      "app": { "code": 10, "name": "0.1.9" }
+    },
+    {
       "package": "com.nerdcorps.slugitout",
-      "versions": ["2.8.2", "2.9.2"],
+      "versions": ["2.8.2", "2.9.2", "2.9.3"],
       "app": { "code": 10, "name": "0.1.9" },
       "module": { "code": 9, "name": "0.2.7" }
+    },
+    {
+      "package": "com.noodlecake.astroparty",
+      "versions": ["2.0.3"],
+      "app": { "code": 10, "name": "0.1.9" }
+    },
+    {
+      "package": "com.noodlecake.blockheads",
+      "versions": ["1.7.5", "1.7.6"],
+      "app": { "code": 10, "name": "0.1.9" }
     }
   ]
 }

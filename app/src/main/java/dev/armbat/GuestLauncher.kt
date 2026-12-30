@@ -2721,7 +2721,8 @@ class GuestLauncher(private val host: Activity) {
         this.hosted = hosted
         GuestWindows.picture = { this.hosted?.frame?.picture() }
         ArmbatLog.i(TAG, "guest activity shown: ${hosted.info.name}")
-        GuestSurfaces.watch(hosted.window.decorView, GuestNatives::windowSurfaces, GuestFrameRate.chosen)
+        val windowSurfaces = if (GuestLibraries.archive.isEmpty()) null else java.util.function.IntSupplier(GuestNatives::windowSurfaces)
+        GuestSurfaces.watch(hosted.window.decorView, windowSurfaces, GuestFrameRate.chosen)
     }
 
     private fun hideBars(frame: View) {

@@ -477,12 +477,18 @@ std::string LoadGuestFileLocked(JNIEnv* env, armbat::GuestContainer* container,
     }
     const std::string bound = container->Jni().BindExports(env, file.exports);
     LogLines("System.load(" + path + ") " + bound);
+    // Before JNI_OnLoad, not after: the entry may start a class that loads the
+    // same library once more (jnlua's LuaState), and the platform answers that
+    // load with "loaded" instead of running the entry again. Another thread
+    // waits at g_library_mutex until the entry has ended.
+    g_guest_files.insert(key);
     if (file.on_load != 0) {
         // The platform's frame is the entry's caller on a device; the scope
         // gives the entry's lookups the access that frame has.
         const armbat::LibraryEntryScope entry(loader);
         std::uint32_t answer = 0;
         if (!container->CallHere(file.on_load, container->Jni().GuestVm(), 0, &answer)) {
+            g_guest_files.erase(key);
             return "no guest context to run JNI_OnLoad of " + path;
         }
         ARMBAT_LOG_INFO("Armbat", "JNI_OnLoad: %s=0x%08x", path.c_str(), answer);
@@ -495,12 +501,12 @@ std::string LoadGuestFileLocked(JNIEnv* env, armbat::GuestContainer* container,
         // As the platform: JNI_ERR or an unknown version fails the load, and a
         // later load of the same file tries the entry again.
         if (static_cast<std::int32_t>(answer) < JNI_VERSION_1_2) {
+            g_guest_files.erase(key);
             char message[96];
             std::snprintf(message, sizeof(message), "JNI_OnLoad returned 0x%08x in ", answer);
             return message + path;
         }
     }
-    g_guest_files.insert(key);
     return std::string();
 }
 

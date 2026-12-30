@@ -8,8 +8,10 @@
 #include <jni.h>
 
 static int g_steps;
+static int g_on_loads;
 
 int steps(void) { return g_steps; }
+int on_loads(void) { return g_on_loads; }
 
 __attribute__((constructor)) static void start(void) {
     typedef jint (*created_vms)(JavaVM**, jsize, jsize*);
@@ -40,8 +42,14 @@ __attribute__((constructor)) static void start(void) {
     (*env)->PopLocalFrame(env, NULL);
 }
 
+// Asks for a class whose static start loads this library again, as jnlua's does.
 JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
-    (void)vm;
     (void)reserved;
+    ++g_on_loads;
+    JNIEnv* env = NULL;
+    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        return JNI_ERR;
+    }
+    (*env)->FindClass(env, "com/example/game/LoadsItself");
     return JNI_VERSION_1_6;
 }
