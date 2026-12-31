@@ -335,6 +335,13 @@ object GuestDex {
         "Lcom/google/android/gms/common/SupportErrorDialogFragment;"
     private val UI_METHODS = setOf("showDialog", "show", "finishAffinity")
 
+    // Google's box, built from the game's own resources ([GuestErrorDialog]).
+    private const val GOOGLE_API_AVAILABILITY_CLASS = "Lcom/google/android/gms/common/GoogleApiAvailability;"
+    private const val GUEST_ERROR_DIALOG = "Ldev/armbat/GuestErrorDialog;"
+    private val ERROR_DIALOG_PARAMETERS = listOf(ACTIVITY_CLASS, "I", "I").let {
+        setOf(it, it + "Landroid/content/DialogInterface\$OnCancelListener;")
+    }
+
     // An item's icon, asked with the guest's PackageManager ([GuestIcons]). The
     // helper takes the common base class: a dex names the subclass it holds.
     private const val PACKAGE_ITEM_CLASS = "Landroid/content/pm/PackageItemInfo;"
@@ -350,6 +357,7 @@ object GuestDex {
 
     /** Every class some call of which [redirect] moves; it looks at no other. */
     private val MOVED_CLASSES = setOf(
+        GOOGLE_API_AVAILABILITY_CLASS,
         VIDEO_VIEW_CLASS,
         RUNTIME_CLASS,
         ALARM_MANAGER_CLASS,
@@ -1339,6 +1347,14 @@ object GuestDex {
         // Runtime call from a subclass's invoke-super stays a super call, while
         // for WebChromeClient the super call is the only one that moves.
         val (instanceHelper, opcode, rangeOpcode) = when (reference.definingClass) {
+            GOOGLE_API_AVAILABILITY_CLASS -> Triple(
+                GUEST_ERROR_DIALOG.takeIf {
+                    reference.name == "getErrorDialog" && reference.returnType == DIALOG_CLASS &&
+                        reference.parameterTypes.map { it.toString() } in ERROR_DIALOG_PARAMETERS
+                },
+                Opcode.INVOKE_VIRTUAL,
+                Opcode.INVOKE_VIRTUAL_RANGE,
+            )
             VIDEO_VIEW_CLASS -> Triple(
                 GUEST_MEDIA.takeIf { reference.name in VIDEO_VIEW_METHODS },
                 Opcode.INVOKE_VIRTUAL,
@@ -1469,7 +1485,7 @@ object GuestDex {
             instanceHelper ?: return null
             val receiver = when (instanceHelper) {
                 GUEST_ICONS -> PACKAGE_ITEM_CLASS
-                GUEST_PUSH -> ANY_CLASS
+                GUEST_PUSH, GUEST_ERROR_DIALOG -> ANY_CLASS
                 else -> reference.definingClass
             }
             val target = ImmutableMethodReference(

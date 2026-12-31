@@ -125,6 +125,7 @@ limit, cores and memory tagging.
   it out: a guest never starts from an icon of its own. App only; with the root
   module the app has its own package.
 - **Local games.** If Android refuses the Wi-Fi multicast lock, the game starts without it and may not find other players on the network.
+- **Google's box.** A game whose own copy of Google's "no Play Store" box cannot be built (Angry Birds Go 2.9.1) hears that it was cancelled, and starts.
 - **Closing screens.** `finishAffinity()` closes the guest screen that asked and those below it, not the library.
 - **Crash reports.** The English review and shared report say `1 line` and `Last 1 line` for a single line.
 - **Background.** An app whose last screen closes ends after half a second,

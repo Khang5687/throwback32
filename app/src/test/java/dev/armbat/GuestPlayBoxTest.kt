@@ -14,10 +14,16 @@ import android.os.Bundle
 import android.os.Looper
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction3rc
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Before
@@ -558,6 +564,69 @@ class GuestPlayBoxTest {
         override fun onCancel(dialog: DialogInterface) {
             gameCancels[0]++
         }
+    }
+
+    /** What the game's copy of Google's class does; the code picks how it goes. */
+    class Availability {
+        @Suppress("UNUSED_PARAMETER")
+        fun getErrorDialog(activity: Activity, code: Int, request: Int, cancelled: DialogInterface.OnCancelListener?): Dialog? =
+            when (code) {
+                1 -> AlertDialog.Builder(activity).setMessage("Google's own box").setOnCancelListener(cancelled).create()
+                2 -> throw Resources.NotFoundException("missing text")
+                9 -> throw NoSuchFieldError("common_google_play_services_unsupported_text")
+                0 -> null
+                else -> throw IllegalStateException("the game's own failure")
+            }
+    }
+
+    @Test
+    fun bothCallsForGooglesBoxReachAHelperThatExists() {
+        val short = listOf("Landroid/app/Activity;", "I", "I")
+        for (parameters in listOf(short, short + "Landroid/content/DialogInterface\$OnCancelListener;")) {
+            val call = ImmutableMethodReference(
+                "Lcom/google/android/gms/common/GoogleApiAvailability;", "getErrorDialog", parameters, "Landroid/app/Dialog;",
+            )
+            val moved = GuestDex.redirect(
+                ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 11, parameters.size + 1, call),
+                GuestDex.Lineage(emptyList()),
+            ) as Instruction3rc
+            val target = moved.reference as MethodReference
+            // The runtime links by the exact types, so a helper that differs in one is not found.
+            val helpers = GuestErrorDialog::class.java.methods.filter { it.name == target.name }
+                .map { method -> method.parameterTypes.map { it.descriptorString() } }
+            assertTrue("$helpers", target.parameterTypes.map { it.toString() } in helpers)
+            assertEquals(GuestErrorDialog::class.java.descriptorString(), target.definingClass)
+            assertEquals(Opcode.INVOKE_STATIC_RANGE, moved.opcode)
+        }
+    }
+
+    @Test
+    fun aGoogleBoxTheGameCannotBuildIsCancelledWhenShown() {
+        for (code in listOf(2, 9)) {
+            var cancelled = 0
+            val box = GuestErrorDialog.getErrorDialog(Availability(), activity, code, 9000) { cancelled++ }!!
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("before it is shown", 0, cancelled)
+            GuestUi.show(box)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, cancelled)
+            assertFalse(box.isShowing)
+        }
+        // Without a listener, as Angry Birds Go asks.
+        GuestUi.show(GuestErrorDialog.getErrorDialog(Availability(), activity, 9, 9000)!!)
+    }
+
+    @Test
+    fun aGoogleBoxTheGameCanBuildAndAnyOtherErrorStayItsOwn() {
+        val box = GuestErrorDialog.getErrorDialog(Availability(), activity, 1, 9000)!!
+        box.show()
+        assertTrue(box.isShowing)
+        assertEquals("Google's own box", box.findViewById<TextView>(android.R.id.message).text.toString())
+        assertEquals(null, GuestErrorDialog.getErrorDialog(Availability(), activity, 0, 9000))
+        val error = assertThrows(IllegalStateException::class.java) {
+            GuestErrorDialog.getErrorDialog(Availability(), activity, 5, 9000)
+        }
+        assertEquals("the game's own failure", error.message)
     }
 
     class PlainFragment(private val gameCancels: IntArray) : DialogFragment() {
