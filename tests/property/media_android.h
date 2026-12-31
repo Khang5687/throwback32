@@ -64,6 +64,7 @@ inline int FakePoll(struct pollfd* fds, nfds_t count, int timeout) {
 #define AllocateGuestAnonymous MediaAllocateGuestAnonymous
 #define ReleaseGuestAnonymous MediaReleaseGuestAnonymous
 #define ReleaseHostWindow MediaReleaseHostWindow
+#define OpenGuestFile MediaOpenGuestFile
 #define RegisterAndroidFunctions MediaRegisterAndroidFunctions
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
@@ -82,6 +83,7 @@ inline int FakePoll(struct pollfd* fds, nfds_t count, int timeout) {
 #undef AllocateGuestAnonymous
 #undef ReleaseGuestAnonymous
 #undef ReleaseHostWindow
+#undef OpenGuestFile
 #undef RegisterAndroidFunctions
 
 // Files of the device build that these tests do not need.
