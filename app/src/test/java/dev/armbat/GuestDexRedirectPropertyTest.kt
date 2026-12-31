@@ -53,7 +53,7 @@ class GuestDexRedirectPropertyTest {
             val after = GuestDex.redirect(before, none) ?: return@forAll
             val target = (after as ReferenceInstruction).reference as MethodReference
             moved += "$owner->${method.name}"
-            assertEquals("only one super call moves", opcode == Opcode.INVOKE_SUPER, method.name == "onConsoleMessage")
+            assertEquals(opcode == Opcode.INVOKE_SUPER, method.name == "onConsoleMessage" || target.name == "finishSuper")
             assertEquals(if (before is RegisterRangeInstruction) Opcode.INVOKE_STATIC_RANGE else Opcode.INVOKE_STATIC, after.opcode)
             assertEquals(registers(before), registers(after))
             val receiver = if (static) emptyList() else listOf(if (method.name == "show" || method.name == "showDialog") target.parameterTypes.first().toString() else owner)

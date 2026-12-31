@@ -315,6 +315,7 @@ object GuestDex {
     // The theme of an app's next splash screen, kept by package ([GuestSplash]). An interface.
     private const val SPLASH_SCREEN_CLASS = "Landroid/window/SplashScreen;"
     private const val GUEST_SPLASH = "Ldev/armbat/GuestSplash;"
+    private const val GUEST_AFFINITY = "Ldev/armbat/GuestAffinity;"
 
     // UI a guest shows from a thread whose Looper never loops ([GuestUi]).
     // Instance calls on whatever subclass the call site names, so the class
@@ -332,7 +333,7 @@ object GuestDex {
     private const val GOOGLE_ERROR_FRAGMENT_CLASS = "Lcom/google/android/gms/common/ErrorDialogFragment;"
     private const val GOOGLE_SUPPORT_ERROR_FRAGMENT_CLASS =
         "Lcom/google/android/gms/common/SupportErrorDialogFragment;"
-    private val UI_METHODS = setOf("showDialog", "show")
+    private val UI_METHODS = setOf("showDialog", "show", "finishAffinity")
 
     // An item's icon, asked with the guest's PackageManager ([GuestIcons]). The
     // helper takes the common base class: a dex names the subclass it holds.
@@ -1561,13 +1562,17 @@ object GuestDex {
                 else -> false
             }
 
-    /** The [GuestUi] call for a guest's showDialog/show, or null. */
+    /** A call can name the game's subclass even when it inherits the platform method. */
     private fun uiRedirect(
         instruction: Instruction,
         reference: MethodReference,
         lineage: Lineage,
     ): Instruction? {
-        if (instruction.opcode != Opcode.INVOKE_VIRTUAL && instruction.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
+        val superCall = instruction.opcode == Opcode.INVOKE_SUPER || instruction.opcode == Opcode.INVOKE_SUPER_RANGE
+        if (superCall) {
+            // A game's override can call Activity directly. Never dispatch that call back to the override.
+            if (reference.name != "finishAffinity" || reference.definingClass != ACTIVITY_CLASS) return null
+        } else if (instruction.opcode != Opcode.INVOKE_VIRTUAL && instruction.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
             return null
         }
         if (reference.name !in UI_METHODS) {
@@ -1605,6 +1610,7 @@ object GuestDex {
             }
         }
         val candidates = when (reference.name) {
+            "finishAffinity" -> if (parameters.isEmpty() && reference.returnType == "V") listOf(ACTIVITY_CLASS) else return null
             "showDialog" -> when {
                 parameters == listOf("I") && reference.returnType == "V" -> listOf(ACTIVITY_CLASS)
                 parameters == listOf("I", "Landroid/os/Bundle;") && reference.returnType == "Z" ->
@@ -1620,8 +1626,8 @@ object GuestDex {
         }
         val receiver = candidates.firstOrNull { lineage.extends(reference.definingClass, it) } ?: return null
         val target = ImmutableMethodReference(
-            GUEST_UI,
-            reference.name,
+            if (reference.name == "finishAffinity") GUEST_AFFINITY else GUEST_UI,
+            if (superCall) "finishSuper" else reference.name,
             listOf(receiver) + parameters,
             reference.returnType,
         )

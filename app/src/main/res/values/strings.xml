@@ -209,11 +209,11 @@
     <string name="crash_value_registers">%1$s, with CPU registers</string>
     <string name="crash_value_none">None</string>
     <plurals name="crash_value_lines">
-        <item quantity="one">%1$d lines</item>
+        <item quantity="one">%1$d line</item>
         <item quantity="other">%1$d lines</item>
     </plurals>
     <plurals name="crash_value_last_lines">
-        <item quantity="one">Last %1$d lines</item>
+        <item quantity="one">Last %1$d line</item>
         <item quantity="other">Last %1$d lines</item>
     </plurals>
 

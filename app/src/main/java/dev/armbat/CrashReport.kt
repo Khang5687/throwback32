@@ -45,8 +45,9 @@ interface CrashWords {
         override fun platform(reason: String) = "platform: $reason"
         override fun serviceProcess(name: String) = "service process $name"
         override fun playedFor(stamp: String, minutes: Long) = "$stamp · after $minutes min of play"
-        override fun frames(count: Int, registers: Boolean) = "$count lines" + if (registers) ", with CPU registers" else ""
-        override fun log(count: Int) = "Last $count lines"
+        private fun lines(count: Int) = if (count == 1) "1 line" else "$count lines"
+        override fun frames(count: Int, registers: Boolean) = lines(count) + if (registers) ", with CPU registers" else ""
+        override fun log(count: Int) = "Last ${lines(count)}"
         override val none = "None"
     }
 }

@@ -240,6 +240,11 @@ class CrashReportTest {
         val english = reports.map(::sent)
         // The English strings of the screen are the words that are sent.
         for (report in reports) assertEquals(report.contents(), screen(report))
+        val single = screen(reports.last()).associate { it.key to it.value }
+        assertEquals("1 line, with CPU registers", single["frames"])
+        assertEquals("Last 1 line", single["log"])
+        assertEquals("3 lines", screen(crashed).first { it.key == "frames" }.value)
+        assertEquals("Last 2 lines", screen(crashed).first { it.key == "log" }.value)
 
         RuntimeEnvironment.setQualifiers("es")
         assertEquals(english, reports.map(::sent))

@@ -124,6 +124,9 @@ limit, cores and memory tagging.
   (ZArchiver 1.0.10). `GuestDex` sends the call to `GuestSplash`, which leaves
   it out: a guest never starts from an icon of its own. App only; with the root
   module the app has its own package.
+- **Local games.** If Android refuses the Wi-Fi multicast lock, the game starts without it and may not find other players on the network.
+- **Closing screens.** `finishAffinity()` closes the guest screen that asked and those below it, not the library.
+- **Crash reports.** The English review and shared report say `1 line` and `Last 1 line` for a single line.
 - **Background.** An app whose last screen closes ends after half a second,
   unless one of its services is in the foreground. Then the library shows and
   the app runs on, until 60 seconds after its last foreground service stops.

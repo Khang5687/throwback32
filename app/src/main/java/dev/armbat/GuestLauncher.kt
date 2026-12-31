@@ -2791,9 +2791,12 @@ class GuestLauncher(private val host: Activity) {
             }
             return false
         }
-        if (hosted.finished) {
-            return true
-        }
+        finish(hosted)
+        return true
+    }
+
+    private fun finish(hosted: Hosted) {
+        if (hosted.finished) return
         hosted.finished = true
         // Activity.finish() reads the result under the activity's lock and hands
         // it to the system there and then; take it at the same point.
@@ -2804,7 +2807,6 @@ class GuestLauncher(private val host: Activity) {
         // it: an archive that checks it after finish() has to see the truth.
         optional(hosted.activity, "mFinished", true)
         request(Action.Finish(hosted))
-        return true
     }
 
     /**
@@ -4240,6 +4242,17 @@ class GuestLauncher(private val host: Activity) {
 
         /** The process builds one guest world, however many copies of the container's activity it has. */
         private val claim = GuestClaim<GuestLauncher>()
+
+        internal fun finishAffinity(activity: Activity) {
+            val launcher = claim.holder ?: return
+            launcher.host.runOnUiThread {
+                val stack = launcher.session?.stack ?: return@runOnUiThread
+                // A finish can drain the queue immediately and remove the entry under our feet.
+                launcher.pending.hold {
+                    GuestAffinity.finishThrough(stack, { it.activity === activity }, launcher::finish)
+                }
+            }
+        }
 
         /** A game starts, runs or waits in this process, or left it used up. Any thread. */
         val gameOpen: Boolean get() = claim.taken

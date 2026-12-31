@@ -1,6 +1,7 @@
 // Throwback32 file, GPL-3.0-or-later; see LICENSE.
 package dev.armbat
 
+import android.net.wifi.WifiManager
 import android.os.Looper
 import java.time.Duration
 import org.junit.After
@@ -12,6 +13,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowLog
+import org.robolectric.shadows.ShadowWifiManager
 
 /**
  * The guest's first code runs on the main thread, after GuestService has
@@ -21,6 +26,14 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31])
 class GuestServiceTest {
+    @Implements(WifiManager.MulticastLock::class)
+    class RefusingMulticast : ShadowWifiManager.ShadowMulticastLock() {
+        @Implementation
+        override fun acquire() {
+            throw SecurityException("CHANGE_WIFI_MULTICAST_STATE")
+        }
+    }
+
     private val context = RuntimeEnvironment.getApplication()
 
     @After
@@ -44,6 +57,23 @@ class GuestServiceTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(GuestService.FOREGROUND_WAIT_MS * 2))
         assertEquals(1, started)
         service.destroy()
+    }
+
+    @Test
+    @Config(shadows = [RefusingMulticast::class])
+    fun aPhoneThatRefusesTheMulticastLockStillStartsTheGuest() {
+        GuestService.start(context)
+        var started = 0
+        GuestService.whenForeground { started++ }
+        val service = Robolectric.buildService(GuestService::class.java).create()
+        try {
+            service.startCommand(0, 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, started)
+            assertEquals(1, ShadowLog.getLogsForTag("Armbat").count { "multicast" in it.msg })
+        } finally {
+            service.destroy()
+        }
     }
 
     @Test

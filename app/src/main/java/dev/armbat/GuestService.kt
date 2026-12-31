@@ -69,9 +69,14 @@ class GuestService : Service() {
         // follows the guest's lifetime, not the activity's.
         if (multicast == null) {
             val wifi = applicationContext.getSystemService(WifiManager::class.java)
-            multicast = wifi?.createMulticastLock("armbat-lan")?.apply {
-                setReferenceCounted(false)
-                acquire()
+            try {
+                multicast = wifi?.createMulticastLock("armbat-lan")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (_: SecurityException) {
+                // Losing peer discovery need not cost the game its process.
+                ArmbatLog.w("Armbat", "guest service: Wi-Fi multicast lock refused")
             }
         }
         // A guest cannot be resumed after the process is gone: restarting the
