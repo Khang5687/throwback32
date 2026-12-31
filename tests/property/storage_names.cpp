@@ -154,7 +154,8 @@ int Run(const fs::path& root, bool apart) {
     }
     fs::create_directories(root / "app/cache");
 
-    armbat::GuestContainer container;
+    // Never freed, as in the app: the guest's own threads still run on it.
+    armbat::GuestContainer& container = *new armbat::GuestContainer;
     std::string error;
     container.SetGuestStorage(data.string(), obb.string(), kPackage, g_shared);
     if (!container.Start(&error) || !container.Boot((root / "app/cache").string(), &error) ||
