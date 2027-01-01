@@ -46,7 +46,6 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 | Angry Birds Rio（愤怒的小鸟 里约） | 主菜单 |
 | Angry Birds Star Wars（愤怒的小鸟 星球大战） | 主菜单 |
 | Asphalt 8: Airborne（狂野飙车 8） | 比赛中，需打开**离线游玩** |
-| Batman: Arkham Origins（蝙蝠侠：阿卡姆起源） | 新手教程中，需添加数据文件并打开**离线游玩** |
 | Candy Crush Saga | 主菜单 |
 | Candy Crush Soda Saga | 主菜单 |
 | Chrome | 欢迎画面 |
@@ -93,6 +92,26 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 | Vector | 条款画面 |
 | Viber | 手机号画面 |
 | VLC | 播放视频 |
+
+## 老游戏（每个玩了几分钟）
+
+2026 年 12 月在 OnePlus 13 上用测试版本做的测试：1080 宽屏，打开**离线游玩**。
+每个游戏只玩到第一段实际玩法。
+
+| 游戏 | 情况 | FPS | 需要 |
+|---|---|---|---|
+| Assassin's Creed Pirates（刺客信条：海盗奇航） | 海战和剧情画面 | 30，游戏自身上限 | 数据文件 |
+| Frontline Commando 2 | 新手关 | 60 | |
+| Frontline Commando: D-Day | 第一场战斗 | 60 | 数据文件 |
+| Frontline Commando 1.1.1 | 第一场战斗（800x480，未开宽屏） | 约 46 | 需手动复制数据 |
+| Batman: Arkham Origins（蝙蝠侠：阿卡姆起源） | 一场打斗 | 60 | 数据文件 |
+| RoboCop（机械战警） | 新手关 | 59 | 数据文件 |
+| Deer Hunter Reloaded | 一次狩猎 | 59 | 数据文件 |
+| Samurai vs Zombies Defense 2 | 打赢第 1 波 | 58 | 数据文件 |
+| Samurai vs Zombies Defense | 一场战斗 | 约 44，在 30 和 60 之间跳动 | |
+| Gun Bros 2 | 一个关卡 | 59 | 数据文件 |
+| Punch Quest | 一次闯关 | 60 | |
+| Defenders & Dragons | 一场战斗 | 60 | |
 
 ## 暂不可用
 
@@ -150,6 +169,8 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 - **Plants vs. Zombies 2（植物大战僵尸 2）** 和 **Epic Citadel** 已无法下载游戏文件。请把 `.obb` 数据文件和 APK 一起添加。
 - **Angry Birds Go（愤怒的小鸟 GO）** 1.0.1 联网时会停在“Download failed”：下载到的文件是空的。请添加 `.obb` 数据文件，**离线游玩**会随之自动打开。
 - **Netflix** 会提示无法连接它的服务，然后关闭。原因还不清楚。
+- **Batman: Arkham Origins** 关卡加载很快时，可能停在加载影片上。按主屏幕键，回到应用后点击 Resume。
+- **Asphalt 8（狂野飙车 8）** 现在只能下载三条赛道：Nevada、Iceland 和 Tokyo，服务器不再提供其他赛道。
 - **Soul Knight（元气骑士）** 第一次启动时会关闭，使用 root 模块时也一样：游戏里的一个附加组件在找它还没有解压的文件。再启动一次就能玩。
 - **ShootAR**：游戏能玩，但背后的摄像头画面是黑的。
 - **N.O.V.A. 3** 1.0.1d 需要 `main` 和 `patch` 两个 `.obb` 数据文件。缺少 `patch` 时，它一启动就会关闭。

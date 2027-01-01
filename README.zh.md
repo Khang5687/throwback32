@@ -26,21 +26,25 @@ dima-xd 的 [armbat](https://github.com/dima-xd/armbat) 和
 
 <div align="center">
 
+OnePlus 13 上的 Defenders & Dragons，使用 0.1.9 版本
+
+https://github.com/user-attachments/assets/f0296bbb-b179-486b-96f3-bc6c1507a0f4
+
 OnePlus 13 上的 Asphalt 8（狂野飙车 8），已打开 60 fps 开关
 
-https://github.com/user-attachments/assets/b366bf9f-f04e-47c2-9392-8d4f6819bd7a
+https://github.com/user-attachments/assets/1952f059-5309-4ae9-9d2a-999fab46ed12
 
 Pixel 9 Pro XL 上的 Angry Birds（愤怒的小鸟）
 
-https://github.com/user-attachments/assets/4766eaf5-df13-47a8-8020-3dc916bfe6e0
+https://github.com/user-attachments/assets/51d7fffa-e1db-461b-be3a-be5101309de9
 
 OnePlus 13 上的 Subway Surfers（地铁跑酷，使用 root 模块）
 
-https://github.com/user-attachments/assets/1484eb4a-a03c-4aa4-b536-ef2829b05adb
+https://github.com/user-attachments/assets/7f2a17b2-32e2-43d8-8c1d-270d38f52c0a
 
 OnePlus 13 上的 Hill Climb Racing（使用 root 模块）
 
-https://github.com/user-attachments/assets/50d07e85-3ef6-47bc-8203-0c158fccd21b
+https://github.com/user-attachments/assets/bc85661f-04cd-4260-b691-3bb71ebdc355
 
 </div>
 
@@ -49,6 +53,8 @@ https://github.com/user-attachments/assets/50d07e85-3ef6-47bc-8203-0c158fccd21b
 1. 从 [Releases](https://github.com/Khang5687/throwback32/releases) 下载最新 APK。
 2. 安装并打开 Throwback32。
 3. 点击 **Add game**，选择游戏的 32 位 APK（armeabi-v7a），再点击 **Play**。
+
+分步说明：[如何运行 32 位游戏](https://throwback32.netlify.app/zh/how-to-run-32-bit-games/)。
 
 需要 Android 12 或更新版本的 arm64 手机。依赖 Google Play 服务的游戏可能无法运行。
 
@@ -73,7 +79,7 @@ https://github.com/user-attachments/assets/50d07e85-3ef6-47bc-8203-0c158fccd21b
 
 - 不靠 Google 也能运行的游戏：标准 Google Play 服务提示框会关闭，游戏收到诚实的“无 Google”答复。Google 登录和购买不能用。
   Throwback32 不会伪造 Google Play；YouTube 这类应用仍会停在提示框。
-- 游戏的第一次启动比之后的启动慢。添加游戏后，只要应用还开着，Throwback32 就会为第一次启动做准备。电量低、手机发热或可用空间不足 1 GB 时会等待，下次打开应用时继续。随时都可以开始玩。
+- 游戏的第一次启动（更新后的第一次启动也一样）比之后的启动慢。添加游戏后，只要应用还开着，Throwback32 就会为第一次启动做准备。电量低、手机发热或可用空间不足 1 GB 时会等待，下次打开应用时继续。随时都可以开始玩。
 - 已保存的翻译（让游戏下次启动更快）每个游戏最多可占 256 MB，另有一个最多 128 MB、用来节省内存的文件。游戏页面会显示大小，也可以清除。所有游戏合计不超过 1 GB，最久没玩的游戏的先删除。
 
 只涉及单个游戏的问题（例如 Asphalt 8 或 VLC）见 [GAMES.zh.md](GAMES.zh.md#单个游戏的问题)。

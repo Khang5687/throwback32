@@ -51,7 +51,6 @@ buttons. It did not log in or play.
 | Angry Birds Rio | Main menu |
 | Angry Birds Star Wars | Main menu |
 | Asphalt 8: Airborne | In a race, with **Play offline** on |
-| Batman: Arkham Origins | In the tutorial, with the data file added and **Play offline** on |
 | Candy Crush Saga | Main menu |
 | Candy Crush Soda Saga | Main menu |
 | Chrome | Welcome screen |
@@ -98,6 +97,26 @@ buttons. It did not log in or play.
 | Vector | Terms screen |
 | Viber | Phone number screen |
 | VLC | Plays a video |
+
+## Old games, played for a few minutes
+
+OnePlus 13, December 2026, test build, at 1080 with widescreen on and **Play
+offline** on. Each game was played up to its first real play, not longer.
+
+| Game | What happened | FPS | Needs |
+|---|---|---|---|
+| Assassin's Creed Pirates | Ship fights and story scenes | 30, the game's own limit | data file |
+| Frontline Commando 2 | First lesson | 60 | |
+| Frontline Commando: D-Day | First fight | 60 | data file |
+| Frontline Commando 1.1.1 | First fight, at 800x480 without widescreen | about 46 | data copied by hand |
+| Batman: Arkham Origins | A fight | 60 | data file |
+| RoboCop | First lesson | 59 | data file |
+| Deer Hunter Reloaded | A hunt | 59 | data file |
+| Samurai vs Zombies Defense 2 | Won wave 1 | 58 | data file |
+| Samurai vs Zombies Defense | A fight | about 44, jumps between 30 and 60 | |
+| Gun Bros 2 | A level | 59 | data file |
+| Punch Quest | A run | 60 | |
+| Defenders & Dragons | A battle | 60 | |
 
 ## Not yet
 
@@ -166,6 +185,10 @@ We did not repeat these.
   then turns on by itself.
 - **Netflix** says it cannot reach its service, then closes. We do not know why
   yet.
+- **Batman: Arkham Origins** can stay on a loading film when a level loads very
+  fast. Press Home, go back into the app and tap Resume.
+- **Asphalt 8** can download only three tracks today: Nevada, Iceland and Tokyo.
+  Its server no longer gives out the others.
 - **Soul Knight** closes the first time you start it, also with the root module.
   An add-on inside the game looks for a file it has not unpacked yet. Start it
   again and it works.

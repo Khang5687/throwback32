@@ -27,21 +27,25 @@ This is an early preview. Many games work, many do not yet. Reports help.
 
 <div align="center">
 
+Defenders & Dragons on a OnePlus 13, on version 0.1.9
+
+https://github.com/user-attachments/assets/f0296bbb-b179-486b-96f3-bc6c1507a0f4
+
 Asphalt 8 on a OnePlus 13, with its 60 fps switch on
 
-https://github.com/user-attachments/assets/b366bf9f-f04e-47c2-9392-8d4f6819bd7a
+https://github.com/user-attachments/assets/1952f059-5309-4ae9-9d2a-999fab46ed12
 
 Angry Birds on a Pixel 9 Pro XL
 
-https://github.com/user-attachments/assets/4766eaf5-df13-47a8-8020-3dc916bfe6e0
+https://github.com/user-attachments/assets/51d7fffa-e1db-461b-be3a-be5101309de9
 
 Subway Surfers on a OnePlus 13, with the root module
 
-https://github.com/user-attachments/assets/1484eb4a-a03c-4aa4-b536-ef2829b05adb
+https://github.com/user-attachments/assets/7f2a17b2-32e2-43d8-8c1d-270d38f52c0a
 
 Hill Climb Racing on a OnePlus 13, with the root module
 
-https://github.com/user-attachments/assets/50d07e85-3ef6-47bc-8203-0c158fccd21b
+https://github.com/user-attachments/assets/bc85661f-04cd-4260-b691-3bb71ebdc355
 
 </div>
 
@@ -51,6 +55,8 @@ https://github.com/user-attachments/assets/50d07e85-3ef6-47bc-8203-0c158fccd21b
 2. Install it and open Throwback32.
 3. Tap **Add game** and pick the 32-bit APK of your game (armeabi-v7a). Then
    tap **Play**.
+
+More detail: [how to run 32-bit games](https://throwback32.netlify.app/how-to-run-32-bit-games/).
 
 Needs Android 12 or newer on an arm64 phone. Games that need Google Play
 services may not work.
@@ -81,7 +87,7 @@ Tried a game that is not there? [Tell us how it went](https://github.com/Khang56
   closed and an honest "no Google" answer. Google sign-in and buying do not
   work. Throwback32 does not fake Google Play; apps such as YouTube still stop
   at their box.
-- A game's first start is slower than the next ones. After you add a game,
+- A game's first start, also the first one after an update, is slower than the next ones. After you add a game,
   Throwback32 gets it ready for that start while the app stays open, fastest
   while you stay on its library screen. It waits when the battery is low, the
   phone is hot or less than 1 GB is free, and goes on the next time you open it.
