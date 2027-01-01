@@ -29,19 +29,19 @@ This is an early preview. Many games work, many do not yet. Reports help.
 
 Asphalt 8 on a OnePlus 13, with its 60 fps switch on
 
-https://github.com/user-attachments/assets/714fb3d7-b507-4fa4-9ade-69379a638c56
+https://github.com/user-attachments/assets/b366bf9f-f04e-47c2-9392-8d4f6819bd7a
 
 Angry Birds on a Pixel 9 Pro XL
 
-https://github.com/user-attachments/assets/67429fcf-f080-4d80-92d5-53dbf71a76ce
+https://github.com/user-attachments/assets/4766eaf5-df13-47a8-8020-3dc916bfe6e0
 
-Subway Surfers on a OnePlus 13
+Subway Surfers on a OnePlus 13, with the root module
 
-https://github.com/user-attachments/assets/01591dcc-d48f-416a-be38-f7706403cdf1
+https://github.com/user-attachments/assets/1484eb4a-a03c-4aa4-b536-ef2829b05adb
 
 Hill Climb Racing on a OnePlus 13, with the root module
 
-https://github.com/user-attachments/assets/996810bc-64ad-4fd8-850a-2c643f3a4c5c
+https://github.com/user-attachments/assets/50d07e85-3ef6-47bc-8203-0c158fccd21b
 
 </div>
 
