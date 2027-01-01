@@ -153,11 +153,12 @@ run_test() {
 # The runtime and Dynarmic handle SIGSEGV/SIGBUS themselves (fastmem, guest
 # faults), so the sanitizers leave those signals alone. Dynarmic installs its
 # own sigaltstack, which ASan would otherwise try to unmap at thread exit.
-# Leaks are not checked: the guest arena and the JIT caches live until exit.
+# Leaks are not checked, threads neither: the guest arena, the JIT caches and
+# their writer live until exit.
 # UBSan reports and keeps going; ASan stops at its first report.
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0:handle_segv=0:handle_sigbus=0:handle_sigfpe=0:allow_user_segv_handler=1:use_sigaltstack=0}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=0}
-export TSAN_OPTIONS=${TSAN_OPTIONS:-halt_on_error=0:report_signal_unsafe=0:second_deadlock_stack=1:suppressions=$root/tools/host/tsan.supp}
+export TSAN_OPTIONS=${TSAN_OPTIONS:-halt_on_error=0:report_thread_leaks=0:report_signal_unsafe=0:second_deadlock_stack=1:suppressions=$root/tools/host/tsan.supp}
 
 # One count per sanitizer report, so a log can be judged without reading it.
 # A report's first line, not its SUMMARY: a report from a thread that is still

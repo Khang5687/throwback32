@@ -204,7 +204,7 @@ jobs:
     needs: guest
     if: ${{ !startsWith(github.ref_name, 'x100/image') }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 150
+    timeout-minutes: 270
     strategy:
       fail-fast: false
       matrix:

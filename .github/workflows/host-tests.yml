@@ -21,7 +21,7 @@ jobs:
   tests:
     # gcc 13, the compiler the sanitizer suppressions were written against.
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 270
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +32,12 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Free disk space
+        # The test programs with their debug data need more than the runner has left.
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Android cmdline tools
         uses: android-actions/setup-android@v3
