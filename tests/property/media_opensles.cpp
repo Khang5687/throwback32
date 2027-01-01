@@ -4,6 +4,7 @@
 // one. The platform's engine is a fake that plays a buffer only when the test
 // says so, so the order of play and callbacks is the seed's. A player of a file
 // is the platform's own: what the guest asks of it is what the fake was asked.
+// A recorder has no host object: its cases run the product's own threads.
 #if !__has_include(<SLES/OpenSLES.h>)
 #include <cstdio>
 int main() {
@@ -16,13 +17,20 @@ int main() {
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <utility>
 
 #include "media_guest.h"
 #include "property.h"
@@ -274,6 +282,83 @@ media::Guest* g_guest = nullptr;
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_ran;  // each guest callback: interface, context
 std::uint32_t g_event = 0;                                   // the last one's third argument
 
+// A recorder's queue callback comes on the product's callback thread, so its
+// cases let that thread run; the player properties drive the queue by hand.
+constexpr std::uint32_t kRecorderCallback = 0xCA11;  // never entered: the runner below stands for it
+std::mutex g_recorder_mutex;
+std::condition_variable g_recorder_cv;
+std::vector<std::chrono::steady_clock::time_point> g_recorder_calls;  // when each callback started
+std::pair<std::uint32_t, std::uint32_t> g_recorder_args;              // the last one's interface and context
+std::function<void()> g_recorder_action;                              // run once, inside a callback
+bool g_recorder_held = false;                                         // no callback returns while set
+std::size_t g_recorder_returned = 0;
+
+bool RunRecorderCallback(std::uint32_t, const std::vector<std::uint32_t>& args) {
+    std::function<void()> action;
+    {
+        std::unique_lock lock(g_recorder_mutex);
+        g_recorder_calls.push_back(std::chrono::steady_clock::now());
+        g_recorder_args = {args[0], args[1]};
+        g_recorder_cv.notify_all();
+        g_recorder_cv.wait(lock, [] { return !g_recorder_held; });
+        action = std::exchange(g_recorder_action, nullptr);
+    }
+    if (action) action();
+    const std::lock_guard lock(g_recorder_mutex);
+    ++g_recorder_returned;
+    g_recorder_cv.notify_all();
+    return true;
+}
+
+// The limit only ends a case that has already failed: a busy machine is slow.
+bool WaitForRecorder(const std::function<bool()>& done) {
+    std::unique_lock lock(g_recorder_mutex);
+    return g_recorder_cv.wait_for(lock, std::chrono::seconds(5), done);
+}
+
+bool WaitForCalls(std::size_t count) {
+    return WaitForRecorder([count] { return g_recorder_calls.size() >= count; });
+}
+
+std::size_t RecorderCallCount() {
+    const std::lock_guard lock(g_recorder_mutex);
+    return g_recorder_calls.size();
+}
+
+std::vector<std::chrono::steady_clock::time_point> RecorderCalls() {
+    const std::lock_guard lock(g_recorder_mutex);
+    return g_recorder_calls;
+}
+
+void ReleaseRecorderCallback() {
+    const std::lock_guard lock(g_recorder_mutex);
+    g_recorder_held = false;
+    g_recorder_cv.notify_all();
+}
+
+// The product's callback thread, for the length of one case.
+struct RecorderCallbacks {
+    RecorderCallbacks() {
+        armbat::MediaStopGuestCallThread();
+        armbat::MediaSetGuestCallRunner(RunRecorderCallback);
+        const std::lock_guard lock(g_recorder_mutex);
+        g_recorder_calls.clear();
+        g_recorder_args = {};
+        g_recorder_action = nullptr;
+        g_recorder_held = false;
+        g_recorder_returned = 0;
+    }
+    ~RecorderCallbacks() {
+        ReleaseRecorderCallback();  // or a case that failed would hang here
+        armbat::MediaStopGuestCallThread();
+        armbat::MediaSetGuestCallRunner(armbat::GuestCallRunner());
+        // The player properties drive the queue by hand. A joinable thread with
+        // no loop keeps PostCallback from starting one of its own.
+        const std::lock_guard lock(armbat::g_callback_mutex);
+        armbat::g_callback_thread = std::thread([] {});
+    }
+};
+
 std::uint32_t InterfaceId(const std::string& name) {
     static std::vector<std::string> made;
     std::size_t at = 0;
@@ -316,6 +401,56 @@ std::uint32_t Engine() {
         return Interface(object, "SL_IID_ENGINE");
     }();
     return engine;
+}
+
+constexpr std::uint32_t kRec = media::Guest::kCells + 0x5000;
+constexpr std::uint32_t kRecData = kRec + 0x100;
+constexpr std::uint32_t kNoObject = 0xDEADBEEFu;
+
+struct Recorder {
+    std::uint32_t object = 0;
+    std::uint32_t record = 0;
+    std::uint32_t queue = 0;
+    std::uint32_t configuration = 0;
+};
+
+// The recorder a game asks for: microphone in, 16 kHz mono PCM into a queue of
+// `buffers` buffers. A refusal case changes the bit depth, the source's locator
+// or the format type.
+std::uint32_t MakeRecorder(std::uint32_t buffers, std::uint32_t bits, std::uint32_t source_locator,
+                           std::uint32_t format_type, std::uint32_t* object) {
+    const std::uint32_t io[] = {source_locator, SL_IODEVICE_AUDIOINPUT, SL_DEFAULTDEVICEID_AUDIOINPUT, 0};
+    const std::uint32_t locator[] = {SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, buffers};
+    const std::uint32_t pcm[] = {format_type, 1, SL_SAMPLINGRATE_16, bits, bits,
+                                 SL_SPEAKER_FRONT_CENTER, SL_BYTEORDER_LITTLEENDIAN};
+    const std::uint32_t source[] = {kRec, 0};
+    const std::uint32_t sink[] = {kRec + 16, kRec + 32};
+    g_guest->Put(kRec, io);
+    g_guest->Put(kRec + 16, locator);
+    g_guest->Put(kRec + 32, pcm);
+    g_guest->Put(kRec + 64, source);
+    g_guest->Put(kRec + 72, sink);
+    const std::uint32_t engine = Engine();  // the first call writes kOut
+    g_guest->Put(kOut, kNoObject);
+    const std::uint32_t result =
+        SL(SLEngineItf_, CreateAudioRecorder, engine, kOut, kRec + 64, kRec + 72, 0, 0, 0);
+    *object = g_guest->Get<std::uint32_t>(kOut);
+    return result;
+}
+
+Recorder NewRecorder(std::uint32_t buffers) {
+    Recorder recorder;
+    const std::uint32_t result =
+        MakeRecorder(buffers, 16, SL_DATALOCATOR_IODEVICE, SL_DATAFORMAT_PCM, &recorder.object);
+    if (result != SL_RESULT_SUCCESS || recorder.object == 0 || recorder.object == kNoObject) {
+        recorder.object = 0;
+        return recorder;
+    }
+    SL(SLObjectItf_, Realize, recorder.object, 0);
+    recorder.record = Interface(recorder.object, "SL_IID_RECORD");
+    recorder.queue = Interface(recorder.object, "SL_IID_ANDROIDSIMPLEBUFFERQUEUE");
+    recorder.configuration = Interface(recorder.object, "SL_IID_ANDROIDCONFIGURATION");
+    return recorder;
 }
 
 Player NewPlayer(std::uint32_t buffers, std::uint32_t channels) {
@@ -630,9 +765,275 @@ std::string FileProperty(Random& random) {
     return broke.empty() ? "" : broke + (by_path ? " (by path)" : " (by descriptor)");
 }
 
+// ---- recorder ------------------------------------------------------------
+
+std::string RecorderCreation() {
+    const Recorder recorder = NewRecorder(8);
+    if (recorder.object == 0) return "no recorder";
+    if (recorder.record == 0) return "no SL_IID_RECORD";
+    if (recorder.queue == 0) return "no SL_IID_ANDROIDSIMPLEBUFFERQUEUE";
+    if (recorder.configuration == 0) return "no SL_IID_ANDROIDCONFIGURATION";
+    g_guest->Put(kOut, kNoObject);
+    if (SL(SLObjectItf_, GetInterface, recorder.object, InterfaceId("SL_IID_PLAY"), kOut) !=
+        SL_RESULT_FEATURE_UNSUPPORTED) {
+        return "a recorder answered SL_IID_PLAY";
+    }
+    if (g_guest->Get<std::uint32_t>(kOut) != 0) return "a refused interface was not null";
+    // Only a recorder has SL_IID_RECORD: an engine, a player and an output mix
+    // must not answer it.
+    if (Interface(recorder.object, "SL_IID_RECORD") == 0) return "SL_IID_RECORD vanished";
+    const Player player = NewPlayer(2, 2);
+    if (player.play == 0) return "no player to compare";
+    g_guest->Put(kOut, kNoObject);
+    if (SL(SLObjectItf_, GetInterface, player.object, InterfaceId("SL_IID_RECORD"), kOut) !=
+        SL_RESULT_FEATURE_UNSUPPORTED) {
+        return "a player answered SL_IID_RECORD";
+    }
+    if (g_guest->Get<std::uint32_t>(kOut) != 0) return "a player's refused interface was not null";
+    SL(SLObjectItf_, Destroy, player.object, );
+    SL(SLObjectItf_, Destroy, recorder.object, );
+    return "";
+}
+
+std::string RecorderRefusals() {
+    std::uint32_t object = 0;
+    if (MakeRecorder(8, 8, SL_DATALOCATOR_IODEVICE, SL_DATAFORMAT_PCM, &object) !=
+        SL_RESULT_CONTENT_UNSUPPORTED) {
+        return "8-bit recording was accepted";
+    }
+    if (object != 0) return "a refused format did not write null";
+    if (MakeRecorder(8, 16, SL_DATALOCATOR_OUTPUTMIX, SL_DATAFORMAT_PCM, &object) !=
+        SL_RESULT_CONTENT_UNSUPPORTED) {
+        return "an output-mix source was accepted";
+    }
+    if (MakeRecorder(8, 16, SL_DATALOCATOR_IODEVICE, SL_DATAFORMAT_MIME, &object) !=
+        SL_RESULT_CONTENT_UNSUPPORTED) {
+        return "a MIME sink was accepted";
+    }
+    return "";
+}
+
+// At 16 kHz mono 16-bit, 640 bytes last 20 ms.
+bool Enqueue(const Recorder& recorder, std::uint32_t at, std::uint32_t bytes) {
+    return SL(SLAndroidSimpleBufferQueueItf_, Enqueue, recorder.queue, kRecData + at, bytes) == SL_RESULT_SUCCESS;
+}
+
+bool SetRecordState(const Recorder& recorder, std::uint32_t state) {
+    return SL(SLRecordItf_, SetRecordState, recorder.record, state) == SL_RESULT_SUCCESS;
+}
+
+std::pair<std::uint32_t, std::uint32_t> QueueState(const Recorder& recorder) {
+    SL(SLAndroidSimpleBufferQueueItf_, GetState, recorder.queue, kOut);
+    return {g_guest->Get<std::uint32_t>(kOut), g_guest->Get<std::uint32_t>(kOut + 4)};
+}
+
+void ListenTo(const Recorder& recorder) {
+    SL(SLAndroidSimpleBufferQueueItf_, RegisterCallback, recorder.queue, kRecorderCallback, 0xBEE);
+}
+
+std::string RecorderTimedZeros() {
+    const RecorderCallbacks callbacks;
+    const Recorder recorder = NewRecorder(8);
+    if (recorder.object == 0) return "no recorder";
+    ListenTo(recorder);
+    // Record events are not sent; asking for them must leave the queue's callback.
+    if (SL(SLRecordItf_, RegisterCallback, recorder.record, kRecorderCallback, 0xBAD) != SL_RESULT_SUCCESS) {
+        return "the record callback was refused";
+    }
+    std::memset(g_guest->Arena().Ptr(kRecData), 0x55, 2560);
+    if (!Enqueue(recorder, 0, 640) || !Enqueue(recorder, 640, 1920)) return "enqueue refused";
+    for (std::uint32_t i = 0; i < 2560; ++i) {
+        if (g_guest->Arena().Ptr(kRecData)[i] != std::byte{0}) return "a queued buffer is not silence";
+    }
+    const auto started = std::chrono::steady_clock::now();
+    if (!SetRecordState(recorder, SL_RECORDSTATE_RECORDING)) return "SetRecordState failed";
+    if (!WaitForCalls(2)) return "no two callbacks";
+    const auto calls = RecorderCalls();
+    if (calls[0] - started < std::chrono::milliseconds(20)) return "the first buffer came early";
+    if (calls[1] - started < std::chrono::milliseconds(80)) return "the second, longer buffer came early";
+    {
+        const std::lock_guard lock(g_recorder_mutex);
+        if (g_recorder_args != std::make_pair(recorder.queue, 0xBEEu)) return "wrong callback arguments";
+    }
+    SL(SLRecordItf_, GetPosition, recorder.record, kOut);
+    if (g_guest->Get<std::uint32_t>(kOut) != 80) return "GetPosition is not the recorded milliseconds";
+    SL(SLObjectItf_, Destroy, recorder.object, );
+    return "";
+}
+
+enum class Teardown { kStop, kClear, kDestroy };
+
+// Stop, Clear or Destroy while a callback runs and two more wait behind it, from
+// the application's thread or from inside that callback. Stop keeps the two, the
+// others take them back.
+std::string RecorderTeardown(Teardown what, bool inside) {
+    const RecorderCallbacks callbacks;
+    const Recorder recorder = NewRecorder(3);
+    if (recorder.object == 0) return "no recorder";
+    ListenTo(recorder);
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        if (!Enqueue(recorder, i * 640, 640)) return "enqueue refused";
+    }
+    {
+        const std::lock_guard lock(g_recorder_mutex);
+        g_recorder_held = true;
+    }
+    if (!SetRecordState(recorder, SL_RECORDSTATE_RECORDING)) return "SetRecordState failed";
+    if (!WaitForCalls(1)) return "the callback did not start";
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (QueueState(recorder).first != 0) {
+        if (std::chrono::steady_clock::now() > limit) return "a running callback stopped the recording";
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto teardown = [&recorder, what] {
+        if (what == Teardown::kStop) {
+            SetRecordState(recorder, SL_RECORDSTATE_STOPPED);
+        } else if (what == Teardown::kClear) {
+            SL(SLAndroidSimpleBufferQueueItf_, Clear, recorder.queue);
+        } else {
+            SL(SLObjectItf_, Destroy, recorder.object, );
+        }
+    };
+    if (inside) {
+        {
+            const std::lock_guard lock(g_recorder_mutex);
+            g_recorder_action = teardown;
+        }
+        ReleaseRecorderCallback();
+    } else {
+        bool done = false;  // guarded by g_recorder_mutex
+        std::thread caller([&] {
+            teardown();
+            const std::lock_guard lock(g_recorder_mutex);
+            done = true;
+            g_recorder_cv.notify_all();
+        });
+        // Destroy waits for the callback that runs; Stop and Clear do not.
+        if (what == Teardown::kDestroy) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        } else {
+            WaitForRecorder([&done] { return done; });
+        }
+        bool returned = false;
+        {
+            const std::lock_guard lock(g_recorder_mutex);
+            returned = done;
+        }
+        ReleaseRecorderCallback();
+        caller.join();
+        if (returned && what == Teardown::kDestroy) return "Destroy did not wait for the running callback";
+        if (!returned && what != Teardown::kDestroy) return "Stop or Clear waited for the running callback";
+    }
+    const std::size_t expected = what == Teardown::kStop ? 3 : 1;
+    if (!WaitForRecorder([expected] { return g_recorder_returned >= expected; })) return "a callback was lost";
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (RecorderCallCount() != expected) return "a waiting callback ran afterwards";
+    if (what != Teardown::kDestroy) SL(SLObjectItf_, Destroy, recorder.object, );
+    return "";
+}
+
+std::string RecorderTeardowns(bool inside) {
+    for (const Teardown what : {Teardown::kStop, Teardown::kClear, Teardown::kDestroy}) {
+        const std::string broke = RecorderTeardown(what, inside);
+        if (!broke.empty()) {
+            const char* const name = what == Teardown::kStop    ? "Stop: "
+                                     : what == Teardown::kClear ? "Clear: "
+                                                                : "Destroy: ";
+            return name + broke;
+        }
+    }
+    return "";
+}
+
+// Stop keeps what is queued and counts no further; Clear drops it and restarts
+// the index.
+std::string RecorderQueueRules() {
+    const RecorderCallbacks callbacks;
+    const Recorder recorder = NewRecorder(2);
+    if (recorder.object == 0) return "no recorder";
+    if (SL(SLAndroidSimpleBufferQueueItf_, Enqueue, recorder.queue, kRecData, 0) != SL_RESULT_PARAMETER_INVALID) {
+        return "an empty buffer was accepted";
+    }
+    // The second buffer lasts 500 ms, so Stop comes while it records.
+    if (!Enqueue(recorder, 0, 640) || !Enqueue(recorder, 640, 16000)) return "enqueue refused";
+    if (SL(SLAndroidSimpleBufferQueueItf_, Enqueue, recorder.queue, kRecData, 640) != SL_RESULT_BUFFER_INSUFFICIENT) {
+        return "a third buffer into two slots was not BUFFER_INSUFFICIENT";
+    }
+    if (QueueState(recorder) != std::make_pair(2u, 0u)) return "the queue does not hold two buffers";
+    if (SL(SLRecordItf_, SetRecordState, recorder.record, 0) != SL_RESULT_PARAMETER_INVALID) {
+        return "a state that does not exist was accepted";
+    }
+    ListenTo(recorder);
+    if (!SetRecordState(recorder, SL_RECORDSTATE_RECORDING)) return "SetRecordState failed";
+    if (!WaitForCalls(1)) return "no callback";
+    SetRecordState(recorder, SL_RECORDSTATE_STOPPED);
+    SL(SLRecordItf_, GetRecordState, recorder.record, kOut);
+    if (g_guest->Get<std::uint32_t>(kOut) != SL_RECORDSTATE_STOPPED) return "GetRecordState is not STOPPED";
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    if (QueueState(recorder) != std::make_pair(1u, 1u)) return "a stopped recorder lost or recorded a buffer";
+    SL(SLAndroidSimpleBufferQueueItf_, Clear, recorder.queue);
+    if (QueueState(recorder) != std::make_pair(0u, 0u)) return "Clear did not empty the queue and reset its index";
+    SL(SLObjectItf_, Destroy, recorder.object, );
+    return "";
+}
+
+// A pause holds the clock: after it, the buffer it cut short takes its whole time.
+std::string RecorderPauseResume() {
+    const RecorderCallbacks callbacks;
+    const Recorder recorder = NewRecorder(3);
+    if (recorder.object == 0) return "no recorder";
+    ListenTo(recorder);
+    // The second and third last 200 ms each.
+    if (!Enqueue(recorder, 0, 640) || !Enqueue(recorder, 640, 6400) || !Enqueue(recorder, 7040, 6400)) {
+        return "enqueue refused";
+    }
+    if (!SetRecordState(recorder, SL_RECORDSTATE_RECORDING)) return "SetRecordState failed";
+    if (!WaitForCalls(1)) return "no callback";
+    if (!SetRecordState(recorder, SL_RECORDSTATE_PAUSED)) return "pause failed";
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    if (RecorderCallCount() != 1) return "a buffer came while paused";
+    const auto resumed = std::chrono::steady_clock::now();
+    if (!SetRecordState(recorder, SL_RECORDSTATE_RECORDING)) return "resume failed";
+    if (!WaitForCalls(3)) return "no callbacks after resume";
+    const auto calls = RecorderCalls();
+    if (calls[1] - resumed < std::chrono::milliseconds(200)) return "resume fired a buffer early";
+    if (calls[2] - resumed < std::chrono::milliseconds(400)) return "resume fired a burst";
+    SL(SLObjectItf_, Destroy, recorder.object, );
+    return "";
+}
+
+// A recorder the game never destroyed still has its worker at exit, and the
+// process must end normally. The exit is what is tested, so a child does it.
+constexpr const char* kExitChild = "TB32_TEST_RECORDER_EXIT";
+
+std::string RecorderLeftAlive() {
+    ::setenv(kExitChild, "1", 1);
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::execl("/proc/self/exe", "/proc/self/exe", static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    ::unsetenv(kExitChild);
+    if (child < 0) return "fork failed";
+    int status = 0;
+    if (::waitpid(child, &status, 0) != child) return "waitpid failed";
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return "the child did not exit normally";
+    return "";
+}
+
 }  // namespace
 
 int main() {
+    if (std::getenv(kExitChild) != nullptr) {
+        media::Guest guest;
+        g_guest = &guest;
+        armbat::RegisterOpenslesFunctions(guest.Registry());
+        if (!guest.Ready()) return 1;
+        const Recorder recorder = NewRecorder(1);
+        const bool recording = recorder.object != 0 && Enqueue(recorder, 0, 32000) &&
+                               SetRecordState(recorder, SL_RECORDSTATE_RECORDING);
+        return recording ? 0 : 1;
+    }
     media::Guest guest;
     g_guest = &guest;
     armbat::RegisterOpenslesFunctions(guest.Registry());
@@ -669,6 +1070,23 @@ int main() {
                 [&](Random& random) { return QueueProperty(random, with({Op::kVolume, Op::kMute}), {}); });
 
     prop::Check("opensles: a player of a file is the platform's player of that file", 200, FileProperty);
+
+    prop::Check("opensles: a recorder exists with only its capture interfaces", 1,
+                [](Random&) { return RecorderCreation(); });
+    prop::Check("opensles: a recorder refuses formats it cannot fill", 1,
+                [](Random&) { return RecorderRefusals(); });
+    prop::Check("opensles: a recorder delivers zeros at the format's pace", 1,
+                [](Random&) { return RecorderTimedZeros(); });
+    prop::Check("opensles: Stop, Clear and Destroy during a recorder's callback", 1,
+                [](Random&) { return RecorderTeardowns(false); });
+    prop::Check("opensles: Stop, Clear and Destroy inside a recorder's callback", 1,
+                [](Random&) { return RecorderTeardowns(true); });
+    prop::Check("opensles: a recorder follows the queue rules", 1,
+                [](Random&) { return RecorderQueueRules(); });
+    prop::Check("opensles: a paused recorder does not burst on resume", 1,
+                [](Random&) { return RecorderPauseResume(); });
+    prop::Check("opensles: a recorder left alive does not break exit", 1,
+                [](Random&) { return RecorderLeftAlive(); });
 
     armbat::MediaStopGuestCallThread();
     return prop::Finish();

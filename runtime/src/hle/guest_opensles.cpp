@@ -56,6 +56,8 @@ namespace {
 constexpr std::uint32_t kSlSuccess = 0;
 constexpr std::uint32_t kSlParameterInvalid = 2;
 constexpr std::uint32_t kSlMemoryFailure = 3;
+constexpr std::uint32_t kSlBufferInsufficient = 7;
+constexpr std::uint32_t kSlContentUnsupported = 9;
 constexpr std::uint32_t kSlFeatureUnsupported = 12;
 
 constexpr std::uint32_t kObjectStateUnrealized = 1;
@@ -63,6 +65,7 @@ constexpr std::uint32_t kObjectStateRealized = 2;
 constexpr std::uint32_t kPlayStopped = 1;
 constexpr std::uint32_t kPlayPaused = 2;
 constexpr std::uint32_t kPlayPlaying = 3;
+// SL_RECORDSTATE_* have the same values as the play states.
 constexpr std::uint32_t kSlTimeUnknown = 0xFFFFFFFFu;
 
 // Every shim object (SL_IID_*) is a word pointing at a descriptor. The
@@ -85,6 +88,7 @@ enum class Kind : std::uint32_t { Engine, OutputMix, Player, Recorder };
 // because the output device can only be opened once the engine starts pushing
 // samples, not when the player is created.
 struct PcmFormat {
+    std::uint32_t format_type = 0;  // SL_DATAFORMAT_*
     std::uint32_t locator = 0;
     // numBuffers of a buffer-queue locator: how many buffers the guest may
     // have queued at once. 0 when the locator is not a buffer queue.
@@ -92,6 +96,24 @@ struct PcmFormat {
     std::uint32_t channels = 0;
     std::uint32_t rate = 0;
     std::uint32_t bits = 0;
+};
+
+// A recorder has no host object: opening one would open the microphone. Its
+// worker thread only counts off the time each queued buffer lasts.
+struct Recorder {
+    PcmFormat format;  // set once, before the worker starts
+    std::mutex mutex;  // guards what follows; taken after g_mutex, never before
+    std::condition_variable wake;
+    std::deque<std::chrono::nanoseconds> buffers;  // how long each queued buffer lasts
+    std::thread thread;
+    bool recording = false;
+    bool stop = false;
+    std::chrono::steady_clock::time_point started{};  // when the front buffer began; unset while none records
+    std::uint32_t index = 0;
+    std::chrono::nanoseconds recorded{0};
+    std::uint32_t callback = 0;
+    std::uint32_t context = 0;
+    std::uint32_t itf = 0;
 };
 
 // The platform stream a player's samples go to, opened on the first buffer.
@@ -158,6 +180,7 @@ struct ObjectState {
     std::uint32_t buffers_queued = 0;
     PcmFormat format;
     std::shared_ptr<AudioDevice> device;
+    std::shared_ptr<Recorder> recorder;
     bool device_failed = false;
     std::vector<std::uint32_t> blocks;
 };
@@ -167,7 +190,10 @@ HleRegistry* g_registry = nullptr;
 // Guest threads reach these objects concurrently: the mixer thread drives the
 // player while the application thread realizes and queries it.
 std::mutex g_mutex;
-std::unordered_map<std::uint32_t, ObjectState> g_objects;
+// Never destroyed: a recorder left alive at exit still has its worker thread,
+// and destroying a running std::thread terminates the process.
+std::unordered_map<std::uint32_t, ObjectState>& g_objects =
+    *new std::unordered_map<std::uint32_t, ObjectState>;
 std::unordered_map<std::uint32_t, std::uint32_t> g_block_owner;
 std::unordered_map<std::string, std::uint32_t> g_vtables;
 
@@ -180,6 +206,7 @@ void LogOnce(const char* category, const std::string& line) {
 // Defined with the output device, far below the object table that has to drop
 // the last reference to one.
 void CloseDevice(AudioDevice& device);
+void StopRecorder(Recorder& recorder);
 
 // ---- callback thread -----------------------------------------------------
 //
@@ -195,7 +222,7 @@ struct CallbackRequest {
     std::uint32_t itf = 0;
     std::uint32_t context = 0;
     std::uint32_t event = 0;              // what a play or prefetch callback is told; a queue's takes no third argument
-    const AudioDevice* device = nullptr;  // whose buffer it was; never followed
+    const void* identity = nullptr;       // whose buffer it was; never followed
 };
 
 // Never destroyed: the thread runs on during exit().
@@ -205,7 +232,7 @@ std::condition_variable& g_callback_ready = *new std::condition_variable;
 std::deque<CallbackRequest>& g_callback_queue = *new std::deque<CallbackRequest>;
 std::thread& g_callback_thread = *new std::thread;
 bool g_callback_stopping = false;
-const AudioDevice* g_callback_running = nullptr;  // the device of the callback that runs now
+const void* g_callback_running = nullptr;  // the identity of the callback that runs now
 std::condition_variable& g_callback_done = *new std::condition_variable;
 
 void CallbackLoop() {
@@ -222,7 +249,7 @@ void CallbackLoop() {
             request = g_callback_queue.front();
             g_callback_queue.pop_front();
             runner = g_guest_call;
-            g_callback_running = request.device;
+            g_callback_running = request.identity;
         }
         if (runner) {
             runner(request.callback, {request.itf, request.context, request.event});
@@ -235,15 +262,22 @@ void CallbackLoop() {
     }
 }
 
+// Takes back the callbacks that have not started, without waiting for one that
+// runs: a game may clear while it holds a lock that its callback takes.
+void ForgetCallbacks(const void* identity) {
+    const std::lock_guard lock(g_callback_mutex);
+    std::erase_if(g_callback_queue, [identity](const CallbackRequest& request) { return request.identity == identity; });
+}
+
 // A destroyed player calls nobody: what still waits is dropped, and the one
 // that runs is waited for, as the platform's Destroy does. Its context is the
 // engine's to free right after. A callback that destroys its own player does
 // not wait for itself.
-void DropCallbacks(const AudioDevice* device) {
+void DropCallbacks(const void* identity) {
+    ForgetCallbacks(identity);
     std::unique_lock lock(g_callback_mutex);
-    std::erase_if(g_callback_queue, [device](const CallbackRequest& request) { return request.device == device; });
     if (g_callback_thread.get_id() != std::this_thread::get_id()) {
-        g_callback_done.wait(lock, [device] { return g_callback_running != device; });
+        g_callback_done.wait(lock, [identity] { return g_callback_running != identity; });
     }
 }
 
@@ -305,6 +339,7 @@ std::string InterfaceKey(const std::string& name) {
     if (name == "SL_IID_OUTPUTMIX") return "outputmix";
     if (name == "SL_IID_SEEK") return "seek";
     if (name == "SL_IID_PREFETCHSTATUS") return "prefetchstatus";
+    if (name == "SL_IID_RECORD") return "record";
     // The platform hands every engine this interface. A no-op table would
     // answer QueryNumEffects with success and leave the count as the caller's
     // stack had it; Skype then loops over that many "effects" for as long as
@@ -359,6 +394,7 @@ std::uint32_t VtableFor(const std::string& key) {
         place(8, "sl.object.GetPriority");
     } else if (key == "engine") {
         place(2, "sl.engine.CreateAudioPlayer");
+        place(3, "sl.engine.CreateAudioRecorder");
         place(7, "sl.engine.CreateOutputMix");
         place(10, "sl.engine.QueryNumSupportedInterfaces");
         place(11, "sl.engine.QuerySupportedInterfaces");
@@ -375,6 +411,12 @@ std::uint32_t VtableFor(const std::string& key) {
         place(9, "sl.play.GetMarkerPosition");
         place(10, "sl.play.SetPositionUpdatePeriod");
         place(11, "sl.play.GetPositionUpdatePeriod");
+    } else if (key == "record") {
+        place(0, "sl.record.SetRecordState");
+        place(1, "sl.play.GetPlayState");  // the record states have the play states' numbers
+        place(3, "sl.record.GetPosition");
+        // RegisterCallback stays unused: no record events are sent, and it must
+        // not replace the queue's callback.
     } else if (key == "seek") {
         place(0, "sl.seek.SetPosition");
         place(1, "sl.seek.SetLoop");
@@ -486,6 +528,7 @@ ObjectState* Owner(std::uint32_t self) {
 void ReleaseObject(std::uint32_t self) {
     std::vector<std::uint32_t> blocks;
     std::shared_ptr<AudioDevice> device;
+    std::shared_ptr<Recorder> recorder;
     {
         const std::lock_guard lock(g_mutex);
         const auto object = g_objects.find(self);
@@ -494,12 +537,16 @@ void ReleaseObject(std::uint32_t self) {
         }
         blocks = std::move(object->second.blocks);
         device = std::move(object->second.device);
+        recorder = std::move(object->second.recorder);
         g_objects.erase(object);
         g_block_owner.erase(self);
         blocks.push_back(self);
         for (const std::uint32_t block : blocks) {
             g_block_owner.erase(block);
         }
+    }
+    if (recorder != nullptr) {
+        StopRecorder(*recorder);
     }
     if (device != nullptr) {
         CloseDevice(*device);
@@ -539,6 +586,8 @@ void ObjectGetInterface(HleCall& call) {
         call.Return(kSlParameterInvalid);
         return;
     }
+    // As on the platform, every refusal leaves null behind.
+    WriteU32(call, out, 0);
     std::string name;
     if (!ReadInterfaceId(call, iid, name)) {
         call.Return(kSlFeatureUnsupported);
@@ -560,8 +609,17 @@ void ObjectGetInterface(HleCall& call) {
     std::uint32_t block = 0;
     {
         const std::lock_guard lock(g_mutex);
-        if (Owner(self) == nullptr) {
+        const ObjectState* state = Owner(self);
+        if (state == nullptr) {
             call.Return(kSlParameterInvalid);
+            return;
+        }
+        // A recorder has capture interfaces only; the other objects have no
+        // SL_IID_RECORD.
+        const bool capture = key == "record" || key == "androidbufferqueue" || key == "bufferqueue" ||
+                             key == "configuration";
+        if (state->kind == Kind::Recorder ? !capture : key == "record") {
+            call.Return(kSlFeatureUnsupported);
             return;
         }
         block = CreateBlock(key, self);
@@ -636,10 +694,152 @@ bool ReadPcmFormat(HleCall& call, std::uint32_t source, PcmFormat* format) {
     if (!call.CopyIn(format_pointer, fields, sizeof(fields))) {
         return false;
     }
+    format->format_type = fields[0];
     format->channels = fields[1];
     format->rate = fields[2] / 1000;
     format->bits = fields[3];
     return true;
+}
+
+// ---- recorder ------------------------------------------------------------
+//
+// The container never opens the microphone. A game gets buffers of zeros, each
+// one after the time it would take to record: some stop at start when they get
+// no recorder at all.
+
+// Ends a recorder's worker. The worker never runs guest code, so joining it is
+// safe even from the recorder's own callback.
+void StopRecorder(Recorder& recorder) {
+    {
+        const std::lock_guard lock(recorder.mutex);
+        recorder.stop = true;
+    }
+    recorder.wake.notify_all();
+    recorder.thread.join();
+    DropCallbacks(&recorder);
+}
+
+void RecorderWorker(Recorder* recorder) {
+    std::unique_lock lock(recorder->mutex);
+    while (!recorder->stop) {
+        if (!recorder->recording || recorder->buffers.empty()) {
+            recorder->wake.wait(lock);
+            continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (recorder->started == std::chrono::steady_clock::time_point{}) {
+            recorder->started = now;
+        }
+        const auto due = recorder->started + recorder->buffers.front();
+        if (now < due) {
+            recorder->wake.wait_until(lock, due);
+            continue;
+        }
+        recorder->recorded += recorder->buffers.front();
+        recorder->buffers.pop_front();
+        ++recorder->index;
+        // The next buffer began when this one ended, so late wake-ups do not add
+        // up. With none queued, the next one begins when it arrives.
+        recorder->started = recorder->buffers.empty() ? std::chrono::steady_clock::time_point{} : due;
+        if (recorder->callback != 0) {
+            // Only queues it. Done under the lock, so that after Clear none can
+            // still be on its way in.
+            PostCallback({.callback = recorder->callback,
+                          .itf = recorder->itf,
+                          .context = recorder->context,
+                          .identity = recorder});
+        }
+    }
+}
+
+void EngineCreateAudioRecorder(HleCall& call) {
+    constexpr std::uint32_t kLocatorIoDevice = 3;               // SL_DATALOCATOR_IODEVICE
+    constexpr std::uint32_t kAudioInput = 1;                    // SL_IODEVICE_AUDIOINPUT
+    constexpr std::uint32_t kLocatorAndroidQueue = 0x800007BD;  // ..._ANDROIDSIMPLEBUFFERQUEUE
+    constexpr std::uint32_t kDataFormatPcm = 2;                 // SL_DATAFORMAT_PCM
+    const std::uint32_t out = call.Arg(1);
+    if (out == 0) {
+        call.Return(kSlParameterInvalid);
+        return;
+    }
+    // As on the platform, every refusal leaves null behind.
+    WriteU32(call, out, 0);
+    std::uint32_t source = 0;
+    std::uint32_t device[2] = {};  // locatorType, deviceType
+    PcmFormat sink;
+    if (!call.CopyIn(call.Arg(2), &source, sizeof(source)) || !call.CopyIn(source, device, sizeof(device)) ||
+        !ReadPcmFormat(call, call.Arg(3), &sink)) {
+        call.Return(kSlParameterInvalid);
+        return;
+    }
+    // 16-bit only: zero bytes are not silence in 8-bit PCM.
+    if (device[0] != kLocatorIoDevice || device[1] != kAudioInput || sink.locator != kLocatorAndroidQueue ||
+        sink.queue_buffers == 0 || sink.format_type != kDataFormatPcm || sink.bits != 16 || sink.channels == 0 ||
+        sink.channels > 2 || sink.rate < 8000 || sink.rate > 192000) {
+        LogOnce("opensles-recorder-format",
+                "opensles: no recorder for " + std::to_string(sink.rate) + " Hz " + std::to_string(sink.channels) +
+                    " ch " + std::to_string(sink.bits) + "-bit");
+        call.Return(kSlContentUnsupported);
+        return;
+    }
+    const std::lock_guard lock(g_mutex);
+    if (Owner(call.Arg(0)) == nullptr) {
+        call.Return(kSlParameterInvalid);
+        return;
+    }
+    const std::uint32_t block = CreateObject(Kind::Recorder);
+    if (block == 0) {
+        call.Return(kSlMemoryFailure);
+        return;
+    }
+    ObjectState* state = Owner(block);
+    state->recorder = std::make_shared<Recorder>();
+    state->recorder->format = sink;
+    state->recorder->thread = std::thread(RecorderWorker, state->recorder.get());
+    WriteU32(call, out, block);
+    LogOnce("opensles-recorder", "opensles: a silent recorder at " + std::to_string(sink.rate) + " Hz " +
+                                     std::to_string(sink.channels) + " ch");
+    call.Return(kSlSuccess);
+}
+
+// ---- record interface ----------------------------------------------------
+
+void RecordSetState(HleCall& call) {
+    const std::uint32_t wanted = call.Arg(1);
+    const std::lock_guard lock(g_mutex);
+    ObjectState* state = Owner(call.Arg(0));
+    if (state == nullptr || state->recorder == nullptr || wanted < kPlayStopped || wanted > kPlayPlaying) {
+        call.Return(kSlParameterInvalid);
+        return;
+    }
+    state->play_state = wanted;
+    Recorder& recorder = *state->recorder;
+    const bool recording = wanted == kPlayPlaying;
+    {
+        const std::lock_guard recorder_lock(recorder.mutex);
+        recorder.recording = recording;
+        if (!recording) {
+            recorder.started = {};  // the buffer's time starts over, or a resume fires it at once
+        }
+    }
+    recorder.wake.notify_all();
+    // A callback that waits still runs: its buffer is counted as recorded, and a
+    // game that only pauses would wait for it forever.
+    call.Return(kSlSuccess);
+}
+
+// Milliseconds of sound in the buffers recorded since the recorder was made.
+void RecordGetPosition(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    const ObjectState* state = Owner(call.Arg(0));
+    if (state == nullptr || state->recorder == nullptr) {
+        call.Return(kSlParameterInvalid);
+        return;
+    }
+    const std::lock_guard recorder_lock(state->recorder->mutex);
+    const auto recorded = std::chrono::duration_cast<std::chrono::milliseconds>(state->recorder->recorded);
+    WriteU32(call, call.Arg(1), static_cast<std::uint32_t>(recorded.count()));
+    call.Return(kSlSuccess);
 }
 
 // ---- output device -------------------------------------------------------
@@ -696,7 +896,7 @@ void HostQueueCallback(SLAndroidSimpleBufferQueueItf queue, void* context) {
         request.callback = device->callback;
         request.itf = device->itf;
         request.context = device->context;
-        request.device = device;
+        request.identity = device;
         device->room.notify_one();
     }
     if (request.callback != 0) {
@@ -1233,6 +1433,28 @@ void QueueEnqueue(HleCall& call) {
             call.Return(kSlParameterInvalid);
             return;
         }
+        if (state->recorder != nullptr) {
+            Recorder& recorder = *state->recorder;
+            auto* const data = call.Mapped(address, size);
+            if (address == 0 || size == 0 || data == nullptr) {
+                call.Return(kSlParameterInvalid);
+                return;
+            }
+            const std::lock_guard recorder_lock(recorder.mutex);
+            if (recorder.buffers.size() >= recorder.format.queue_buffers) {
+                call.Return(kSlBufferInsufficient);
+                return;
+            }
+            // The silence is written now, not when the buffer is due: the worker
+            // then never touches guest memory, which the game may free after
+            // Destroy.
+            std::memset(data, 0, size);
+            const std::uint32_t frame = recorder.format.channels * (recorder.format.bits / 8);
+            recorder.buffers.emplace_back(std::uint64_t{size} * 1'000'000'000 / (frame * recorder.format.rate));
+            recorder.wake.notify_all();
+            call.Return(kSlSuccess);
+            return;
+        }
         if (state->device == nullptr && !state->device_failed) {
             state->device = OpenDevice(state->format, state->play_state);
             state->device_failed = state->device == nullptr;
@@ -1266,7 +1488,16 @@ void QueueClear(HleCall& call) {
     const std::lock_guard lock(g_mutex);
     if (ObjectState* state = Owner(call.Arg(0))) {
         state->buffers_queued = 0;
-        if (AudioDevice* device = state->device.get(); device != nullptr && device->queue != nullptr) {
+        if (Recorder* recorder = state->recorder.get()) {
+            {
+                const std::lock_guard recorder_lock(recorder->mutex);
+                recorder->buffers.clear();
+                recorder->started = {};
+                recorder->index = 0;  // as the platform's Clear
+            }
+            recorder->wake.notify_all();
+            ForgetCallbacks(recorder);
+        } else if (AudioDevice* device = state->device.get(); device != nullptr && device->queue != nullptr) {
             const std::lock_guard device_lock(device->mutex);
             (*device->queue)->Clear(device->queue);
             device->buffers.clear();
@@ -1289,7 +1520,11 @@ void QueueGetState(HleCall& call) {
         const ObjectState* state = Owner(call.Arg(0));
         if (state != nullptr) {
             index = state->buffers_queued;
-            if (state->device != nullptr) {
+            if (state->recorder != nullptr) {
+                const std::lock_guard recorder_lock(state->recorder->mutex);
+                count = static_cast<std::uint32_t>(state->recorder->buffers.size());
+                index = state->recorder->index;
+            } else if (state->device != nullptr) {
                 const std::lock_guard device_lock(state->device->mutex);
                 count = static_cast<std::uint32_t>(state->device->buffers.size());
                 index = state->device->taken - count;
@@ -1312,6 +1547,12 @@ void QueueRegisterCallback(HleCall& call) {
     }
     state->queue_callback = call.Arg(1);
     state->queue_context = call.Arg(2);
+    if (state->recorder != nullptr) {
+        const std::lock_guard recorder_lock(state->recorder->mutex);
+        state->recorder->itf = call.Arg(0);
+        state->recorder->callback = state->queue_callback;
+        state->recorder->context = state->queue_context;
+    }
     if (state->device != nullptr) {
         const std::lock_guard device_lock(state->device->mutex);
         state->device->itf = call.Arg(0);
@@ -1539,6 +1780,7 @@ void RegisterOpenslesFunctions(HleRegistry& registry) {
     registry.Add("sl.object.GetPriority", ObjectGetPriority);
 
     registry.Add("sl.engine.CreateAudioPlayer", EngineCreateAudioPlayer);
+    registry.Add("sl.engine.CreateAudioRecorder", EngineCreateAudioRecorder);
     registry.Add("sl.engine.CreateOutputMix", EngineCreateOutputMix);
     registry.Add("sl.engine.QueryNumSupportedInterfaces", EngineQueryNumSupportedInterfaces);
     registry.Add("sl.engine.QuerySupportedInterfaces", EngineQuerySupportedInterfaces);
@@ -1555,6 +1797,9 @@ void RegisterOpenslesFunctions(HleRegistry& registry) {
     registry.Add("sl.play.SetMarkerPosition", PlaySetMarkerPosition);
     registry.Add("sl.play.ClearMarkerPosition", PlayClearMarkerPosition);
     registry.Add("sl.play.SetPositionUpdatePeriod", PlaySetPositionUpdatePeriod);
+
+    registry.Add("sl.record.SetRecordState", RecordSetState);
+    registry.Add("sl.record.GetPosition", RecordGetPosition);
 
     registry.Add("sl.seek.SetPosition", SeekSetPosition);
     registry.Add("sl.seek.SetLoop", SeekSetLoop);

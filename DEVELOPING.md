@@ -74,7 +74,10 @@ limit, cores and memory tagging.
   buffers, are not built.
 - **A refused microphone.** A game made before Android 6 (target below 23) reads
   silence when the player says no, as on a phone (`GuestMicrophone`). Only Java's
-  `AudioRecord`; `MediaRecorder` and native recorders get the phone's error.
+  `AudioRecord`; `MediaRecorder` and AAudio inputs get the phone's error.
+- **A silent recorder in OpenSL ES.** An OpenSL ES audio recorder gets buffers
+  of zeros at the pace of the format it asked for, whatever the microphone
+  permission says: the microphone is never opened.
 - **Textures and shaders.** PVRTC, ATC and S3TC textures are decoded to RGBA8
   when the GPU lacks the format (`gles: <format> is not in this GPU, decoded
   ...`). `debug.armbat.gltex` (`all`, or any of `pvrtc`, `atc`, `s3tc`) also
