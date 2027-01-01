@@ -49,6 +49,9 @@ jobs:
         run: sdkmanager --install "ndk;29.0.13113456" "cmake;3.31.6"
 
       - name: Tests
+        env:
+          # prop-library_order boots the guest some 65 times, 30 s each here under TSan.
+          ARMBAT_HOST_SECONDS: 5400
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.13113456"
           export ARMBAT_CMAKE="$ANDROID_HOME/cmake/3.31.6/bin/cmake"
