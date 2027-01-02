@@ -207,7 +207,8 @@ object GuestStorage {
     /** Whether anything but empty folders is there. A folder that cannot be read may hold a save. */
     private fun holdsFiles(file: File): Boolean = when {
         Files.isSymbolicLink(file.toPath()) -> true
-        !file.isDirectory -> file.exists()
+        // Another process of the container may make the folder between two looks; an empty one is no save.
+        !file.isDirectory -> file.exists() && !file.isDirectory
         else -> file.listFiles()?.any(::holdsFiles) ?: true
     }
 
