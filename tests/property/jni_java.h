@@ -527,8 +527,20 @@ inline std::uint32_t CodePoint(const std::string& text, std::size_t* at) {
     return ((first & 0x0f) << 12) | ((byte(*at - 2) & 0x3f) << 6) | (byte(*at - 1) & 0x3f);
 }
 inline std::vector<jchar> Units(const std::string& text) {
-    std::vector<jchar> units;
-    for (std::size_t at = 0; at < text.size();) {
+    // The plain letters in front without a call each: with ASan on arm64 a call
+    // took so long that prop-jni_elements was stopped after its half hour.
+    const char* const bytes = text.data();
+    const std::size_t size = text.size();
+    std::size_t plain = 0;
+    while (plain < size && static_cast<unsigned char>(bytes[plain]) < 0x80) {
+        ++plain;
+    }
+    std::vector<jchar> units(plain);
+    jchar* const out = units.data();
+    for (std::size_t i = 0; i < plain; ++i) {
+        out[i] = static_cast<jchar>(bytes[i]);
+    }
+    for (std::size_t at = plain; at < size;) {
         units.push_back(static_cast<jchar>(CodePoint(text, &at)));
     }
     return units;
