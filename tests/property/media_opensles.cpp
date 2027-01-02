@@ -454,7 +454,7 @@ Recorder NewRecorder(std::uint32_t buffers) {
     return recorder;
 }
 
-Player NewPlayer(std::uint32_t buffers, std::uint32_t channels) {
+std::uint32_t NewPlayerObject(std::uint32_t buffers, std::uint32_t channels) {
     // SLDataSource, the queue locator and SLDataFormat_PCM as a 32-bit guest lays them out.
     const std::uint32_t source[] = {kSource + 16, kSource + 32};
     // An engine asks for the standard's queue or for Android's; the two share a layout.
@@ -464,12 +464,16 @@ Player NewPlayer(std::uint32_t buffers, std::uint32_t channels) {
     g_guest->Put(kSource, source);
     g_guest->Put(kSource + 16, locator);
     g_guest->Put(kSource + 32, pcm);
-    Player player;
     SL(SLEngineItf_, CreateAudioPlayer, Engine(), kOut, kSource, 0, 0, 0, 0);
-    player.object = g_guest->Get<std::uint32_t>(kOut);
+    return g_guest->Get<std::uint32_t>(kOut);
+}
+
+Player NewPlayer(std::uint32_t buffers, std::uint32_t channels) {
+    Player player;
+    player.object = NewPlayerObject(buffers, channels);
     SL(SLObjectItf_, Realize, player.object, 0);
     player.play = Interface(player.object, "SL_IID_PLAY");
-    player.queue = Interface(player.object, standard ? "SL_IID_BUFFERQUEUE" : "SL_IID_ANDROIDSIMPLEBUFFERQUEUE");
+    player.queue = Interface(player.object, buffers % 2 == 0 ? "SL_IID_BUFFERQUEUE" : "SL_IID_ANDROIDSIMPLEBUFFERQUEUE");
     player.volume = Interface(player.object, "SL_IID_VOLUME");
     return player;
 }
@@ -789,6 +793,215 @@ std::string FileProperty(Random& random) {
     return broke.empty() ? "" : broke + (by_path ? " (by path)" : " (by descriptor)");
 }
 
+// ---- asynchronous Realize --------------------------------------------------
+//
+// What a device does is wilhelm's IObject.cpp: Realize(async) answers at once,
+// a worker ends it, and the object's callback is told the result and the state.
+
+constexpr std::uint32_t kObjectCallback = 0x0B1;  // never entered: Tell stands for it
+
+struct Told {
+    std::uint32_t entry = 0;
+    std::vector<std::uint32_t> args;
+    std::thread::id thread;
+};
+std::mutex g_told_mutex;
+std::condition_variable g_told_cv;
+std::vector<Told> g_told;
+std::uint32_t g_told_held = 0;  // the callback with this context does not return
+
+bool Tell(std::uint32_t entry, const std::vector<std::uint32_t>& args) {
+    std::unique_lock lock(g_told_mutex);
+    g_told.push_back({entry, args, std::this_thread::get_id()});
+    g_told_cv.notify_all();
+    g_told_cv.wait(lock, [&args] { return g_told_held != args[1]; });
+    return true;
+}
+
+void Hold(std::uint32_t context) {
+    const std::lock_guard lock(g_told_mutex);
+    g_told_held = context;
+    g_told_cv.notify_all();
+}
+
+// The limit only ends a case that has already failed.
+bool WaitForTold(std::size_t count) {
+    std::unique_lock lock(g_told_mutex);
+    return g_told_cv.wait_for(lock, std::chrono::seconds(5), [count] { return g_told.size() >= count; });
+}
+
+std::vector<Told> AllTold() {
+    const std::lock_guard lock(g_told_mutex);
+    return g_told;
+}
+
+struct ObjectCallbacks {
+    ObjectCallbacks() {
+        armbat::MediaSetGuestCallRunner(Tell);
+        const std::lock_guard lock(g_told_mutex);
+        g_told.clear();
+        g_told_held = 0;
+    }
+    ~ObjectCallbacks() {
+        Hold(0);  // or a case that failed would hang here
+        armbat::StopObjectThread();
+        armbat::MediaSetGuestCallRunner(armbat::GuestCallRunner());
+    }
+};
+
+std::uint32_t NewMix() {
+    SL(SLEngineItf_, CreateOutputMix, Engine(), kOut, 0, 0, 0);
+    return g_guest->Get<std::uint32_t>(kOut);
+}
+
+std::uint32_t StateOf(std::uint32_t object) {
+    SL(SLObjectItf_, GetState, object, kOut);
+    return g_guest->Get<std::uint32_t>(kOut);
+}
+
+std::uint32_t RealizeAsync(std::uint32_t object, std::uint32_t context) {
+    SL(SLObjectItf_, RegisterCallback, object, kObjectCallback, context);
+    return SL(SLObjectItf_, Realize, object, 1);
+}
+
+std::string WrongCall(const Told& told, std::uint32_t object, std::uint32_t context, std::uint32_t result,
+                      std::uint32_t state) {
+    const std::vector<std::uint32_t> want = {object, context, SL_OBJECT_EVENT_ASYNC_TERMINATION, result, state, 0};
+    if (told.entry == kObjectCallback && told.args == want) return "";
+    std::string text = "the callback was told";
+    for (const std::uint32_t arg : told.args) text += " " + std::to_string(arg);
+    return text;
+}
+
+// The first engine of the process: the platform realizes it on the caller's
+// thread, callback included. Runs before Engine().
+std::string EngineRealizes() {
+    const ObjectCallbacks callbacks;
+    const auto create = [] {
+        g_guest->Call("slCreateEngine", {kOut, 0, 0, 0, 0, 0});
+        return g_guest->Get<std::uint32_t>(kOut);
+    };
+    const std::uint32_t engine = create();
+    if (SL(SLObjectItf_, GetInterface, engine, InterfaceId("SL_IID_ENGINE"), kOut) != SL_RESULT_PRECONDITIONS_VIOLATED) {
+        return "an engine gave an interface before Realize";
+    }
+    if (RealizeAsync(engine, 1) != SL_RESULT_SUCCESS) return "Realize was refused";
+    const std::vector<Told> told = AllTold();
+    if (told.size() != 1) return "the callback had not run when Realize returned";
+    if (told[0].thread != std::this_thread::get_id()) return "the engine's callback ran on another thread";
+    const std::string wrong = WrongCall(told[0], engine, 1, SL_RESULT_SUCCESS, SL_OBJECT_STATE_REALIZED);
+    if (!wrong.empty()) return wrong;
+    if (SL(SLObjectItf_, Realize, engine, 0) != SL_RESULT_PRECONDITIONS_VIOLATED) return "a second Realize was accepted";
+    // A device gives the one engine it has: realized, and a second Realize is fine.
+    const std::uint32_t second = create();
+    if (Interface(second, "SL_IID_ENGINE") == 0) return "a second engine is not the realized one";
+    if (SL(SLObjectItf_, Realize, second, 0) != SL_RESULT_SUCCESS) return "Realize of a shared engine was refused";
+    SL(SLObjectItf_, Destroy, second, );
+    SL(SLObjectItf_, Destroy, engine, );
+    return "";
+}
+
+// The worker stands in another object's callback, so this player's Realize waits
+// for as long as the case wants.
+std::string RealizeWaits() {
+    const ObjectCallbacks callbacks;
+    const std::uint32_t mix = NewMix();
+    Hold(1);
+    if (RealizeAsync(mix, 1) != SL_RESULT_SUCCESS || !WaitForTold(1)) return "the callback was not told";
+    if (StateOf(mix) != SL_OBJECT_STATE_REALIZED) return "the callback came before the object was realized";
+
+    const std::uint32_t player = NewPlayerObject(4, 2);
+    if (RealizeAsync(player, 2) != SL_RESULT_SUCCESS) return "Realize was refused";
+    if (StateOf(player) != SL_OBJECT_STATE_UNREALIZED) return "the player is realized before its Realize has ended";
+    g_guest->Put(kOut, kNoObject);
+    if (SL(SLObjectItf_, GetInterface, player, InterfaceId("SL_IID_PLAY"), kOut) != SL_RESULT_PRECONDITIONS_VIOLATED ||
+        g_guest->Get<std::uint32_t>(kOut) != 0) {
+        return "a player that is not realized gave SL_IID_PLAY";
+    }
+    if (Interface(player, "SL_IID_ANDROIDCONFIGURATION") == 0) return "no configuration before Realize";
+    if (SL(SLObjectItf_, Realize, player, 1) != SL_RESULT_PRECONDITIONS_VIOLATED) return "a second Realize was accepted";
+    // The callback that counts is the one it has at the end.
+    SL(SLObjectItf_, RegisterCallback, player, kObjectCallback, 3);
+    Hold(0);
+    if (!WaitForTold(2)) return "the player's callback was not told";
+    const Told told = AllTold()[1];
+    const std::string wrong = WrongCall(told, player, 3, SL_RESULT_SUCCESS, SL_OBJECT_STATE_REALIZED);
+    if (!wrong.empty()) return wrong;
+    if (told.thread == std::this_thread::get_id()) return "the callback ran on the caller's thread";
+    if (Interface(player, "SL_IID_PLAY") == 0) return "no SL_IID_PLAY after the callback";
+    SL(SLObjectItf_, Destroy, player, );
+    SL(SLObjectItf_, Destroy, mix, );
+    return "";
+}
+
+std::string RealizeAborted(bool destroy) {
+    const ObjectCallbacks callbacks;
+    const std::uint32_t mix = NewMix();
+    Hold(1);
+    if (RealizeAsync(mix, 1) != SL_RESULT_SUCCESS || !WaitForTold(1)) return "the callback was not told";
+    const std::uint32_t player = NewPlayerObject(4, 2);
+    if (RealizeAsync(player, 2) != SL_RESULT_SUCCESS) return "Realize was refused";
+    // The worker never gets to it while this runs: neither may wait for ever.
+    if (destroy) {
+        SL(SLObjectItf_, Destroy, player, );
+    } else {
+        SL(SLObjectItf_, AbortAsyncOperation, player, );
+        if (StateOf(player) != SL_OBJECT_STATE_UNREALIZED) return "an aborted Realize left the player realized";
+        if (SL(SLObjectItf_, Realize, player, 0) != SL_RESULT_SUCCESS) return "no Realize after an abort";
+        if (Interface(player, "SL_IID_PLAY") == 0) return "no SL_IID_PLAY after the second Realize";
+    }
+    Hold(0);
+    if (!WaitForTold(2)) return "the callback was not told of the abort";
+    const std::string wrong =
+        WrongCall(AllTold()[1], player, 2, SL_RESULT_OPERATION_ABORTED, SL_OBJECT_STATE_UNREALIZED);
+    if (!wrong.empty()) return wrong;
+    if (!destroy) SL(SLObjectItf_, Destroy, player, );
+    SL(SLObjectItf_, Destroy, mix, );
+    return "";
+}
+
+// Whenever an abort or Destroy comes, each accepted Realize is told once, and
+// nothing follows the one that succeeded.
+std::string RealizeProperty(Random& random) {
+    const ObjectCallbacks callbacks;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> objects;  // with the context of its callback
+    std::map<std::uint32_t, std::uint32_t> accepted;               // Realizes, by context
+    std::size_t total = 0;
+    std::uint32_t made = 0;
+    for (int step = 0; step < 30; ++step) {
+        if (objects.empty() || random.Chance(30)) {
+            objects.emplace_back(NewMix(), ++made);
+            SL(SLObjectItf_, RegisterCallback, objects.back().first, kObjectCallback, made);
+        }
+        const std::uint32_t at = random.Below(static_cast<std::uint32_t>(objects.size()));
+        const auto [object, context] = objects[at];
+        const std::uint32_t what = random.Below(4);
+        if (what < 2) {
+            if (SL(SLObjectItf_, Realize, object, 1) == SL_RESULT_SUCCESS) {
+                ++accepted[context];
+                ++total;
+            }
+        } else if (what == 2) {
+            SL(SLObjectItf_, AbortAsyncOperation, object, );
+        } else {
+            SL(SLObjectItf_, Destroy, object, );
+            objects.erase(objects.begin() + at);
+        }
+    }
+    for (const auto& [object, context] : objects) SL(SLObjectItf_, Destroy, object, );
+    if (!WaitForTold(total)) return "a Realize was never told";
+    armbat::StopObjectThread();
+    std::map<std::uint32_t, std::uint32_t> told;
+    std::map<std::uint32_t, bool> realized;
+    for (const Told& one : AllTold()) {
+        const std::uint32_t context = one.args[1];
+        ++told[context];
+        if (realized[context]) return "a callback followed the one that said realized";
+        realized[context] = one.args[3] == SL_RESULT_SUCCESS;
+    }
+    return told == accepted ? "" : "not every accepted Realize was told once";
+}
+
 // ---- recorder ------------------------------------------------------------
 
 std::string RecorderCreation() {
@@ -1073,6 +1286,7 @@ int main() {
     // already ended, so the queue is left for RunOneCallback.
     armbat::g_callback_thread = std::thread([] {});
 
+    prop::Check("opensles: an engine is realized on the caller's thread", 1, [](Random&) { return EngineRealizes(); });
     const std::vector<Op> basic = {Op::kEnqueue, Op::kEnqueue, Op::kPlayOne, Op::kPlayOne, Op::kSetState, Op::kRunCallback, Op::kGetState};
     const auto with = [&basic](std::initializer_list<Op> more) {
         std::vector<Op> ops = basic;
@@ -1096,6 +1310,11 @@ int main() {
 
     prop::Check("opensles: a player of a file is the platform's player of that file", 200, FileProperty);
 
+    prop::Check("opensles: Realize(async) ends on a worker that tells the callback", 1,
+                [](Random&) { return RealizeWaits(); });
+    prop::Check("opensles: AbortAsyncOperation ends a waiting Realize", 1, [](Random&) { return RealizeAborted(false); });
+    prop::Check("opensles: Destroy ends a waiting Realize", 1, [](Random&) { return RealizeAborted(true); });
+    prop::Check("opensles: each accepted Realize is told once", 300, RealizeProperty);
     prop::Check("opensles: a recorder exists with only its capture interfaces", 1,
                 [](Random&) { return RecorderCreation(); });
     prop::Check("opensles: a recorder refuses formats it cannot fill", 1,

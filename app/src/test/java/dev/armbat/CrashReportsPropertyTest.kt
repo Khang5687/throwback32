@@ -56,11 +56,27 @@ class CrashReportsPropertyTest {
         CrashReport.Phone("a", "b", "c", "16", 36, 4096, "d"), CrashReport.Crash(CrashKind.NATIVE, 11, "x", "y"), emptyList(), listOf("line $id"),
     )
 
-    private fun exit(pid: Int, time: Long, reason: Int, status: Int) =
+    private fun exit(pid: Int, time: Long, reason: Int, status: Int, trace: String? = null) =
         shadowOf(context.getSystemService(ActivityManager::class.java)).addApplicationExitInfo(
             ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder().setPid(pid).setProcessName("dev.armbat")
-                .setTimestamp(time).setReason(reason).setStatus(status).setImportance(100).build() as Any,
+                .setTimestamp(time).setReason(reason).setStatus(status).setImportance(100)
+                .apply { if (trace != null) setTraceInputStream(trace.byteInputStream()) }.build() as Any,
         )
+
+    /** Only a "not responding" end has a trace that is text; a native crash's is a protobuf. */
+    @Test
+    fun theMainThreadOfAnAnrIsInTheReport() {
+        val trace = "----- pid 1 -----\n\n\"main\" prio=5 tid=1 Native\n  at a.B.c(B.java:1)\n\n\"x\" prio=5 tid=2 Native\n"
+        fun framesOf(pid: Int, reason: Int, trace: String?): List<String> {
+            exit(pid, 2_000, reason, 0, trace)
+            val session = CrashReports.Session("main", pid, CrashReport.Game("a", "b", "c"), null, 1_000, "")
+            return CrashReports.build(context, session, CrashReports.exitOf(context, session))!!.frames
+        }
+        val main = listOf("\"main\" prio=5 tid=1 Native", "  at a.B.c(B.java:1)")
+        assertEquals(main, framesOf(6_000_001, ApplicationExitInfo.REASON_ANR, trace))
+        assertEquals(emptyList<String>(), framesOf(6_000_002, ApplicationExitInfo.REASON_ANR, null))
+        assertEquals(emptyList<String>(), framesOf(6_000_003, ApplicationExitInfo.REASON_CRASH_NATIVE, trace))
+    }
 
     /** Processes that crash together, or a run started right after a crash, never write over each other's session. */
     @Test

@@ -75,7 +75,11 @@ data class CrashReport(
     val app: AppBuild,
     val phone: Phone,
     val crash: Crash,
-    /** Where the guest was: for a native crash with a [CrashRecord], its [CrashRecord.summary] and then `#00 lib+offset`. */
+    /**
+     * Where the guest was: for a native crash with a [CrashRecord], its
+     * [CrashRecord.summary] and then `#00 lib+offset`. For a game that did not
+     * respond, the main thread's stack as Android wrote it down.
+     */
     val frames: List<String>,
     val log: List<String>,
     /** "What were you doing?", as the user typed it (redacted on the way in). */
@@ -442,6 +446,12 @@ object CrashReportBuilder {
     /** How many frames a Java crash keeps. */
     private const val JAVA_FRAMES = 40
 
+    /** How many lines of the main thread's stack a "not responding" report keeps. */
+    private const val ANR_LINES = 60
+
+    /** The head of the main thread in ART's list of threads; a game can name another one "main". */
+    private val MAIN_THREAD = Regex("""^"main" .*\btid=1\b""")
+
     /** The platform's exit record, reduced to what the report uses. */
     data class Exit(
         val reason: String,
@@ -451,6 +461,8 @@ object CrashReportBuilder {
         val onScreen: Boolean = false,
         /** The memory it held at the platform's last look, in KB; 0 when unknown. */
         val memoryKb: Long = 0,
+        /** The main thread's stack of a "not responding" end ([mainThread]). */
+        val mainThread: List<String> = emptyList(),
     )
 
     data class Session(
@@ -522,6 +534,14 @@ object CrashReportBuilder {
             log = log(allLines(logLines, record)),
         )
     }
+
+    /**
+     * The main thread's block in the trace Android keeps of a "not responding"
+     * process (ART's answer to SIGQUIT): its head, its state and its stack,
+     * innermost first, up to the empty line that ends it.
+     */
+    fun mainThread(trace: Sequence<String>): List<String> =
+        trace.dropWhile { !MAIN_THREAD.containsMatchIn(it) }.takeWhile { it.isNotBlank() }.take(ANR_LINES).toList()
 
     /** What may leave the phone of a run's log: redacted, then cut ([cutLog]). */
     fun log(lines: List<String>): List<String> = cutLog(CrashRedaction.lines(lines))
@@ -697,7 +717,7 @@ object CrashReportBuilder {
             }
             else -> null
         } ?: return null
-        return crash to emptyList()
+        return crash to exit.mainThread
     }
 }
 

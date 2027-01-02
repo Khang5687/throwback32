@@ -1,6 +1,7 @@
 // Modified for Throwback32: the host player opens in the guest player's own play state (was always playing), so buffers an engine queues before it plays are not consumed, and no queue callback runs, until it does; the host queue holds as many buffers as the guest's buffer-queue locator asks for (at least 2, at most 32), so a stopped player can be primed in full.
 // Also: a player whose source is a file (SL_DATALOCATOR_URI, SL_DATALOCATOR_ANDROIDFD) is the platform's own player of that file, with its play, seek, volume and prefetch interfaces; it was silent.
 // Also: an object answers one pointer per interface for its whole life; each GetInterface made a new block, kept until Destroy.
+// Also: Realize with "async" true ends on a worker, which then tells the object's callback; the callback was never kept. AbortAsyncOperation is served, a second Realize is refused, and GetInterface before the end of Realize answers PRECONDITIONS_VIOLATED, as on the platform.
 // Also: slQueryNumSupportedEngineInterfaces and slQuerySupportedEngineInterfaces answer the engine's own QueryNumSupportedInterfaces list (empty); SL_IID_ANDROIDEFFECTCAPABILITIES has its own table (no effects, every index out of range) instead of no-op stubs that leave the count unwritten.
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
@@ -55,14 +56,17 @@ namespace armbat {
 namespace {
 
 constexpr std::uint32_t kSlSuccess = 0;
+constexpr std::uint32_t kSlPreconditionsViolated = 1;
 constexpr std::uint32_t kSlParameterInvalid = 2;
 constexpr std::uint32_t kSlMemoryFailure = 3;
 constexpr std::uint32_t kSlBufferInsufficient = 7;
 constexpr std::uint32_t kSlContentUnsupported = 9;
 constexpr std::uint32_t kSlFeatureUnsupported = 12;
+constexpr std::uint32_t kSlOperationAborted = 15;
 
 constexpr std::uint32_t kObjectStateUnrealized = 1;
 constexpr std::uint32_t kObjectStateRealized = 2;
+constexpr std::uint32_t kObjectEventAsyncTermination = 2;
 constexpr std::uint32_t kPlayStopped = 1;
 constexpr std::uint32_t kPlayPaused = 2;
 constexpr std::uint32_t kPlayPlaying = 3;
@@ -84,6 +88,7 @@ constexpr std::uint32_t kSlotsPerVtable = 40;
 constexpr std::uint32_t kBlockBytes = 8;
 
 enum class Kind : std::uint32_t { Engine, OutputMix, Player, Recorder };
+enum class Phase { Unrealized, Realizing, Realized };  // Realizing: an ObjectEvent waits to end it
 
 // The PCM format the player was configured with. It is kept on the object
 // because the output device can only be opened once the engine starts pushing
@@ -172,7 +177,9 @@ struct AudioDevice {
 
 struct ObjectState {
     Kind kind = Kind::Engine;
-    bool realized = false;
+    Phase phase = Phase::Unrealized;
+    std::uint32_t object_callback = 0;
+    std::uint32_t object_context = 0;
     std::uint32_t play_state = kPlayStopped;
     std::int32_t volume = 0;
     std::uint32_t muted = 0;
@@ -393,6 +400,8 @@ std::uint32_t VtableFor(const std::string& key) {
         place(0, "sl.object.Realize");
         place(2, "sl.object.GetState");
         place(3, "sl.object.GetInterface");
+        place(4, "sl.object.RegisterCallback");
+        place(5, "sl.object.AbortAsyncOperation");
         place(6, "sl.object.Destroy");
         place(8, "sl.object.GetPriority");
     } else if (key == "engine") {
@@ -530,12 +539,126 @@ ObjectState* Owner(std::uint32_t self) {
     return object != g_objects.end() ? &object->second : nullptr;
 }
 
+// ---- asynchronous Realize --------------------------------------------------
+//
+// wilhelm (IObject.cpp) hands Realize(async) to a pool of its engine: a worker
+// makes the object realized and then calls the object's callback, without the
+// object's lock. This is that worker. It is not the callback thread above: a
+// buffer-queue callback may wait for an object it realizes.
+
+struct ObjectEvent {
+    std::uint32_t object = 0;
+    std::uint64_t serial = 0;
+    bool aborted = false;
+    // Of an aborted one, whose object may be gone when it is told. The others
+    // take the callback the object has when its Realize ends.
+    std::uint32_t callback = 0;
+    std::uint32_t context = 0;
+};
+
+// All guarded by g_mutex. Never destroyed: the thread runs on during exit().
+std::deque<ObjectEvent>& g_object_events = *new std::deque<ObjectEvent>;
+std::condition_variable& g_object_event_ready = *new std::condition_variable;
+std::condition_variable& g_object_event_done = *new std::condition_variable;
+std::thread& g_object_thread = *new std::thread;
+bool g_object_thread_stopping = false;
+std::uint64_t g_object_events_made = 0;
+std::uint64_t g_object_events_done = 0;  // the serial of the last one that was told
+
+// Called without g_mutex: the callback calls back into the object.
+void CallObjectCallback(std::uint32_t callback, std::uint32_t self, std::uint32_t context, std::uint32_t result,
+                        std::uint32_t state) {
+    GuestCallRunner runner;
+    {
+        const std::lock_guard lock(g_callback_mutex);
+        runner = g_guest_call;
+    }
+    if (runner) {
+        runner(callback, {self, context, kObjectEventAsyncTermination, result, state, 0});
+    }
+}
+
+void ObjectEventLoop() {
+    std::unique_lock lock(g_mutex);
+    for (;;) {
+        g_object_event_ready.wait(lock, [] { return g_object_thread_stopping || !g_object_events.empty(); });
+        if (g_object_thread_stopping) {
+            return;
+        }
+        ObjectEvent event = g_object_events.front();
+        g_object_events.pop_front();
+        if (ObjectState* state = event.aborted ? nullptr : Owner(event.object)) {
+            state->phase = Phase::Realized;
+            event.callback = state->object_callback;
+            event.context = state->object_context;
+        }
+        if (event.callback != 0) {
+            lock.unlock();
+            CallObjectCallback(event.callback, event.object, event.context,
+                               event.aborted ? kSlOperationAborted : kSlSuccess,
+                               event.aborted ? kObjectStateUnrealized : kObjectStateRealized);
+            lock.lock();
+        }
+        g_object_events_done = event.serial;
+        g_object_event_done.notify_all();
+    }
+}
+
+// Ends a Realize the worker has not begun: its callback hears that it was
+// aborted. The platform's Abort and Destroy poll every 20 ms until the worker
+// has seen the abort, so that callback has run when they return, unless it
+// waits for the caller. Here the wait has a limit for that case.
+void AbortRealize(std::unique_lock<std::mutex>& lock, std::uint32_t self) {
+    const auto event = std::find_if(g_object_events.begin(), g_object_events.end(), [self](const ObjectEvent& one) {
+        return one.object == self && !one.aborted;
+    });
+    ObjectState* const state = Owner(self);
+    if (event == g_object_events.end() || state == nullptr) {
+        return;
+    }
+    state->phase = Phase::Unrealized;
+    if (state->object_callback == 0) {
+        g_object_events.erase(event);
+        return;
+    }
+    event->aborted = true;
+    event->callback = state->object_callback;
+    event->context = state->object_context;
+    if (g_object_thread.get_id() == std::this_thread::get_id()) {
+        return;  // from another object's callback: this one is told after it
+    }
+    g_object_event_done.wait_until(lock, std::chrono::steady_clock::now() + std::chrono::milliseconds(100),
+                                   [serial = event->serial] { return g_object_events_done >= serial; });
+}
+
+void StopObjectThread() {
+    std::thread thread;
+    {
+        const std::lock_guard lock(g_mutex);
+        g_object_events.clear();
+        if (!g_object_thread.joinable()) {
+            return;
+        }
+        if (g_object_thread.get_id() == std::this_thread::get_id()) {
+            g_object_thread.detach();  // as StopGuestCallThread does for its own
+            return;
+        }
+        g_object_thread_stopping = true;
+        thread = std::move(g_object_thread);
+        g_object_event_ready.notify_all();
+    }
+    thread.join();
+    const std::lock_guard lock(g_mutex);
+    g_object_thread_stopping = false;
+}
+
 void ReleaseObject(std::uint32_t self) {
     std::vector<std::uint32_t> blocks = {self};
     std::shared_ptr<AudioDevice> device;
     std::shared_ptr<Recorder> recorder;
     {
-        const std::lock_guard lock(g_mutex);
+        std::unique_lock lock(g_mutex);
+        AbortRealize(lock, self);
         const auto object = g_objects.find(self);
         if (object == g_objects.end()) {
             return;
@@ -564,12 +687,80 @@ void ReleaseObject(std::uint32_t self) {
 
 // ---- object interface -----------------------------------------------------
 
+// The platform has one engine: a second slCreateEngine answers the same one, so
+// what one of the guest's engines is, all of them are. Called with g_mutex held.
+bool EngineRealized() {
+    return std::any_of(g_objects.begin(), g_objects.end(), [](const auto& entry) {
+        return entry.second.kind == Kind::Engine && entry.second.phase == Phase::Realized;
+    });
+}
+
 void ObjectRealize(HleCall& call) {
-    const std::lock_guard lock(g_mutex);
-    if (ObjectState* state = Owner(call.Arg(0))) {
-        state->realized = true;
+    const std::uint32_t self = call.Arg(0);
+    const bool async = call.Arg(1) != 0;
+    std::uint32_t callback = 0;
+    std::uint32_t context = 0;
+    {
+        const std::lock_guard lock(g_mutex);
+        ObjectState* const state = Owner(self);
+        if (state == nullptr) {
+            call.Return(kSlParameterInvalid);
+            return;
+        }
+        const bool engine = state->kind == Kind::Engine;
+        if (state->phase != Phase::Unrealized) {
+            const auto engines = std::count_if(g_objects.begin(), g_objects.end(), [](const auto& entry) {
+                return entry.second.kind == Kind::Engine;
+            });
+            call.Return(engine && engines > 1 ? kSlSuccess : kSlPreconditionsViolated);
+            return;
+        }
+        if (async && !engine) {
+            state->phase = Phase::Realizing;
+            g_object_events.push_back({.object = self, .serial = ++g_object_events_made});
+            if (!g_object_thread.joinable()) {
+                g_object_thread = std::thread(ObjectEventLoop);
+            }
+            g_object_event_ready.notify_one();
+            call.Return(kSlSuccess);
+            return;
+        }
+        state->phase = Phase::Realized;
+        if (engine) {
+            for (auto& [address, other] : g_objects) {
+                if (other.kind == Kind::Engine) {
+                    other.phase = Phase::Realized;
+                }
+            }
+        }
+        if (async) {
+            callback = state->object_callback;
+            context = state->object_context;
+        }
+    }
+    // The engine's pool is not there before the engine is: the platform realizes
+    // it on the calling thread, and tells its callback there too.
+    if (callback != 0) {
+        CallObjectCallback(callback, self, context, kSlSuccess, kObjectStateRealized);
     }
     call.Return(kSlSuccess);
+}
+
+void ObjectRegisterCallback(HleCall& call) {
+    const std::lock_guard lock(g_mutex);
+    ObjectState* const state = Owner(call.Arg(0));
+    if (state == nullptr) {
+        call.Return(kSlParameterInvalid);
+        return;
+    }
+    state->object_callback = call.Arg(1);
+    state->object_context = call.Arg(2);
+    call.Return(kSlSuccess);
+}
+
+void ObjectAbortAsyncOperation(HleCall& call) {
+    std::unique_lock lock(g_mutex);
+    AbortRealize(lock, call.Arg(0));
 }
 
 void ObjectGetState(HleCall& call) {
@@ -579,7 +770,7 @@ void ObjectGetState(HleCall& call) {
         call.Return(kSlParameterInvalid);
         return;
     }
-    WriteU32(call, call.Arg(1), state->realized ? kObjectStateRealized : kObjectStateUnrealized);
+    WriteU32(call, call.Arg(1), state->phase == Phase::Realized ? kObjectStateRealized : kObjectStateUnrealized);
     call.Return(kSlSuccess);
 }
 
@@ -625,6 +816,12 @@ void ObjectGetInterface(HleCall& call) {
                              key == "configuration";
         if (state->kind == Kind::Recorder ? !capture : key == "record") {
             call.Return(kSlFeatureUnsupported);
+            return;
+        }
+        // The configuration is the one that is set before Realize (wilhelm
+        // classes.cpp, INTERFACE_EXPLICIT_PREREALIZE).
+        if (state->phase != Phase::Realized && key != "configuration") {
+            call.Return(kSlPreconditionsViolated);
             return;
         }
         block = InterfaceBlock(key, self, *state);
@@ -1705,7 +1902,11 @@ void SlCreateEngine(HleCall& call) {
     std::uint32_t block = 0;
     {
         const std::lock_guard lock(g_mutex);
+        const bool realized = EngineRealized();
         block = CreateObject(Kind::Engine);
+        if (block != 0 && realized) {
+            Owner(block)->phase = Phase::Realized;
+        }
     }
     if (block == 0) {
         call.Return(kSlMemoryFailure);
@@ -1724,6 +1925,7 @@ void SetGuestCallRunner(GuestCallRunner runner) {
 }
 
 void StopGuestCallThread() {
+    StopObjectThread();
     std::thread thread;
     bool joined = false;
     {
@@ -1781,6 +1983,8 @@ void RegisterOpenslesFunctions(HleRegistry& registry) {
     registry.Add("sl.object.Realize", ObjectRealize);
     registry.Add("sl.object.GetState", ObjectGetState);
     registry.Add("sl.object.GetInterface", ObjectGetInterface);
+    registry.Add("sl.object.RegisterCallback", ObjectRegisterCallback);
+    registry.Add("sl.object.AbortAsyncOperation", ObjectAbortAsyncOperation);
     registry.Add("sl.object.Destroy", ObjectDestroy);
     registry.Add("sl.object.GetPriority", ObjectGetPriority);
 

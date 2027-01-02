@@ -1134,9 +1134,19 @@ std::string BuffersAndArrays(prop::Random& random) {
                     one.bytes[one.offset + i] = (one.access & 0x10) != 0 ? -1 : one.view[i];
                 }
             }
+            // A game that writes on dies there, and the report names the buffer.
+            char was[128] = "";
+            const std::uint32_t late = one.pointer + random.Below(static_cast<std::uint32_t>(one.view.size()));
+            const bool named = armbat::DescribeReturnedGlBuffer(late, was, sizeof(was));
             one.pointer = 0;
             log += " unmap:" + n;
             broke = kept == 1 ? check(name) : "the unmap returned " + std::to_string(kept);
+            if (broke.empty() && (!named || std::string(was).find("GL buffer " + n + " (") == std::string::npos)) {
+                broke = "the copy given back is said to be \"" + std::string(was) + "\"";
+            }
+            if (broke.empty() && armbat::DescribeReturnedGlBuffer(kData, was, sizeof(was))) {
+                broke = "memory that never was a copy is said to be one";
+            }
             guest->Call("glGetBufferPointerv", {target, 0x88bd, kData});
             if (broke.empty() && guest->Word(kData) != 0) {
                 broke = "glGetBufferPointerv still answers a pointer";

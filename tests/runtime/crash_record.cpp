@@ -28,6 +28,7 @@
 #include "armbat/a32_machine.h"
 #include "armbat/crash_handler.h"
 #include "armbat/guest_container.h"
+#include "armbat/hle.h"
 #include "armbat/log.h"
 
 namespace {
@@ -105,6 +106,9 @@ void NoCoreDump() {
     }
     if (name == "host_abort") {
         std::abort();
+    }
+    if (name == "crash_null") {
+        armbat::NoteReturnedGlBuffer(0, 0x1000, 7);  // the crash is on it
     }
     armbat::A32Machine& machine = container.Machine();
     const std::uint32_t result = machine.CallFunction(entry, {0, 0});
@@ -188,6 +192,10 @@ std::string Judge(const Case& test, int status, int pid, const std::string& reco
     }
     if (record.find(std::string(kMarker) + " " + test.name) == std::string::npos) {
         return "the log's last line is missing";
+    }
+    if ((record.find("fault: 0x00000010 was the copy of GL buffer 7 ") != std::string::npos) !=
+        (std::strcmp(test.name, "crash_null") == 0)) {
+        return "a GL buffer's copy misjudged";
     }
     return "";
 }

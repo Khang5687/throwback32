@@ -1117,9 +1117,14 @@ std::string GuestStackFramesForTid(std::uint32_t tid, std::uint32_t sp, std::uin
     return std::string();
 }
 
-std::vector<std::string> GuestThreadLocations() {    const std::lock_guard lock(g_live_mutex);
-    std::vector<std::string> out;
-    out.reserve(g_live.size() + 1);
+std::vector<std::string> GuestThreadLocations() {
+    const std::lock_guard lock(g_live_mutex);
+    struct Place {
+        std::string where;
+        std::string tids;
+        unsigned threads = 0;
+    };
+    std::vector<Place> places;
     unsigned parked = 0;
     for (const LiveGuestThread& entry : g_live) {
         const char* hle = entry.machine->HleCallName();
@@ -1137,13 +1142,26 @@ std::vector<std::string> GuestThreadLocations() {    const std::lock_guard lock(
             ++parked;
         }
         char line[192];
-        std::snprintf(line, sizeof(line), "tid %d pc=%s hle=%s busy=%d syscall=%u%s", entry.tid,
+        std::snprintf(line, sizeof(line), "pc=%s hle=%s busy=%d syscall=%u%s",
                       DescribeGuestAddress(entry.machine->Reg(15)).c_str(),
                       hle != nullptr ? hle : "-", entry.machine->Busy() ? 1 : 0,
                       entry.machine->LastSyscall(), blocked ? " (blocked)" : "");
         // A thread stopped by a collector's signal sits in its handler; the
         // place it was stopped at is the useful part.
-        out.emplace_back(line + DescribeGuestSignalFrames(*entry.machine));
+        std::string where = line + DescribeGuestSignalFrames(*entry.machine);
+        auto place = std::find_if(places.begin(), places.end(),
+                                  [&where](const Place& one) { return one.where == where; });
+        if (place == places.end()) {
+            place = places.insert(places.end(), Place{std::move(where), {}, 0});
+        }
+        place->tids += " " + std::to_string(entry.tid);
+        ++place->threads;
+    }
+    std::vector<std::string> out;
+    out.reserve(places.size() + 1);
+    for (const Place& place : places) {
+        out.push_back(place.where + ": " + std::to_string(place.threads) +
+                      (place.threads == 1 ? " thread, tid" : " threads, tid") + place.tids);
     }
     char total[64];
     std::snprintf(total, sizeof(total), "(%zu live, %u blocked)", g_live.size(), parked);

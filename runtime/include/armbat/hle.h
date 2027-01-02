@@ -301,6 +301,14 @@ void SetGuestMemory(GuestMemory* memory);
 std::uint32_t AllocateGuestAnonymous(std::uint32_t length);
 void ReleaseGuestAnonymous(std::uint32_t address, std::uint32_t length);
 
+// Throwback32: the guest's copies of mapped GL buffers that went back at the
+// unmap, the last 16, so that a crash on one of them can be named. Noted before
+// the memory goes, from any thread.
+void NoteReturnedGlBuffer(std::uint32_t address, std::uint32_t length, std::uint32_t buffer);
+// Writes "the copy of GL buffer 7 (...), unmapped 12 ms ago" when `address` was
+// in one. Takes no lock and no memory: the caller is a thread that crashed.
+bool DescribeReturnedGlBuffer(std::uint32_t address, char* text, std::size_t size);
+
 // Throwback32: maps `length` bytes of a shareable descriptor (a dma-buf or an
 // opaque memory fd from the Vulkan driver) shared into the guest's mmap window,
 // so guest stores reach the same pages the GPU sees. 0 when no memory manager

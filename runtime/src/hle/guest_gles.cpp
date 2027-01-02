@@ -2,6 +2,7 @@
 // Also: GL_OES_mapbuffer (glMapBufferOES, glUnmapBufferOES, glGetBufferPointervOES) is served through the same guest shadow as glMapBufferRange.
 // Also: PVRTC, ATC and S3TC textures the GPU has no format for are decoded to RGBA8 (texture_decode.h) and ETC1 goes up as ETC2 where the driver dropped it; a large texture rewritten every frame (camera, video) is sampled into the log three times; glShaderSource drops uniform initialisers and moves late #extension lines up in ES 1.00 shaders (shader_repair.h).
 // Also: an Unreal Engine 3 game is offered only the kinds of compressed textures its data file holds (ue3_data.h).
+// Also: the last 16 guest copies of mapped buffers that were given back are remembered for the crash report (DescribeReturnedGlBuffer).
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -53,6 +54,61 @@
 // the guest instead of taking the host process down.
 
 namespace armbat {
+namespace {
+
+// A copy that was given back. `serial` is 0 while the rest is written, and a
+// reader that finds it changed has read parts of two.
+struct ReturnedBuffer {
+    std::atomic<std::uint64_t> serial{0};
+    std::atomic<std::uint32_t> address{0};
+    std::atomic<std::uint32_t> length{0};
+    std::atomic<std::uint32_t> buffer{0};
+    std::atomic<std::int64_t> when_ms{0};
+};
+constexpr std::size_t kReturnedBuffers = 16;
+ReturnedBuffer g_returned[kReturnedBuffers];
+std::atomic<std::uint64_t> g_returned_count{0};
+
+std::int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+}  // namespace
+
+void NoteReturnedGlBuffer(std::uint32_t address, std::uint32_t length, std::uint32_t buffer) {
+    const std::uint64_t serial = g_returned_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    ReturnedBuffer& slot = g_returned[serial % kReturnedBuffers];
+    slot.serial.store(0, std::memory_order_relaxed);
+    slot.address.store(address, std::memory_order_release);
+    slot.length.store(length, std::memory_order_release);
+    slot.buffer.store(buffer, std::memory_order_release);
+    slot.when_ms.store(SteadyMs(), std::memory_order_release);
+    slot.serial.store(serial, std::memory_order_release);
+}
+
+bool DescribeReturnedGlBuffer(std::uint32_t address, char* text, std::size_t size) {
+    constexpr std::uint64_t kPage = 0x1000;  // the mapping was whole pages
+    std::uint64_t newest = 0;
+    for (const ReturnedBuffer& slot : g_returned) {
+        const std::uint64_t serial = slot.serial.load(std::memory_order_acquire);
+        const std::uint32_t start = slot.address.load(std::memory_order_acquire);
+        const std::uint32_t length = slot.length.load(std::memory_order_acquire);
+        const std::uint32_t buffer = slot.buffer.load(std::memory_order_acquire);
+        const std::int64_t when = slot.when_ms.load(std::memory_order_acquire);
+        // The same address goes out again and again: the last one to have it counts.
+        if (serial <= newest || slot.serial.load(std::memory_order_relaxed) != serial || address < start ||
+            address - start >= ((length + kPage - 1) & ~(kPage - 1))) {
+            continue;
+        }
+        newest = serial;
+        std::snprintf(text, size, "the copy of GL buffer %u (0x%08x+0x%x), unmapped %lld ms ago", buffer, start,
+                      length, static_cast<long long>(SteadyMs() - when));
+    }
+    return newest != 0;
+}
+
 namespace {
 
 constexpr bool kTraceGles = false;
@@ -401,6 +457,7 @@ struct GlesState {
         std::uint32_t guest = 0;
         std::uint32_t length = 0;
         unsigned int access = 0;
+        unsigned int buffer = 0;
     };
     std::unordered_map<unsigned int, Mapping> mappings;
     // Start values RepairShaderSource took out of a shader, by shader name. A
@@ -474,7 +531,7 @@ std::uint32_t ShadowMapping(HleCall& call, GlesState& state, unsigned int target
     }
     const unsigned int buffer = BoundBuffer(target);
     const std::lock_guard lock(state.mutex);
-    state.mappings[buffer] = GlesState::Mapping{host, guest, size, access};
+    state.mappings[buffer] = GlesState::Mapping{host, guest, size, access, buffer};
     return guest;
 }
 
@@ -4493,6 +4550,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         const unsigned char result = function(target);
         if (found) {
+            NoteReturnedGlBuffer(mapping.guest, mapping.length, mapping.buffer);
             ReleaseGuestAnonymous(mapping.guest, mapping.length);
         }
         call.Return(result);

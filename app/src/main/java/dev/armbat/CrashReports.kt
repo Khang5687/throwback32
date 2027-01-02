@@ -180,6 +180,7 @@ object CrashReports {
                     it.description.orEmpty(),
                     onScreen = it.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE,
                     memoryKb = it.rss,
+                    mainThread = mainThread(it),
                 )
             },
             logLines = logTail(logOf(session.logPath, session.pid)),
@@ -187,6 +188,16 @@ object CrashReports {
             phone = phone(),
             record = record,
         )?.copy(iconPath = session.iconPath)
+    }
+
+    /** Where the main thread stood when Android called the process "not responding"; empty for another end. */
+    private fun mainThread(exit: ApplicationExitInfo): List<String> {
+        // A native crash has a trace too, which is a protobuf.
+        if (exit.reason != ApplicationExitInfo.REASON_ANR) {
+            return emptyList()
+        }
+        return runCatching { exit.traceInputStream?.bufferedReader()?.useLines(CrashReportBuilder::mainThread) }
+            .getOrNull().orEmpty()
     }
 
     /**

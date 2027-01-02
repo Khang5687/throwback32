@@ -3,6 +3,7 @@
 // Also: rt_sigtimedwait; POSIX timers (timer_create and friends) on host timers, whose signals carry SI_TIMER siginfo and count overruns while queued (a fatal one names the timer as its sender); a process signal every thread blocks goes to a thread waiting for it in rt_sigtimedwait, or to any thread when no guest thread sent it.
 // Also: with SetGuestFatalAbort, a guest crash ends in abort() with the guest report as the abort message.
 // Also: a guest crash leaves the app's crash record (WriteGuestCrash), with the registers and address of the fault behind it even when the game's own handler ran first.
+// Also: a crash on memory that was the guest's copy of a mapped GL buffer says which one, and when it was unmapped.
 #include "armbat/guest_signal.h"
 
 #include <signal.h>
@@ -40,6 +41,7 @@
 #include "armbat/guest_modules.h"
 #include "armbat/guest_pthread.h"
 #include "armbat/guest_ptrace.h"
+#include "armbat/hle.h"
 
 namespace armbat {
 namespace {
@@ -351,6 +353,11 @@ void RecordGuestCrash(const A32Machine& machine, int signal) {
         crash.cpsr = context.cpsr;
     }
     crash.signal = signal;
+    // Logged first: the record ends with the log's last lines.
+    char was[128];
+    if (crash.fault_signal == SIGSEGV && DescribeReturnedGlBuffer(crash.fault_address, was, sizeof(was))) {
+        ARMBAT_LOG_ERROR("Armbat", "fault: 0x%08x was %s", crash.fault_address, was);
+    }
     WriteGuestCrash(machine, crash);
 }
 

@@ -12,6 +12,7 @@
 //     call's results, the registers and the stack are as the call left them.
 #include "property.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +33,7 @@
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_kernel.h"
+#include "armbat/guest_modules.h"
 #include "armbat/guest_pthread.h"
 #include "armbat/guest_signal.h"
 #include "armbat/log.h"
@@ -595,6 +598,46 @@ std::string Leaves(armbat::GuestArena& arena, prop::Random& random) {
     return taken == 1 ? "" : "the gate closed with signal " + std::to_string(signal) + " taken " + std::to_string(taken) + " times";
 }
 
+// The list of threads is in the log of every crash report: threads that wait in
+// one place share a line, and none goes missing.
+std::string Places(armbat::GuestArena& arena, prop::Random& random) {
+    std::vector<std::unique_ptr<A32Machine>> machines;
+    std::map<std::string, int> expected;
+    const std::uint32_t count = 1 + random.Below(6);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        machines.push_back(std::make_unique<A32Machine>(arena));
+        Context context = machines.back()->SaveContext();
+        context.regs[15] = kMain + 4 * random.Below(3);
+        machines.back()->RestoreContext(context);
+        ++expected[armbat::DescribeGuestAddress(context.regs[15])];
+        armbat::RegisterLiveGuestThread(*machines.back());
+    }
+    const std::vector<std::string> lines = armbat::GuestThreadLocations();
+    for (const auto& machine : machines) {
+        armbat::UnregisterLiveGuestThread(*machine);
+    }
+    std::string all;
+    for (const std::string& line : lines) {
+        all += line + "\n";
+    }
+    if (lines.size() != expected.size() + 1) {
+        return std::to_string(expected.size()) + " places in " + std::to_string(lines.size()) + " lines:\n" + all;
+    }
+    const std::string tid = " " + std::to_string(::gettid());
+    for (const auto& [place, threads] : expected) {
+        std::string want = ": " + std::to_string(threads) + (threads == 1 ? " thread, tid" : " threads, tid");
+        for (int i = 0; i < threads; ++i) {
+            want += tid;
+        }
+        if (std::none_of(lines.begin(), lines.end(), [&](const std::string& line) {
+                return line.rfind("pc=" + place + " ", 0) == 0 && line.ends_with(want);
+            })) {
+            return "no line for the " + std::to_string(threads) + " at " + place + ":\n" + all;
+        }
+    }
+    return "";
+}
+
 }  // namespace
 
 int main() {
@@ -637,5 +680,7 @@ int main() {
     guest.reset();
     prop::Check("a borrowed machine is freed once its gate is closed", 10,
                 [&](prop::Random& random) { return Leaves(arena, random); });
+    prop::Check("threads that wait in one place are one line", 20,
+                [&](prop::Random& random) { return Places(arena, random); });
     return prop::Finish();
 }

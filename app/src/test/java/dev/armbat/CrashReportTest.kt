@@ -88,6 +88,29 @@ class CrashReportTest {
         assertEquals("Input dispatching timed out", report.crash.point)
     }
 
+    /** The trace as ART writes it: the process's head, then a block for each thread, an empty line after each. */
+    @Test
+    fun anAnrCarriesTheMainThreadOnly() {
+        val stack = (0..80).map { "  native: #%02d pc 0000000000000%03x  /data/app/x/libarmbat_jni.so (Wait+4)".format(it, it) }
+        val trace = listOf(
+            "----- pid 12345 at 2027-01-01 10:17:10.705000000+0700 -----", "Cmd line: dev.throwback32", "", "DALVIK THREADS (150):",
+            "\"main\" prio=5 tid=31 Waiting", "  at com.example.Loop.run(Loop.java:1)", "",
+            "\"main\" prio=5 tid=1 Native", "  | state=S schedstat=( 1 2 3 ) utm=1 stm=2 core=3 HZ=100",
+            "  at com.example.Login.show(account=somebody)",
+        ) + stack + listOf("", "\"Thread-2\" prio=5 tid=2 Native", "  at com.example.Other.run(Other.java:1)")
+        val main = CrashReportBuilder.mainThread(trace.asSequence())
+        assertEquals(60, main.size)
+        val report = build(emptyList(), CrashReportBuilder.Exit("anr", 0, "Input dispatching timed out", mainThread = main))!!
+        assertEquals(CrashKind.ANR, report.crash.kind)
+        assertEquals("\"main\" prio=5 tid=1 Native", report.frames.first())
+        assertEquals("  at com.example.Login.show(account=<redacted>)", report.frames[2])
+        assertEquals(stack.take(57), report.frames.drop(3))
+        // A short one ends where its thread does.
+        assertEquals(listOf("\"main\" prio=5 tid=1 Native", "  at a.B.c(B.java:1)"),
+            CrashReportBuilder.mainThread(sequenceOf("\"main\" prio=5 tid=1 Native", "  at a.B.c(B.java:1)", "", "\"x\" prio=5 tid=2 Native")))
+        assertEquals(emptyList<String>(), CrashReportBuilder.mainThread(sequenceOf("nothing of ART's")))
+    }
+
     @Test
     fun normalEndsGiveNoReport() {
         val quiet = listOf("2026-11-17 16:53:58.001 I/Armbat     tid=1 main launch: start x")

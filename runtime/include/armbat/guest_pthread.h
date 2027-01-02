@@ -60,7 +60,10 @@ private:
     std::unique_ptr<State> state_;
 };
 
-// Diagnostics: where every live guest thread is, as "tid pc=0x........ hle=name".
+// Diagnostics: where every live guest thread is, one line for each place:
+// "pc=0x........ hle=name ...: 3 threads, tid 101 102 103". A game's hundred idle
+// threads wait in two or three places, and a line for each one pushed the rest
+// of the log out of a crash report.
 // A thread that never makes another import looks identical to a spinning one in
 // the call trail; this shows the program counter and the host call it is in.
 std::vector<std::string> GuestThreadLocations();
