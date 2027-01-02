@@ -160,7 +160,7 @@ JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也
 
 | 游戏 | 手机 | 玩家看到的结果 | FPS | 玩家 |
 |---|---|---|---|---|
-| Minecraft Pocket Edition 1.1.4.51（我的世界） | Nothing Phone (3a)，Snapdragon 7s Gen 3，Android 16，不提供 32 位支持 | 在世界中，22 区块视距。触控、震动、宽屏和输入文字都正常，使用 0.1.8 加上[他自己的改动](https://github.com/Khang5687/throwback32/pull/2) | 站立约 46，移动时 34 到 41 | [CoolestEnoch](https://github.com/CoolestEnoch)，2026 年 12 月 |
+| Minecraft Pocket Edition 1.1.4.51（我的世界） | Nothing Phone (3a)，Snapdragon 7s Gen 3，Android 16，不提供 32 位支持 | 在世界中，22 区块视距。触控、震动、宽屏和输入文字都正常，使用 0.1.8 加上[他自己的改动](https://github.com/Khang5687/throwback32/pull/2) | 站立约 46，移动时 34 到 41 | [@CoolestEnoch](https://github.com/CoolestEnoch)，2026 年 12 月 |
 
 ## 单个游戏的问题
 

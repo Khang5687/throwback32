@@ -165,6 +165,9 @@ Details: [LICENSING.md](LICENSING.md). Contributions are made under
   0BSD).
 - [THUMB](https://github.com/whodfisbane/thumb) by whodfisbane (another in-app
   32-bit runner on Dynarmic).
+- [@CoolestEnoch](https://github.com/CoolestEnoch) for the landscape keyboard
+  and widescreen fixes in 0.1.9, and for testing Minecraft PE
+  ([pull request 2](https://github.com/Khang5687/throwback32/pull/2)).
 - Thanks to [ZettaBridge](https://github.com/ZailoxTT/ZettaBridge) by
   ZailoxTT for showing this can be done.
 

@@ -120,7 +120,7 @@ https://github.com/user-attachments/assets/bc85661f-04cd-4260-b691-3bb71ebdc355
 ## 构建和贡献
 
 构建、测试、工作原理和各部分的来源见 [DEVELOPING.md](DEVELOPING.md#build)（英文）。
-提交 pull request 之前请看 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。致谢见[英文 README](README.md#credits)。
+提交 pull request 之前请看 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。致谢见[英文 README](README.md#credits)。感谢 [@CoolestEnoch](https://github.com/CoolestEnoch) 为 0.1.9 修复横屏键盘和宽屏，并测试 Minecraft PE（[pull request 2](https://github.com/Khang5687/throwback32/pull/2)）。
 
 ## 许可
 

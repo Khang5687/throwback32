@@ -166,7 +166,7 @@ We did not repeat these.
 
 | Game | Phone | What the player saw | FPS | Player |
 |---|---|---|---|---|
-| Minecraft Pocket Edition 1.1.4.51 | Nothing Phone (3a), Snapdragon 7s Gen 3, Android 16, no 32-bit support | In a world at 22 chunks. Touch, vibration, widescreen and typing work, with 0.1.8 and [his own changes](https://github.com/Khang5687/throwback32/pull/2) | About 46 standing, 34 to 41 moving | [CoolestEnoch](https://github.com/CoolestEnoch), December 2026 |
+| Minecraft Pocket Edition 1.1.4.51 | Nothing Phone (3a), Snapdragon 7s Gen 3, Android 16, no 32-bit support | In a world at 22 chunks. Touch, vibration, widescreen and typing work, with 0.1.8 and [his own changes](https://github.com/Khang5687/throwback32/pull/2) | About 46 standing, 34 to 41 moving | [@CoolestEnoch](https://github.com/CoolestEnoch), December 2026 |
 
 ## Issues with one game
 
