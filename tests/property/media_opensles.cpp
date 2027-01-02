@@ -27,6 +27,7 @@ int main() {
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -689,6 +690,29 @@ std::string GetterProperty(Random& random) {
     return "";
 }
 
+// An object has each interface once: an engine that asks before every call it
+// makes gets the same pointer, and its memory does not grow.
+std::string InterfaceProperty(Random& random) {
+    const char* const names[] = {"SL_IID_PLAY", "SL_IID_VOLUME", "SL_IID_BUFFERQUEUE", "SL_IID_ANDROIDSIMPLEBUFFERQUEUE",
+                                 "SL_IID_ANDROIDCONFIGURATION"};
+    const std::uint32_t objects[] = {NewPlayer(4, 2).object, NewPlayer(2, 1).object};
+    std::map<std::pair<std::uint32_t, std::string>, std::uint32_t> first;
+    std::string broke;
+    for (int i = 0; i < 60 && broke.empty(); ++i) {
+        const std::uint32_t object = objects[random.Below(2)];
+        const std::string name = names[random.Below(std::size(names))];
+        const std::uint32_t itf = Interface(object, name);
+        const auto [known, fresh] = first.try_emplace({object, name}, itf);
+        if (itf == 0) broke = "no " + name;
+        if (known->second != itf) broke = name + " has another address the next time";
+        for (const auto& [key, other] : first) {
+            if (fresh && other == itf && key != known->first) broke = name + " is also " + key.second;
+        }
+    }
+    for (const std::uint32_t object : objects) SL(SLObjectItf_, Destroy, object, );
+    return broke;
+}
+
 // A game that hands over whole sound files, by path (SlidingChen) or by
 // descriptor (Angry Birds Go), and closes its descriptor right after.
 std::string FileProperty(Random& random) {
@@ -1058,6 +1082,7 @@ int main() {
     prop::Check("opensles: every buffer plays once, in order, and gives one callback", 1500,
                 [&](Random& random) { return QueueProperty(random, basic, {}); });
     prop::Check("opensles: a getter writes its value and nothing beside it", 600, GetterProperty);
+    prop::Check("opensles: an object has each interface once", 100, InterfaceProperty);
     prop::Check("opensles: what Clear drops never plays", 800,
                 [&](Random& random) { return QueueProperty(random, with({Op::kClear}), {}); });
     prop::Check("opensles: a full queue says so", 800,

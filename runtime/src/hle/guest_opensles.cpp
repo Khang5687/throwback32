@@ -1,5 +1,6 @@
 // Modified for Throwback32: the host player opens in the guest player's own play state (was always playing), so buffers an engine queues before it plays are not consumed, and no queue callback runs, until it does; the host queue holds as many buffers as the guest's buffer-queue locator asks for (at least 2, at most 32), so a stopped player can be primed in full.
 // Also: a player whose source is a file (SL_DATALOCATOR_URI, SL_DATALOCATOR_ANDROIDFD) is the platform's own player of that file, with its play, seek, volume and prefetch interfaces; it was silent.
+// Also: an object answers one pointer per interface for its whole life; each GetInterface made a new block, kept until Destroy.
 // Also: slQueryNumSupportedEngineInterfaces and slQuerySupportedEngineInterfaces answer the engine's own QueryNumSupportedInterfaces list (empty); SL_IID_ANDROIDEFFECTCAPABILITIES has its own table (no effects, every index out of range) instead of no-op stubs that leave the count unwritten.
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
@@ -182,7 +183,9 @@ struct ObjectState {
     std::shared_ptr<AudioDevice> device;
     std::shared_ptr<Recorder> recorder;
     bool device_failed = false;
-    std::vector<std::uint32_t> blocks;
+    // The guest's interfaces of this object, by InterfaceKey: one each for the
+    // object's life, as on the platform.
+    std::unordered_map<std::string, std::uint32_t> interfaces;
 };
 
 HleRegistry* g_registry = nullptr;
@@ -471,11 +474,16 @@ std::uint32_t VtableFor(const std::string& key) {
     return table_address;
 }
 
-// A guest block the caller can hold: [vtable][owner object]. Called with
-// g_mutex held.
-std::uint32_t CreateBlock(const std::string& key, std::uint32_t owner) {
+// The guest's block for one interface of an object: [vtable][owner object]. The
+// platform answers the same pointer every time (wilhelm IObject.cpp,
+// IObject_GetInterface), and an engine may ask before each call it makes.
+// Called with g_mutex held.
+std::uint32_t InterfaceBlock(const std::string& key, std::uint32_t owner, ObjectState& object) {
+    if (const auto made = object.interfaces.find(key); made != object.interfaces.end()) {
+        return made->second;
+    }
     const std::uint32_t table = VtableFor(key);
-    if (table == 0 || g_registry == nullptr) {
+    if (table == 0) {
         return 0;
     }
     const std::uint32_t block = g_registry->AllocateData(kBlockBytes);
@@ -485,10 +493,7 @@ std::uint32_t CreateBlock(const std::string& key, std::uint32_t owner) {
     const std::uint32_t words[2] = {table, owner};
     std::memcpy(g_registry->Arena().Ptr(block), words, sizeof(words));
     g_block_owner[block] = owner;
-    const auto object = g_objects.find(owner);
-    if (object != g_objects.end()) {
-        object->second.blocks.push_back(block);
-    }
+    object.interfaces.emplace(key, block);
     return block;
 }
 
@@ -526,7 +531,7 @@ ObjectState* Owner(std::uint32_t self) {
 }
 
 void ReleaseObject(std::uint32_t self) {
-    std::vector<std::uint32_t> blocks;
+    std::vector<std::uint32_t> blocks = {self};
     std::shared_ptr<AudioDevice> device;
     std::shared_ptr<Recorder> recorder;
     {
@@ -535,12 +540,12 @@ void ReleaseObject(std::uint32_t self) {
         if (object == g_objects.end()) {
             return;
         }
-        blocks = std::move(object->second.blocks);
+        for (const auto& [key, block] : object->second.interfaces) {
+            blocks.push_back(block);
+        }
         device = std::move(object->second.device);
         recorder = std::move(object->second.recorder);
         g_objects.erase(object);
-        g_block_owner.erase(self);
-        blocks.push_back(self);
         for (const std::uint32_t block : blocks) {
             g_block_owner.erase(block);
         }
@@ -609,7 +614,7 @@ void ObjectGetInterface(HleCall& call) {
     std::uint32_t block = 0;
     {
         const std::lock_guard lock(g_mutex);
-        const ObjectState* state = Owner(self);
+        ObjectState* state = Owner(self);
         if (state == nullptr) {
             call.Return(kSlParameterInvalid);
             return;
@@ -622,7 +627,7 @@ void ObjectGetInterface(HleCall& call) {
             call.Return(kSlFeatureUnsupported);
             return;
         }
-        block = CreateBlock(key, self);
+        block = InterfaceBlock(key, self, *state);
     }
     if (block == 0) {
         call.Return(kSlMemoryFailure);

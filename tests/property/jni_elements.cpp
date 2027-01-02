@@ -4,6 +4,10 @@
 // (runtime/src/jni/jni_bridge.cpp). The guest works on copies in its own
 // memory, so every character and element has to arrive whole, and a change
 // reaches Java exactly when the release says so.
+#include <set>
+
+#include "armbat/guest_memory.h"
+#include "armbat/hle.h"
 #include "jni_java.h"
 #include "property.h"
 
@@ -310,10 +314,171 @@ std::string ArraysCarryTheirElements(prop::Random& random) {
     return J().misuse.empty() ? "" : about + J().misuse;
 }
 
+// ---- copies over hours of play ------------------------------------------------
+
+// Java's side of the copies: one text or one byte array of a single letter.
+struct Source {
+    std::uint32_t id = 0;
+    std::uint32_t length = 0;
+    char letter = 0;
+    bool array = false;
+};
+
+struct Copy {
+    std::size_t release = 0;
+    std::uint32_t id = 0;
+    std::uint32_t at = 0;
+    std::uint32_t bytes = 0;
+    std::uint32_t stamp = 0;
+};
+
+constexpr std::uint32_t kLargest = 16u << 20;  // more than the whole data area
+
+const std::vector<Source>& Sources() {
+    static const std::vector<Source> sources = [] {
+        std::vector<Source> made;
+        for (const std::uint32_t length : {10u, 60u, 1000u, 8000u, 60000u, 300000u, 1500000u, kLargest}) {
+            for (const bool array : {false, true}) {
+                if (length == kLargest && !array) {
+                    continue;
+                }
+                const char letter = static_cast<char>('a' + made.size());
+                Object* const object = array ? J().New("[B") : J().NewString(std::string(length, letter));
+                if (array) {
+                    object->bytes.assign(length, static_cast<std::uint8_t>(letter));
+                }
+                // A global reference: the bridge drops a local one of its own accord.
+                const std::uint32_t local = g_guest->Handle(object);
+                made.push_back({g_guest->Env(JNI_ENTRY(NewGlobalRef), {local}).low, length, letter, array});
+            }
+        }
+        return made;
+    }();
+    return sources;
+}
+
+// The guest gets one copy, whole, and writes its own stamp on both ends.
+std::string TakeCopy(prop::Random& random, const Source& source, std::uint32_t stamp, Copy* copy) {
+    struct Way {
+        std::size_t get, release;
+        std::uint32_t width;
+    };
+    static const std::vector<Way> texts = {
+        {JNI_ENTRY(GetStringUTFChars), JNI_ENTRY(ReleaseStringUTFChars), 1},
+        {JNI_ENTRY(GetStringChars), JNI_ENTRY(ReleaseStringChars), 2},
+        {JNI_ENTRY(GetStringCritical), JNI_ENTRY(ReleaseStringCritical), 2}};
+    static const std::vector<Way> arrays = {
+        {JNI_ENTRY(GetByteArrayElements), JNI_ENTRY(ReleaseByteArrayElements), 1},
+        {JNI_ENTRY(GetPrimitiveArrayCritical), JNI_ENTRY(ReleasePrimitiveArrayCritical), 1}};
+    Guest& guest = *g_guest;
+    const Way& way = random.Pick(source.array ? arrays : texts);
+    const std::uint32_t at = guest.Env(way.get, {source.id, 0}).low;
+    if (at == 0) {
+        return "no copy of " + std::to_string(source.length) + " characters";
+    }
+    const std::uint32_t bytes = source.length * way.width;
+    const auto* const got = reinterpret_cast<const std::uint8_t*>(guest.arena().Ptr(at));
+    for (std::uint32_t i = 0; i < bytes; i += way.width) {
+        if (got[i] != static_cast<std::uint8_t>(source.letter) || (way.width == 2 && got[i + 1] != 0)) {
+            return "a copy of " + std::to_string(source.length) + " differs at " + std::to_string(i);
+        }
+    }
+    guest.Write(at, stamp);
+    guest.Write(at + bytes - 4, stamp);
+    *copy = {way.release, source.id, at, bytes, stamp};
+    return "";
+}
+
+std::string GiveBack(const Copy& copy) {
+    Guest& guest = *g_guest;
+    if (guest.Read(copy.at) != copy.stamp || guest.Read(copy.at + copy.bytes - 4) != copy.stamp) {
+        return "a copy of " + std::to_string(copy.bytes) + " bytes changed while the guest held it";
+    }
+    guest.Env(copy.release, {copy.id, copy.at, JNI_ABORT});
+    return "";
+}
+
+// Thousands of copies of any size, a few held at a time. One larger than the
+// data area gives its memory back to the guest.
+std::string CopiesComeAndGo(prop::Random& random) {
+    std::vector<Copy> held;
+    std::string broke;
+    for (std::uint32_t step = 1; step <= 1500 && broke.empty(); ++step) {
+        if (held.size() == 12 || (!held.empty() && random.Chance(50))) {
+            const std::uint32_t at = random.Below(static_cast<std::uint32_t>(held.size()));
+            const Copy copy = held[at];
+            held.erase(held.begin() + at);
+            broke = GiveBack(copy);
+            if (broke.empty() && copy.bytes == kLargest && g_guest->arena().IsMapped(copy.at, 4096)) {
+                broke = "a released copy of 16 MiB is still mapped";
+            }
+            continue;
+        }
+        const bool any = random.Chance(2);
+        const auto count = static_cast<std::uint32_t>(Sources().size());
+        const Source& source = Sources()[random.Below(any ? count : count - 3)];
+        Copy copy;
+        broke = TakeCopy(random, source, step, &copy);
+        if (broke.empty()) {
+            held.push_back(copy);
+        }
+    }
+    for (const Copy& copy : held) {
+        const std::string wrong = GiveBack(copy);
+        broke = broke.empty() ? wrong : broke;
+    }
+    return broke.empty() ? J().misuse : broke;
+}
+
+// A game that never gives a copy back: each one stays whole, past the data area.
+std::string CopiesNeverGivenBack(prop::Random& random) {
+    std::vector<Copy> held;
+    std::string broke;
+    for (std::uint32_t total = 0; total < (40u << 20) && broke.empty();) {
+        const Source& source = Sources()[random.Below(random.Chance(5) ? 12 : 4)];
+        Copy copy;
+        broke = TakeCopy(random, source, static_cast<std::uint32_t>(held.size()) + 1, &copy);
+        if (broke.empty()) {
+            held.push_back(copy);
+            total += copy.bytes;
+        } else {
+            broke += ", after " + std::to_string(held.size()) + " copies, " + std::to_string(total) + " bytes";
+        }
+    }
+    for (const Copy& copy : held) {
+        const std::string wrong = GiveBack(copy);
+        broke = broke.empty() ? wrong : broke;
+    }
+    return broke.empty() ? J().misuse : broke;
+}
+
+// The guest may drop its reference before it releases the elements.
+std::string ReleasedAfterTheReference(prop::Random&) {
+    Guest& guest = *g_guest;
+    Object* const array = J().New("[B");
+    array->bytes.assign(100000, 1);
+    std::set<std::uint32_t> places;
+    for (int i = 0; i < 50; ++i) {
+        const std::uint32_t id = guest.Handle(array);
+        const std::uint32_t at = guest.Env(JNI_ENTRY(GetPrimitiveArrayCritical), {id, 0}).low;
+        places.insert(at);
+        guest.Env(JNI_ENTRY(DeleteLocalRef), {id});
+        guest.Env(JNI_ENTRY(ReleasePrimitiveArrayCritical), {id, at, 0});
+    }
+    if (places.size() != 1 || places.count(0) != 0) {
+        return "50 copies, one at a time, took " + std::to_string(places.size()) + " places";
+    }
+    return J().misuse;
+}
+
 }  // namespace
 
 int main() {
     g_guest = new Guest;
+    // The guest's mmap window, which a container with bionic sets up. Never
+    // deleted: the container's threads outlive main.
+    armbat::SetGuestMemory(
+        new armbat::GuestMemory(g_guest->arena(), 0x70000000, 0xa0000000, 0xa0000000, 0xa1000000));
     g_guest->Run([] {
         Check("a string the guest makes is whole", 400,
               [](prop::Random& random) { return GuestMakesStrings(random, 1000); });
@@ -326,6 +491,9 @@ int main() {
         Check("a copy says it is one", 100, CopiesSaySo);
         Check("no string from a null pointer", 1, NullString);
         Check("an array's elements go where the release says", 1200, ArraysCarryTheirElements);
+        Check("copies of any size come and go for hours", 6, CopiesComeAndGo);
+        Check("a game may keep every copy it got", 2, CopiesNeverGivenBack);
+        Check("elements released after their reference are freed", 1, ReleasedAfterTheReference);
     });
     std::fflush(stdout);
     std::_Exit(prop::Finish());  // the container's threads are still parked

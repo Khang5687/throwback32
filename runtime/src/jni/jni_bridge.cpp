@@ -10,6 +10,7 @@
 // Also: a guest's native show() of a Dialog or a Toast goes to the container's own (ShowThrough), and its native PendingIntent factories to the container's (MakePendingThrough), as the app's dex rewrite sends the ones in dex.
 // Also: a library's constructor can call Java: the bridge has the Java VM before the first library opens (UseVm).
 // Also: a Java_* export is bound only to a method that has no guest code yet (IsBound), as the platform looks one up.
+// Also: ReleasePrimitiveArrayCritical on a reference that is gone frees the guest's copy.
 #include "armbat/jni_bridge.h"
 
 #include <android/log.h>
@@ -2765,7 +2766,12 @@ struct JniBridge::Impl {
                 case ArrayKind::kLong: ReleaseArrayElements<jlong>(call); return;
                 case ArrayKind::kFloat: ReleaseArrayElements<jfloat>(call); return;
                 case ArrayKind::kDouble: ReleaseArrayElements<jdouble>(call); return;
-                case ArrayKind::kNone: return;
+                case ArrayKind::kNone:
+                    // The reference is gone, the guest's copy is not.
+                    if (call.Arg(3) != JNI_COMMIT) {
+                        imports.ReleaseData(imports.LiveDataBase(call.Arg(2)));
+                    }
+                    return;
             }
         });
 

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -106,7 +107,10 @@ public:
     std::uint32_t AddData(std::string name, std::uint32_t size = 4);
 
     // Anonymous guest memory of at least `size` bytes, 16-byte aligned. Pages are
-    // mapped on demand, so this can be called before Prepare().
+    // mapped on demand, so this can be called before Prepare(). Once the data
+    // area is full the memory comes from the guest's mmap window: a game may
+    // keep every string it ever asked Java for. 0 when that is full too, or
+    // when no memory manager is wired (SetGuestMemory).
     std::uint32_t AllocateData(std::uint32_t size);
 
     GuestArena& Arena() { return arena_; }
@@ -195,6 +199,11 @@ private:
         std::uint8_t bench = 0;
     };
 
+    // The three below are called with data_mutex_ held.
+    std::uint32_t TakeFreeData(std::uint32_t size);
+    void AddFreeData(std::uint32_t address, std::uint32_t size);
+    std::uint32_t GrowData(std::uint32_t size);
+
     bool Dispatch(std::uint32_t svc, A32Machine& machine);
     bool DispatchIndex(std::uint32_t index, A32Machine& machine);
     // The binding of a shim's name address: from the cache, or made now. Null
@@ -226,7 +235,14 @@ private:
     };
     std::mutex data_mutex_;
     std::vector<DataBlock> data_free_;
-    std::unordered_map<std::uint32_t, std::uint32_t> data_live_;
+    struct LiveData {
+        std::uint32_t size = 0;
+        bool own_mapping = false;  // unmapped on release, never reused
+    };
+    // By address: a pointer into a block finds it among a long game's hundreds
+    // of thousands.
+    std::map<std::uint32_t, LiveData> data_live_;
+    bool data_grown_ = false;
     std::vector<std::string> names_;
     // Prepare() can be called again after more functions are added: the stub
     // page grows with the table, but the SVC handler is installed only once.

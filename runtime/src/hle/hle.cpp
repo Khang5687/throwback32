@@ -1,4 +1,5 @@
 // Modified for Throwback32: runs the GL call probe after the first calls of each gl* import; an unimplemented gl* shim call goes to the GL error stub; AddAlias gives a handler a second name; Vulkan presents are counted like buffer swaps; LiveDataBase finds the data block holding an interior address; the recent-call ring is written and read through relaxed atomics, one ring per thread; the by-name cache hits (its packed value was cut to 32 bits, so every shim call took the slow path); per-import facts are worked out once, in Prepare.
+// Also: a full data area grows into the guest's mmap window, and its first growth logs which block sizes filled it.
 #include "armbat/hle.h"
 #include <chrono>
 #include "armbat/bench.h"
@@ -55,6 +56,9 @@ constexpr std::uint32_t kDataBaseOffset = 0x200000;
 // early heap object of the guest (this froze Minecraft's sound path with a
 // corrupted vtable pointer when the region size was typed as 0x1200000).
 constexpr std::uint32_t kDataRegionSize = 0x1000000;
+// Once that is full, the guest's mmap window gives the next pieces. A block of
+// this size or more is a mapping of its own.
+constexpr std::uint32_t kDataChunk = 0x100000;
 
 // The trap page sits one megabyte above the stub page and ends the stub region;
 // the data area begins above it.
@@ -396,6 +400,64 @@ std::uint32_t HleRegistry::Resolve(std::string_view name) const {
     return stub_base_ + it->second * kStubSize;
 }
 
+std::uint32_t HleRegistry::TakeFreeData(std::uint32_t size) {
+    std::size_t best = data_free_.size();
+    for (std::size_t i = 0; i < data_free_.size(); ++i) {
+        if (data_free_[i].size >= size &&
+            (best == data_free_.size() || data_free_[i].size < data_free_[best].size)) {
+            best = i;
+        }
+    }
+    if (best == data_free_.size()) {
+        return 0;
+    }
+    const std::uint32_t address = data_free_[best].address;
+    if (data_free_[best].size > size) {
+        data_free_[best].address += size;
+        data_free_[best].size -= size;
+    } else {
+        data_free_.erase(data_free_.begin() + static_cast<std::ptrdiff_t>(best));
+    }
+    data_live_[address] = {size, false};
+    return address;
+}
+
+std::uint32_t HleRegistry::GrowData(std::uint32_t size) {
+    if (size >= kDataChunk) {
+        const std::uint32_t address = AllocateGuestAnonymous(size);
+        if (address != 0) {
+            data_live_[address] = {size, true};
+        }
+        return address;
+    }
+    if (!data_grown_) {
+        data_grown_ = true;
+        // What filled the area: the block size says who never gave it back.
+        std::map<std::uint32_t, std::uint32_t> counts;
+        for (const auto& [address, block] : data_live_) {
+            ++counts[block.size];
+        }
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> heaviest;
+        for (const auto& [block_size, count] : counts) {
+            heaviest.emplace_back(std::uint64_t{block_size} * count, block_size);
+        }
+        std::sort(heaviest.rbegin(), heaviest.rend());
+        std::string text;
+        for (std::size_t i = 0; i < heaviest.size() && i < 6; ++i) {
+            text += " " + std::to_string(counts[heaviest[i].second]) + "x" +
+                    std::to_string(heaviest[i].second);
+        }
+        ARMBAT_LOG_WARN("Armbat", "hle data area is full and grows: %zu blocks live, most in%s",
+                        data_live_.size(), text.c_str());
+    }
+    const std::uint32_t chunk = AllocateGuestAnonymous(kDataChunk);
+    if (chunk == 0) {
+        return 0;
+    }
+    AddFreeData(chunk, kDataChunk);
+    return TakeFreeData(size);
+}
+
 std::uint32_t HleRegistry::AllocateData(std::uint32_t size) {
     if (size == 0) {
         size = 4;
@@ -407,22 +469,7 @@ std::uint32_t HleRegistry::AllocateData(std::uint32_t size) {
     // guest are short-lived and numerous, and a bump allocator alone runs the
     // few hundred kilobytes between the stubs and the trap page dry during
     // startup.
-    std::size_t best = data_free_.size();
-    for (std::size_t i = 0; i < data_free_.size(); ++i) {
-        if (data_free_[i].size >= size &&
-            (best == data_free_.size() || data_free_[i].size < data_free_[best].size)) {
-            best = i;
-        }
-    }
-    if (best != data_free_.size()) {
-        const std::uint32_t address = data_free_[best].address;
-        if (data_free_[best].size > size) {
-            data_free_[best].address += size;
-            data_free_[best].size -= size;
-        } else {
-            data_free_.erase(data_free_.begin() + static_cast<std::ptrdiff_t>(best));
-        }
-        data_live_[address] = size;
+    if (const std::uint32_t address = TakeFreeData(size); address != 0) {
         return address;
     }
 
@@ -430,15 +477,18 @@ std::uint32_t HleRegistry::AllocateData(std::uint32_t size) {
         data_cursor_ = stub_base_ + kDataBaseOffset;
     }
     const std::uint32_t address = data_cursor_;
-    const std::uint32_t end = address + size;
     // The data area cannot grow past the heap, and silently handing out zero
     // turns into a null string in the guest.
-    if (end > stub_base_ + kDataRegionSize) {
-        ARMBAT_LOG_ERROR("Armbat",
-                            "hle data area is exhausted (%u bytes carved, asked %u)",
-                            data_cursor_ - stub_base_ - kDataBaseOffset, size);
-        return 0;
+    if (size > stub_base_ + kDataRegionSize - address) {
+        const std::uint32_t grown = GrowData(size);
+        if (grown == 0) {
+            ARMBAT_LOG_ERROR("Armbat",
+                                "hle data area is exhausted (%u bytes carved, asked %u)",
+                                data_cursor_ - stub_base_ - kDataBaseOffset, size);
+        }
+        return grown;
     }
+    const std::uint32_t end = address + size;
 
     for (std::uint32_t page = address & ~(kPageSize - 1); page < end; page += kPageSize) {
         if (!arena_.IsMapped(page, kPageSize) && !arena_.Map(page, kPageSize)) {
@@ -446,7 +496,7 @@ std::uint32_t HleRegistry::AllocateData(std::uint32_t size) {
         }
     }
     data_cursor_ = end;
-    data_live_[address] = size;
+    data_live_[address] = {size, false};
     return address;
 }
 
@@ -459,9 +509,16 @@ void HleRegistry::ReleaseData(std::uint32_t address) {
     if (live == data_live_.end()) {
         return;
     }
-    const std::uint32_t size = live->second;
+    const LiveData block = live->second;
     data_live_.erase(live);
+    if (block.own_mapping) {
+        ReleaseGuestAnonymous(address, block.size);
+    } else {
+        AddFreeData(address, block.size);
+    }
+}
 
+void HleRegistry::AddFreeData(std::uint32_t address, std::uint32_t size) {
     std::size_t at = 0;
     while (at < data_free_.size() && data_free_[at].address < address) {
         ++at;
@@ -483,15 +540,12 @@ std::uint32_t HleRegistry::LiveDataBase(std::uint32_t address) {
         return 0;
     }
     const std::lock_guard lock(data_mutex_);
-    if (data_live_.count(address) != 0) {
-        return address;
+    auto after = data_live_.upper_bound(address);
+    if (after == data_live_.begin()) {
+        return 0;
     }
-    for (const auto& [base, size] : data_live_) {
-        if (address > base && address - base < size) {
-            return base;
-        }
-    }
-    return 0;
+    const auto& [base, block] = *--after;
+    return address - base < block.size ? base : 0;
 }
 
 std::uint32_t HleRegistry::AddData(std::string name, std::uint32_t size) {

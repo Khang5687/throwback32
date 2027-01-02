@@ -78,6 +78,12 @@ limit, cores and memory tagging.
 - **A silent recorder in OpenSL ES.** An OpenSL ES audio recorder gets buffers
   of zeros at the pace of the format it asked for, whatever the microphone
   permission says: the microphone is never opened.
+- **Long play.** Java strings and arrays reach the game as copies in a data area
+  of 14 MB. When a game never gives them back, the area grows into the game's
+  own memory (`HleRegistry::GrowData`), as the heap of a phone does; until 0.1.9
+  the game died there after 10 hours. Log line, once: `hle data area is full and
+  grows: N blocks live, most in <count>x<size>`. An OpenSL ES object answers one
+  pointer per interface, as on a phone; every ask used to take 16 bytes more.
 - **Textures and shaders.** PVRTC, ATC and S3TC textures are decoded to RGBA8
   when the GPU lacks the format (`gles: <format> is not in this GPU, decoded
   ...`). `debug.armbat.gltex` (`all`, or any of `pvrtc`, `atc`, `s3tc`) also
