@@ -1917,6 +1917,13 @@ final class GuestPackageManager extends PackageManager {
         return getInstalledPackages((int) flags.getValue());
     }
 
+    // Not abstract: the platform's own body asks the overload below, which asks
+    // this one, without an end (a game that reads its own file, Hatsune Miku).
+    @Override
+    public PackageInfo getPackageArchiveInfo(String archiveFilePath, int flags) {
+        return base.getPackageArchiveInfo(archiveFilePath, flags);
+    }
+
     @Override
     public PackageInfo getPackageArchiveInfo(String archiveFilePath, PackageInfoFlags flags) {
         return getPackageArchiveInfo(archiveFilePath, (int) flags.getValue());

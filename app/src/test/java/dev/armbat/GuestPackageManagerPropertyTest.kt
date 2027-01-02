@@ -85,7 +85,7 @@ class GuestPackageManagerPropertyTest {
 
     /** One made-up archive and its manager. */
     private inner class Archive(random: Random, switches: Boolean = false, signer: SigningInfo? = null) {
-        private val path = "/games/archive${turn++ % 4}.apk"
+        val path = "/games/archive${turn++ % 4}.apk"
         private val states = File(app.cacheDir, "components$turn")
         val application = ApplicationInfo().apply {
             packageName = ARCHIVE
@@ -348,6 +348,16 @@ class GuestPackageManagerPropertyTest {
         )
         val (what, ask) = asks.random(random)
         assertTrue("$what(own package) answers", !missing(ask))
+    }
+
+    /** A game reads its own file, by either kind of flags. */
+    @Test
+    fun theArchivesFileIsRead() = forAll(20) { random ->
+        val archive = Archive(random)
+        val byNumber = archive.manager.getPackageArchiveInfo(archive.path, 0)
+        val byFlags = archive.manager.getPackageArchiveInfo(archive.path, PackageManager.PackageInfoFlags.of(0))
+        assertEquals(ARCHIVE, byNumber?.packageName)
+        assertEquals(ARCHIVE, byFlags?.packageName)
     }
 
     /** An app is in the list of installed apps it reads. */
