@@ -261,6 +261,9 @@ class GuestLauncher(private val host: Activity) {
     /** The archive's Application, shared by a guest context and every copy of it. */
     internal class ApplicationSlot {
         @Volatile var application: Application? = null
+
+        /** What every receiver of the guest is registered with; see [GuestContext.receivers]. */
+        var receivers: Context? = null
     }
 
     internal class GuestContext(
@@ -1095,6 +1098,33 @@ class GuestLauncher(private val host: Activity) {
         }
 
         /**
+         * The platform hands a receiver the context it was registered with:
+         * ContextImpl's outer context, which for the container's is its
+         * activity. Hilt's receivers ask that context for the application and
+         * end the process when it is not the archive's (Activity Launcher), so
+         * the guest's receivers are registered with a ContextImpl that has the
+         * guest's context on the outside. One for all of the guest's contexts:
+         * the platform finds a receiver to unregister by the same context.
+         */
+        private val receivers: Context
+            get() = synchronized(applicationSlot) {
+                applicationSlot.receivers ?: runCatching {
+                    var impl = container.createAttributionContext(container.attributionTag)
+                    while (impl is ContextWrapper) {
+                        impl = impl.baseContext
+                    }
+                    GuestReflection.getDeclaredField(impl.javaClass, "mOuterContext")
+                        .apply { isAccessible = true }
+                        .set(impl, this)
+                    impl
+                }.onFailure { ArmbatLog.w(TAG, "guest receivers get the container's context: $it") }
+                    .getOrDefault(container)
+                    .also { applicationSlot.receivers = it }
+            }
+
+        override fun unregisterReceiver(receiver: BroadcastReceiver?) = receivers.unregisterReceiver(receiver)
+
+        /**
          * A receiver registered for a non-system broadcast must name EXPORTED or
          * NOT_EXPORTED since Android 14, and that rule is checked against the
          * process's own target SDK - which is the container's, not the archive's.
@@ -1107,12 +1137,12 @@ class GuestLauncher(private val host: Activity) {
             filter: IntentFilter?,
         ): Intent? {
             if (Build.VERSION.SDK_INT < 33) {
-                return super.registerReceiver(receiver, filter)
+                return receivers.registerReceiver(receiver, filter)
             }
             return try {
-                super.registerReceiver(receiver, filter, RECEIVER_EXPORTED)
+                receivers.registerReceiver(receiver, filter, RECEIVER_EXPORTED)
             } catch (error: SecurityException) {
-                super.registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED)
+                receivers.registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED)
             }
         }
 
@@ -1122,12 +1152,12 @@ class GuestLauncher(private val host: Activity) {
             flags: Int,
         ): Intent? {
             if (Build.VERSION.SDK_INT < 33) {
-                return super.registerReceiver(receiver, filter, flags)
+                return receivers.registerReceiver(receiver, filter, flags)
             }
             if ((flags and (RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED)) != 0) {
-                return super.registerReceiver(receiver, filter, flags)
+                return receivers.registerReceiver(receiver, filter, flags)
             }
-            return super.registerReceiver(receiver, filter, flags or RECEIVER_EXPORTED)
+            return receivers.registerReceiver(receiver, filter, flags or RECEIVER_EXPORTED)
         }
 
         // The same rule for the forms with a permission and a handler, which
@@ -1140,12 +1170,12 @@ class GuestLauncher(private val host: Activity) {
             scheduler: android.os.Handler?,
         ): Intent? {
             if (Build.VERSION.SDK_INT < 33) {
-                return super.registerReceiver(receiver, filter, broadcastPermission, scheduler)
+                return receivers.registerReceiver(receiver, filter, broadcastPermission, scheduler)
             }
             return try {
-                super.registerReceiver(receiver, filter, broadcastPermission, scheduler, RECEIVER_EXPORTED)
+                receivers.registerReceiver(receiver, filter, broadcastPermission, scheduler, RECEIVER_EXPORTED)
             } catch (error: SecurityException) {
-                super.registerReceiver(receiver, filter, broadcastPermission, scheduler, RECEIVER_NOT_EXPORTED)
+                receivers.registerReceiver(receiver, filter, broadcastPermission, scheduler, RECEIVER_NOT_EXPORTED)
             }
         }
 
@@ -1159,9 +1189,9 @@ class GuestLauncher(private val host: Activity) {
             if (Build.VERSION.SDK_INT < 33 ||
                 (flags and (RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED)) != 0
             ) {
-                return super.registerReceiver(receiver, filter, broadcastPermission, scheduler, flags)
+                return receivers.registerReceiver(receiver, filter, broadcastPermission, scheduler, flags)
             }
-            return super.registerReceiver(receiver, filter, broadcastPermission, scheduler, flags or RECEIVER_EXPORTED)
+            return receivers.registerReceiver(receiver, filter, broadcastPermission, scheduler, flags or RECEIVER_EXPORTED)
         }
 
         /**
@@ -1305,6 +1335,22 @@ class GuestLauncher(private val host: Activity) {
                 guestTheme = current
             }
             return current
+        }
+
+        /**
+         * The context's theme as the next activity gets it: [style] on the
+         * platform's default and on nothing of the activity before. On a phone
+         * each activity has a context of its own. Left on top of each other,
+         * Vine's start screen gave its home screen the windowNoTitle that no
+         * style of the home screen's names, and its AppCompat ran in a circle
+         * between "no title" and "has an action bar" until the stack was full.
+         * A theme handed out before stays as it is.
+         */
+        fun themeFor(style: Int) {
+            guestTheme = null
+            if (style != 0) {
+                theme.applyStyle(style, true)
+            }
         }
     }
 
@@ -1734,6 +1780,10 @@ class GuestLauncher(private val host: Activity) {
     private val frameRate = GuestFrameRate(host)
     private val mainCheck = MainThreadCheck { ArmbatLog.w(TAG, it) }
 
+    /** The task the game runs in, when it is one of ours: another app may have opened the container in its own. */
+    @Volatile
+    private var ownTask: Int? = null
+
     /** Set while a heavy setting that [TestedGames] turned on is in use. */
     private var slowGame: SlowGame? = null
 
@@ -1792,6 +1842,11 @@ class GuestLauncher(private val host: Activity) {
     var onWanted: (() -> Unit)? = null
 
     private val presence = GuestPresence()
+
+    private val lastSteps = LastSteps { step, after -> host.window.decorView.postDelayed(step, after) }
+
+    /** Over a game that is ending, until the process goes or the archive opens another screen. */
+    private var closing: View? = null
 
     // The archive ended while the player was in the library: the process, and
     // the library with it, ends once the player has left (see stop).
@@ -2276,6 +2331,7 @@ class GuestLauncher(private val host: Activity) {
 
     /** Builds an activity the archive asked for and drives it to the screen. */
     private fun open(session: Session, start: Action.Start) {
+        lastSteps.finish()
         val caller = session.stack.lastOrNull()
         if (caller != null) {
             suspendHosted(caller)
@@ -2345,12 +2401,18 @@ class GuestLauncher(private val host: Activity) {
             return
         }
         session.stack.removeLast()
-        destroyHosted(hosted)
         val caller = session.stack.lastOrNull()
         if (caller == null) {
-            lastFinished(session, hosted)
+            retire(hosted)
+            val shown = presence.front
+            if (shown) {
+                closing = ClosingScreen.show(host)
+            }
+            val steps = lastCalls(hosted) + { lastFinished(session, hosted) }
+            lastSteps.begin(if (shown) ClosingScreen.DRAWN_MS else 0, steps)
             return
         }
+        destroyHosted(hosted)
         orientation.follow(caller.orientation)
         deliverResult(caller, hosted)
         if (!caller.raise(presence, pending)) {
@@ -2523,9 +2585,7 @@ class GuestLauncher(private val host: Activity) {
         // PhoneWindow takes its theme from the context as well as from the
         // Activity, so the archive's theme has to land here: otherwise the
         // decor grows a title/action bar that the guest does not know about.
-        if (theme != 0) {
-            context.theme.applyStyle(theme, true)
-        }
+        context.themeFor(theme)
         // The guest's window is the archive's whole screen. A title or action
         // bar the platform adds on its own takes that strip off the surface, so
         // the picture starts below it and the archive's layout and hit-testing
@@ -2686,6 +2746,8 @@ class GuestLauncher(private val host: Activity) {
 
     /** Puts the activity's decor into the host and makes it the visible one. */
     private fun settle(hosted: Hosted) {
+        closing?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        closing = null
         val frame = hosted.frame
         // The guest decor is not a window of its own, so the host's system bar
         // insets must not reach it: they would shift its content down inside
@@ -2758,17 +2820,33 @@ class GuestLauncher(private val host: Activity) {
         if (hosted.destroyed) {
             return
         }
+        retire(hosted)
+        lastCalls(hosted).forEach { it() }
+    }
+
+    private fun retire(hosted: Hosted) {
         hosted.destroyed = true
         // Before onDestroy: the archive may call finish() again from there.
         retired.add(hosted.activity)
         if (this.hosted === hosted) {
             this.hosted = null
         }
-        runCatching {
-            hosted.quiet(stop = true)
+    }
+
+    /** onPause, onStop and onDestroy. What the archive asks for in one of them is applied after it. */
+    private fun lastCalls(hosted: Hosted): List<() -> Unit> = listOf<() -> Unit>(
+        { hosted.quiet(stop = false) },
+        { hosted.quiet(stop = true) },
+        {
             lifecycle(hosted.activity, "onDestroy")
             ArmbatLog.i(TAG, "destroy: destroyed ${hosted.info.name}")
-        }.onFailure { ArmbatLog.w(TAG, "guest activity ${hosted.info.name}: $it") }
+        },
+    ).map { call ->
+        {
+            pending.hold {
+                runCatching(call).onFailure { ArmbatLog.w(TAG, "guest activity ${hosted.info.name}: ${it.cause ?: it}") }
+            }
+        }
     }
 
     /**
@@ -3372,6 +3450,8 @@ class GuestLauncher(private val host: Activity) {
         // created and started it long before any guest code can hold that
         // thread (whenForeground below).
         GuestService.start(host)
+        ownTask = host.taskId.takeIf(::taskIsThere)
+        swipedGame.watch()
         Thread({
             var prepared: Prepared? = null
             var failure: String? = null
@@ -3421,6 +3501,18 @@ class GuestLauncher(private val host: Activity) {
         }, "armbat-launch").start()
     }
 
+    /** Any thread: asked of the platform, which needs nothing from the main thread for it. */
+    private fun taskIsThere(id: Int): Boolean = runCatching {
+        host.getSystemService(android.app.ActivityManager::class.java).appTasks.any { it.taskInfo.taskId == id }
+    }.getOrDefault(true)
+
+    /** From the thread of [swipedGame]; the main thread never gets to [destroy]. */
+    private fun endSwiped() {
+        ArmbatLog.w(TAG, "main thread: the player swiped the game away and it does not answer, the process ends")
+        Looper.getMainLooper().thread.stackTrace.forEach { ArmbatLog.w(TAG, "main thread:   at $it") }
+        kill()
+    }
+
     private fun stage(value: LaunchStage) {
         ArmbatLog.i(TAG, "launch stage: $value")
         CopyBreak.stage(value)
@@ -3468,8 +3560,9 @@ class GuestLauncher(private val host: Activity) {
             windowKeys.leaving()
         }
         hosted?.let {
-            settleDown(it, stop = false)
+            // First: a game may never come back from its onPause.
             mainCheck.left()
+            settleDown(it, stop = false)
         }
     }
 
@@ -3921,6 +4014,7 @@ class GuestLauncher(private val host: Activity) {
         over = false
         val ending = session
         pending.hold {
+            lastSteps.finish()
             pending.clear()
             ending?.stack?.let { stack ->
                 while (stack.isNotEmpty()) {
@@ -4242,6 +4336,12 @@ class GuestLauncher(private val host: Activity) {
 
         /** The process builds one guest world, however many copies of the container's activity it has. */
         private val claim = GuestClaim<GuestLauncher>()
+
+        /** One for the process, like the game. */
+        private val swipedGame = SwipedGame(
+            inRecents = { claim.holder?.let { it.ownTask?.let(it::taskIsThere) } ?: true },
+            end = { claim.holder?.endSwiped() },
+        )
 
         internal fun finishAffinity(activity: Activity) {
             val launcher = claim.holder ?: return

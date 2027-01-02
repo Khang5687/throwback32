@@ -112,6 +112,17 @@ class GuestService : Service() {
         ).build()
     }
 
+    /**
+     * The player swiped the game away. Its activity ends the process; only a
+     * process without a game is left here. The platform makes one to hand over
+     * this call again when the old process ended before it took it.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!requested) {
+            stopSelf()
+        }
+    }
+
     override fun onDestroy() {
         multicast?.let { lock ->
             if (lock.isHeld) {

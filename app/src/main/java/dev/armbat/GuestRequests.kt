@@ -157,6 +157,43 @@ internal abstract class GuestSteps {
 }
 
 /**
+ * The last callbacks of the archive's last activity, in their order and each in
+ * a message of its own, with what the player does handled in between.
+ *
+ * On a phone another screen is in front by then, so nobody notices an engine
+ * that waits seconds in each of them (Unity: 4 s in onPause, 4 s in onDestroy).
+ * Here they share the main thread with the container's window, and in one
+ * message they are together longer than the 5 s Android lets a touch wait.
+ * Main thread only.
+ */
+internal class LastSteps(private val post: (Runnable, Long) -> Unit) {
+    private val left = ArrayDeque<() -> Unit>()
+
+    /** The first step comes [after] ms from now. */
+    fun begin(after: Long, steps: List<() -> Unit>) {
+        finish()
+        left += steps
+        post(::next, after)
+    }
+
+    private fun next() {
+        val step = left.removeFirstOrNull() ?: return
+        step()
+        if (left.isNotEmpty()) {
+            post(::next, 0)
+        }
+    }
+
+    /** What is left, now: the process is about to end, or the archive opened its next screen. */
+    fun finish() {
+        while (true) {
+            val step = left.removeFirstOrNull() ?: return
+            step()
+        }
+    }
+}
+
+/**
  * Which copy of the container's activity owns the one game of this process.
  *
  * Android builds a second copy in the same process when a file manager opens an

@@ -6,6 +6,8 @@ import android.os.Looper
 import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -85,6 +87,20 @@ class GuestServiceTest {
         assertEquals(0, started)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2))
         assertEquals(1, started)
+    }
+
+    /** Android hands the swipe to a new, empty process when the game's ended before it took the call. */
+    @Test
+    fun aSwipeEndsTheServiceOnlyWhereNoGameRuns() {
+        val service = Robolectric.buildService(GuestService::class.java).create()
+        service.get().onTaskRemoved(null)
+        assertTrue("an empty process keeps the service", shadowOf(service.get()).isStoppedBySelf)
+
+        GuestService.start(context)
+        val running = Robolectric.buildService(GuestService::class.java).create().startCommand(0, 1)
+        running.get().onTaskRemoved(null)
+        assertFalse("the game's own callbacks come first", shadowOf(running.get()).isStoppedBySelf)
+        running.destroy()
     }
 
     @Test
