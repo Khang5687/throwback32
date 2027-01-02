@@ -152,7 +152,7 @@ Throwback32 会保存翻译好的代码，下次启动要做的事就更少。On
 其余各项是自检：JNI、线程、GLES、音频、网络、WebView、存储、触摸、传感器、崩溃处理和
 JIT 探测。有两项按设计不通过：游戏运行在 64 位进程中，也没有 Google Play 结算。
 
-试过不在表里的游戏？[告诉我们结果](https://github.com/Khang5687/throwback32/issues/new/choose)。
+试过不在表里的游戏？[告诉我们结果](https://github.com/Khang5687/throwback32/issues/new?template=game_report.yml)。
 
 ## 玩家的测试
 

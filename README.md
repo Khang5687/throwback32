@@ -79,7 +79,7 @@ crashed.
 - **What players report:** the [game list](https://throwback32.netlify.app/works/)
   on the website.
 
-Tried a game that is not there? [Tell us how it went](https://github.com/Khang5687/throwback32/issues/new/choose).
+Tried a game that is not there? [Tell us how it went](https://github.com/Khang5687/throwback32/issues/new?template=game_report.yml).
 
 ## Known issues
 

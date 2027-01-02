@@ -1,0 +1,101 @@
+name: How far does a game get?
+description: You tried a game or an app. Tell us how far it gets, what works and what does not.
+title: "[Game] "
+labels: ["game"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The fastest way is in the app: open the game's page and tap **Does this game work?** It needs no account.
+        This form is public. Use it when you want an answer from us, or have more to say.
+        What we learn goes into the [game list](https://throwback32.netlify.app/works/).
+
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: Its name as your phone shows it.
+      placeholder: Temple Run 2
+    validations:
+      required: true
+
+  - type: input
+    id: package
+    attributes:
+      label: Package name and version
+      description: Both are on the game's page in Throwback32.
+      placeholder: com.imangi.templerun2 1.11.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: step
+    attributes:
+      label: How far it gets
+      options:
+        - "Playable: I can play it, with small faults at most"
+        - "In game with faults: I get into the game, but something is wrong there"
+        - "Menu only: it stops at a menu, a sign-in or a licence check"
+        - "Does not start: it closes, hangs or stops before any menu"
+        - "Not fully tested: it opens, but I did not try more"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: faults
+    attributes:
+      label: What was wrong
+      description: Tick all that fit, or none.
+      options:
+        - label: It closes by itself (crash)
+        - label: Black screen, or part of the picture is missing
+        - label: Sound
+        - label: Controls
+        - label: Slow
+        - label: Saves get lost
+        - label: It needs the internet or a server that is gone
+
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model
+      placeholder: OnePlus 13
+    validations:
+      required: true
+
+  - type: input
+    id: android
+    attributes:
+      label: Android version
+      placeholder: "16"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Throwback32 version
+      description: In the app under About. For the root module, the version your root manager shows.
+      placeholder: 0.1.9
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: App or root module
+      options:
+        - App (no root)
+        - Root module
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: |
+        When does it go wrong? Which settings did you use, such as Widescreen or Play offline? Did another version of the game do better?
+        If you sent a crash report, add its report ID. Pictures help. Do not attach APKs or game files.
+    validations:
+      required: false
