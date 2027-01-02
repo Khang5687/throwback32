@@ -158,7 +158,7 @@ The other rows are self-tests: JNI, threads, GLES, audio, network, WebView,
 storage, touch, sensors, crash handling and JIT probes. Two fail by design: the
 game runs in a 64-bit process, and Google Play billing is not there.
 
-Tried a game that is not here? [Tell us how it went](https://github.com/Khang5687/throwback32/issues/new/choose).
+Tried a game that is not here? [Tell us how it went](https://github.com/Khang5687/throwback32/issues/new?template=game_report.yml).
 
 ## Measured by players
 

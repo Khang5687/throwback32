@@ -73,7 +73,7 @@ https://github.com/user-attachments/assets/bc85661f-04cd-4260-b691-3bb71ebdc355
 - **我们测试过的全部应用和游戏**：[GAMES.zh.md](GAMES.zh.md)，约 60 个，并注明哪些需要数据文件或**离线游玩**。
 - **玩家的反馈**：网站上的[游戏列表](https://throwback32.netlify.app/zh/works/)。
 
-试过不在表里的游戏？[告诉我们结果](https://github.com/Khang5687/throwback32/issues/new/choose)。
+试过不在表里的游戏？[告诉我们结果](https://github.com/Khang5687/throwback32/issues/new?template=game_report.yml)。
 
 ## 已知问题
 

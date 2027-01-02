@@ -12,8 +12,9 @@ and keep to the work.
 
 - A game does not work: open a [bug report](https://github.com/Khang5687/throwback32/issues/new?template=bug_report.yml).
   Add the report ID from the in-app report button if you have one.
-- You want a game tested or added to the list: open a
-  [game request](https://github.com/Khang5687/throwback32/issues/new?template=game_request.yml).
+- You tried a game and want to say how far it gets: tap **Does this game
+  work?** on its page in the app, or open a
+  [game report](https://github.com/Khang5687/throwback32/issues/new?template=game_report.yml).
 - For anything larger than a small fix, open an issue before you write code,
   so we can agree on the approach.
 
@@ -55,8 +56,9 @@ request.
 
 ## Add a game to the test list
 
-1. Open a [game request](https://github.com/Khang5687/throwback32/issues/new?template=game_request.yml)
-   with the package name, version and where the APK came from.
+1. Open a [game report](https://github.com/Khang5687/throwback32/issues/new?template=game_report.yml)
+   with the package name and version, and say in the notes where the APK came
+   from.
 2. If you have the APK set, put it in a folder named after the package (base
    APK plus any splits) and run
    `tools/phone/app-sweep.sh --apks <dir> <package>`; attach the CSV row and
