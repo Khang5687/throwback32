@@ -40,6 +40,13 @@ struct Runtime {
     Object* object = nullptr;
     Field* disabled = nullptr;
     bool refuses = false;  // the setter throws
+    // What ActivityThread gives each part of the platform with a rule of its own.
+    struct Rule {
+        std::string method;
+        int value = -1;
+        bool refuses = false;
+        Method* set = nullptr;
+    } rules[3] = {{"setTargetSdkVersion"}, {"updateCheckRecycle"}, {"setThrowExceptionForUpperArrayOutOfBounds"}};
 } g_runtime;
 
 void AddRuntime() {
@@ -78,6 +85,21 @@ void AddRuntime() {
     field.hidden = true;
     type->fields.push_back(field);
     g_runtime.disabled = &type->fields.back();
+
+    static const char* const kTypes[] = {"android/graphics/Compatibility", "android/os/Message", "android/util/UtilConfig"};
+    for (int i = 0; i < 3; ++i) {
+        Runtime::Rule* const rule = &g_runtime.rules[i];
+        rule->set = java.AddMethod(java.AddClass(kTypes[i], true), rule->method, i == 2 ? "(Z)V" : "(I)V", true);
+        rule->set->hidden = true;
+        rule->set->run = [rule, i](Object*, const jvalue* arguments) {
+            if (rule->refuses) {
+                J().Throw("java/lang/IllegalStateException");
+            } else {
+                rule->value = i == 2 ? arguments[0].z : arguments[0].i;
+            }
+            return jvalue{};
+        };
+    }
 }
 
 // The platform opens its non-SDK lists by the target the VM was given and by
@@ -100,6 +122,13 @@ std::string TakesArchiveTarget(prop::Random& random) {
     g_runtime.target = process;
     g_runtime.refuses = random.Chance(10);
     g_runtime.disabled->object = before.empty() && random.Chance(50) ? nullptr : Longs(before);
+    // The rules take the archive's own target, not the VM's 26 at least. An
+    // Android without one of the calls, or one that throws, keeps that rule.
+    for (Runtime::Rule& rule : g_runtime.rules) {
+        rule.value = -1;
+        rule.refuses = random.Chance(10);
+        rule.set->name = random.Chance(10) ? "gone" : rule.method;
+    }
     const int globals = J().live['G'];
     MatchVmTargetSdk(&g_env, archive);
 
@@ -108,6 +137,14 @@ std::string TakesArchiveTarget(prop::Random& random) {
     const int target = archive <= 0 ? process : std::min(process, std::max(archive, 26));
     if (g_runtime.target != target) {
         return about + "the VM's target is " + std::to_string(g_runtime.target) + ", not " + std::to_string(target);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const Runtime::Rule& rule = g_runtime.rules[i];
+        const int given = i < 2 ? archive : archive > 28;  // from Android 10 an index past the end throws
+        const int value = archive <= 0 || rule.set->name == "gone" || rule.refuses ? -1 : given;
+        if (rule.value != value) {
+            return about + rule.method + " got " + std::to_string(rule.value) + ", not " + std::to_string(value);
+        }
     }
     std::set<jlong> want(before.begin(), before.end());
     for (const auto& [id, last] : enabled_after) {

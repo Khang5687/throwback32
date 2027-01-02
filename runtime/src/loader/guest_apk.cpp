@@ -1,5 +1,6 @@
 // Modified for Throwback32: AddSplit (split installs): libraries from the split with the ABI directory, assets looked up in the base and then in every split; Extract replaces a file by rename instead of truncating it in place; an empty deflated entry reads as an empty file.
 // Also: ExtractNativeLibraries unpacks a library once, not once to read its name and once to write it, and keeps the file of an earlier start while the archive and the file are unchanged (a stamp per library in <directory>.stamps); or takes the one PrepareNativeLibrary unpacked before the first start.
+// Also: ExtractNativeLibraries removes the libraries an earlier game left in the folder (RemoveOtherLibraries).
 #include "armbat/guest_apk.h"
 
 #include <zlib.h>
@@ -641,6 +642,33 @@ void StampLibraries(const std::vector<WrittenLibrary>& written) {
     }
 }
 
+// Removes the libraries of the games before this one. All games share the
+// folder and the guest's linker looks there first, so a file left behind
+// answers for a system library of that name: FIFA Mobile 10.3 ships the NDK's
+// empty libstdc++.so, and the next game's operator new then gave back the size
+// it was asked for. Only *.so: another process of this game may be writing
+// "<library>.tmp-<pid>".
+void RemoveOtherLibraries(const std::string& directory, const std::vector<std::string>& own) {
+    std::error_code ignored;
+    std::vector<std::string> others;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ignored)) {
+        std::string name = entry.path().filename().string();
+        if (name.ends_with(".so") && std::find(own.begin(), own.end(), name) == own.end()) {
+            others.push_back(std::move(name));
+        }
+    }
+    for (const std::string& name : others) {
+        ::unlink(StampPath(directory, name).c_str());
+        if (::unlink((directory + "/" + name).c_str()) != 0) {
+            ARMBAT_LOG_WARN("Armbat", "startup: an earlier game's %s is still there: %s", name.c_str(),
+                            std::strerror(errno));
+        }
+    }
+    if (!others.empty()) {
+        ARMBAT_LOG_INFO("Armbat", "startup: %zu libraries of an earlier game removed", others.size());
+    }
+}
+
 // The files that PrepareNativeLibrary is unpacking in this process right now: a
 // start that needs one waits for the rest of it and does not do it all again.
 // Never destroyed: exit() may come while they are at it.
@@ -922,6 +950,7 @@ bool GuestApk::ExtractNativeLibraries(const std::string& directory,
             libraries->push_back(std::move(extracted));
         }
     }
+    RemoveOtherLibraries(directory, NativeLibraries());
     ARMBAT_LOG_INFO("Armbat",
                     "startup: %zu libraries kept from an earlier start, %zu unpacked ahead, %zu extracted",
                     kept, taken, written.size() - taken);

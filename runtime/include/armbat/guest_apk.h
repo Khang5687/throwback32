@@ -130,7 +130,8 @@ public:
     // order. Used by the bionic runtime, where the guest's own linker performs
     // the load and the container only has to provide the files. A library that
     // PrepareNativeLibrary put into `prepared` is moved from there instead, and
-    // one that it is unpacking right now is waited for.
+    // one that it is unpacking right now is waited for. Any other *.so in
+    // `directory` is an earlier game's and is removed.
     bool ExtractNativeLibraries(const std::string& directory,
                                 std::vector<ExtractedNative>* libraries,
                                 std::string* error,

@@ -2,6 +2,7 @@
 // Also: GuestNatives.activity hands GuestNatives.setWindowFormat to ANativeActivity_setWindowFormat; guest stdout/stderr reach the log one line per record (LineLogSink); GuestNatives.loadGuestFile loads an ARMv7 library file the guest System.loads by path (SoLoader's unpacked superpack). The container and the two locks around it are never destroyed (an exit() with guest threads still running). GuestNatives.libraryLoaded opens an archive library when the Java side loads it. GuestNatives.trustedDeclaredField looks up a hidden platform field from a trusted thread. GuestNatives.setReadOnlyDexEnforced turns the platform's read-only rule for dynamically loaded dex files off for an archive that targets below API 34, as a device has it.
 // Also: loadArchive gives the VM the archive's target SDK (not below 26) before any of its code runs, so the platform's non-SDK interface lists answer the archive as a device answers it.
 // Also: loadArchive turns off the platform's compat changes that close the max-target-p and max-target-q lists (and meta-reflection) for an archive that targets below them, as the zygote does for an application.
+// Also: loadArchive gives Android's graphics code, Message and the array classes the archive's target SDK, as the platform does when it starts an application (kTargetRules).
 // Also: GuestNatives.create takes the native activity's saved state and saveState answers the next one; a key the archive's native loop left alone comes back through GuestNatives.keyRefused.
 // Also: GuestNatives.prepareLibrary unpacks a library of an archive that was not started yet.
 // Also: GuestNatives.framesShown counts the frames the guest showed (frame_pacing.h).
@@ -271,6 +272,46 @@ int DisableArchiveCompatChanges(JNIEnv* w, jclass type, jobject runtime, int arc
     return ok() ? added : -1;
 }
 
+// Parts of the platform keep their own copy of the application's target SDK.
+// ActivityThread.handleBindApplication writes them with these calls, all
+// hidden like VMRuntime's.
+// graphics: below 28 a Canvas clip may also grow (Region.Op.REPLACE, UNION; an
+//   exception from 28 on: Frozen Bubble 3.16), below 26 setBitmap keeps the
+//   matrix, below 23 one restore() too many is let pass.
+// messages: below 21 recycling a Message in use is ignored, not an exception.
+// arrays: below 29 SparseArray, ArrayMap and ArraySet do not check an index
+//   past the end.
+struct TargetRule {
+    const char* name;
+    const char* type;
+    const char* method;
+    const char* signature;
+    jint (*argument)(int target);
+};
+constexpr TargetRule kTargetRules[] = {
+    {"graphics", "android/graphics/Compatibility", "setTargetSdkVersion", "(I)V",
+     [](int target) -> jint { return target; }},
+    {"messages", "android/os/Message", "updateCheckRecycle", "(I)V",
+     [](int target) -> jint { return target; }},
+    {"arrays", "android/util/UtilConfig", "setThrowExceptionForUpperArrayOutOfBounds", "(Z)V",
+     [](int target) -> jint { return target >= 29 ? JNI_TRUE : JNI_FALSE; }},
+};
+
+// False, with an exception pending, when this Android does not take the rule.
+bool SetTargetRule(JNIEnv* w, const TargetRule& rule, int archive_target) {
+    const auto ok = [w] { return w->ExceptionCheck() == JNI_FALSE; };
+    const jclass type = w->FindClass(rule.type);
+    if (type == nullptr || !ok()) {
+        return false;
+    }
+    const jmethodID set = w->GetStaticMethodID(type, rule.method, rule.signature);
+    if (set == nullptr || !ok()) {
+        return false;
+    }
+    w->CallStaticVoidMethod(type, set, rule.argument(archive_target));
+    return ok();
+}
+
 void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
     static constexpr int kLowestTarget = 26;
     static std::mutex mutex;
@@ -286,6 +327,8 @@ void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
     int before = -1;
     bool changed = false;
     int compat_added = -1;
+    std::string rules_set;
+    std::string rules_missing;
     std::thread worker([&] {
         JNIEnv* w = nullptr;
         if (vm->AttachCurrentThreadAsDaemon(&w, nullptr) != JNI_OK) {
@@ -324,9 +367,17 @@ void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
         if (runtime != nullptr && ok()) {
             compat_added = DisableArchiveCompatChanges(w, type, runtime, archive_target);
         }
-        if (w->ExceptionCheck()) {
-            w->ExceptionDescribe();
-            w->ExceptionClear();
+        const auto clear = [w] {
+            if (w->ExceptionCheck()) {
+                w->ExceptionDescribe();
+                w->ExceptionClear();
+            }
+        };
+        clear();
+        for (const TargetRule& rule : kTargetRules) {
+            std::string& names = SetTargetRule(w, rule, archive_target) ? rules_set : rules_missing;
+            names += std::string(" ") + rule.name;
+            clear();
         }
         vm->DetachCurrentThread();
     });
@@ -353,6 +404,16 @@ void MatchVmTargetSdk(JNIEnv* env, int archive_target) {
                         "launch: compat changes for the archive's target %d not set; the "
                         "max-target-p/q lists stay closed",
                         archive_target);
+    }
+    if (!rules_set.empty()) {
+        ARMBAT_LOG_INFO("Armbat", "launch: platform rules of the archive's target %d:%s",
+                        archive_target, rules_set.c_str());
+    }
+    if (!rules_missing.empty()) {
+        ARMBAT_LOG_WARN("Armbat",
+                        "launch: platform rules not set for the archive's target %d:%s; they stay "
+                        "this application's own",
+                        archive_target, rules_missing.c_str());
     }
 }
 

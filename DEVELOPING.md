@@ -159,7 +159,22 @@ limit, cores and memory tagging.
   a phone, not our activity (`GuestContext.receivers`).
 - **Unpacked libraries.** `code_cache/armbat/app-libs` keeps the last game's
   libraries and `app-libs.stamps` says what each was made from. Delete the
-  stamps to force a fresh unpack.
+  stamps to force a fresh unpack. A start removes what an earlier game left
+  (`startup: N libraries of an earlier game removed`), because the guest's
+  linker looks there before the system's folder. Before that, FIFA Mobile's
+  empty `libstdc++.so` stayed behind, and Frontline Commando, started after it,
+  died in its first `operator new`. One folder for all games is safe only while
+  one game is alive, so a start first ends the slot processes an earlier game
+  left (`SavedTranslations.stopGameProcesses`).
+- **Rules by target SDK.** Android gives some of its own classes the app's
+  target when it starts an app, and in the app that is ours. `MatchVmTargetSdk`
+  gives them the game's (`kTargetRules`: Canvas and the other graphics classes,
+  `Message`, `SparseArray` and its relatives). Log line
+  `launch: platform rules of the archive's target N: graphics messages arrays`.
+  With the root module Android does it itself. Check: Frozen Bubble 3.16, tap
+  Arcade, a level starts (`Canvas.clipRect` with `REPLACE`). Still ours: the
+  flags of `View` and `ImageView`, the executor of `AsyncTask` (target 12 or
+  lower) and network on the main thread (target 10 or lower).
 
 ## Permissions
 

@@ -1980,6 +1980,8 @@ class GuestLauncher(private val host: Activity) {
     )
 
     private fun prepare(apkPath: String): Prepared {
+        // A game that quit or crashed may have left a service in a slot process.
+        SavedTranslations.stopGameProcesses(host)
         // Everything the launch needs from the manifest, in one parse: each
         // call reads and parses the whole of it again.
         @Suppress("DEPRECATION")

@@ -425,6 +425,12 @@ std::string OneLibraryFolder(prop::Random& random) {
             if (!apk.ExtractNativeLibraries(folder.string(), &found, &error) || found.size() != expected.size()) {
                 return "no libraries, " + error + ":" + steps;
             }
+            // The guest's linker takes whatever is there before the system's own.
+            for (const auto& entry : fs::directory_iterator(folder)) {
+                if (!expected.contains(entry.path().filename().string())) {
+                    return entry.path().filename().string() + " is another archive's:" + steps;
+                }
+            }
             for (const auto& [library, bytes] : expected) {
                 if (Contents(folder / library) != bytes) {
                     return library + " is not the archive's:" + steps;

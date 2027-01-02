@@ -3,6 +3,7 @@ package dev.armbat
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.os.Process
 import java.io.File
 
@@ -42,9 +43,15 @@ object SavedTranslations {
      * Ends this app's guest slot processes (`:slot0` to `:slot7`, GuestSlotService)
      * before a clear. The game itself runs in the main process, which shows
      * the game page only when no game runs there; a slot it started can
-     * outlive it and still hold the file open.
+     * outlive it and still hold the file open. And before a game starts: all
+     * games share one folder for their libraries, so a slot of an earlier
+     * game must not unpack its own there, nor open what is there by then.
+     * The stop comes first, or the platform may start a killed service again.
      */
     fun stopGameProcesses(context: Context) {
+        for (index in 0 until GuestSlotService.SLOTS) {
+            runCatching { context.stopService(Intent().setClassName(context.packageName, GuestSlotService.className(index))) }
+        }
         val manager = context.getSystemService(ActivityManager::class.java) ?: return
         val slot = context.packageName + ":slot"
         for (process in manager.runningAppProcesses.orEmpty()) {
