@@ -188,7 +188,8 @@ We did not repeat these.
 - **Batman: Arkham Origins** can stay on a loading film when a level loads very
   fast. Press Home, go back into the app and tap Resume.
 - **Asphalt 8** can download only three tracks today: Nevada, Iceland and Tokyo.
-  Its server no longer gives out the others.
+  Its server no longer gives out the others. If you still have their files, see
+  [how to play the other tracks](guides/asphalt8-maps.md).
 - **Soul Knight** closes the first time you start it, also with the root module.
   An add-on inside the game looks for a file it has not unpacked yet. Start it
   again and it works.
