@@ -262,7 +262,11 @@ class Library(private val context: Context) {
             // The first start would otherwise spend seconds on this.
             if (result is ImportResult.Added) {
                 val name = result.app.packageName
-                FirstStart.of(context).added(result.app, before.filter { it.packageName == name }.map { it.path })
+                val older = before.filter { it.packageName == name }.map { it.path }
+                if (older.isEmpty()) {
+                    PermissionBoxes.forget(context, name)
+                }
+                FirstStart.of(context).added(result.app, older)
             }
         }
         return results

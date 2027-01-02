@@ -135,6 +135,22 @@ limit, cores and memory tagging.
   unless one of its services is in the foreground. Then the library shows and
   the app runs on, until 60 seconds after its last foreground service stops.
   The log lines start with `guest background:`.
+- **Closing a game.** The last screen's `onPause`, `onStop`, `onDestroy` and the
+  end each come in a message of their own, under a black screen with a ring
+  (`ClosingScreen`): the phone answers touches while the game saves, and the
+  player does not tap a picture that is dead. `LastSteps.finish` runs the rest
+  at once when something else ends the game first.
+- **A hung game that is swiped away.** Android does not end an app with a
+  service in the foreground then; it calls the service's `onTaskRemoved`, which
+  a game that holds the main thread never lets run, and 20 seconds later the
+  player reads "not responding". `SwipedGame` watches from a thread of its own
+  and ends the process when the main thread is silent and our task is gone from
+  the recent apps. Log line: `main thread: the player swiped the game away`.
+- **One theme per screen.** Every screen of a guest starts from Android's
+  default theme and its own style (`GuestContext.themeFor`), with nothing of
+  the screen before.
+- **Receivers.** A receiver the guest registers gets the guest's context, as on
+  a phone, not our activity (`GuestContext.receivers`).
 - **Unpacked libraries.** `code_cache/armbat/app-libs` keeps the last game's
   libraries and `app-libs.stamps` says what each was made from. Delete the
   stamps to force a fresh unpack.
@@ -155,6 +171,11 @@ holds, and requests the dangerous remainder in one dialog. The guest cannot ask
 for itself: a permission dialog belongs to a real activity and a real
 `ActivityThread`, so a guest waiting for one would wait forever. Afterwards the
 guest's own `checkPermission` calls see the platform's answer.
+
+Each game asks for each permission at most twice (`PermissionBoxes`), also when
+the player closes the box with Back, which Android does not count. Closing the
+first box of several counts for all of them. Adding the game anew starts the
+count again.
 
 Only the intersection goes into the request. The framework refuses a batch that
 contains a name the package does not declare, and refuses the whole batch with

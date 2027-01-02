@@ -905,7 +905,7 @@ class MainActivity : ComponentActivity() {
          * before the guest starts, and the guest then reads the platform's
          * answer through its own checks.
          */
-        fun missingPermissions(apkPath: String): Array<String> =
+        fun missingPermissions(apkPath: String): List<String> =
             guest.requestablePermissions(apkPath)
                 .filter { name ->
                     runCatching {
@@ -920,7 +920,6 @@ class MainActivity : ComponentActivity() {
                         it,
                     ) != android.content.pm.PackageManager.PERMISSION_GRANTED
                 }
-                .toTypedArray()
 
         fun startGuest(app: ApkInfo) {
             // Preparing an archive rewrites the extracted dex and rebinds its
@@ -1022,15 +1021,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val missing = missingPermissions(app.path)
-            if (missing.isEmpty()) {
-                startGuest(app)
-            } else if (!ask) {
-                ArmbatLog.i("Armbat", "dev launch: not asking for ${missing.toList()}")
+            val asking = if (ask) PermissionBoxes.left(context, app.packageName, missing) else emptyList()
+            if (asking.size < missing.size) {
+                ArmbatLog.i("Armbat", "launch: not asking for ${missing - asking.toSet()}")
+            }
+            if (asking.isEmpty()) {
                 startGuest(app)
             } else {
-                ArmbatLog.i("Armbat", "launch: asking for ${missing.toList()}")
+                ArmbatLog.i("Armbat", "launch: asking for $asking")
                 waitingForPermission = app
-                permission.launch(missing)
+                PermissionBoxes.opened(context, app.packageName, asking)
+                permission.launch(asking.toTypedArray())
             }
         }
 
